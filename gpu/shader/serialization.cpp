@@ -101,6 +101,7 @@ bool StageSpecialization::Deserialize(Serialization::Archive& ar) {
     reader.Read(images);
     reader.Read(fmasks);
     reader.Read(samplers);
+    NormalizeSrgb(); // metadata of builds that kept it
     return true;
 }
 
