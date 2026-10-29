@@ -295,6 +295,23 @@ struct RuntimeInfo {
         }
     }
 
+    /// bbport: the color buffers as the translated code reads them: the number class of each
+    /// (float, sint, uint) and no data format, unless the profile's unorm fixup reads both
+    /// (KosmicKrisp). Bloodborne: the data format differed in 423 of its permutations' buffers,
+    /// the number format in 226, the code not at all.
+    void NormalizeColorBuffers(bool unorm_fixup) {
+        if (hw_stage != HwStage::Fragment || unorm_fixup) {
+            return;
+        }
+        for (auto& cb : hw.fs.color_buffers) {
+            cb.data_format = {};
+            const auto number_class = ::Gcn::GetNumberClass(cb.num_format);
+            cb.num_format = number_class == ::Gcn::NumberClass::Sint   ? ::Gcn::NumberFormat::Sint
+                            : number_class == ::Gcn::NumberClass::Uint ? ::Gcn::NumberFormat::Uint
+                                                                       : ::Gcn::NumberFormat::Float;
+        }
+    }
+
     bool operator==(const RuntimeInfo& other) const noexcept {
         return hw_stage == other.hw_stage && sw_stage == other.sw_stage && props == other.props &&
                HasSameSwInfo(other.sw) && HasSameHwInfo(other.hw);
