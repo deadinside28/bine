@@ -1,32 +1,40 @@
+# Builds and local data
 out/
-__pycache__/
-user/
-*.mp4
-bbport.ini
-fsr4_shaders/
-pgo/
-*.png
-last_run.log
 dist/
-packaging/runtime-paths.nix
-fsr4_411/
-vkd3d-proton.cache
-tools/fsr4cap/*.exe
+user/
+logs/
+__pycache__/
+games/*/data/
+pgo/
+pgo-win/
 perf.data
-# Local leftovers: patch backups, generated SPIR-V, analysis outputs, test saves and routes
+last_run.log
+vkd3d-proton.cache
 *.orig
 /*.spv
-/1060/
-/docs/savedata_route/
-/docs/route*.txt
-/docs/route_run.log
-/bloodborne_upscalers_*.md
+*.mp4
+*.png
+!packaging/bbport.png
+# Local settings and mod choices
+/bbport.ini
 mods.json
 patches.json
-# Local: game logs, messages and archives from users, internal plans
-/logs/
+mods.last
+# Never in the repository: game files, SDKs, AMD / NVIDIA binaries and models
+/game_files/
+/sdk/
+*.dll
+fsr4_411/
+fsr4_shaders/
+tools/fsr4cap/*.exe
+packaging/runtime-paths.nix
+# Local notes, user messages, archives
 /message*.txt
 /*.zip
+/*.rar
+/*.tar.*
+/docs/savedata_route/
 /docs/ISSUE_ACTION_PLAN_*.md
-# AMD FidelityFX DLLs (FSR 4.1.1 is built from the user's own): never in the repository
-*.dll
+.vscode/
+/docs/route*.txt
+/docs/route_run.log
