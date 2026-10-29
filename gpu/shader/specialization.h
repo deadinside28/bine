@@ -123,12 +123,34 @@ struct StageSpecialization {
                          FillSampler(spec, sharp);
                      });
 
+        NormalizeSrgb();
+
         // Runtime info found by the tessellation passes.
         if (info->sw_stage == SwStage::TessellationControl ||
             info->sw_stage == SwStage::TessellationEval) {
             TessellationDataConstantBuffer tess_constants{};
             info->ReadTessConstantBuffer(tess_constants);
             runtime_info.InitFromTessConstants(tess_constants);
+        }
+    }
+
+    /// bbport: an image's sRGB number format changes the code only where a sampler forces degamma
+    /// (resource_patching_pass: the degamma is skipped for sRGB images, the view decodes them);
+    /// without one it is not part of the specialization. Bloodborne: 259 of its 732 extra
+    /// permutations differed in it alone.
+    [[nodiscard]] bool SrgbMatters() const {
+        for (const auto& sampler : samplers) {
+            if (sampler.force_degamma) {
+                return true;
+            }
+        }
+        return false;
+    }
+    void NormalizeSrgb() {
+        if (!SrgbMatters()) {
+            for (auto& image : images) {
+                image.is_srgb = false;
+            }
         }
     }
 
@@ -258,11 +280,16 @@ struct StageSpecialization {
                 }
             }
         }
+        // The samplers must match below: without degamma here, there is none there either.
+        const bool srgb_matters = SrgbMatters();
         for (size_t i = 0; i < images.size(); ++i) {
             const auto& desc = info_.images[i];
             if (const auto sharp = desc.GetSharp(info_)) {
                 ImageSpecialization spec{};
                 FillImage(spec, desc, sharp, info_);
+                if (!srgb_matters) {
+                    spec.is_srgb = images[i].is_srgb;
+                }
                 if (images[i] != spec) {
                     return false;
                 }
