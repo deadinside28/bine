@@ -72,6 +72,7 @@ Translation Translate(std::span<const u32> code, Spirv::Stage stage,
         return out;
     }
     out.plan = Plan::BuildPlan(out.ir);
+    out.motion = Plan::AnalyzeMotionPlan(out.ir, out.plan);
     if (formats != nullptr) {
         std::string format_error;
         if (!Plan::ResolveBufferFormats(out.plan, *formats, &format_error)) {
