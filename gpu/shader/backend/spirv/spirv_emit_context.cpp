@@ -185,6 +185,18 @@ void EmitContext::DefineInterfaces() {
     DefineOutputs();
 }
 
+Id EmitContext::SpecConstantU32(u32 spec_id) {
+    if (const auto it = spec_constants.find(spec_id); it != spec_constants.end()) {
+        return it->second;
+    }
+    // The default is the id: distinct ids must produce distinct declarations (Sirit merges
+    // identical OpSpecConstant words); the pipeline always overrides the value.
+    const Id id{SpecConstant(U32[1], spec_id)};
+    Decorate(id, spv::Decoration::SpecId, spec_id);
+    spec_constants.emplace(spec_id, id);
+    return id;
+}
+
 const VectorIds& GetAttributeType(EmitContext& ctx, ::Gcn::NumberFormat fmt) {
     switch (GetNumberClass(fmt)) {
     case ::Gcn::NumberClass::Float:
@@ -280,7 +292,8 @@ void EmitContext::DefineAmdPerVertexAttribs() {
     }
     for (s32 i = 0; i < runtime_info.hw.fs.num_inputs; i++) {
         const auto& input = runtime_info.hw.fs.inputs[i];
-        if (input.IsDefault() || info.fs_interpolation[i].primary != Qualifier::PerVertex) {
+        if (input.IsDefault() || info.fs_interpolation[i].primary != Qualifier::PerVertex ||
+            !info.loads.GetAny(IR::Attribute::Param0 + i)) {
             continue;
         }
         auto& param = input_params[i];
@@ -449,6 +462,12 @@ void EmitContext::DefineInputs() {
                 continue;
             }
             const IR::Attribute param = IR::Attribute::Param0 + i;
+            // An interpolator the shader does not read needs no input: two SPI_PS_INPUT_CNTL
+            // slots may share an OFFSET (the game does: one is left unused), and two SPIR-V
+            // inputs at one Location are invalid (VUID-StandaloneSpirv-OpEntryPoint-08721).
+            if (!info.loads.GetAny(param)) {
+                continue;
+            }
             const u32 num_components = info.loads.NumComponents(param);
             const auto [primary, auxiliary] = info.fs_interpolation[i];
             const Id type = F32[num_components];

@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Discord
+    url: https://discord.gg/KYZRKk9CB
+    about: Setup help, "is this expected?" and sharing a working configuration. Not the shadPS4 server.
+  - name: Known issues
+    url: https://github.com/deadinside28/bloodborne_pc/blob/main/docs/KNOWN_ISSUES.md
+    about: Confirmed problems and their workarounds. Read this before opening an issue.
+  - name: Support guide
+    url: https://github.com/deadinside28/bloodborne_pc/blob/main/SUPPORT.md
+    about: What to attach, how to collect logs and what the project cannot support.

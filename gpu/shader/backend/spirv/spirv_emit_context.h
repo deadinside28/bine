@@ -105,6 +105,11 @@ public:
         return Constant(U32[1], value);
     }
 
+    /// A u32 specialization constant, declared once per SpecId. The default is the id (a
+    /// different word per constant, so Sirit's declaration cache cannot merge two ids); every
+    /// pipeline overrides it through VkSpecializationInfo.
+    [[nodiscard]] Id SpecConstantU32(u32 spec_id);
+
     template <typename... Args>
     [[nodiscard]] Id ConstU32(Args&&... values) {
         constexpr u32 size = static_cast<u32>(sizeof...(values));
@@ -437,6 +442,7 @@ public:
     Id input_attr_array;
     Id output_attr_array;
     std::array<SpirvAttribute, IR::NumParams> input_params{};
+    std::unordered_map<u32, Id> spec_constants;
     std::array<SpirvAttribute, IR::NumParams> output_params{};
     std::array<SpirvAttribute, IR::NumRenderTargets> frag_outputs{};
 

@@ -5,7 +5,10 @@
 // attribute (separate or interleaved), optionally v_add_i32 of base vertex/instance SGPRs to
 // v0/v3, then s_setpc_b64 back. Parsing them recovers the vertex inputs.
 #include <array>
+#include <atomic>
+#include <cstdint>
 #include <cstring>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -18,6 +21,9 @@
 namespace Shader::Gcn {
 
 const u32* GetFetchShaderCode(const Info& info, u32 sgpr_base) {
+    if (sgpr_base + 1 >= info.UserData().size()) {
+        return nullptr; // the program names a user data SGPR pair it does not have
+    }
     const u32* code;
     std::memcpy(&code, &info.UserData()[sgpr_base], sizeof(code));
     if (guest_read_hook) {
@@ -28,12 +34,25 @@ const u32* GetFetchShaderCode(const Info& info, u32 sgpr_base) {
 
 namespace {
 
+/// A PS4 fetch shader is small; anything without its s_setpc_b64 within this many dwords is not
+/// one (or the parse would read on through the rest of guest memory).
+constexpr u32 MaxFetchShaderDwords = 512;
+
 bool IsTypedBufferLoad(Opcode op) {
     return op == Opcode::TBUFFER_LOAD_FORMAT_X || op == Opcode::TBUFFER_LOAD_FORMAT_XY ||
            op == Opcode::TBUFFER_LOAD_FORMAT_XYZ || op == Opcode::TBUFFER_LOAD_FORMAT_XYZW;
 }
 
-FetchShaderData Parse(const u32* code, const u32*& end) {
+/// Whether the fetch shader the PS4 driver generates may hold this word: SDWA and DPP came with
+/// later GCN generations, so in a PS4 program they are garbage, not an instruction.
+bool IsPs4FetchWord(const u32* pc, InstEncoding encoding) {
+    const bool vector = encoding == InstEncoding::VOP1 || encoding == InstEncoding::VOP2 ||
+                        encoding == InstEncoding::VOPC;
+    return !(vector && ((*pc & 0x1FF) == 0xF9 || (*pc & 0x1FF) == 0xFA));
+}
+
+/// The parse proper, on a validated copy of the code (no Decode can stop the port).
+std::optional<FetchShaderData> Parse(std::span<const u32> code) {
     FetchShaderData data{};
     // Where each SGPR quad's V# was loaded from.
     struct VsharpLoad {
@@ -42,14 +61,21 @@ FetchShaderData Parse(const u32* code, const u32*& end) {
     };
     std::array<VsharpLoad, 104> loads{};
     u32 semantic = 0;
-    const u32* pc = code;
-    while (true) {
-        const auto inst = GcnIsa::Decode(pc);
+    const u32* pc = code.data();
+    const u32* const end = pc + code.size();
+    while (pc < end) {
+        GcnIsa::GcnInst inst;
+        if (!GcnIsa::TryDecode(pc, inst)) {
+            return std::nullopt;
+        }
         data.size += inst.length;
         if (inst.opcode == Opcode::S_SETPC_B64) {
-            break;
+            return data;
         }
         if (inst.inst_class == InstClass::ScalarMemRd) {
+            if (inst.dst[0].code >= loads.size()) {
+                return std::nullopt; // an SGPR the fetch shader's V# table does not have
+            }
             loads[inst.dst[0].code] = VsharpLoad{inst.control.smrd.offset, inst.src[0].code * 2};
             continue;
         }
@@ -63,12 +89,16 @@ FetchShaderData Parse(const u32* code, const u32*& end) {
                 data.instance_offset_sgpr = sgpr;
                 break;
             default:
-                UNREACHABLE();
+                return std::nullopt; // not the base vertex/instance the fetch shader adds
             }
         }
         if (inst.inst_class == InstClass::VectorMemBufFmt) {
             // SRSRC counts SGPR quads, SBASE pairs.
-            const VsharpLoad& vsharp = loads[inst.src[2].code * 4];
+            const u32 vsharp_index = inst.src[2].code * 4;
+            if (vsharp_index >= loads.size()) {
+                return std::nullopt;
+            }
+            const VsharpLoad& vsharp = loads[vsharp_index];
             auto& attrib = data.attributes.emplace_back();
             attrib.semantic = semantic++;
             attrib.dest_vgpr = inst.src[1].code;
@@ -83,11 +113,36 @@ FetchShaderData Parse(const u32* code, const u32*& end) {
             }
         }
     }
-    end = pc;
-    return data;
+    return std::nullopt; // no s_setpc_b64
 }
 
 } // namespace
+
+u32 FetchShaderDwords(const u32* code) {
+    if (code == nullptr) {
+        return 0;
+    }
+    const u32* pc = code;
+    u32 dwords = 0;
+    while (dwords < MaxFetchShaderDwords) {
+        if (!IsPs4FetchWord(pc, GcnIsa::EncodingOf(*pc))) {
+            return 0;
+        }
+        GcnIsa::GcnInst inst;
+        if (!GcnIsa::TryDecode(pc, inst)) {
+            return 0;
+        }
+        const u32 inst_dwords = inst.length / sizeof(u32);
+        if (dwords + inst_dwords > MaxFetchShaderDwords) {
+            return 0;
+        }
+        dwords += inst_dwords;
+        if (inst.opcode == Opcode::S_SETPC_B64) {
+            return dwords;
+        }
+    }
+    return 0;
+}
 
 const FetchShaderData* ParseFetchShaderRef(const Shader::Info& info) {
     if (!info.has_fetch_shader) {
@@ -107,14 +162,36 @@ const FetchShaderData* ParseFetchShaderRef(const Shader::Info& info) {
         std::memcmp(code, it->second.code.data(), it->second.code.size() * sizeof(u32)) == 0) {
         return &it->second.data;
     }
-    const u32* end;
-    FetchShaderData data = Parse(code, end);
-    if (cache.size() >= 4096) {
-        cache.clear();
+
+    // The pointer and the code behind it are the game's: on the first draw of a program the GPU
+    // may still be copying the fetch shader into place. Not decoding means no vertex inputs for
+    // this draw (the caller skips it); the parse is retried when the program is looked up again.
+    // Parsing a copy keeps a write during the parse from reaching Decode's checks.
+    const u32 dwords = FetchShaderDwords(code);
+    if (dwords != 0) {
+        std::vector<u32> words(code, code + dwords);
+        // The game may rewrite the last word between the scan and the copy, making the decoder
+        // take a literal past the program: zero guard dwords keep that inside the allocation.
+        std::vector<u32> guarded = words;
+        guarded.resize(size_t(dwords) + 4, 0);
+        if (auto data = Parse(std::span<const u32>(guarded.data(), dwords))) {
+            if (cache.size() >= 4096) {
+                cache.clear();
+            }
+            auto& entry = cache[code];
+            entry = CachedParse{std::move(words), std::move(*data)};
+            return &entry.data;
+        }
     }
-    auto& entry = cache[code];
-    entry = CachedParse{std::vector<u32>(code, end), std::move(data)};
-    return &entry.data;
+    static std::atomic<u32> reported{0};
+    if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
+        const u64 address = reinterpret_cast<std::uintptr_t>(code);
+        LOG_WARNING(Render_Vulkan,
+                    "fetch shader at {:#x} does not decode ({} dwords through s_setpc_b64): the "
+                    "draw is skipped",
+                    address, dwords);
+    }
+    return nullptr;
 }
 
 std::optional<FetchShaderData> ParseFetchShader(const Shader::Info& info) {

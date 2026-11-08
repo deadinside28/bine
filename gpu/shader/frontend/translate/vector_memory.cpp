@@ -14,6 +14,12 @@ namespace Shader::Gcn {
 
 void Translator::EmitVectorMemory(const GcnInst& inst) {
     switch (inst.opcode) {
+    // The guest invalidates the L1 before a later read sees writes made by other workgroups;
+    // a device-scope memory barrier makes the host's caches coherent at that point.
+    case Opcode::BUFFER_WBINVL1_SC:
+    case Opcode::BUFFER_WBINVL1:
+        ir.DeviceMemoryBarrier();
+        return;
     // Buffer loads: dwords, format (typed by the instruction or the buffer), bytes and shorts.
     case Opcode::TBUFFER_LOAD_FORMAT_X:
         return BUFFER_LOAD(1, true, false, inst);

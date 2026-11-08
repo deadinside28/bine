@@ -3,6 +3,8 @@
 // EXP: render target exports (unpacked from 16-bit pairs when compressed, masked by the export
 // format, swizzled to the color buffer's component order and converted), depth/stencil/sample
 // mask exports, positions (with clip/cull distances) and parameters.
+#include "shader/abi_v2/spec_constants.h"
+#include "shader/abi_v2/spec_export.h"
 #include "shader/frontend/translate/translate.h"
 #include "shader/ir/position.h"
 #include "shader/ir/reinterpret.h"
@@ -102,12 +104,71 @@ void Translator::ExportRenderTarget(const GcnInst& inst) {
     info.mrt_mask |= 1u << static_cast<u8>(mrt);
 
     // With dual source blending MRT1 is the second source of color buffer 0.
-    u32 cb_index = static_cast<u32>(mrt) - static_cast<u32>(IR::Attribute::RenderTarget0);
+    const u32 mrt_index = static_cast<u32>(mrt) - static_cast<u32>(IR::Attribute::RenderTarget0);
+    u32 cb_index = mrt_index;
     if (runtime_info.hw.fs.dual_source_blending && mrt == IR::Attribute::RenderTarget1) {
         cb_index = 0;
     }
     const auto color_buffer = runtime_info.hw.fs.color_buffers[cb_index];
-    if (color_buffer.export_format == ShaderExportFormat::Zero || exp.en == 0) {
+    if (exp.en == 0) {
+        return;
+    }
+    if (AbiV2::Enabled()) {
+        // One module for every non-zero export format, swizzle and write conversion: the module
+        // carries the choices as specialization constants and the pipeline supplies them from
+        // its key. Zero is a different module and writes nothing (as in the compile-time path).
+        if (color_buffer.export_format == ShaderExportFormat::Zero) {
+            return;
+        }
+        const u32 format_id = AbiV2::ColorExportFormatSpecId(cb_index);
+        std::array<IR::F32, 4> components{};
+        if (!exp.compr) {
+            for (u32 i = 0; i < 4; ++i) {
+                if (exp.en & (1u << i)) {
+                    components[i] = ir.GetVectorReg<IR::F32>(IR::VectorReg(inst.src[i].code));
+                }
+            }
+        } else {
+            if (exp.en & 1) {
+                const auto rg = AbiV2::Unpack2x16Spec(
+                    ir, ir.GetVectorReg(IR::VectorReg(inst.src[0].code)), format_id);
+                components[0] = rg[0];
+                components[1] = rg[1];
+            }
+            if ((exp.en >> 2) & 1) {
+                const auto ba = AbiV2::Unpack2x16Spec(
+                    ir, ir.GetVectorReg(IR::VectorReg(inst.src[1].code)), format_id);
+                components[2] = ba[0];
+                components[3] = ba[1];
+            }
+        }
+        // Hosts whose float to 8-bit unorm rounding is off get a bias.
+        const bool unorm_fixup = NeedsUnormFixup(profile, color_buffer);
+        const IR::U32 exported = AbiV2::ExportMaskSpec(ir, format_id, exp.en, exp.compr);
+        for (u32 i = 0; i < 4; ++i) {
+            const u32 swizzle_id = AbiV2::ColorSwizzleSpecId(cb_index, i);
+            IR::F32 converted = AbiV2::SelectSwizzle(ir, components, swizzle_id, i);
+            converted =
+                AbiV2::SelectWriteConversion(ir, converted, AbiV2::ColorConversionSpecId(cb_index));
+            if (unorm_fixup) {
+                converted = ir.FPSub(converted, ir.Imm32(1.f / 127500.f));
+            }
+            if (i < 3) {
+                converted =
+                    AbiV2::SelectSelfScale(ir, converted, AbiV2::ColorSelfScaleSpecId(mrt_index));
+            }
+            // Several EXP instructions can write one MRT: an export that does not write a
+            // component must keep the previous store (exported is the instruction's source mask
+            // masked by the format and the swizzle). With format Zero it writes nothing; the
+            // merge then keeps the previous value (undefined before any store, as before).
+            const IR::U1 present = AbiV2::SelectPresent(ir, swizzle_id, i, exported);
+            const IR::F32 previous = ir.GetOutputAttribute(mrt, i);
+            const IR::F32 merged = IR::F32{ir.Select(present, converted, previous)};
+            ir.SetAttribute(mrt, merged, i);
+        }
+        return;
+    }
+    if (color_buffer.export_format == ShaderExportFormat::Zero) {
         return;
     }
     const auto components = ExportComponents(ir, inst, color_buffer.export_format, exp.en, true);

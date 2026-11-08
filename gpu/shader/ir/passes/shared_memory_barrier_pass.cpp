@@ -4,6 +4,9 @@
 // on the console; where the host's subgroups are smaller (NVIDIA: 32) barriers are inserted:
 // between a shared write and a later read (or a read and a later write) in a block, at the end of
 // such blocks, and at the merge after divergent branches and loops (never inside them).
+// A workgroup of other sizes has several guest waves: their lockstep ends at the wave, so only a
+// subgroup-scope memory barrier may order LDS accesses (a control barrier would sync waves that
+// the console leaves independent, and deadlocks inside divergent control flow).
 #include <optional>
 #include <unordered_set>
 
@@ -35,7 +38,14 @@ bool IsSharedWrite(const IR::Inst& inst) {
            op == IR::Opcode::WriteSharedU64;
 }
 
-void BarriersInBlock(IR::Block* block) {
+void BarriersInBlock(IR::Block* block, bool subgroup = false) {
+    const auto barrier = [subgroup](IR::IREmitter& ir) {
+        if (subgroup) {
+            ir.SubgroupBarrier();
+        } else {
+            ir.Barrier();
+        }
+    };
     enum class Next { None, BeforeWrite, BeforeRead } next = Next::None;
     for (IR::Inst& inst : block->Instructions()) {
         const bool read = IsSharedRead(inst);
@@ -44,13 +54,13 @@ void BarriersInBlock(IR::Block* block) {
         }
         if (next == (read ? Next::BeforeRead : Next::BeforeWrite)) {
             IR::IREmitter ir{*block, IR::Block::InstructionList::s_iterator_to(inst)};
-            ir.Barrier();
+            barrier(ir);
         }
         next = read ? Next::BeforeWrite : Next::BeforeRead;
     }
     if (next != Next::None) {
         IR::IREmitter ir{*block, --block->end()};
-        ir.Barrier();
+        barrier(ir);
     }
 }
 
@@ -94,8 +104,19 @@ void SharedMemoryBarrierPass(IR::Program& program, const RuntimeInfo& runtime_in
     }
     const auto& cs = runtime_info.hw.cs;
     const u32 group_size = cs.workgroup_size[0] * cs.workgroup_size[1] * cs.workgroup_size[2];
-    if (cs.shared_memory_size == 0 || group_size != GcnSubgroupSize ||
-        !profile.needs_lds_barriers) {
+    if (cs.shared_memory_size == 0) {
+        return;
+    }
+    // The workgroup-control-barrier pass assumes one guest wave per workgroup whose accesses the
+    // host subgroups split. Every other shape (96, 192, ... threads, or a host that keeps the
+    // whole wave in one subgroup) gets subgroup-scope memory barriers: they order the accesses
+    // inside each host subgroup without imposing the console's absent cross-wave synchronization.
+    if (group_size != GcnSubgroupSize || !profile.needs_lds_barriers) {
+        for (const auto& node : program.syntax_list) {
+            if (node.type == IR::AbstractSyntaxNode::Type::Block) {
+                BarriersInBlock(node.data.block, true);
+            }
+        }
         return;
     }
     using Type = IR::AbstractSyntaxNode::Type;

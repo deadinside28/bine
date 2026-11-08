@@ -38,3 +38,4 @@ packaging/runtime-paths.nix
 .vscode/
 /docs/route*.txt
 /docs/route_run.log
+!examples/mods/*/textures/*.png

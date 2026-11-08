@@ -1,0 +1,95 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// bbport shader ABI v2: the descriptor bindings and push-data slots that have to differ per
+// stage. The fragment stage keeps the numbers the first v2 slice used (Plan slot, 16384 + SGPR);
+// the vertex stage starts above the old backend's whole range (PS 0.., VS from 192) so a v2
+// vertex module with Plan resources cannot alias a mixed pair's old stage or the other v2 stage.
+#pragma once
+
+#include "common/types.h"
+#include "shader/resource.h"
+
+namespace Shader::AbiV2 {
+
+/// The old backend lays a stage's buffers, images and samplers out from 0 (PS) or 192 (VS), at
+/// most NUM_BUFFERS + NUM_IMAGES + NUM_SAMPLERS entries: 512 clears 192 + 120 with margin and
+/// stays below the constant-table range.
+inline constexpr u32 VertexResourceBindingBase = 512;
+
+[[nodiscard]] constexpr u32 ResourceBinding(bool vertex, u32 slot) {
+    return vertex ? VertexResourceBindingBase + slot : slot;
+}
+
+/// Table bindings are one per user-data SGPR (a V# in a guest table read at run time). The two
+/// stages read different user-data records, so the same SGPR number must not share a binding.
+inline constexpr u32 ConstantTableBindingBase = 16384;
+inline constexpr u32 ConstantTableBindingStride = 32;
+
+[[nodiscard]] constexpr u32 ConstantTableBinding(bool vertex, u32 root) {
+    return ConstantTableBindingBase + (vertex ? ConstantTableBindingStride : 0u) + root;
+}
+
+/// BB_V2_TABLE: one storage buffer (set 2) holds the per-draw rows; the push constant is the
+/// row index and the module reads its PushData and V# buffer addresses from the row. A row is
+/// the 128-byte PushData block followed by AbiV2::TableBuffers V# entries
+/// `{u64 address; u32 size; u32 pad}`, so one row is a fixed stride and the shader indexes it
+/// with the pushed row number. The addresses are buffer device addresses: the binder bounds
+/// checks each load against the entry's size.
+/// GraphicsPipelineKey::v2_stages bit: the v2 stages read the table (BB_V2_TABLE). The stage
+/// bits are the low ones; the mod push uses the top bit.
+inline constexpr u32 TableStageBit = 1u << 30;
+/// GraphicsPipelineKey::v2_stages bits 16..: the v2 stage with this software stage index reads a
+/// flat user-data record (a SGPR outside its packed slots). A stage without the bit gets no
+/// record in stage A and no user-data descriptor write in stage B. In the key because the
+/// binding differs; it follows from the stage modules, so it adds no key variants of its own.
+inline constexpr u32 FlatStageShift = 16;
+inline constexpr u32 FlatStageMask = 0x3FFFu << FlatStageShift;
+constexpr u32 FlatStageBit(u32 sw_stage) noexcept {
+    return 1u << (FlatStageShift + sw_stage);
+}
+inline constexpr u32 TableSet = 2;
+inline constexpr u32 TableBinding = 0;
+/// Entries in one row: the vertex stage's buffers first, then the fragment stage's, so one
+/// draw's two stages never share an entry.
+inline constexpr u32 TableStageBuffers = 16;
+inline constexpr u32 TableBuffers = TableStageBuffers * 2;
+/// The flat user-data record of each stage: one entry after the V# entries. A table module
+/// reads the SGPRs outside its packed mask through this entry, so set 0 holds no per-draw
+/// user-data descriptor and its updates stop changing between draws.
+inline constexpr u32 TableFlatEntries = 2;
+inline constexpr u32 TableEntries = TableBuffers + TableFlatEntries;
+inline constexpr u32 TablePushDwords = (sizeof(Shader::PushData) + 3u) / 4u;
+inline constexpr u32 TableEntryDwords = 4u;
+inline constexpr u32 TableRowDwords = TablePushDwords + TableEntries * TableEntryDwords;
+inline constexpr u32 TableRowBytes = TableRowDwords * sizeof(u32);
+static_assert(sizeof(Shader::PushData) == 128, "the table row starts with the push block");
+static_assert(TableRowBytes % 16u == 0, "rows keep the stream ring's alignment");
+
+/// The dword of the row a V# entry's address starts at.
+[[nodiscard]] constexpr u32 TableEntryDword(u32 index) noexcept {
+    return TablePushDwords + index * TableEntryDwords;
+}
+
+/// The first entry index of a stage's half of the row.
+[[nodiscard]] constexpr u32 TableStageBase(bool vertex) noexcept {
+    return vertex ? 0u : TableStageBuffers;
+}
+
+/// The row entry holding a stage's flattened user data.
+[[nodiscard]] constexpr u32 TableFlatEntry(bool vertex) noexcept {
+    return TableBuffers + (vertex ? 0u : 1u);
+}
+
+/// Index into Shader::PushData::buf_offsets. The old backend hands a vertex stage its buffer
+/// slots from NUM_BUFFERS - 1 down and a fragment stage from 0 up; using the same split keeps a
+/// mixed or full v2 pair's sub-alignment bytes apart for up to half the array each.
+[[nodiscard]] constexpr u32 BufferOffsetIndex(bool vertex, u32 slot) {
+    return vertex ? NUM_BUFFERS - 1 - slot : slot;
+}
+
+static_assert(VertexResourceBindingBase >= 192 + NUM_BUFFERS + NUM_IMAGES + NUM_SAMPLERS,
+              "the vertex resource range must clear the old backend's stage range");
+static_assert(ConstantTableBindingStride >= NUM_USER_DATA_REGS,
+              "the vertex constant-table range must clear the fragment stage's SGPRs");
+
+} // namespace Shader::AbiV2

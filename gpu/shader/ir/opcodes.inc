@@ -21,6 +21,7 @@ OPCODE(ReadConstBuffer, U32, Opaque, U32)
 OPCODE(Barrier, Void)
 OPCODE(WorkgroupMemoryBarrier, Void)
 OPCODE(DeviceMemoryBarrier, Void)
+OPCODE(SubgroupBarrier, Void)
 
 // Geometry shader specific
 OPCODE(EmitVertex, Void)
@@ -80,6 +81,10 @@ OPCODE(GetTessGenericAttribute, F32, U32, U32, U32)
 OPCODE(SetTcsGenericAttribute, Void, F32, U32, U32)
 OPCODE(ReadTcsGenericOuputAttribute, F32, U32, U32, U32)
 OPCODE(GetPcLo, U32, U32)
+// A Vulkan specialization constant's value (the id is its SpecId).
+OPCODE(GetSpecConstant, U32, U32)
+// An already stored fragment output component (multiple EXP instructions to one MRT).
+OPCODE(GetOutputAttribute, F32, Attribute, U32)
 
 // Flags
 OPCODE(GetScc, U1)

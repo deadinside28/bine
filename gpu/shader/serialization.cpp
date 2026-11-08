@@ -102,6 +102,7 @@ bool StageSpecialization::Deserialize(Serialization::Archive& ar) {
     reader.Read(fmasks);
     reader.Read(samplers);
     NormalizeSrgb(); // metadata of builds that kept it
+    AbiV2::NormalizeRuntimeInfo(runtime_info); // ids of builds before BB_SPEC_CONST
     return true;
 }
 

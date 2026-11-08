@@ -5,6 +5,7 @@
 // packed pairs), result writes with output modifiers, the fetch shader call, and dispatch by
 // instruction category.
 #include <algorithm>
+#include <atomic>
 #include <numbers>
 #include <optional>
 
@@ -903,7 +904,20 @@ void Translator::EmitFetch(const GcnInst& inst) {
     info.has_fetch_shader = true;
     info.fetch_shader_sgpr_base = code_sgpr_base;
     fetch_data = ParseFetchShader(info);
-    ASSERT(fetch_data.has_value());
+    if (!fetch_data) {
+        // The program was checked before it was translated; a guest write between the two, or a
+        // pointer that moved. The stage cannot have its vertex inputs: CompileModule drops it
+        // (the draw is skipped) instead of caching a stage without them.
+        info.fetch_shader_invalid = true;
+        static std::atomic<u32> reported{0};
+        if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
+            LOG_WARNING(Render_Recompiler,
+                        "Shader {:#x}: its fetch shader at user data s[{}] does not decode: the "
+                        "draw is skipped",
+                        info.pgm_hash, code_sgpr_base);
+        }
+        return;
+    }
 
     if (EmulatorSettings.IsDumpShaders()) {
         using namespace Common::FS;
