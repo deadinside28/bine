@@ -17,6 +17,7 @@
 #include "shader/v2/ir/program.h"
 #include "shader/v2/plan/motion_plan.h"
 #include "shader/v2/plan/plan.h"
+#include "shader/v2/plan/upscale_hints.h"
 #include "shader/v2/spirv/spirv.h"
 
 namespace GcnV2 {
@@ -47,6 +48,9 @@ struct Translation {
     /// The module reads a user-data word outside its packed SGPR slots (Spirv::Error); only then
     /// does a draw bind a flat user-data record for the stage.
     bool uses_flat_ud = false;
+    /// What the program says about its role in a frame (stage Vertex and Fragment only); read by
+    /// the temporal upscaler and the smart mip bias. Set whether or not SPIR-V generation succeeds.
+    Plan::UpscaleHints upscale;
 };
 
 /// Runs the v2 chain on one guest program. `exports` is the draw's POS1..3 map (nullptr keeps the
