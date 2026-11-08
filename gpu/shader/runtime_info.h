@@ -98,6 +98,16 @@ struct MotionVectors {
     static inline u64 positions_address = 0;
     static constexpr u32 FlagStore = 1;
     static constexpr u32 FlagLoad = 2;
+    /// v2 vertex modules: the instance's entry of a per-draw table (u32 per instance at
+    /// params_address + TableOffset + (offsets.w + instance) * 4) says what it does: 0xFFFFFFFF
+    /// neither stores nor loads, 0 stores only, j + 1 also loads slot j of the load base
+    /// (Motion::History::PrepareInstanced).
+    static constexpr u32 FlagInstanceTable = 4;
+    static constexpr u32 FrameSlots = 4;
+    static constexpr u32 ParamsPerFrame = 8192;
+    static constexpr u32 TableEntriesPerFrame = 32768;
+    /// The tables follow the params (element 0 and FrameSlots x ParamsPerFrame, 32 bytes each).
+    static constexpr u64 TableOffset = u64(1 + FrameSlots * ParamsPerFrame) * 32;
 };
 
 struct HwLocalRuntimeInfo {

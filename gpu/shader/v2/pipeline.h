@@ -15,6 +15,7 @@
 #include "shader/v2/cfg/loops.h"
 #include "shader/v2/cfg/structure.h"
 #include "shader/v2/ir/program.h"
+#include "shader/v2/plan/motion_plan.h"
 #include "shader/v2/plan/plan.h"
 #include "shader/v2/spirv/spirv.h"
 
@@ -33,6 +34,9 @@ struct Translation {
     Cfg::Tree tree;
     Ir::Program ir;
     Plan::Plan plan;
+    /// The camera/palette/instance reads of the POS0 path (plan/motion_plan.h). Module
+    /// metadata: the renderer's universal camera and instance history read it.
+    Plan::MotionPlan motion;
     std::vector<u32> spirv; ///< written only when ok
     /// BB_V2_BINDLESS: the module reads the set-1 arrays; the plan's descriptors of those kinds
     /// are not individual bindings and the caller puts their per-draw indices into the push block.
