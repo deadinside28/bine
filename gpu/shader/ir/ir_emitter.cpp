@@ -125,6 +125,9 @@ void IREmitter::WorkgroupMemoryBarrier() {
 void IREmitter::DeviceMemoryBarrier() {
     Inst(Opcode::DeviceMemoryBarrier);
 }
+void IREmitter::SubgroupBarrier() {
+    Inst(Opcode::SubgroupBarrier);
+}
 void IREmitter::EmitVertex() {
     Inst(Opcode::EmitVertex);
 }
@@ -281,6 +284,14 @@ F32 IREmitter::ReadTcsGenericOuputAttribute(const U32& vertex_index, const U32& 
 }
 U32 IREmitter::GetPcLo(const U32& pc) {
     return Inst<U32>(Opcode::GetPcLo, pc);
+}
+
+U32 IREmitter::SpecConstantU32(u32 spec_id) {
+    return Inst<U32>(Opcode::GetSpecConstant, Imm32(spec_id));
+}
+
+F32 IREmitter::GetOutputAttribute(Attribute attribute, u32 comp) {
+    return Inst<F32>(Opcode::GetOutputAttribute, attribute, Imm32(comp));
 }
 F32 IREmitter::GetPatch(Patch patch) {
     return Inst<F32>(Opcode::GetPatch, patch);

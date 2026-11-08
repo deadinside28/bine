@@ -9,6 +9,7 @@
 
 #include "common/assert.h"
 #include "core/emulator_settings.h"
+#include "shader/abi_v2/spec_constants.h"
 #include "shader/ir/attribute.h"
 #include "shader/ir/microinstruction.h"
 #include "shader/ir/patch.h"
@@ -277,6 +278,24 @@ Id EmitGetAttributeU32(EmitContext& ctx, IR::Attribute attr, u32 comp) {
     }
 }
 
+Id EmitGetOutputAttribute(EmitContext& ctx, IR::Attribute attr, u32 comp) {
+    const u32 index{u32(attr) - u32(IR::Attribute::RenderTarget0)};
+    const auto& info{ctx.frag_outputs.at(index)};
+    ASSERT(info.num_components > comp);
+    Id value;
+    if (info.num_components == 1) {
+        value = ctx.OpLoad(info.component_type, info.id);
+    } else {
+        value = ctx.OpLoad(
+            info.component_type,
+            ctx.OpAccessChain(info.pointer_type, info.id, ctx.ConstU32(comp)));
+    }
+    if (info.is_integer) {
+        value = ctx.OpBitcast(ctx.F32[1], value);
+    }
+    return value;
+}
+
 void EmitSetAttribute(EmitContext& ctx, IR::Attribute attr, Id value, u32 element) {
     const auto op_store = [&](Id pointer) {
         const auto [component_type, is_integer] = OutputAttrComponentType(ctx, attr);
@@ -306,7 +325,8 @@ void EmitSetAttribute(EmitContext& ctx, IR::Attribute attr, Id value, u32 elemen
     if (IR::IsMrt(attr)) {
         const u32 index{u32(attr) - u32(IR::Attribute::RenderTarget0)};
         const auto& info{ctx.frag_outputs.at(index)};
-        if (element < 3 && ctx.runtime_info.hw.fs.color_buffers[index].blend_self_scale) {
+        if (!AbiV2::Enabled() && element < 3 &&
+            ctx.runtime_info.hw.fs.color_buffers[index].blend_self_scale) {
             // GCN's factor-scaled min/max blend: min/max(src*src, dst*dst).
             value = ctx.OpFMul(ctx.F32[1], value, value);
         }

@@ -210,6 +210,18 @@ public:
     /// Returns a numeric scalar constant.
     Id Constant(Id result_type, const Literal& literal);
 
+    /// Returns a numeric scalar specialization constant.
+    Id SpecConstant(Id result_type, const Literal& literal);
+
+    /// Returns a true scalar specialization constant.
+    Id SpecConstantTrue(Id result_type);
+
+    /// Returns a false scalar specialization constant.
+    Id SpecConstantFalse(Id result_type);
+
+    /// Returns a composite specialization constant.
+    Id SpecConstantComposite(Id result_type, std::span<const Id> constituents);
+
     /// Returns a numeric scalar constant.
     Id ConstantComposite(Id result_type, std::span<const Id> constituents);
 
@@ -1501,8 +1513,10 @@ public:
     /// Returns the value of the input <interpolant> without any interpolation, i.e. the raw output value of previous shader stage.
     Id OpInterpolateAtVertexAMD(Id result_type, Id interpolant, Id vertex_index);
 
-private:
+    /// Imports GLSL.std.450 (once) and returns the id for OpExtInst.
     Id GetGLSLstd450();
+
+private:
     Id GetNonSemanticDebugPrintf();
     Id GetAmdGcnShader();
     Id GetAmdShaderTrinaryMinMax();

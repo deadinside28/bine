@@ -11,7 +11,9 @@
 #include <boost/container/small_vector.hpp>
 
 #include "common/types.h"
+#include "shader/abi_v2/spec_constants.h"
 #include "shader/backend/bindings.h"
+#include "shader/draw_sharps.h"
 #include "shader/frontend/fetch_shader.h"
 #include "shader/info.h"
 #include "shader/profile.h"
@@ -124,6 +126,7 @@ struct StageSpecialization {
                      });
 
         NormalizeSrgb();
+        AbiV2::NormalizeRuntimeInfo(runtime_info);
 
         // Runtime info found by the tessellation passes.
         if (info->sw_stage == SwStage::TessellationControl ||
@@ -210,18 +213,34 @@ struct StageSpecialization {
     /// bbport: whether `*this == StageSpecialization(info_, rt, profile_, start_)`, without
     /// building the right side (no copies; the first difference ends it): building and comparing
     /// it was ~11 % of the GPU command thread on the Steam Deck. `fetch`: the info's parsed fetch
-    /// shader (Gcn::ParseFetchShaderRef), null without one. Not for tessellation stages (their
-    /// runtime info comes from a constant buffer).
+    /// shader (Gcn::ParseFetchShaderRef), null without one. `capture`: keep the V#s resolved
+    /// here for the ring copies and vertex-stream notes (DrawSharps). Not for tessellation
+    /// stages (their runtime info comes from a constant buffer).
     [[nodiscard]] bool Matches(const Info& info_, const RuntimeInfo& rt, const Profile& profile_,
-                               Backend::Bindings start_, const Gcn::FetchShaderData* fetch) const {
+                               Backend::Bindings start_, const Gcn::FetchShaderData* fetch,
+                               DrawSharps* capture = nullptr) const {
         if (!Valid()) {
             return false;
+        }
+        DrawSharps::StageSharps* capture_buffers = nullptr;
+        DrawSharps::StageSharps* capture_attributes = nullptr;
+        if (capture) {
+            capture_buffers = &capture->Buffers(info_);
+            if (info_.sw_stage == SwStage::Vertex && fetch) {
+                capture_attributes = &capture->vertex_attributes;
+            }
         }
         size_t attribs = 0;
         if (info_.sw_stage == SwStage::Vertex && fetch) {
             for (const auto& desc : fetch->attributes) {
                 VsAttribSpecialization spec{};
-                if (const auto sharp = desc.GetSharp(info_)) {
+                const auto sharp = desc.GetSharp(info_);
+                // Every slot, including a null V#: the snapshot is reused by index and a slot
+                // left out would keep the previous draw's sharp.
+                if (capture_attributes && attribs < capture_attributes->sharps.size()) {
+                    capture_attributes->sharps[attribs] = sharp;
+                }
+                if (sharp) {
                     FillVsAttrib(spec, desc, sharp, rt);
                 }
                 if (attribs >= vs_attribs.size() || !(vs_attribs[attribs] == spec)) {
@@ -230,10 +249,15 @@ struct StageSpecialization {
                 ++attribs;
             }
         }
-        if (attribs != vs_attribs.size() || runtime_info != rt ||
+        if (attribs != vs_attribs.size() || !AbiV2::RuntimeInfoEquals(runtime_info, rt) ||
             fetch_shader_data.has_value() != (fetch != nullptr) ||
             (fetch && !(*fetch_shader_data == *fetch))) {
             return false;
+        }
+        if (capture_attributes) {
+            capture_attributes->info = &info_;
+            capture_attributes->count = static_cast<u32>(attribs);
+            capture_attributes->valid = true;
         }
         if (fmasks.size() != info_.fmasks.size() || buffers.size() != info_.buffers.size() ||
             images.size() != info_.images.size() || samplers.size() != info_.samplers.size()) {
@@ -250,29 +274,24 @@ struct StageSpecialization {
                 return false;
             }
         }
-        if (bitset.none() && !any_bound) {
-            bool none = true;
-            for (const auto& desc : info_.buffers) {
-                if (desc.GetSharp(info_)) {
-                    none = false;
-                    break;
-                }
-            }
-            for (size_t i = 0; none && i < info_.images.size(); ++i) {
-                if (info_.images[i].GetSharp(info_)) {
-                    none = false;
-                }
-            }
-            if (none) {
-                return true;
-            }
+        // The engine's own buffers (flat buffer, page table, fault buffer, clip planes) carry no
+        // sharp and so are not in `bitset`, but bind from `start`; user data slots do too. Only a
+        // stage with no resources at all can be reused whatever its start bindings. Based on
+        // yharnam-pc@17edac0 by Edouard Durand, GPL-2.0-or-later.
+        if (!any_bound && bitset.none() && buffers.empty() && images.empty() && samplers.empty() &&
+            fmasks.empty() && info->ud_mask.NumRegs() == 0 && info_.ud_mask.NumRegs() == 0) {
+            return true;
         }
         if (start != start_) {
             return false;
         }
         for (size_t i = 0; i < buffers.size(); ++i) {
             const auto& desc = info_.buffers[i];
-            if (const auto sharp = desc.GetSharp(info_)) {
+            const auto sharp = desc.GetSharp(info_);
+            if (capture_buffers) {
+                capture_buffers->sharps[i] = sharp;
+            }
+            if (sharp) {
                 BufferSpecialization spec{};
                 FillBuffer(spec, desc, sharp, profile_, info_.pgm_hash);
                 if (buffers[i] != spec) {
@@ -303,6 +322,11 @@ struct StageSpecialization {
             if (samplers[i] != spec) {
                 return false;
             }
+        }
+        if (capture_buffers) {
+            capture_buffers->info = &info_;
+            capture_buffers->count = static_cast<u32>(buffers.size());
+            capture_buffers->valid = true;
         }
         return true;
     }
@@ -336,7 +360,9 @@ struct StageSpecialization {
     }
 
     bool operator==(const StageSpecialization& other) const {
-        if (!Valid()) {
+        if (!Valid() || !other.Valid() || buffers.size() != other.buffers.size() ||
+            images.size() != other.images.size() || samplers.size() != other.samplers.size() ||
+            fmasks.size() != other.fmasks.size()) {
             return false;
         }
 
@@ -344,7 +370,7 @@ struct StageSpecialization {
             return false;
         }
 
-        if (runtime_info != other.runtime_info) {
+        if (!AbiV2::RuntimeInfoEquals(runtime_info, other.runtime_info)) {
             return false;
         }
 
@@ -356,8 +382,12 @@ struct StageSpecialization {
             return false;
         }
 
-        // Without bindings the start bindings (which follow the other stages) do not matter.
-        if (bitset.none() && other.bitset.none()) {
+        // Without resources the start bindings (which follow the other stages) do not matter;
+        // the other side's engine buffers still bind from its start, and user data slots are
+        // counted from it too. Based on yharnam-pc@17edac0 by Edouard Durand, GPL-2.0-or-later.
+        if (bitset.none() && other.bitset.none() && buffers.empty() && images.empty() &&
+            samplers.empty() && fmasks.empty() && info->ud_mask.NumRegs() == 0 &&
+            other.info->ud_mask.NumRegs() == 0) {
             return true;
         }
 

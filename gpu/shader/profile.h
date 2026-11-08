@@ -67,6 +67,9 @@ struct Profile {
     bool needs_unorm_fixup{};
     bool needs_clip_distance_emulation{};
     bool supports_shader_stencil_export{};
+    /// BB_GCN_NAN: the PS4 GPU's rules for NaN and infinity (the non-NaN operand for min/max,
+    /// the clamp modifier giving 0, legacy MAC/MAD, clamped rcp/rsq, unordered N* compares).
+    bool gcn_nan{};
     /// BB_LAYER_MEMORY: guest buffers of IsPagedBuffer size go through the page table.
     bool paged_buffers{};
     /// The game's buffer copy compute shader (its GCN program hash, from the game's profile;

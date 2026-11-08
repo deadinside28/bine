@@ -165,6 +165,9 @@ struct Info : InfoPersistent {
     bool stores_tess_level_outer{};
     bool stores_tess_level_inner{};
     bool translation_failed{};
+    /// The program's fetch shader did not decode when it was translated: the stage cannot have
+    /// its vertex inputs, so the module is not used (the draw is skipped).
+    bool fetch_shader_invalid{};
 
     std::array<Interpolation, IR::NumParams> fs_interpolation{};
 
@@ -187,14 +190,31 @@ struct Info : InfoPersistent {
     static constexpr u32 MaxUdSnapshots = 6;
     static inline thread_local UdSnapshot ud_snapshots[MaxUdSnapshots];
     static inline thread_local u32 num_ud_snapshots = 0;
+    /// Bumped whenever this thread's snapshot table is rewritten (raster_pipe): the cached
+    /// lookup below is valid only for one table state.
+    static inline thread_local u32 ud_snapshot_epoch = 0;
 
+    /// The bind of one stage calls UserData(), FlatUserData() and ProgramBase() several times,
+    /// and a linear scan of up to six records was a visible part of the draw cost: the last
+    /// lookup is reused while the snapshot table stays the same.
     const UdSnapshot* Snapshot() const noexcept {
+        static thread_local const Info* cached_info = nullptr;
+        static thread_local u32 cached_epoch = ~0u;
+        static thread_local const UdSnapshot* cached{};
+        if (cached_epoch == ud_snapshot_epoch && cached_info == this) {
+            return cached;
+        }
+        const UdSnapshot* found = nullptr;
         for (u32 i = 0; i < num_ud_snapshots; ++i) {
             if (ud_snapshots[i].info == this) {
-                return &ud_snapshots[i];
+                found = &ud_snapshots[i];
+                break;
             }
         }
-        return nullptr;
+        cached_info = this;
+        cached_epoch = ud_snapshot_epoch;
+        cached = found;
+        return found;
     }
     std::span<const u32> UserData() const noexcept {
         if (const auto* snapshot = Snapshot()) [[unlikely]] {

@@ -3,6 +3,8 @@
 // Vector ALU instructions with their own semantics: carries through VCC or an SGPR pair, legacy
 // float rules, 24-bit multiplies, F16 conversions with and without host F16, cube map
 // coordinates, relative VGPR addressing (M0), packing and mixed precision.
+#include <limits>
+
 #include "shader/frontend/translate/translate.h"
 #include "shader/profile.h"
 
@@ -51,15 +53,30 @@ void Translator::V_MUL_F32(const GcnInst& inst) {
     SetDst(inst.dst[0], ir.FPMul(GetSrc<IR::F32>(inst.src[0]), GetSrc<IR::F32>(inst.src[1])));
 }
 
+// BB_GCN_NAN rules from yharnam-pc@ebd0f9d (Edouard Durand, GPL-2.0-or-later; NOTICE).
+
 /// Legacy multiply: 0 times anything (even Inf or NaN) is +0.
-void Translator::V_MUL_LEGACY_F32(const GcnInst& inst) {
-    const IR::F32 src0{GetSrc<IR::F32>(inst.src[0])};
-    const IR::F32 src1{GetSrc<IR::F32>(inst.src[1])};
+IR::F32 Translator::LegacyMul(const IR::F32& a, const IR::F32& b) {
     const IR::F32 zero{ir.Imm32(0.0f)};
-    const IR::U1 src0_zero{ir.FPEqual(src0, zero)};
-    const IR::U1 src1_zero{ir.FPEqual(src1, zero)};
+    const IR::U1 src0_zero{ir.FPEqual(a, zero)};
+    const IR::U1 src1_zero{ir.FPEqual(b, zero)};
     const IR::U1 either_zero{ir.LogicalOr(src0_zero, src1_zero)};
-    SetDst(inst.dst[0], IR::F32{ir.Select(either_zero, zero, ir.FPMul(src0, src1))});
+    return IR::F32{ir.Select(either_zero, zero, ir.FPMul(a, b))};
+}
+
+void Translator::V_MUL_LEGACY_F32(const GcnInst& inst) {
+    SetDst(inst.dst[0],
+           LegacyMul(GetSrc<IR::F32>(inst.src[0]), GetSrc<IR::F32>(inst.src[1])));
+}
+
+/// V_MAC_LEGACY_F32: the legacy multiply of S0 * S1, then + D.
+void Translator::V_MAC_LEGACY_F32(const GcnInst& inst) {
+    if (!profile.gcn_nan) {
+        return V_MAC_F32(inst);
+    }
+    const auto dst = GetSrc<IR::F32>(inst.dst[0]);
+    SetDst(inst.dst[0],
+           ir.FPAdd(LegacyMul(GetSrc<IR::F32>(inst.src[0]), GetSrc<IR::F32>(inst.src[1])), dst));
 }
 
 void Translator::V_MUL_I32_I24(const GcnInst& inst, bool is_signed) {
@@ -107,6 +124,16 @@ void Translator::V_MAC_F32(const GcnInst& inst) {
     const auto src1 = GetSrc<IR::F32>(inst.src[1]);
     const auto dst = GetSrc<IR::F32>(inst.dst[0]);
     SetDst(inst.dst[0], ir.FPAdd(ir.FPMul(src0, src1), dst));
+}
+
+/// V_MAD_LEGACY_F32: the legacy multiply of S0 * S1, then + S2.
+void Translator::V_MAD_LEGACY_F32(const GcnInst& inst) {
+    const IR::F32 src0{GetSrc<IR::F32>(inst.src[0])};
+    const IR::F32 src1{GetSrc<IR::F32>(inst.src[1])};
+    const IR::F32 src2{GetSrc<IR::F32>(inst.src[2])};
+    const IR::F32 product =
+        profile.gcn_nan ? LegacyMul(src0, src1) : IR::F32{ir.FPMul(src0, src1)};
+    SetDst(inst.dst[0], ir.FPAdd(product, src2));
 }
 
 void Translator::V_ADD_I32(const GcnInst& inst) {
@@ -246,6 +273,25 @@ void Translator::V_CVT_F32_UBYTE(u32 index, const GcnInst& inst) {
     const IR::U32 src0{GetSrc(inst.src[0])};
     const IR::U32 byte = ir.BitFieldExtract(src0, ir.Imm32(8 * index), ir.Imm32(8));
     SetDst(inst.dst[0], ir.ConvertUToF(32, 32, byte));
+}
+
+/// V_RCP_CLAMP_F32 / V_RSQ_CLAMP_F32: an infinity becomes the largest float of its sign.
+IR::F32 Translator::ClampInfToMax(const IR::F32& value) {
+    if (!profile.gcn_nan) {
+        return value;
+    }
+    constexpr float max_float = std::numeric_limits<float>::max();
+    const IR::F32 signed_max{ir.Select(ir.FPLessThan(value, ir.Imm32(0.0f)),
+                                       ir.Imm32(-max_float), ir.Imm32(max_float))};
+    return IR::F32{ir.Select(ir.FPIsInf(value), signed_max, value)};
+}
+
+void Translator::V_RCP_CLAMP_F32(const GcnInst& inst) {
+    SetDst(inst.dst[0], ClampInfToMax(ir.FPRecip(GetSrc<IR::F32>(inst.src[0]))));
+}
+
+void Translator::V_RSQ_CLAMP_F32(const GcnInst& inst) {
+    SetDst(inst.dst[0], ClampInfToMax(ir.FPRecipSqrt(GetSrc<IR::F32>(inst.src[0]))));
 }
 
 /// Legacy reciprocal: infinities become signed zero.

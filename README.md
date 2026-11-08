@@ -8,6 +8,8 @@ shadPS4's video core).
 It grew out of [bbport](https://github.com/deadinside28/bloodborne_pc) (the Bloodborne port, 0.7)
 and keeps its code and names for now (`bb-probe`, `BB_*` variables, `bbport.ini`).
 
+**Players:** install and run the release AppImage with [README-PLAYER.md](README-PLAYER.md).
+
 ## Games
 
 | Game | Title id | State | Start |
@@ -28,7 +30,7 @@ and the prepared image live in `games/<game>/data/` (not in git).
 - `gpu/` — GCN shader recompiler, command processor, Vulkan renderer, upscalers (FSR/DLSS/XeSS),
   overlay menu (`gpu/shim/bbport_overlay*.cpp`), per-game code in `gpu/games/`.
 - `scripts/` — game image preparation (`prepare.py`, `link_libc.py`, `link_modules.py`,
-  `content_profile.py`), patches, mods, online.
+  `content_profile.py`), patches, mods.
 - `launcher/`, `packaging/` — the Bloodborne launcher and release packages.
 - `recompiler/` — experimental static recompilation of the eboot (AArch64), not used by the port.
 - `docs/` — notes; `docs/bloodborne/README*.md` is the bbport user README, `docs/ENVIRONMENT.md`

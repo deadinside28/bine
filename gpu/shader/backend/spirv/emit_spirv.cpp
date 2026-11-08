@@ -649,6 +649,10 @@ Id EmitGetPcLo(EmitContext& ctx, const IR::Value& value) {
     return id;
 }
 
+Id EmitGetSpecConstant(EmitContext& ctx, u32 spec_id) {
+    return ctx.SpecConstantU32(spec_id);
+}
+
 // Register accesses are gone after SSA construction.
 
 #define UNREACHABLE_INSTRUCTION(name)                                                              \

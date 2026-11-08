@@ -63,6 +63,15 @@ void EmitDeviceMemoryBarrier(EmitContext& ctx) {
     MemoryBarrier(ctx, spv::Scope::Device);
 }
 
+/// Orders LDS accesses of the invocations inside one host subgroup without syncing the whole
+/// workgroup: a GCN wave's invocations share LDS in lockstep, separate waves do not.
+void EmitSubgroupBarrier(EmitContext& ctx) {
+    const auto semantics{spv::MemorySemanticsMask::AcquireRelease |
+                         spv::MemorySemanticsMask::WorkgroupMemory};
+    ctx.OpMemoryBarrier(ctx.ConstU32(static_cast<u32>(spv::Scope::Subgroup)),
+                        ctx.ConstU32(static_cast<u32>(semantics)));
+}
+
 Id EmitLoadSharedU16(EmitContext& ctx, Id offset) {
     const Id pointer = SharedPointer(ctx, offset, 1U, ctx.shared_u16, ctx.shared_memory_u16);
     return ctx.OpLoad(ctx.U16, pointer);

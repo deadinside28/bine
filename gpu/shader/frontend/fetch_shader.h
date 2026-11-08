@@ -77,6 +77,11 @@ struct FetchShaderData {
 /// The fetch shader's code (its address is in the user data SGPR pair at `sgpr_base`).
 const u32* GetFetchShaderCode(const Info& info, u32 sgpr_base);
 
+/// Its length in dwords through the s_setpc_b64; 0 when the code is not a fetch shader the
+/// decoder knows (garbage, SDWA/DPP, or no s_setpc_b64 within 512 dwords). Never stops the port:
+/// the fetch shader is guest memory the game may still be filling.
+u32 FetchShaderDwords(const u32* code);
+
 std::optional<FetchShaderData> ParseFetchShader(const Shader::Info& info);
 
 /// bbport: ParseFetchShader without the copy: the calling thread's cached parse, valid until its

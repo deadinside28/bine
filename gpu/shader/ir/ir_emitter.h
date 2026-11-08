@@ -50,6 +50,7 @@ public:
     void Barrier();
     void WorkgroupMemoryBarrier();
     void DeviceMemoryBarrier();
+    void SubgroupBarrier();
 
     [[nodiscard]] U32 GetUserData(IR::ScalarReg reg);
 
@@ -92,6 +93,8 @@ public:
                                                    const U32& comp_index);
 
     [[nodiscard]] U32 GetPcLo(const U32& pc);
+    [[nodiscard]] U32 SpecConstantU32(u32 spec_id);
+    [[nodiscard]] F32 GetOutputAttribute(Attribute attribute, u32 comp = 0);
 
     [[nodiscard]] F32 GetPatch(Patch patch);
     void SetPatch(Patch patch, const F32& value);
