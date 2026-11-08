@@ -261,8 +261,12 @@ IndexTrace TraceIndexImpl(const Ir::Program& program, u32 value, u32 depth) {
             return {IndexOrigin::Unknown, 0};
         }
         IndexTrace trace = TraceIndexImpl(program, other, depth + 1);
+        // A palette read through a 16-byte-stride V# multiplies the index by the rows of a
+        // matrix (3 or 4) instead of by its byte size.
         if (constant == 48 || constant == 64) {
             trace.stride = constant;
+        } else if (constant == 3 || constant == 4) {
+            trace.stride = constant * 16;
         }
         return trace;
     }
@@ -619,10 +623,10 @@ MotionPlan AnalyzeMotionPlan(const Ir::Program& program, const Plan& plan) {
             motion.instance_stride = stride != 0 ? stride : index_stride;
             motion.instance_4x4 = site.mem->words >= 4;
         } else if (site.index.origin == IndexOrigin::Attribute) {
+            // An attribute indexing a buffer is a palette whatever the stride the index shows:
+            // with the V# stride set to the matrix size the index is not scaled at all. A
+            // false positive only keeps the old (per-index) motion path for the draw.
             const u32 palette_stride = stride != 0 ? stride : index_stride;
-            if (palette_stride != 48 && palette_stride != 64) {
-                continue;
-            }
             if (motion.has_bone_palette && motion.bone_slot == site.slot) {
                 continue;
             }

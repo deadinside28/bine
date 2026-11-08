@@ -35,7 +35,7 @@ struct MotionPlan {
     bool has_bone_palette = false;
     u32 bone_slot = NoSlot;
     u32 bone_offset = 0;  ///< byte offset of the first matrix of a palette load
-    u32 bone_stride = 0;  ///< 48/64 when the V# word is known, 0 when only the index says so
+    u32 bone_stride = 0;  ///< 48/64 when the plan or the index expression shows it, else 0 (the V#'s stride)
 
     bool has_instance_matrix = false;
     u32 instance_slot = NoSlot;
