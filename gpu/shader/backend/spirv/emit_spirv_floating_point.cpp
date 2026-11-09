@@ -9,9 +9,9 @@ namespace Shader::Backend::SPIRV {
 
 namespace {
 
-Id Exact(EmitContext& ctx, Id op) {
-    ctx.Decorate(op, spv::Decoration::NoContraction);
-    return op;
+Id Exact(EmitContext& bine_ctx, Id bine_op) {
+    bine_ctx.Decorate(bine_op, spv::Decoration::NoContraction);
+    return bine_op;
 }
 
 } // namespace
@@ -54,150 +54,150 @@ BINARY_EXACT(FPDiv32, OpFDiv, ctx.F32[1])
 BINARY_EXACT(FPDiv64, OpFDiv, ctx.F64[1])
 // BB_GCN_NAN rules from yharnam-pc@ebd0f9d (Edouard Durand, GPL-2.0-or-later; NOTICE).
 // GCN min/max return the non-NaN operand (NMin/NMax); FMin/FMax leave NaN undefined.
-Id EmitFPMax32(EmitContext& ctx, Id a, Id b) {
-    if (ctx.profile.gcn_nan) {
-        return ctx.OpNMax(ctx.F32[1], a, b);
+Id EmitFPMax32(EmitContext& bine_ctx, Id bine_a, Id bine_b) {
+    if (bine_ctx.profile.gcn_nan) {
+        return bine_ctx.OpNMax(bine_ctx.F32[1], bine_a, bine_b);
     }
-    return ctx.OpFMax(ctx.F32[1], a, b);
+    return bine_ctx.OpFMax(bine_ctx.F32[1], bine_a, bine_b);
 }
 
-Id EmitFPMax64(EmitContext& ctx, Id a, Id b) {
-    if (ctx.profile.gcn_nan) {
-        return ctx.OpNMax(ctx.F64[1], a, b);
+Id EmitFPMax64(EmitContext& bine_ctx, Id bine_a, Id bine_b) {
+    if (bine_ctx.profile.gcn_nan) {
+        return bine_ctx.OpNMax(bine_ctx.F64[1], bine_a, bine_b);
     }
-    return ctx.OpFMax(ctx.F64[1], a, b);
+    return bine_ctx.OpFMax(bine_ctx.F64[1], bine_a, bine_b);
 }
 
-Id EmitFPMin32(EmitContext& ctx, Id a, Id b) {
-    if (ctx.profile.gcn_nan) {
-        return ctx.OpNMin(ctx.F32[1], a, b);
+Id EmitFPMin32(EmitContext& bine_ctx, Id bine_a, Id bine_b) {
+    if (bine_ctx.profile.gcn_nan) {
+        return bine_ctx.OpNMin(bine_ctx.F32[1], bine_a, bine_b);
     }
-    return ctx.OpFMin(ctx.F32[1], a, b);
+    return bine_ctx.OpFMin(bine_ctx.F32[1], bine_a, bine_b);
 }
 
-Id EmitFPMin64(EmitContext& ctx, Id a, Id b) {
-    if (ctx.profile.gcn_nan) {
-        return ctx.OpNMin(ctx.F64[1], a, b);
+Id EmitFPMin64(EmitContext& bine_ctx, Id bine_a, Id bine_b) {
+    if (bine_ctx.profile.gcn_nan) {
+        return bine_ctx.OpNMin(bine_ctx.F64[1], bine_a, bine_b);
     }
-    return ctx.OpFMin(ctx.F64[1], a, b);
+    return bine_ctx.OpFMin(bine_ctx.F64[1], bine_a, bine_b);
 }
 BINARY(FPPow, OpPow, ctx.F32[1])
 BINARY(FPLdexp, OpLdexp, ctx.F32[1])
 
-Id EmitFPFma32(EmitContext& ctx, IR::Inst*, Id a, Id b, Id c) {
-    return Exact(ctx, ctx.OpFma(ctx.F32[1], a, b, c));
+Id EmitFPFma32(EmitContext& bine_ctx, IR::Inst*, Id bine_a, Id bine_b, Id bine_c) {
+    return Exact(bine_ctx, bine_ctx.OpFma(bine_ctx.F32[1], bine_a, bine_b, bine_c));
 }
 
-Id EmitFPFma64(EmitContext& ctx, IR::Inst*, Id a, Id b, Id c) {
-    return Exact(ctx, ctx.OpFma(ctx.F64[1], a, b, c));
+Id EmitFPFma64(EmitContext& bine_ctx, IR::Inst*, Id bine_a, Id bine_b, Id bine_c) {
+    return Exact(bine_ctx, bine_ctx.OpFma(bine_ctx.F64[1], bine_a, bine_b, bine_c));
 }
 
 // Three-operand min/max/median: AMD's instructions where available. They leave NaN undefined,
 // so the GCN rules use NMin/NMax chains instead (BB_GCN_NAN).
 
-Id EmitFPMinTri32(EmitContext& ctx, Id a, Id b, Id c) {
-    if (ctx.profile.gcn_nan) {
-        return ctx.OpNMin(ctx.F32[1], a, ctx.OpNMin(ctx.F32[1], b, c));
+Id EmitFPMinTri32(EmitContext& bine_ctx, Id bine_a, Id bine_b, Id bine_c) {
+    if (bine_ctx.profile.gcn_nan) {
+        return bine_ctx.OpNMin(bine_ctx.F32[1], bine_a, bine_ctx.OpNMin(bine_ctx.F32[1], bine_b, bine_c));
     }
-    if (ctx.profile.supports_trinary_minmax) {
-        return ctx.OpFMin3AMD(ctx.F32[1], a, b, c);
+    if (bine_ctx.profile.supports_trinary_minmax) {
+        return bine_ctx.OpFMin3AMD(bine_ctx.F32[1], bine_a, bine_b, bine_c);
     }
-    return ctx.OpFMin(ctx.F32[1], a, ctx.OpFMin(ctx.F32[1], b, c));
+    return bine_ctx.OpFMin(bine_ctx.F32[1], bine_a, bine_ctx.OpFMin(bine_ctx.F32[1], bine_b, bine_c));
 }
 
-Id EmitFPMaxTri32(EmitContext& ctx, Id a, Id b, Id c) {
-    if (ctx.profile.gcn_nan) {
-        return ctx.OpNMax(ctx.F32[1], a, ctx.OpNMax(ctx.F32[1], b, c));
+Id EmitFPMaxTri32(EmitContext& bine_ctx, Id bine_a, Id bine_b, Id bine_c) {
+    if (bine_ctx.profile.gcn_nan) {
+        return bine_ctx.OpNMax(bine_ctx.F32[1], bine_a, bine_ctx.OpNMax(bine_ctx.F32[1], bine_b, bine_c));
     }
-    if (ctx.profile.supports_trinary_minmax) {
-        return ctx.OpFMax3AMD(ctx.F32[1], a, b, c);
+    if (bine_ctx.profile.supports_trinary_minmax) {
+        return bine_ctx.OpFMax3AMD(bine_ctx.F32[1], bine_a, bine_b, bine_c);
     }
-    return ctx.OpFMax(ctx.F32[1], a, ctx.OpFMax(ctx.F32[1], b, c));
+    return bine_ctx.OpFMax(bine_ctx.F32[1], bine_a, bine_ctx.OpFMax(bine_ctx.F32[1], bine_b, bine_c));
 }
 
 /// med3(a, b, c) = max(min(a, b), min(max(a, b), c)).
-Id EmitFPMedTri32(EmitContext& ctx, Id a, Id b, Id c) {
-    if (ctx.profile.gcn_nan) {
+Id EmitFPMedTri32(EmitContext& bine_ctx, Id bine_a, Id bine_b, Id bine_c) {
+    if (bine_ctx.profile.gcn_nan) {
         // V_MED3_F32 falls back to V_MIN3_F32 when any input is NaN.
-        const Id ab_nan{ctx.OpLogicalOr(ctx.U1[1], ctx.OpIsNan(ctx.U1[1], a),
-                                       ctx.OpIsNan(ctx.U1[1], b))};
-        const Id any_nan{ctx.OpLogicalOr(ctx.U1[1], ab_nan, ctx.OpIsNan(ctx.U1[1], c))};
-        const Id upper{ctx.OpFMin(ctx.F32[1], ctx.OpFMax(ctx.F32[1], a, b), c)};
-        const Id med3{ctx.OpFMax(ctx.F32[1], ctx.OpFMin(ctx.F32[1], a, b), upper)};
-        const Id min3{ctx.OpNMin(ctx.F32[1], a, ctx.OpNMin(ctx.F32[1], b, c))};
-        return ctx.OpSelect(ctx.F32[1], any_nan, min3, med3);
+        const Id bine_abNan{bine_ctx.OpLogicalOr(bine_ctx.U1[1], bine_ctx.OpIsNan(bine_ctx.U1[1], bine_a),
+                                       bine_ctx.OpIsNan(bine_ctx.U1[1], bine_b))};
+        const Id bine_anyNan{bine_ctx.OpLogicalOr(bine_ctx.U1[1], bine_abNan, bine_ctx.OpIsNan(bine_ctx.U1[1], bine_c))};
+        const Id bine_upper{bine_ctx.OpFMin(bine_ctx.F32[1], bine_ctx.OpFMax(bine_ctx.F32[1], bine_a, bine_b), bine_c)};
+        const Id bine_med3{bine_ctx.OpFMax(bine_ctx.F32[1], bine_ctx.OpFMin(bine_ctx.F32[1], bine_a, bine_b), bine_upper)};
+        const Id bine_min3{bine_ctx.OpNMin(bine_ctx.F32[1], bine_a, bine_ctx.OpNMin(bine_ctx.F32[1], bine_b, bine_c))};
+        return bine_ctx.OpSelect(bine_ctx.F32[1], bine_anyNan, bine_min3, bine_med3);
     }
-    if (ctx.profile.supports_trinary_minmax) {
-        return ctx.OpFMid3AMD(ctx.F32[1], a, b, c);
+    if (bine_ctx.profile.supports_trinary_minmax) {
+        return bine_ctx.OpFMid3AMD(bine_ctx.F32[1], bine_a, bine_b, bine_c);
     }
-    const Id upper{ctx.OpFMin(ctx.F32[1], ctx.OpFMax(ctx.F32[1], a, b), c)};
-    return ctx.OpFMax(ctx.F32[1], ctx.OpFMin(ctx.F32[1], a, b), upper);
+    const Id bine_upper{bine_ctx.OpFMin(bine_ctx.F32[1], bine_ctx.OpFMax(bine_ctx.F32[1], bine_a, bine_b), bine_c)};
+    return bine_ctx.OpFMax(bine_ctx.F32[1], bine_ctx.OpFMin(bine_ctx.F32[1], bine_a, bine_b), bine_upper);
 }
 
 /// GCN sin/cos take revolutions.
-Id EmitFPSin(EmitContext& ctx, Id value) {
-    return ctx.OpSin(ctx.F32[1], ctx.OpFMul(ctx.F32[1], ctx.pi_x2, value));
+Id EmitFPSin(EmitContext& bine_ctx, Id bine_value) {
+    return bine_ctx.OpSin(bine_ctx.F32[1], bine_ctx.OpFMul(bine_ctx.F32[1], bine_ctx.pi_x2, bine_value));
 }
 
-Id EmitFPCos(EmitContext& ctx, Id value) {
-    return ctx.OpCos(ctx.F32[1], ctx.OpFMul(ctx.F32[1], ctx.pi_x2, value));
+Id EmitFPCos(EmitContext& bine_ctx, Id bine_value) {
+    return bine_ctx.OpCos(bine_ctx.F32[1], bine_ctx.OpFMul(bine_ctx.F32[1], bine_ctx.pi_x2, bine_value));
 }
 
-Id EmitFPRecip32(EmitContext& ctx, Id value) {
-    return ctx.OpFDiv(ctx.F32[1], ctx.ConstF32(1.0f), value);
+Id EmitFPRecip32(EmitContext& bine_ctx, Id bine_value) {
+    return bine_ctx.OpFDiv(bine_ctx.F32[1], bine_ctx.ConstF32(1.0f), bine_value);
 }
 
-Id EmitFPRecip64(EmitContext& ctx, Id value) {
-    return ctx.OpFDiv(ctx.F64[1], ctx.Constant(ctx.F64[1], f64{1.0}), value);
+Id EmitFPRecip64(EmitContext& bine_ctx, Id bine_value) {
+    return bine_ctx.OpFDiv(bine_ctx.F64[1], bine_ctx.Constant(bine_ctx.F64[1], f64{1.0}), bine_value);
 }
 
 /// The clamp output modifier: with the GCN rules a NaN becomes 0 (DX10_CLAMP, assumed).
-Id EmitFPSaturate32(EmitContext& ctx, Id value) {
-    const Id zero{ctx.ConstF32(f32{0.0})};
-    const Id one{ctx.ConstF32(f32{1.0})};
-    if (ctx.profile.gcn_nan) {
-        return ctx.OpNMin(ctx.F32[1], ctx.OpNMax(ctx.F32[1], value, zero), one);
+Id EmitFPSaturate32(EmitContext& bine_ctx, Id bine_value) {
+    const Id bine_zero{bine_ctx.ConstF32(f32{0.0})};
+    const Id bine_one{bine_ctx.ConstF32(f32{1.0})};
+    if (bine_ctx.profile.gcn_nan) {
+        return bine_ctx.OpNMin(bine_ctx.F32[1], bine_ctx.OpNMax(bine_ctx.F32[1], bine_value, bine_zero), bine_one);
     }
-    return ctx.OpFClamp(ctx.F32[1], value, zero, one);
+    return bine_ctx.OpFClamp(bine_ctx.F32[1], bine_value, bine_zero, bine_one);
 }
 
-Id EmitFPSaturate64(EmitContext& ctx, Id value) {
-    const Id zero{ctx.Constant(ctx.F64[1], f64{0.0})};
-    const Id one{ctx.Constant(ctx.F64[1], f64{1.0})};
-    if (ctx.profile.gcn_nan) {
-        return ctx.OpNMin(ctx.F64[1], ctx.OpNMax(ctx.F64[1], value, zero), one);
+Id EmitFPSaturate64(EmitContext& bine_ctx, Id bine_value) {
+    const Id bine_zero{bine_ctx.Constant(bine_ctx.F64[1], f64{0.0})};
+    const Id bine_one{bine_ctx.Constant(bine_ctx.F64[1], f64{1.0})};
+    if (bine_ctx.profile.gcn_nan) {
+        return bine_ctx.OpNMin(bine_ctx.F64[1], bine_ctx.OpNMax(bine_ctx.F64[1], bine_value, bine_zero), bine_one);
     }
-    return ctx.OpFClamp(ctx.F64[1], value, zero, one);
+    return bine_ctx.OpFClamp(bine_ctx.F64[1], bine_value, bine_zero, bine_one);
 }
 
-Id EmitFPClamp32(EmitContext& ctx, Id value, Id min_value, Id max_value) {
-    return ctx.OpFClamp(ctx.F32[1], value, min_value, max_value);
+Id EmitFPClamp32(EmitContext& bine_ctx, Id bine_value, Id bine_minValue, Id bine_maxValue) {
+    return bine_ctx.OpFClamp(bine_ctx.F32[1], bine_value, bine_minValue, bine_maxValue);
 }
 
-Id EmitFPClamp64(EmitContext& ctx, Id value, Id min_value, Id max_value) {
-    return ctx.OpFClamp(ctx.F64[1], value, min_value, max_value);
+Id EmitFPClamp64(EmitContext& bine_ctx, Id bine_value, Id bine_minValue, Id bine_maxValue) {
+    return bine_ctx.OpFClamp(bine_ctx.F64[1], bine_value, bine_minValue, bine_maxValue);
 }
 
 // frexp: the significand, or the exponent as a 32-bit integer.
 
-Id EmitFPFrexpSig32(EmitContext& ctx, Id value) {
-    const auto frexp = ctx.OpFrexpStruct(ctx.frexp_result_f32, value);
-    return ctx.OpCompositeExtract(ctx.F32[1], frexp, 0);
+Id EmitFPFrexpSig32(EmitContext& bine_ctx, Id bine_value) {
+    const auto bine_frexp = bine_ctx.OpFrexpStruct(bine_ctx.frexp_result_f32, bine_value);
+    return bine_ctx.OpCompositeExtract(bine_ctx.F32[1], bine_frexp, 0);
 }
 
-Id EmitFPFrexpSig64(EmitContext& ctx, Id value) {
-    const auto frexp = ctx.OpFrexpStruct(ctx.frexp_result_f64, value);
-    return ctx.OpCompositeExtract(ctx.F64[1], frexp, 0);
+Id EmitFPFrexpSig64(EmitContext& bine_ctx, Id bine_value) {
+    const auto bine_frexp = bine_ctx.OpFrexpStruct(bine_ctx.frexp_result_f64, bine_value);
+    return bine_ctx.OpCompositeExtract(bine_ctx.F64[1], bine_frexp, 0);
 }
 
-Id EmitFPFrexpExp32(EmitContext& ctx, Id value) {
-    const auto frexp = ctx.OpFrexpStruct(ctx.frexp_result_f32, value);
-    return ctx.OpBitcast(ctx.U32[1], ctx.OpCompositeExtract(ctx.S32[1], frexp, 1));
+Id EmitFPFrexpExp32(EmitContext& bine_ctx, Id bine_value) {
+    const auto bine_frexp = bine_ctx.OpFrexpStruct(bine_ctx.frexp_result_f32, bine_value);
+    return bine_ctx.OpBitcast(bine_ctx.U32[1], bine_ctx.OpCompositeExtract(bine_ctx.S32[1], bine_frexp, 1));
 }
 
-Id EmitFPFrexpExp64(EmitContext& ctx, Id value) {
-    const auto frexp = ctx.OpFrexpStruct(ctx.frexp_result_f64, value);
-    return ctx.OpBitcast(ctx.U32[1], ctx.OpCompositeExtract(ctx.S32[1], frexp, 1));
+Id EmitFPFrexpExp64(EmitContext& bine_ctx, Id bine_value) {
+    const auto bine_frexp = bine_ctx.OpFrexpStruct(bine_ctx.frexp_result_f64, bine_value);
+    return bine_ctx.OpBitcast(bine_ctx.U32[1], bine_ctx.OpCompositeExtract(bine_ctx.S32[1], bine_frexp, 1));
 }
 
 // Compares (16, 32 and 64 bits alike).

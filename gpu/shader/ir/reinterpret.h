@@ -12,131 +12,131 @@
 namespace Shader::IR {
 
 /// A vec4 swizzled: selectors 0 and 1 are the constants, 4..7 the components.
-inline Value ApplySwizzle(IREmitter& ir, const Value& vector, const ::Gcn::CompMapping& swizzle) {
-    const auto zero = ir.Imm32(0.f);
-    const auto one = ir.Imm32(1.f);
-    const auto constants = ir.CompositeConstruct(zero, one, zero, zero);
-    return ir.CompositeShuffle(constants, vector, size_t(swizzle.r), size_t(swizzle.g),
-                               size_t(swizzle.b), size_t(swizzle.a));
+inline Value ApplySwizzle(IREmitter& bine_ir, const Value& bine_vector, const ::Gcn::CompMapping& bine_swizzle) {
+    const auto bine_zero = bine_ir.Imm32(0.f);
+    const auto bine_one = bine_ir.Imm32(1.f);
+    const auto bine_constants = bine_ir.CompositeConstruct(bine_zero, bine_one, bine_zero, bine_zero);
+    return bine_ir.CompositeShuffle(bine_constants, bine_vector, size_t(bine_swizzle.r), size_t(bine_swizzle.g),
+                               size_t(bine_swizzle.b), size_t(bine_swizzle.a));
 }
 
 /// An sRGB-encoded value decoded to linear.
-inline F32 ApplyGammaToLinear(IREmitter& ir, const F32& c) {
-    const F32 curve =
-        ir.FPPow(ir.FPMul(ir.FPAdd(c, ir.Imm32(0.055f)), ir.Imm32(1.0f / 1.055f)), ir.Imm32(2.4f));
-    const F32 linear = ir.FPMul(c, ir.Imm32(1.0f / 12.92f));
-    return F32{ir.Select(ir.FPGreaterThan(c, ir.Imm32(0.04045f)), curve, linear)};
+inline F32 ApplyGammaToLinear(IREmitter& bine_ir, const F32& bine_c) {
+    const F32 bine_curve =
+        bine_ir.FPPow(bine_ir.FPMul(bine_ir.FPAdd(bine_c, bine_ir.Imm32(0.055f)), bine_ir.Imm32(1.0f / 1.055f)), bine_ir.Imm32(2.4f));
+    const F32 bine_linear = bine_ir.FPMul(bine_c, bine_ir.Imm32(1.0f / 12.92f));
+    return F32{bine_ir.Select(bine_ir.FPGreaterThan(bine_c, bine_ir.Imm32(0.04045f)), bine_curve, bine_linear)};
 }
 
 /// The color channels of a vec4 decoded from sRGB (alpha is linear).
-inline Value ApplyForceDegamma(IREmitter& ir, const Value& value) {
-    auto x = F32{ir.CompositeExtract(value, 0)};
-    auto y = F32{ir.CompositeExtract(value, 1)};
-    auto z = F32{ir.CompositeExtract(value, 2)};
-    auto w = F32{ir.CompositeExtract(value, 3)};
-    x = ApplyGammaToLinear(ir, x);
-    y = ApplyGammaToLinear(ir, y);
-    z = ApplyGammaToLinear(ir, z);
-    return ir.CompositeConstruct(x, y, z, w);
+inline Value ApplyForceDegamma(IREmitter& bine_ir, const Value& bine_value) {
+    auto bine_x = F32{bine_ir.CompositeExtract(bine_value, 0)};
+    auto bine_y = F32{bine_ir.CompositeExtract(bine_value, 1)};
+    auto bine_z = F32{bine_ir.CompositeExtract(bine_value, 2)};
+    auto bine_w = F32{bine_ir.CompositeExtract(bine_value, 3)};
+    bine_x = ApplyGammaToLinear(bine_ir, bine_x);
+    bine_y = ApplyGammaToLinear(bine_ir, bine_y);
+    bine_z = ApplyGammaToLinear(bine_ir, bine_z);
+    return bine_ir.CompositeConstruct(bine_x, bine_y, bine_z, bine_w);
 }
 
 /// A loaded value converted to what the format means.
-inline F32 ApplyReadNumberConversion(IREmitter& ir, const F32& value,
-                                     const ::Gcn::NumberConversion& conversion) {
+inline F32 ApplyReadNumberConversion(IREmitter& bine_ir, const F32& bine_value,
+                                     const ::Gcn::NumberConversion& bine_conversion) {
     using ::Gcn::NumberConversion;
-    switch (conversion) {
+    switch (bine_conversion) {
     case NumberConversion::None:
-        return value;
+        return bine_value;
     case NumberConversion::UintToUscaled:
-        return ir.ConvertUToF(32, 32, ir.BitCast<U32>(value));
+        return bine_ir.ConvertUToF(32, 32, bine_ir.BitCast<U32>(bine_value));
     case NumberConversion::SintToSscaled:
-        return ir.ConvertSToF(32, 32, ir.BitCast<U32>(value));
+        return bine_ir.ConvertSToF(32, 32, bine_ir.BitCast<U32>(bine_value));
     case NumberConversion::UnormToUbnorm:
-        return ir.FPSub(ir.FPMul(value, ir.Imm32(2.f)), ir.Imm32(1.f)); // 0..1 to -1..1
+        return bine_ir.FPSub(bine_ir.FPMul(bine_value, bine_ir.Imm32(2.f)), bine_ir.Imm32(1.f)); // 0..1 to -1..1
     case NumberConversion::Sint8ToSnormNz: {
         // (2v + 1) / 255: no value maps to zero.
-        const U32 odd = ir.IAdd(ir.IMul(ir.BitCast<U32>(value), ir.Imm32(2)), ir.Imm32(1));
-        const F32 numerator = ir.ConvertSToF(32, 32, odd);
-        const F32 max = ir.Imm32(float(std::numeric_limits<u8>::max()));
-        return ir.FPDiv(numerator, max);
+        const U32 bine_odd = bine_ir.IAdd(bine_ir.IMul(bine_ir.BitCast<U32>(bine_value), bine_ir.Imm32(2)), bine_ir.Imm32(1));
+        const F32 bine_numerator = bine_ir.ConvertSToF(32, 32, bine_odd);
+        const F32 bine_max = bine_ir.Imm32(float(std::numeric_limits<u8>::max()));
+        return bine_ir.FPDiv(bine_numerator, bine_max);
     }
     case NumberConversion::Sint16ToSnormNz: {
-        const U32 odd = ir.IAdd(ir.IMul(ir.BitCast<U32>(value), ir.Imm32(2)), ir.Imm32(1));
-        const F32 numerator = ir.ConvertSToF(32, 32, odd);
-        const F32 max = ir.Imm32(float(std::numeric_limits<u16>::max()));
-        return ir.FPDiv(numerator, max);
+        const U32 bine_odd = bine_ir.IAdd(bine_ir.IMul(bine_ir.BitCast<U32>(bine_value), bine_ir.Imm32(2)), bine_ir.Imm32(1));
+        const F32 bine_numerator = bine_ir.ConvertSToF(32, 32, bine_odd);
+        const F32 bine_max = bine_ir.Imm32(float(std::numeric_limits<u16>::max()));
+        return bine_ir.FPDiv(bine_numerator, bine_max);
     }
     case NumberConversion::Uint32ToUnorm: {
-        const auto as_float = ir.ConvertUToF(32, 32, ir.BitCast<U32>(value));
-        return ir.FPDiv(as_float, ir.Imm32(static_cast<float>(std::numeric_limits<u32>::max())));
+        const auto bine_asFloat = bine_ir.ConvertUToF(32, 32, bine_ir.BitCast<U32>(bine_value));
+        return bine_ir.FPDiv(bine_asFloat, bine_ir.Imm32(float(std::numeric_limits<u32>::max())));
     }
     case NumberConversion::SrgbToNorm:
-        return ApplyGammaToLinear(ir, value);
+        return ApplyGammaToLinear(bine_ir, bine_value);
     default:
-        UNREACHABLE_MSG("number conversion {}", u32(conversion));
+        UNREACHABLE_MSG("number conversion {}", u32(bine_conversion));
     }
 }
 
-inline Value ApplyReadNumberConversionVec4(IREmitter& ir, const Value& value,
-                                           const ::Gcn::NumberConversion& conversion) {
-    if (conversion == ::Gcn::NumberConversion::None) {
-        return value;
+inline Value ApplyReadNumberConversionVec4(IREmitter& bine_ir, const Value& bine_value,
+                                           const ::Gcn::NumberConversion& bine_conversion) {
+    if (bine_conversion == ::Gcn::NumberConversion::None) {
+        return bine_value;
     }
-    const auto x = ApplyReadNumberConversion(ir, F32{ir.CompositeExtract(value, 0)}, conversion);
-    const auto y = ApplyReadNumberConversion(ir, F32{ir.CompositeExtract(value, 1)}, conversion);
-    const auto z = ApplyReadNumberConversion(ir, F32{ir.CompositeExtract(value, 2)}, conversion);
-    const auto w = ApplyReadNumberConversion(ir, F32{ir.CompositeExtract(value, 3)}, conversion);
-    return ir.CompositeConstruct(x, y, z, w);
+    const auto bine_x = ApplyReadNumberConversion(bine_ir, F32{bine_ir.CompositeExtract(bine_value, 0)}, bine_conversion);
+    const auto bine_y = ApplyReadNumberConversion(bine_ir, F32{bine_ir.CompositeExtract(bine_value, 1)}, bine_conversion);
+    const auto bine_z = ApplyReadNumberConversion(bine_ir, F32{bine_ir.CompositeExtract(bine_value, 2)}, bine_conversion);
+    const auto bine_w = ApplyReadNumberConversion(bine_ir, F32{bine_ir.CompositeExtract(bine_value, 3)}, bine_conversion);
+    return bine_ir.CompositeConstruct(bine_x, bine_y, bine_z, bine_w);
 }
 
 /// A value to store converted to the format's encoding (kept as F32 bits for the IR).
-inline F32 ApplyWriteNumberConversion(IREmitter& ir, const F32& value,
-                                      const ::Gcn::NumberConversion& conversion) {
+inline F32 ApplyWriteNumberConversion(IREmitter& bine_ir, const F32& bine_value,
+                                      const ::Gcn::NumberConversion& bine_conversion) {
     using ::Gcn::NumberConversion;
-    switch (conversion) {
+    switch (bine_conversion) {
     case NumberConversion::None:
-        return value;
+        return bine_value;
     case NumberConversion::UintToUscaled:
-        return ir.BitCast<F32>(U32{ir.ConvertFToU(32, value)});
+        return bine_ir.BitCast<F32>(U32{bine_ir.ConvertFToU(32, bine_value)});
     case NumberConversion::SintToSscaled:
-        return ir.BitCast<F32>(U32{ir.ConvertFToS(32, value)});
+        return bine_ir.BitCast<F32>(U32{bine_ir.ConvertFToS(32, bine_value)});
     case NumberConversion::UnormToUbnorm:
-        return ir.FPDiv(ir.FPAdd(value, ir.Imm32(1.f)), ir.Imm32(2.f)); // -1..1 to 0..1
+        return bine_ir.FPDiv(bine_ir.FPAdd(bine_value, bine_ir.Imm32(1.f)), bine_ir.Imm32(2.f)); // -1..1 to 0..1
     case NumberConversion::Sint8ToSnormNz: {
-        const F32 max = ir.Imm32(float(std::numeric_limits<u8>::max()));
-        const F32 scaled = ir.FPMul(ir.FPClamp(value, ir.Imm32(-1.f), ir.Imm32(1.f)), max);
-        const F32 shifted = ir.FPSub(scaled, ir.Imm32(1.f));
-        const U32 raw = ir.ConvertFToS(32, ir.FPDiv(shifted, ir.Imm32(2.f)));
-        return ir.BitCast<F32>(raw);
+        const F32 bine_max = bine_ir.Imm32(float(std::numeric_limits<u8>::max()));
+        const F32 bine_scaled = bine_ir.FPMul(bine_ir.FPClamp(bine_value, bine_ir.Imm32(-1.f), bine_ir.Imm32(1.f)), bine_max);
+        const F32 bine_shifted = bine_ir.FPSub(bine_scaled, bine_ir.Imm32(1.f));
+        const U32 bine_raw = bine_ir.ConvertFToS(32, bine_ir.FPDiv(bine_shifted, bine_ir.Imm32(2.f)));
+        return bine_ir.BitCast<F32>(bine_raw);
     }
     case NumberConversion::Sint16ToSnormNz: {
-        const F32 max = ir.Imm32(float(std::numeric_limits<u16>::max()));
-        const F32 scaled = ir.FPMul(ir.FPClamp(value, ir.Imm32(-1.f), ir.Imm32(1.f)), max);
-        const F32 shifted = ir.FPSub(scaled, ir.Imm32(1.f));
-        const U32 raw = ir.ConvertFToS(32, ir.FPDiv(shifted, ir.Imm32(2.f)));
-        return ir.BitCast<F32>(raw);
+        const F32 bine_max = bine_ir.Imm32(float(std::numeric_limits<u16>::max()));
+        const F32 bine_scaled = bine_ir.FPMul(bine_ir.FPClamp(bine_value, bine_ir.Imm32(-1.f), bine_ir.Imm32(1.f)), bine_max);
+        const F32 bine_shifted = bine_ir.FPSub(bine_scaled, bine_ir.Imm32(1.f));
+        const U32 bine_raw = bine_ir.ConvertFToS(32, bine_ir.FPDiv(bine_shifted, bine_ir.Imm32(2.f)));
+        return bine_ir.BitCast<F32>(bine_raw);
     }
     case NumberConversion::Uint32ToUnorm: {
-        const auto clamped = ir.FPClamp(value, ir.Imm32(0.f), ir.Imm32(1.f));
-        const auto scaled =
-            ir.FPMul(clamped, ir.Imm32(static_cast<float>(std::numeric_limits<u32>::max())));
-        return ir.BitCast<F32>(U32{ir.ConvertFToU(32, scaled)});
+        const auto bine_clamped = bine_ir.FPClamp(bine_value, bine_ir.Imm32(0.f), bine_ir.Imm32(1.f));
+        const auto bine_scaled =
+            bine_ir.FPMul(bine_clamped, bine_ir.Imm32(float(std::numeric_limits<u32>::max())));
+        return bine_ir.BitCast<F32>(U32{bine_ir.ConvertFToU(32, bine_scaled)});
     }
     default:
-        UNREACHABLE_MSG("number conversion {}", u32(conversion));
+        UNREACHABLE_MSG("number conversion {}", u32(bine_conversion));
     }
 }
 
-inline Value ApplyWriteNumberConversionVec4(IREmitter& ir, const Value& value,
-                                            const ::Gcn::NumberConversion& conversion) {
-    if (conversion == ::Gcn::NumberConversion::None) {
-        return value;
+inline Value ApplyWriteNumberConversionVec4(IREmitter& bine_ir, const Value& bine_value,
+                                            const ::Gcn::NumberConversion& bine_conversion) {
+    if (bine_conversion == ::Gcn::NumberConversion::None) {
+        return bine_value;
     }
-    const auto x = ApplyWriteNumberConversion(ir, F32{ir.CompositeExtract(value, 0)}, conversion);
-    const auto y = ApplyWriteNumberConversion(ir, F32{ir.CompositeExtract(value, 1)}, conversion);
-    const auto z = ApplyWriteNumberConversion(ir, F32{ir.CompositeExtract(value, 2)}, conversion);
-    const auto w = ApplyWriteNumberConversion(ir, F32{ir.CompositeExtract(value, 3)}, conversion);
-    return ir.CompositeConstruct(x, y, z, w);
+    const auto bine_x = ApplyWriteNumberConversion(bine_ir, F32{bine_ir.CompositeExtract(bine_value, 0)}, bine_conversion);
+    const auto bine_y = ApplyWriteNumberConversion(bine_ir, F32{bine_ir.CompositeExtract(bine_value, 1)}, bine_conversion);
+    const auto bine_z = ApplyWriteNumberConversion(bine_ir, F32{bine_ir.CompositeExtract(bine_value, 2)}, bine_conversion);
+    const auto bine_w = ApplyWriteNumberConversion(bine_ir, F32{bine_ir.CompositeExtract(bine_value, 3)}, bine_conversion);
+    return bine_ir.CompositeConstruct(bine_x, bine_y, bine_z, bine_w);
 }
 
 } // namespace Shader::IR

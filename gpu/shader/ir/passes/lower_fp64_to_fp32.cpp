@@ -14,48 +14,48 @@ constexpr s32 F32ToF64Exp = +127 - 1023;
 
 /// A double given as two dwords, as a float (the mantissa truncated, the exponent rebiased;
 /// zero/denormal and infinity/NaN exponents kept as such).
-IR::F32 PackedF64ToF32(IR::IREmitter& ir, const IR::Value& packed) {
-    const IR::U32 lo{ir.CompositeExtract(packed, 0)};
-    const IR::U32 hi{ir.CompositeExtract(packed, 1)};
-    const IR::U32 sign{ir.BitFieldExtract(hi, ir.Imm32(31), ir.Imm32(1))};
-    const IR::U32 exp{ir.BitFieldExtract(hi, ir.Imm32(20), ir.Imm32(11))};
-    const IR::U32 mantissa_hi{ir.BitFieldExtract(hi, ir.Imm32(0), ir.Imm32(20))};
-    const IR::U32 mantissa_lo{ir.BitFieldExtract(lo, ir.Imm32(29), ir.Imm32(3))};
-    const IR::U32 mantissa{
-        ir.BitwiseOr(ir.ShiftLeftLogical(mantissa_hi, ir.Imm32(3)), mantissa_lo)};
-    const IR::U32 exp_if_subnorm{
-        ir.Select(ir.IEqual(exp, ir.Imm32(0)), ir.Imm32(0), ir.IAdd(exp, ir.Imm32(F64ToF32Exp)))};
-    const IR::U32 exp_if_infnan{
-        ir.Select(ir.IEqual(exp, ir.Imm32(0x7ff)), ir.Imm32(0xff), exp_if_subnorm)};
-    const IR::U32 result{
-        ir.BitwiseOr(ir.ShiftLeftLogical(sign, ir.Imm32(31)),
-                     ir.BitwiseOr(ir.ShiftLeftLogical(exp_if_infnan, ir.Imm32(23)), mantissa))};
-    return ir.BitCast<IR::F32>(result);
+IR::F32 PackedF64ToF32(IR::IREmitter& bine_ir, const IR::Value& bine_packed) {
+    const IR::U32 bine_lo{bine_ir.CompositeExtract(bine_packed, 0)};
+    const IR::U32 bine_hi{bine_ir.CompositeExtract(bine_packed, 1)};
+    const IR::U32 bine_sign{bine_ir.BitFieldExtract(bine_hi, bine_ir.Imm32(31), bine_ir.Imm32(1))};
+    const IR::U32 bine_exp{bine_ir.BitFieldExtract(bine_hi, bine_ir.Imm32(20), bine_ir.Imm32(11))};
+    const IR::U32 bine_mantissaHi{bine_ir.BitFieldExtract(bine_hi, bine_ir.Imm32(0), bine_ir.Imm32(20))};
+    const IR::U32 bine_mantissaLo{bine_ir.BitFieldExtract(bine_lo, bine_ir.Imm32(29), bine_ir.Imm32(3))};
+    const IR::U32 bine_mantissa{
+        bine_ir.BitwiseOr(bine_ir.ShiftLeftLogical(bine_mantissaHi, bine_ir.Imm32(3)), bine_mantissaLo)};
+    const IR::U32 bine_expIfSubnorm{
+        bine_ir.Select(bine_ir.IEqual(bine_exp, bine_ir.Imm32(0)), bine_ir.Imm32(0), bine_ir.IAdd(bine_exp, bine_ir.Imm32(F64ToF32Exp)))};
+    const IR::U32 bine_expIfInfnan{
+        bine_ir.Select(bine_ir.IEqual(bine_exp, bine_ir.Imm32(0x7ff)), bine_ir.Imm32(0xff), bine_expIfSubnorm)};
+    const IR::U32 bine_result{
+        bine_ir.BitwiseOr(bine_ir.ShiftLeftLogical(bine_sign, bine_ir.Imm32(31)),
+                     bine_ir.BitwiseOr(bine_ir.ShiftLeftLogical(bine_expIfInfnan, bine_ir.Imm32(23)), bine_mantissa))};
+    return bine_ir.BitCast<IR::F32>(bine_result);
 }
 
 /// A float as the two dwords of the double.
-IR::Value F32ToPackedF64(IR::IREmitter& ir, const IR::Value& raw) {
-    const IR::U32 value{ir.BitCast<IR::U32>(IR::F32(raw))};
-    const IR::U32 sign{ir.BitFieldExtract(value, ir.Imm32(31), ir.Imm32(1))};
-    const IR::U32 exp{ir.BitFieldExtract(value, ir.Imm32(23), ir.Imm32(8))};
-    const IR::U32 mantissa{ir.BitFieldExtract(value, ir.Imm32(0), ir.Imm32(23))};
-    const IR::U32 mantissa_hi{ir.BitFieldExtract(mantissa, ir.Imm32(3), ir.Imm32(20))};
-    const IR::U32 mantissa_lo{ir.BitFieldExtract(mantissa, ir.Imm32(0), ir.Imm32(3))};
-    const IR::U32 exp_if_subnorm{
-        ir.Select(ir.IEqual(exp, ir.Imm32(0)), ir.Imm32(0), ir.IAdd(exp, ir.Imm32(F32ToF64Exp)))};
-    const IR::U32 exp_if_infnan{
-        ir.Select(ir.IEqual(exp, ir.Imm32(0xff)), ir.Imm32(0x7ff), exp_if_subnorm)};
-    const IR::U32 lo{ir.ShiftLeftLogical(mantissa_lo, ir.Imm32(29))};
-    const IR::U32 hi{
-        ir.BitwiseOr(ir.ShiftLeftLogical(sign, ir.Imm32(31)),
-                     ir.BitwiseOr(ir.ShiftLeftLogical(exp_if_infnan, ir.Imm32(20)), mantissa_hi))};
-    return ir.CompositeConstruct(lo, hi);
+IR::Value F32ToPackedF64(IR::IREmitter& bine_ir, const IR::Value& bine_raw) {
+    const IR::U32 bine_value{bine_ir.BitCast<IR::U32>(IR::F32(bine_raw))};
+    const IR::U32 bine_sign{bine_ir.BitFieldExtract(bine_value, bine_ir.Imm32(31), bine_ir.Imm32(1))};
+    const IR::U32 bine_exp{bine_ir.BitFieldExtract(bine_value, bine_ir.Imm32(23), bine_ir.Imm32(8))};
+    const IR::U32 bine_mantissa{bine_ir.BitFieldExtract(bine_value, bine_ir.Imm32(0), bine_ir.Imm32(23))};
+    const IR::U32 bine_mantissaHi{bine_ir.BitFieldExtract(bine_mantissa, bine_ir.Imm32(3), bine_ir.Imm32(20))};
+    const IR::U32 bine_mantissaLo{bine_ir.BitFieldExtract(bine_mantissa, bine_ir.Imm32(0), bine_ir.Imm32(3))};
+    const IR::U32 bine_expIfSubnorm{
+        bine_ir.Select(bine_ir.IEqual(bine_exp, bine_ir.Imm32(0)), bine_ir.Imm32(0), bine_ir.IAdd(bine_exp, bine_ir.Imm32(F32ToF64Exp)))};
+    const IR::U32 bine_expIfInfnan{
+        bine_ir.Select(bine_ir.IEqual(bine_exp, bine_ir.Imm32(0xff)), bine_ir.Imm32(0x7ff), bine_expIfSubnorm)};
+    const IR::U32 bine_lo{bine_ir.ShiftLeftLogical(bine_mantissaLo, bine_ir.Imm32(29))};
+    const IR::U32 bine_hi{
+        bine_ir.BitwiseOr(bine_ir.ShiftLeftLogical(bine_sign, bine_ir.Imm32(31)),
+                     bine_ir.BitwiseOr(bine_ir.ShiftLeftLogical(bine_expIfInfnan, bine_ir.Imm32(20)), bine_mantissaHi))};
+    return bine_ir.CompositeConstruct(bine_lo, bine_hi);
 }
 
 /// The 32-bit form of a 64-bit float operation (others unchanged).
-IR::Opcode As32Bit(IR::Opcode op) {
+IR::Opcode As32Bit(IR::Opcode bine_op) {
     using IR::Opcode;
-    switch (op) {
+    switch (bine_op) {
 #define BB_FP64(name)                                                                             \
     case Opcode::name##64:                                                                        \
         return Opcode::name##32;
@@ -100,29 +100,29 @@ IR::Opcode As32Bit(IR::Opcode op) {
     case Opcode::ConvertF64U32:
         return Opcode::ConvertF32U32;
     default:
-        return op;
+        return bine_op;
     }
 }
 
 } // namespace
 
-void LowerFp64ToFp32(IR::Program& program) {
-    for (IR::Block* const block : program.blocks) {
-        for (IR::Inst& inst : block->Instructions()) {
-            IR::IREmitter ir{*block, IR::Block::InstructionList::s_iterator_to(inst)};
-            switch (inst.GetOpcode()) {
+void LowerFp64ToFp32(IR::Program& bine_program) {
+    for (IR::Block* const bine_block : bine_program.blocks) {
+        for (IR::Inst& bine_inst : bine_block->Instructions()) {
+            IR::IREmitter bine_ir{*bine_block, IR::Block::InstructionList::s_iterator_to(bine_inst)};
+            switch (bine_inst.GetOpcode()) {
             case IR::Opcode::PackDouble2x32:
-                inst.ReplaceUsesWithAndRemove(PackedF64ToF32(ir, inst.Arg(0)));
+                bine_inst.ReplaceUsesWithAndRemove(PackedF64ToF32(bine_ir, bine_inst.Arg(0)));
                 break;
             case IR::Opcode::UnpackDouble2x32:
-                inst.ReplaceUsesWithAndRemove(F32ToPackedF64(ir, inst.Arg(0)));
+                bine_inst.ReplaceUsesWithAndRemove(F32ToPackedF64(bine_ir, bine_inst.Arg(0)));
                 break;
             case IR::Opcode::ConvertF64F32:
             case IR::Opcode::ConvertF32F64:
-                inst.ReplaceUsesWithAndRemove(inst.Arg(0)); // same in 32 bits
+                bine_inst.ReplaceUsesWithAndRemove(bine_inst.Arg(0)); // same in 32 bits
                 break;
             default:
-                inst.ReplaceOpcode(As32Bit(inst.GetOpcode()));
+                bine_inst.ReplaceOpcode(As32Bit(bine_inst.GetOpcode()));
                 break;
             }
         }

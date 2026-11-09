@@ -33,9 +33,9 @@ struct OpcodeMeta {
 
 /// A row of the table: the arguments are the types given.
 template <typename... Args>
-constexpr OpcodeMeta Meta(std::string_view name, Type type, Args... arg_types) {
+constexpr OpcodeMeta Meta(std::string_view bine_name, Type bine_type, Args... bine_argTypes) {
     static_assert(sizeof...(Args) <= MaxArgs);
-    return OpcodeMeta{name, type, {arg_types...}, u8(sizeof...(Args))};
+    return OpcodeMeta{bine_name, bine_type, {bine_argTypes...}, u8(sizeof...(Args))};
 }
 
 constexpr auto MakeTable() {
@@ -52,30 +52,30 @@ inline constexpr auto Table = MakeTable();
 } // namespace Detail
 
 /// The type of an operation's result.
-[[nodiscard]] constexpr Type TypeOf(Opcode op) noexcept {
-    return Detail::Table[static_cast<size_t>(op)].type;
+[[nodiscard]] constexpr Type TypeOf(Opcode bine_op) noexcept {
+    return Detail::Table[static_cast<size_t>(bine_op)].type;
 }
 
 /// The number of arguments (phis have any number: see Inst::NumArgs).
-[[nodiscard]] constexpr size_t NumArgsOf(Opcode op) noexcept {
-    return Detail::Table[static_cast<size_t>(op)].num_args;
+[[nodiscard]] constexpr size_t NumArgsOf(Opcode bine_op) noexcept {
+    return Detail::Table[static_cast<size_t>(bine_op)].num_args;
 }
 
 /// The type an argument must have.
-[[nodiscard]] constexpr Type ArgTypeOf(Opcode op, size_t arg_index) noexcept {
-    return Detail::Table[static_cast<size_t>(op)].args[arg_index];
+[[nodiscard]] constexpr Type ArgTypeOf(Opcode bine_op, size_t bine_argIndex) noexcept {
+    return Detail::Table[static_cast<size_t>(bine_op)].args[bine_argIndex];
 }
 
-[[nodiscard]] constexpr std::string_view NameOf(Opcode op) noexcept {
-    return Detail::Table[static_cast<size_t>(op)].name;
+[[nodiscard]] constexpr std::string_view NameOf(Opcode bine_op) noexcept {
+    return Detail::Table[static_cast<size_t>(bine_op)].name;
 }
 
 } // namespace Shader::IR
 
 template <>
 struct fmt::formatter<Shader::IR::Opcode> : fmt::formatter<std::string_view> {
-    auto format(Shader::IR::Opcode op, format_context& ctx) const {
-        return fmt::formatter<std::string_view>::format(Shader::IR::NameOf(op), ctx);
+    auto format(Shader::IR::Opcode bine_op, format_context& bine_ctx) const {
+        return fmt::formatter<std::string_view>::format(Shader::IR::NameOf(bine_op), bine_ctx);
     }
 };
 
