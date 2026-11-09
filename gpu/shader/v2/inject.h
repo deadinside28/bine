@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // bine shader injections: a mod adds code to the end of one vertex program. The format is a
 // small GLSL-like expression language (docs/MODDING.md) whose only inputs are the final clip
-// position, the mod's vec4 x4 and a seconds clock; the output is the new clip position. The
-// translator emits it into the v2 module, so injections exist only under BB_SHADER_V2=on.
+// position, the model-space vertex position (`vertex_pos`), the mod's vec4 x4 (`params`, alias
+// `mod_params`) and a seconds clock; the output is the new clip position. The translator emits
+// it into the v2 module, so injections exist only under BB_SHADER_V2=on.
 #pragma once
 
 #include <array>
@@ -25,6 +26,7 @@ enum class Type : u8 { Float, Vec2, Vec3, Vec4 };
 enum class ExprOp : u8 {
     Constant,
     Clip,  ///< the final clip-space position the module wrote
+    VertexPos, ///< vec3: the first fetch attribute's xyz (model space, before the program's matrices)
     Param, ///< params[param]: one mod vec4
     Time,  ///< seconds since the port started
     Local,
@@ -106,6 +108,27 @@ void Poll();
 
 /// Seconds since the port started (the DSL's `time`).
 [[nodiscard]] float Seconds();
+
+/// Inputs of one vertex for the CPU reference evaluator.
+struct EvalInput {
+    std::array<float, 4> clip{};
+    std::array<float, 3> vertex_pos{};
+    std::array<float, 16> params{};
+    float time = 0.0f;
+};
+
+/// Runs a valid program on the CPU with the semantics the SPIR-V emitter implements, so a mod
+/// author (and the tests) can check a displacement without a GPU. False for an invalid program.
+[[nodiscard]] bool Evaluate(const Program& program, const EvalInput& input,
+                            std::array<float, 4>& clip);
+
+/// Live parameter overrides: a host module can feed a vec4 to `params[index]` every frame (the
+/// player position and a trample radius, for example) without touching the mod's manifest. They
+/// change push constants only, never the program, so no pipeline is rebuilt.
+void SetLiveParam(u32 index, const std::array<float, 4>& value);
+void ClearLiveParams();
+/// Applies the overrides to a draw's params; one relaxed load when none is set.
+void ApplyLiveParams(std::array<float, 16>& params);
 
 /// Logs once per program that its injection is not used because the v2 path is off; hash 0
 /// logs once whether any injection is loaded at all (the callers' first-draw notice).
