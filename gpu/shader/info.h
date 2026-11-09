@@ -6,16 +6,18 @@
 #pragma once
 
 #include <bit>
-#include <cstring>
 #include <span>
+#include <algorithm>
 #include <vector>
+#include <cstring>
 
 #include <boost/container/static_vector.hpp>
 
+#include "gcn/xmacro.h"
 #include "common/assert.h"
 #include "common/types.h"
-#include "shader/backend/bindings.h"
 #include "shader/frontend/copy_shader.h"
+#include "shader/backend/bindings.h"
 #include "shader/frontend/tessellation.h"
 #include "shader/ir/attribute.h"
 #include "shader/ir/passes/srt.h"
@@ -31,15 +33,14 @@ struct Archive;
 
 namespace Shader {
 
+#define BB_SHADER_QUALIFIERS(X)                                                                   \
+    X(None) X(Smooth) X(NoPerspective) X(PerVertex) X(Flat) X(Centroid) X(Sample)
+
 enum class Qualifier : u8 {
-    None,
-    Smooth,
-    NoPerspective,
-    PerVertex,
-    Flat,
-    Centroid,
-    Sample,
+    BB_SHADER_QUALIFIERS(BB_X_NAME)
 };
+
+#undef BB_SHADER_QUALIFIERS
 
 /// BB_SHADER_CAPTURE: told of guest memory the compiler reads (size 0: a program).
 inline thread_local void (*guest_read_hook)(const void* address, std::size_t size) = nullptr;
@@ -48,132 +49,138 @@ inline thread_local void (*guest_read_hook)(const void* address, std::size_t siz
 inline thread_local const std::vector<u32>* flat_buf_replay = nullptr;
 
 struct InfoPersistent {
-    BufferResourceList buffers;
-    ImageResourceList images;
-    SamplerResourceList samplers;
-    FMaskResourceList fmasks;
+    BB_X_PLAIN(BufferResourceList, buffers)
+    BB_X_PLAIN(ImageResourceList, images)
+    BB_X_PLAIN(SamplerResourceList, samplers)
+    BB_X_PLAIN(FMaskResourceList, fmasks)
 
     /// The user data registers the shader reads (pushed in order).
     struct UserDataMask {
         void Set(IR::ScalarReg reg) noexcept {
-            mask |= 1 << static_cast<u32>(reg);
+            mask |= u32{1} << static_cast<u32>(reg);
         }
 
         u32 Index(IR::ScalarReg reg) const noexcept {
-            const u32 reg_mask = (1 << static_cast<u32>(reg)) - 1;
-            return std::popcount(mask & reg_mask);
+            const u32 below = (u32{1} << static_cast<u32>(reg)) - 1u;
+            return std::popcount(mask & below);
         }
 
         u32 NumRegs() const noexcept {
             return std::popcount(mask);
         }
 
-        u32 mask;
+        BB_X_PLAIN(u32, mask)
     };
-    UserDataMask ud_mask{};
-    u32 fetch_shader_sgpr_base{};
-    u32 shared_memory_scratch_size{};
+    BB_X_MEMBER(UserDataMask, ud_mask, {})
+    BB_X_MEMBER(u32, fetch_shader_sgpr_base, {})
+    BB_X_MEMBER(u32, shared_memory_scratch_size, {})
 
-    u64 pgm_hash{};
+    BB_X_MEMBER(u64, pgm_hash, {})
 
-    s32 tess_consts_dword_offset = -1;
-    IR::ScalarReg tess_consts_ptr_base = IR::ScalarReg::Max;
-    HwStage hw_stage;
-    SwStage sw_stage;
+    BB_X_MEMBER(s32, tess_consts_dword_offset, -1)
+    BB_X_MEMBER(IR::ScalarReg, tess_consts_ptr_base, IR::ScalarReg::Max)
+    BB_X_PLAIN(HwStage, hw_stage)
+    BB_X_PLAIN(SwStage, sw_stage)
 
-    u8 mrt_mask{};
-    bool has_fetch_shader{};
-    bool has_bitwise_xor{};
-    bool uses_dma{};
+    BB_X_MEMBER(u8, mrt_mask, {})
+    BB_X_MEMBER(bool, has_fetch_shader, {})
+    BB_X_MEMBER(bool, has_bitwise_xor, {})
+    BB_X_MEMBER(bool, uses_dma, {})
 
     InfoPersistent() = default;
-    InfoPersistent(HwStage hw_stage_, SwStage sw_stage_, u64 pgm_hash_)
-        : hw_stage{hw_stage_}, sw_stage{sw_stage_}, pgm_hash{pgm_hash_} {}
+    InfoPersistent(HwStage stage, SwStage language_stage, u64 hash) {
+        pgm_hash = hash;
+        hw_stage = stage;
+        sw_stage = language_stage;
+    }
 };
 
 struct Info : InfoPersistent {
     /// Per attribute, the components read or written.
     struct AttributeFlags {
         bool Get(IR::Attribute attrib, u32 comp = 0) const {
-            return flags[Index(attrib)] & (1 << comp);
+            const u32 bit = 1u << comp;
+            return (flags[Index(attrib)] & bit) != 0;
         }
 
         bool GetAny(IR::Attribute attrib) const {
-            return flags[Index(attrib)];
+            return flags[Index(attrib)] != 0;
         }
 
         void Set(IR::Attribute attrib, u32 comp = 0) {
-            flags[Index(attrib)] |= (1 << comp);
+            flags[Index(attrib)] |= 1u << comp;
         }
 
-        u32 NumComponents(IR::Attribute attrib) const {
-            return 4;
+        u32 NumComponents(IR::Attribute) const {
+            return 4u;
         }
 
-        static size_t Index(IR::Attribute attrib) {
-            return static_cast<size_t>(attrib);
+        static size_t Index(IR::Attribute attribute) {
+            return size_t(attribute);
         }
 
-        std::array<u8, IR::NumAttributes> flags;
+        using FlagArray = std::array<u8, IR::NumAttributes>;
+        BB_X_PLAIN(FlagArray, flags)
     };
 
     /// ReadConst kinds present: DMA reads (flags 0) need the page table.
+#define BB_SHADER_READCONST_TYPES(X) X(None, 0) X(Immediate, 1 << 0) X(Dynamic, 1 << 1)
     enum class ReadConstType {
-        None = 0,
-        Immediate = 1 << 0,
-        Dynamic = 1 << 1,
+        BB_SHADER_READCONST_TYPES(BB_X_VALUE)
     };
+#undef BB_SHADER_READCONST_TYPES
 
     struct Interpolation {
-        Qualifier primary;
-        Qualifier auxiliary;
+        BB_X_PLAIN(Qualifier, primary)
+        BB_X_PLAIN(Qualifier, auxiliary)
     };
 
-    std::span<const u32> user_data;
-    std::vector<u32> flattened_ud_buf;
-    PersistentSrtInfo srt_info;
+    BB_X_PLAIN(std::span<const u32>, user_data)
+    BB_X_PLAIN(std::vector<u32>, flattened_ud_buf)
+    BB_X_PLAIN(PersistentSrtInfo, srt_info)
 
-    AttributeFlags loads{};
-    AttributeFlags stores{};
+    BB_X_MEMBER(AttributeFlags, loads, {})
+    BB_X_MEMBER(AttributeFlags, stores, {})
 
-    ReadConstType readconst_types{};
-    CopyShaderData gs_copy_data;
-    u32 uses_patches{};
+    BB_X_MEMBER(ReadConstType, readconst_types, {})
+    BB_X_PLAIN(CopyShaderData, gs_copy_data)
+    BB_X_MEMBER(u32, uses_patches, {})
 
-    VAddr pgm_base;
-    bool has_storage_images{};
-    bool has_discard{};
-    bool has_image_gather{};
-    bool has_image_query{};
-    bool has_readconst{};
-    bool uses_buffer_atomic_float_min_max{};
-    bool uses_image_atomic_float_min_max{};
-    bool uses_lane_id{};
-    bool uses_shader_clock{};
+    BB_X_PLAIN(VAddr, pgm_base)
+    BB_X_MEMBER(bool, has_storage_images, {})
+    BB_X_MEMBER(bool, has_discard, {})
+    BB_X_MEMBER(bool, has_image_gather, {})
+    BB_X_MEMBER(bool, has_image_query, {})
+    BB_X_MEMBER(bool, has_readconst, {})
+    BB_X_MEMBER(bool, uses_buffer_atomic_float_min_max, {})
+    BB_X_MEMBER(bool, uses_image_atomic_float_min_max, {})
+    BB_X_MEMBER(bool, uses_lane_id, {})
+    BB_X_MEMBER(bool, uses_shader_clock, {})
     /// BB_LAYER_MEMORY: some guest buffer goes through the page table (IsPagedBuffer).
-    bool uses_paged_buffers{};
-    bool uses_group_quad{};
-    bool uses_group_shuffle{};
-    bool uses_group_ballot{};
-    IR::Type shared_types{};
-    bool uses_fp16{};
-    bool uses_fp64{};
-    bool uses_pack_10_11_11{};
-    bool uses_unpack_10_11_11{};
-    bool uses_buffer_int64_atomics{};
-    bool uses_shared_int64_atomics{};
-    bool stores_tess_level_outer{};
-    bool stores_tess_level_inner{};
-    bool translation_failed{};
+    BB_X_MEMBER(bool, uses_paged_buffers, {})
+    BB_X_MEMBER(bool, uses_group_quad, {})
+    BB_X_MEMBER(bool, uses_group_shuffle, {})
+    BB_X_MEMBER(bool, uses_group_ballot, {})
+    BB_X_MEMBER(IR::Type, shared_types, {})
+    BB_X_MEMBER(bool, uses_fp16, {})
+    BB_X_MEMBER(bool, uses_fp64, {})
+    BB_X_MEMBER(bool, uses_pack_10_11_11, {})
+    BB_X_MEMBER(bool, uses_unpack_10_11_11, {})
+    BB_X_MEMBER(bool, uses_buffer_int64_atomics, {})
+    BB_X_MEMBER(bool, uses_shared_int64_atomics, {})
+    BB_X_MEMBER(bool, stores_tess_level_outer, {})
+    BB_X_MEMBER(bool, stores_tess_level_inner, {})
+    BB_X_MEMBER(bool, translation_failed, {})
     /// The program's fetch shader did not decode when it was translated: the stage cannot have
     /// its vertex inputs, so the module is not used (the draw is skipped).
-    bool fetch_shader_invalid{};
+    BB_X_MEMBER(bool, fetch_shader_invalid, {})
 
-    std::array<Interpolation, IR::NumParams> fs_interpolation{};
+    using InterpolationArray = std::array<Interpolation, IR::NumParams>;
+    BB_X_MEMBER(InterpolationArray, fs_interpolation, {})
 
     Info() = default;
-    Info(HwStage stage_, SwStage l_stage_, ShaderParams params)
-        : InfoPersistent(stage_, l_stage_, params.hash), pgm_base{params.Base()},
+    Info(HwStage stage, SwStage language_stage, ShaderParams params)
+        : InfoPersistent(stage, language_stage, params.hash), pgm_base{params.Base()},
           user_data{params.user_data} {}
 
     /// User data of this stage as a draw saw it. The GPU command thread refreshes
@@ -205,11 +212,13 @@ struct Info : InfoPersistent {
             return cached;
         }
         const UdSnapshot* found = nullptr;
-        for (u32 i = 0; i < num_ud_snapshots; ++i) {
-            if (ud_snapshots[i].info == this) {
-                found = &ud_snapshots[i];
-                break;
+        for (u32 i = 0; i < num_ud_snapshots; i++) {
+            const UdSnapshot& candidate = ud_snapshots[i];
+            if (candidate.info != this) {
+                continue;
             }
+            found = &candidate;
+            break;
         }
         cached_info = this;
         cached_epoch = ud_snapshot_epoch;
@@ -217,108 +226,115 @@ struct Info : InfoPersistent {
         return found;
     }
     std::span<const u32> UserData() const noexcept {
-        if (const auto* snapshot = Snapshot()) [[unlikely]] {
-            return {snapshot->user_data, snapshot->user_data_size};
+        if (const auto* s = Snapshot(); s != nullptr) [[unlikely]] {
+            return {s->user_data, s->user_data_size};
         }
         return user_data;
     }
     std::span<const u32> FlatUserData() const noexcept {
-        if (const auto* snapshot = Snapshot()) [[unlikely]] {
-            return {snapshot->flat, snapshot->flat_size};
+        if (const auto* s = Snapshot(); s != nullptr) [[unlikely]] {
+            return {s->flat, s->flat_size};
         }
         return flattened_ud_buf;
     }
 
     VAddr ProgramBase() const noexcept {
-        if (const auto* snapshot = Snapshot()) [[unlikely]] {
-            return snapshot->pgm_base;
+        if (const auto* s = Snapshot(); s != nullptr) [[unlikely]] {
+            return s->pgm_base;
         }
         return pgm_base;
     }
 
     template <typename T>
     inline T ReadUdSharp(u32 sharp_idx) const noexcept {
-        return *reinterpret_cast<const T*>(&FlatUserData()[sharp_idx]);
+        const auto flat = FlatUserData();
+        return *reinterpret_cast<const T*>(flat.data() + sharp_idx);
     }
 
     /// A value at `dword_offset` of the table the user data pointer at `ptr_index` points to
     /// (of the user data itself for NumScalarRegs).
     template <typename T>
     T ReadUdReg(u32 ptr_index, u32 dword_offset) const noexcept {
-        T data{};
-        const auto ud = UserData();
-        const u32* base = ud.data();
-        if (ptr_index != IR::NumScalarRegs) {
-            if (ptr_index >= ud.size() || ud.size() - ptr_index < 2) {
-                return data;
+        T result{};
+        const auto regs = UserData();
+        const u32* table = regs.data();
+        if (ptr_index == IR::NumScalarRegs) {
+            if (dword_offset > regs.size()) {
+                return result;
             }
-            std::memcpy(&base, &ud[ptr_index], sizeof(base));
-            base = reinterpret_cast<const u32*>(VAddr(base) & 0xFFFFFFFFFFFFULL);
+            const size_t bytes_left = (regs.size() - dword_offset) * sizeof(u32);
+            if (sizeof(T) > bytes_left) {
+                return result;
+            }
+        } else {
+            const size_t count = regs.size();
+            if (ptr_index >= count || count - ptr_index < 2) {
+                return result;
+            }
+            std::memcpy(&table, regs.data() + ptr_index, sizeof(table));
+            table = reinterpret_cast<const u32*>(VAddr(table) & 0xFFFFFFFFFFFFULL);
             // Missing vertex tables can follow a failed game allocation. Like an unavailable
             // SRT load, a null table supplies an empty descriptor, never a host read at +offset.
-            if (!base) {
-                return data;
+            if (table == nullptr) {
+                return result;
             }
-            if (guest_read_hook) {
-                guest_read_hook(base + dword_offset, sizeof(T));
+            if (guest_read_hook != nullptr) {
+                guest_read_hook(table + dword_offset, sizeof(T));
             }
-        } else if (dword_offset > ud.size() ||
-                   sizeof(T) > (ud.size() - dword_offset) * sizeof(u32)) {
-            return data;
         }
-        std::memcpy(&data, base + dword_offset, sizeof(T));
-        return data;
+        std::memcpy(&result, table + dword_offset, sizeof(T));
+        return result;
     }
 
     /// Copies the user data registers the shader reads into the push data.
     void PushUd(Backend::Bindings& bnd, PushData& push) const {
         const auto ud = UserData();
-        u32 mask = ud_mask.mask;
-        while (mask) {
-            const u32 index = std::countr_zero(mask);
+        u32 pending = ud_mask.mask;
+        while (pending != 0) {
+            const u32 reg_index = static_cast<u32>(std::countr_zero(pending));
             const u32 slot = Backend::TakeSlot(bnd.user_data);
-            ASSERT(slot < NUM_USER_DATA_REGS && index < NUM_USER_DATA_REGS);
-            mask &= ~(1U << index);
-            push.ud_regs[slot] = ud[index];
+            ASSERT(slot < NUM_USER_DATA_REGS && reg_index < NUM_USER_DATA_REGS);
+            pending &= pending - 1;
+            push.ud_regs[slot] = ud[reg_index];
         }
     }
 
     void AddBindings(Backend::Bindings& bnd) const {
         Backend::SkipSlots(bnd.buffer, u32(buffers.size()));
-        bnd.unified += buffers.size() + images.size() + samplers.size();
+        bnd.unified += buffers.size() + (images.size() + samplers.size());
         Backend::SkipSlots(bnd.user_data, ud_mask.NumRegs());
     }
 
     /// The flat user data for the current draw: the registers, then what the SRT walker copies.
     void RefreshFlatBuf() {
-        if (flat_buf_replay) {
-            flattened_ud_buf = *flat_buf_replay;
+        if (flat_buf_replay != nullptr) {
+            flattened_ud_buf.assign(flat_buf_replay->begin(), flat_buf_replay->end());
             return;
         }
         flattened_ud_buf.resize(srt_info.flattened_bufsize_dw);
         ASSERT(user_data.size() <= NUM_USER_DATA_REGS);
-        std::memcpy(flattened_ud_buf.data(), user_data.data(), user_data.size_bytes());
-        if (srt_info.walker_func) {
-            srt_info.walker_func(user_data.data(), flattened_ud_buf.data());
+        std::copy(user_data.begin(), user_data.end(), flattened_ud_buf.begin());
+        const auto walker = srt_info.walker_func;
+        if (walker) {
+            walker(user_data.data(), flattened_ud_buf.data());
         }
     }
 
     void ReadTessConstantBuffer(TessellationDataConstantBuffer& tess_constants) const {
-        ASSERT(tess_consts_dword_offset >= 0); // (found by the tessellation pass)
-        auto buf = ReadUdReg<::Gcn::Buffer>(static_cast<u32>(tess_consts_ptr_base),
-                                             static_cast<u32>(tess_consts_dword_offset));
-        VAddr tess_constants_addr = buf.base_address;
-        if (guest_read_hook) {
-            guest_read_hook(reinterpret_cast<const void*>(tess_constants_addr),
-                            sizeof(tess_constants));
+        const s32 dword_offset = tess_consts_dword_offset;
+        ASSERT(dword_offset >= 0); // (found by the tessellation pass)
+        const u32 ptr_reg = static_cast<u32>(tess_consts_ptr_base);
+        auto buf = ReadUdReg<::Gcn::Buffer>(ptr_reg, static_cast<u32>(dword_offset));
+        const VAddr address = buf.base_address;
+        if (guest_read_hook != nullptr) {
+            guest_read_hook(reinterpret_cast<const void*>(address), sizeof(tess_constants));
         }
-        std::memcpy(&tess_constants,
-               reinterpret_cast<TessellationDataConstantBuffer*>(tess_constants_addr),
-               sizeof(tess_constants));
+        std::memcpy(&tess_constants, reinterpret_cast<TessellationDataConstantBuffer*>(address),
+                    sizeof(tess_constants));
     }
 
-    void Serialize(Serialization::Archive& ar) const;
-    bool Deserialize(Serialization::Archive& ar);
+    void Serialize(Serialization::Archive&) const;
+    bool Deserialize(Serialization::Archive&);
 };
 DECLARE_ENUM_FLAG_OPERATORS(Info::ReadConstType);
 
