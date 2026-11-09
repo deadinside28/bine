@@ -1033,8 +1033,7 @@ bool ReadParams(std::string_view manifest, std::array<float, 16>& params) {
 }
 
 bool Active() {
-    const char* value = bb_env("BB_SHADER_V2");
-    return value != nullptr && std::strcmp(value, "on") == 0;
+    return std::strcmp(bb_shader_v2_mode(), "on") == 0;
 }
 
 const Program* Find(u64 pgm_hash) {
