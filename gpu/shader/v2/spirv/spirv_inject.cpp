@@ -40,6 +40,40 @@ bool Builder::EmitInjection() {
         return module_.OpLoad(vec4, ptr);
     };
 
+    // `vertex_pos`: xyz of the fetch attribute with the lowest input location that converts to
+    // float (the engine-conventional POSITION stream), read through the program's own VGPR path
+    // so the fetch shader's DST_SEL swizzle and number conversion apply. Without draw state
+    // (a synthetic module) it is attribute 0, like the generic input form. The unmatched case,
+    // a program with no float attribute, is the zero vector rather than a miscompile.
+    const auto vertex_position = [&]() {
+        const Sirit::Id f32_type = T(Basic::F32);
+        u32 base_vgpr = 0;
+        if (vertex_ != nullptr) {
+            const VertexInputAttribute* chosen = nullptr;
+            for (const auto& attribute : vertex_->attributes) {
+                const auto number_class = Gcn::GetNumberClass(attribute.number_format);
+                if (number_class == Gcn::NumberClass::Sint ||
+                    number_class == Gcn::NumberClass::Uint) {
+                    continue;
+                }
+                if (chosen == nullptr || attribute.location < chosen->location) {
+                    chosen = &attribute;
+                }
+            }
+            if (chosen == nullptr) {
+                const Sirit::Id zero = ConstF32(0.0f);
+                return module_.OpCompositeConstruct(Vec(f32_type, 3),
+                                                    std::vector<Sirit::Id>(3, zero));
+            }
+            base_vgpr = chosen->dest_vgpr;
+        }
+        std::vector<Sirit::Id> parts;
+        for (u32 component = 0; component < 3; ++component) {
+            parts.push_back(module_.OpBitcast(f32_type, VertexInputValue(base_vgpr + component)));
+        }
+        return module_.OpCompositeConstruct(Vec(f32_type, 3), parts);
+    };
+
     Sirit::Id clip = module_.OpLoad(vec4, PositionOutput());
     std::vector<InjectValue> locals;
     for (const auto& statement : injection_->statements) {
@@ -130,6 +164,8 @@ bool Builder::EmitInjection() {
             }
         case Inject::ExprOp::Clip:
             return InjectValue{clip, Inject::Type::Vec4};
+        case Inject::ExprOp::VertexPos:
+            return InjectValue{vertex_position(), Inject::Type::Vec3};
         case Inject::ExprOp::Param:
             return InjectValue{load_param(expr.param), Inject::Type::Vec4};
         case Inject::ExprOp::Time: {
