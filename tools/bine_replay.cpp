@@ -77,8 +77,8 @@ bool ValidateSpirvStructure(std::span<const u32> words, GcnV2::Spirv::Stage stag
         error = "bad SPIR-V magic";
         return false;
     }
-    if ((words[1] >> 24) != 0) {
-        error = "unknown SPIR-V version";
+    if (((words[1] >> 16) & 0xffu) != 1u) {
+        error = "unknown SPIR-V major version";
         return false;
     }
     if (words[3] == 0) {
@@ -180,9 +180,9 @@ Compiled Compile(const Cap::Record& record) {
     Compiled out;
     const Spirv::Stage stage = V2Stage(record.stage);
     Spirv::FragmentStageInfo fragment{};
-    Spirv::ComputeInfo compute{};
-    compute.user_data_dwords = u32(record.user_data.size());
-    Spirv::GeometryInfo geometry{};
+    // The container keeps no COMPUTE_NUM_THREAD_*/TGID/LDS state and no GS draw state (topology,
+    // output count, ring map), so those modules cannot be rebuilt honestly: v2 refuses them by
+    // design instead of guessing execution modes.
     Plan::BufferFormatFetcher fetch;
     bool has_buffer_descriptor = false;
     for (const Cap::Descriptor& descriptor : record.descriptors) {
@@ -204,9 +204,8 @@ Compiled Compile(const Cap::Record& record) {
     const auto start = std::chrono::steady_clock::now();
     out.translation = Translate(record.code, stage, nullptr,
                                 record.subgroup_size == 0 ? 64 : record.subgroup_size,
-                                stage == Spirv::Stage::Compute ? &compute : nullptr, 65535,
-                                has_buffer_descriptor ? &fetch : nullptr,
-                                stage == Spirv::Stage::Geometry ? &geometry : nullptr, nullptr,
+                                nullptr, 65535, has_buffer_descriptor ? &fetch : nullptr,
+                                nullptr, nullptr,
                                 stage == Spirv::Stage::Fragment ? &fragment : nullptr,
                                 record.user_data_mask, record.user_data_vertex);
     out.micros = std::chrono::duration<double, std::micro>(
@@ -373,7 +372,12 @@ int Diff(const std::string& path_a, const std::string& path_b) {
                         right.translation.reason.c_str(), right.translation.detail.c_str());
             ++failures;
         } else if (left.translation.ok) {
-            if (left.translation.spirv != right.translation.spirv) {
+            if (left.valid != right.valid) {
+                std::printf("[%zu] SPIR-V validation differs: %s vs %s\n", i,
+                            left.valid ? "ok" : left.validation.c_str(),
+                            right.valid ? "ok" : right.validation.c_str());
+                ++failures;
+            } else if (left.translation.spirv != right.translation.spirv) {
                 std::printf("[%zu] SPIR-V differs (%zu vs %zu words)\n", i,
                             left.translation.spirv.size(), right.translation.spirv.size());
                 ++failures;
