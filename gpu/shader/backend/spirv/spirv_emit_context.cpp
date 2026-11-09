@@ -1,249 +1,214 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-// The SPIR-V module state of one shader: types and constants, the interface (push data,
-// builtins, attributes per stage), buffers, images and samplers, LDS, and helper functions
-// (10/11-bit floats, DMA reads through the page table, paged buffer pointers).
+// SPIR-V module state of one shader, part 1: types and constants, spec constants, the push
+// data block and the per-stage inputs. The outputs, buffers, images, LDS and helper functions
+// are defined in spirv_emit_context_outputs.cpp.
+#include <array>
 #include <numbers>
 #include <string_view>
+
+#include "common/assert.h"
+#include "common/div_ceil.h"
+#include "shader/backend/spirv/spirv_emit_context.h"
+#include "shader/backend/spirv/spirv_emit_context_util.h"
+#include "shader/frontend/fetch_shader.h"
+#include "shader/ir/attribute.h"
+#include "shader/ir/microinstruction.h"
+#include "shader/runtime_info.h"
 
 #include <boost/container/static_vector.hpp>
 #include <fmt/format.h>
 #include <spirv/unified1/spirv.hpp11>
 
-#include "common/assert.h"
-#include "common/div_ceil.h"
-#include "shader/frontend/fetch_shader.h"
-#include "shader/ir/attribute.h"
-#include "shader/ir/microinstruction.h"
-#include "shader/runtime_info.h"
-#include "shader/backend/spirv/spirv_emit_context.h"
-
 namespace Shader::Backend::SPIRV {
-namespace {
+using Detail::GetAttributeType;
+using Detail::NumVertices;
 
-std::string_view StageName(HwStage stage) {
-    switch (stage) {
-    case HwStage::Vertex:
-        return "vs";
-    case HwStage::Local:
-        return "ls";
-    case HwStage::Export:
-        return "es";
-    case HwStage::Hull:
-        return "hs";
-    case HwStage::Geometry:
-        return "gs";
-    case HwStage::Fragment:
-        return "fs";
-    case HwStage::Compute:
-        return "cs";
-    }
-    UNREACHABLE_MSG("Invalid hw stage {}", u32(stage));
-}
-
-static constexpr u32 NumVertices(::Gcn::PrimitiveType type) {
-    switch (type) {
-    case ::Gcn::PrimitiveType::PointList:
-        return 1u;
-    case ::Gcn::PrimitiveType::LineList:
-    case ::Gcn::PrimitiveType::LineStrip:
-        return 2u;
-    case ::Gcn::PrimitiveType::TriangleList:
-    case ::Gcn::PrimitiveType::TriangleStrip:
-    case ::Gcn::PrimitiveType::RectList:
-        return 3u;
-    case ::Gcn::PrimitiveType::AdjTriangleList:
-        return 6u;
-    case ::Gcn::PrimitiveType::AdjLineList:
-        return 4u;
-    default:
-        UNREACHABLE();
-    }
-}
-
-template <typename... Args>
-void Name(EmitContext& ctx, Id object, std::string_view format_str, Args&&... args) {
-    ctx.Name(object, fmt::format(fmt::runtime(format_str), StageName(ctx.hw_stage),
-                                 std::forward<Args>(args)...)
-                         .c_str());
-}
-
-} // Anonymous namespace
-
-EmitContext::EmitContext(const Profile& profile_, const RuntimeInfo& runtime_info_, Info& info_,
-                         Bindings& binding_)
-    : Sirit::Module(profile_.supported_spirv), info{info_}, runtime_info{runtime_info_},
-      profile{profile_}, hw_stage{info.hw_stage}, sw_stage{info.sw_stage}, binding{binding_} {
-    if (info.uses_dma || info.uses_paged_buffers || VertexMotion()) {
-        SetMemoryModel(spv::AddressingModel::PhysicalStorageBuffer64, spv::MemoryModel::GLSL450);
-    } else {
-        SetMemoryModel(spv::AddressingModel::Logical, spv::MemoryModel::GLSL450);
-    }
+EmitContext::EmitContext(const Profile& shader_profile, const RuntimeInfo& shader_runtime,
+                         Info& shader_info, Bindings& bindings_out)
+    : Sirit::Module(shader_profile.supported_spirv), info{shader_info},
+      runtime_info{shader_runtime}, profile{shader_profile}, hw_stage{info.hw_stage},
+      sw_stage{info.sw_stage}, binding{bindings_out} {
+    const bool physical = info.uses_dma || info.uses_paged_buffers || VertexMotion();
+    SetMemoryModel(physical ? spv::AddressingModel::PhysicalStorageBuffer64
+                            : spv::AddressingModel::Logical,
+                   spv::MemoryModel::GLSL450);
+    AddCapability(spv::Capability::Shader);
     String(fmt::format("{:#x}", info.pgm_hash));
 
-    AddCapability(spv::Capability::Shader);
-    DefineArithmeticTypes();
-    DefineInterfaces();
-    DefineSharedMemory();
-    DefineBuffers();
-    DefineImagesAndSamplers();
-    DefineFunctions();
+    const std::array defines{&EmitContext::DefineArithmeticTypes, &EmitContext::DefineInterfaces,
+                             &EmitContext::DefineSharedMemory,    &EmitContext::DefineBuffers,
+                             &EmitContext::DefineImagesAndSamplers,
+                             &EmitContext::DefineFunctions};
+    for (const auto define : defines) {
+        (this->*define)();
+    }
 }
 
-EmitContext::~EmitContext() = default;
+EmitContext::~EmitContext() {}
 
-Id EmitContext::Def(const IR::Value& value) {
-    if (!value.IsImmediate()) {
-        return value.Inst()->Definition<Id>();
+Id EmitContext::Def(const IR::Value& val) {
+    if (!val.IsImmediate()) {
+        return val.Inst()->Definition<Id>();
     }
-    switch (value.Type()) {
+    switch (val.Type()) {
+    case IR::Type::StringLiteral:
+        return String(val.StringLiteral());
+    case IR::Type::F64:
+        return Constant(F64[1], val.F64());
+    case IR::Type::F32:
+        return ConstF32(val.F32());
+    case IR::Type::U64:
+        return Constant(U64, val.U64());
+    case IR::Type::U32:
+        return ConstU32(val.U32());
+    case IR::Type::U1:
+        return val.U1() ? true_value : false_value;
     case IR::Type::Void:
         return Id{};
-    case IR::Type::U1:
-        return value.U1() ? true_value : false_value;
-    case IR::Type::U32:
-        return ConstU32(value.U32());
-    case IR::Type::U64:
-        return Constant(U64, value.U64());
-    case IR::Type::F32:
-        return ConstF32(value.F32());
-    case IR::Type::F64:
-        return Constant(F64[1], value.F64());
-    case IR::Type::StringLiteral:
-        return String(value.StringLiteral());
     default:
-        UNREACHABLE_MSG("Immediate type {}", value.Type());
+        UNREACHABLE_MSG("Immediate type {}", val.Type());
     }
 }
 
 void EmitContext::DefineArithmeticTypes() {
-    void_id = Name(TypeVoid(), "void_id");
-    U1[1] = Name(TypeBool(), "bool_id");
-    U8 = Name(TypeUInt(8), "u8_id");
-    S8 = Name(TypeSInt(8), "i8_id");
-    U16 = Name(TypeUInt(16), "u16_id");
-    S16 = Name(TypeSInt(16), "i16_id");
+    const auto scalar = [this](Id object, const char* tag) { return Name(object, tag); };
+    void_id = scalar(TypeVoid(), "void_id");
+    U1[1] = scalar(TypeBool(), "bool_id");
+    U8 = scalar(TypeUInt(8), "u8_id");
+    S8 = scalar(TypeSInt(8), "i8_id");
+    U16 = scalar(TypeUInt(16), "u16_id");
+    S16 = scalar(TypeSInt(16), "i16_id");
     if (info.uses_fp16) {
-        F16[1] = Name(TypeFloat(16), "f16_id");
+        F16[1] = scalar(TypeFloat(16), "f16_id");
     }
     if (info.uses_fp64) {
-        F64[1] = Name(TypeFloat(64), "f64_id");
+        F64[1] = scalar(TypeFloat(64), "f64_id");
     }
-    F32[1] = Name(TypeFloat(32), "f32_id");
-    S32[1] = Name(TypeSInt(32), "i32_id");
-    U32[1] = Name(TypeUInt(32), "u32_id");
-    U64 = Name(TypeUInt(64), "u64_id");
+    F32[1] = scalar(TypeFloat(32), "f32_id");
+    S32[1] = scalar(TypeSInt(32), "i32_id");
+    U32[1] = scalar(TypeUInt(32), "u32_id");
+    U64 = scalar(TypeUInt(64), "u64_id");
 
-    for (u32 i = 2; i <= 4; i++) {
+    for (u32 width = 2; width <= 4; ++width) {
+        const auto vector = [&](Id component, const char* prefix) {
+            return Name(TypeVector(component, width), fmt::format("{}vec{}_id", prefix, width));
+        };
         if (info.uses_fp16) {
-            F16[i] = Name(TypeVector(F16[1], i), fmt::format("f16vec{}_id", i));
+            F16[width] = vector(F16[1], "f16");
         }
         if (info.uses_fp64) {
-            F64[i] = Name(TypeVector(F64[1], i), fmt::format("f64vec{}_id", i));
+            F64[width] = vector(F64[1], "f64");
         }
-        F32[i] = Name(TypeVector(F32[1], i), fmt::format("f32vec{}_id", i));
-        S32[i] = Name(TypeVector(S32[1], i), fmt::format("i32vec{}_id", i));
-        U32[i] = Name(TypeVector(U32[1], i), fmt::format("u32vec{}_id", i));
-        U1[i] = Name(TypeVector(U1[1], i), fmt::format("bvec{}_id", i));
+        F32[width] = vector(F32[1], "f32");
+        S32[width] = vector(S32[1], "i32");
+        U32[width] = vector(U32[1], "u32");
+        U1[width] = vector(U1[1], "b");
     }
 
-    true_value = ConstantTrue(U1[1]);
-    false_value = ConstantFalse(U1[1]);
-    u8_one_value = Constant(U8, 1U);
-    u8_zero_value = Constant(U8, 0U);
-    u16_zero_value = Constant(U16, 0U);
+    const auto boolean = [this](Id type, bool set) {
+        return set ? ConstantTrue(type) : ConstantFalse(type);
+    };
+    true_value = boolean(U1[1], true);
+    false_value = boolean(U1[1], false);
+    const auto integer = [this](Id type, u64 number) { return Constant(type, number); };
+    u8_one_value = integer(U8, 1);
+    u8_zero_value = integer(U8, 0);
+    u16_zero_value = integer(U16, 0);
+    u64_one_value = integer(U64, 1);
+    u64_zero_value = integer(U64, 0);
     u32_one_value = ConstU32(1U);
     u32_zero_value = ConstU32(0U);
     f32_zero_value = ConstF32(0.0f);
-    u64_one_value = Constant(U64, 1ULL);
-    u64_zero_value = Constant(U64, 0ULL);
 
     pi_x2 = ConstF32(2.0f * float{std::numbers::pi});
 
-    input_f32 = Name(TypePointer(spv::StorageClass::Input, F32[1]), "input_f32");
-    input_u32 = Name(TypePointer(spv::StorageClass::Input, U32[1]), "input_u32");
-    input_s32 = Name(TypePointer(spv::StorageClass::Input, S32[1]), "input_s32");
+    const auto interface_ptr = [this](Id pointee, spv::StorageClass storage) {
+        return TypePointer(storage, pointee);
+    };
+    input_f32 = Name(interface_ptr(F32[1], spv::StorageClass::Input), "input_f32");
+    input_u32 = Name(interface_ptr(U32[1], spv::StorageClass::Input), "input_u32");
+    input_s32 = Name(interface_ptr(S32[1], spv::StorageClass::Input), "input_s32");
+    output_f32 = Name(interface_ptr(F32[1], spv::StorageClass::Output), "output_f32");
+    output_u32 = Name(interface_ptr(U32[1], spv::StorageClass::Output), "output_u32");
+    output_s32 = Name(interface_ptr(S32[1], spv::StorageClass::Output), "output_s32");
 
-    output_f32 = Name(TypePointer(spv::StorageClass::Output, F32[1]), "output_f32");
-    output_u32 = Name(TypePointer(spv::StorageClass::Output, U32[1]), "output_u32");
-    output_s32 = Name(TypePointer(spv::StorageClass::Output, S32[1]), "output_s32");
-
-    full_result_i32x2 = Name(TypeStruct(S32[1], S32[1]), "full_result_i32x2");
-    full_result_u32x2 = Name(TypeStruct(U32[1], U32[1]), "full_result_u32x2");
-    frexp_result_f32 = Name(TypeStruct(F32[1], S32[1]), "frexp_result_f32");
+    struct PairResult {
+        Id EmitContext::*slot;
+        Id low;
+        Id high;
+        const char* tag;
+    };
+    const std::array results{
+        PairResult{&EmitContext::full_result_i32x2, S32[1], S32[1], "full_result_i32x2"},
+        PairResult{&EmitContext::full_result_u32x2, U32[1], U32[1], "full_result_u32x2"},
+        PairResult{&EmitContext::frexp_result_f32, F32[1], S32[1], "frexp_result_f32"},
+    };
+    for (const PairResult& entry : results) {
+        this->*entry.slot = Name(TypeStruct(entry.low, entry.high), entry.tag);
+    }
     if (info.uses_fp64) {
-        frexp_result_f64 = Name(TypeStruct(F64[1], S32[1]), "frexp_result_f64");
+        const std::array<Id, 2> fields{F64[1], S32[1]};
+        frexp_result_f64 = Name(TypeStruct(fields[0], fields[1]), "frexp_result_f64");
     }
     if (info.uses_dma) {
-        physical_pointer_type_u32 = TypePointer(spv::StorageClass::PhysicalStorageBuffer, U32[1]);
+        physical_pointer_type_u32 =
+            interface_ptr(U32[1], spv::StorageClass::PhysicalStorageBuffer);
     }
 }
 
 void EmitContext::DefineInterfaces() {
-    DefinePushDataBlock();
-    DefineInputs();
-    DefineOutputs();
+    const std::array stages{&EmitContext::DefinePushDataBlock, &EmitContext::DefineInputs,
+                            &EmitContext::DefineOutputs};
+    for (const auto define : stages) {
+        (this->*define)();
+    }
 }
 
-Id EmitContext::SpecConstantU32(u32 spec_id) {
-    if (const auto it = spec_constants.find(spec_id); it != spec_constants.end()) {
-        return it->second;
+Id EmitContext::SpecConstantU32(u32 constant_id) {
+    if (const auto found = spec_constants.find(constant_id); found != spec_constants.end()) {
+        return found->second;
     }
     // The default is the id: distinct ids must produce distinct declarations (Sirit merges
     // identical OpSpecConstant words); the pipeline always overrides the value.
-    const Id id{SpecConstant(U32[1], spec_id)};
-    Decorate(id, spv::Decoration::SpecId, spec_id);
-    spec_constants.emplace(spec_id, id);
-    return id;
+    const Id object{SpecConstant(U32[1], constant_id)};
+    Decorate(object, spv::Decoration::SpecId, constant_id);
+    spec_constants.emplace(constant_id, object);
+    return object;
 }
 
-const VectorIds& GetAttributeType(EmitContext& ctx, ::Gcn::NumberFormat fmt) {
-    switch (GetNumberClass(fmt)) {
-    case ::Gcn::NumberClass::Float:
-        return ctx.F32;
-    case ::Gcn::NumberClass::Sint:
-        return ctx.S32;
-    case ::Gcn::NumberClass::Uint:
-        return ctx.U32;
-    default:
-        break;
-    }
-    UNREACHABLE_MSG("Invalid attribute type {}", fmt);
-}
-
-EmitContext::SpirvAttribute EmitContext::GetAttributeInfo(::Gcn::NumberFormat fmt, Id id,
-                                                          u32 num_components, bool output,
+EmitContext::SpirvAttribute EmitContext::GetAttributeInfo(::Gcn::NumberFormat fmt, Id object,
+                                                          u32 components, bool output,
                                                           bool loaded, bool array) {
-    switch (GetNumberClass(fmt)) {
-    case ::Gcn::NumberClass::Float:
-        return {id, output ? output_f32 : input_f32, F32[1], num_components, false, loaded, array};
-    case ::Gcn::NumberClass::Uint:
-        return {id, output ? output_u32 : input_u32, U32[1], num_components, true, loaded, array};
-    case ::Gcn::NumberClass::Sint:
-        return {id, output ? output_s32 : input_s32, S32[1], num_components, true, loaded, array};
-    default:
-        break;
+    const auto scalar = GetNumberClass(fmt);
+    if (scalar == ::Gcn::NumberClass::Float) {
+        return {object, output ? output_f32 : input_f32, F32[1], components, false, loaded, array};
+    }
+    if (scalar == ::Gcn::NumberClass::Uint) {
+        return {object, output ? output_u32 : input_u32, U32[1], components, true, loaded, array};
+    }
+    if (scalar == ::Gcn::NumberClass::Sint) {
+        return {object, output ? output_s32 : input_s32, S32[1], components, true, loaded, array};
     }
     UNREACHABLE_MSG("Invalid attribute type {}", fmt);
 }
 
 /// A V#'s size in bytes from the flat user data (stride * records, or records for stride 0).
-Id EmitContext::GetBufferSize(const u32 sharp_idx) {
-    const auto& srt_flatbuf = buffers[flatbuf_index];
-    ASSERT(srt_flatbuf.buffer_type == BufferType::Flatbuf);
-    const auto [id, pointer_type] = srt_flatbuf.Alias(PointerType::U32);
+Id EmitContext::GetBufferSize(const u32 index) {
+    const auto& flat{buffers[flatbuf_index]};
+    ASSERT(flat.buffer_type == BufferType::Flatbuf);
+    const auto [flat_id, u32_pointer] = flat.Alias(PointerType::U32);
 
-    const auto rsrc1{
-        OpLoad(U32[1], OpAccessChain(pointer_type, id, u32_zero_value, ConstU32(sharp_idx + 1)))};
-    const auto rsrc2{
-        OpLoad(U32[1], OpAccessChain(pointer_type, id, u32_zero_value, ConstU32(sharp_idx + 2)))};
+    const auto word = [&](u32 slot) {
+        return OpLoad(U32[1], OpAccessChain(u32_pointer, flat_id, u32_zero_value, ConstU32(slot)));
+    };
+    const auto record_stride{OpBitFieldUExtract(U32[1], word(index + 1), ConstU32(16u),
+                                                ConstU32(14u))};
+    const auto record_count{word(index + 2)};
 
-    const auto stride{OpBitFieldUExtract(U32[1], rsrc1, ConstU32(16u), ConstU32(14u))};
-    const auto num_records{rsrc2};
-
-    const auto stride_zero{OpIEqual(U1[1], stride, u32_zero_value)};
-    const auto stride_size{OpIMul(U32[1], num_records, stride)};
-    return OpSelect(U32[1], stride_zero, num_records, stride_size);
+    const auto no_stride{OpIEqual(U1[1], record_stride, u32_zero_value)};
+    const auto packed{OpIMul(U32[1], record_count, record_stride)};
+    return OpSelect(U32[1], no_stride, record_count, packed);
 }
 
 /// The byte offset of each guest buffer below the host's alignment (bound aligned down), from
@@ -252,36 +217,36 @@ void EmitContext::DefineBufferProperties() {
     if (!profile.needs_buffer_offsets) {
         return;
     }
-    for (u32 i = 0; i < buffers.size(); i++) {
-        auto& buffer = buffers[i];
-        const auto& desc = info.buffers[i];
-        const u32 binding = buffer.binding;
-        if (buffer.buffer_type != BufferType::Guest) {
+    const auto shift_offset = [&](IR::Type ty, u32 right_shift, PointerSize size, const char* unit,
+                                  Id base, u32 bind, BufferDefinition& bound,
+                                  const BufferResource& buf_info) {
+        if (!True(buf_info.used_types & ty)) {
+            return;
+        }
+        const Id shifted{OpShiftRightLogical(U32[1], base, ConstU32(right_shift))};
+        Name(shifted, fmt::format("buf{}_{}_off", bind, unit));
+        bound.Offset(size) = shifted;
+    };
+    for (u32 slot = 0; slot < buffers.size(); ++slot) {
+        auto& bound = buffers[slot];
+        if (bound.buffer_type != BufferType::Guest) {
             continue;
         }
-
-        const u32 half = PushData::BufOffsetIndex + (binding >> 4);
-        const u32 comp = (binding & 0xf) >> 2;
-        const u32 offset = (binding & 0x3) << 3;
-        const Id ptr{OpAccessChain(TypePointer(spv::StorageClass::PushConstant, U32[1]),
-                                   push_data_block, ConstU32(half), ConstU32(comp))};
-        const Id value{OpLoad(U32[1], ptr)};
-
-        const Id buf_offset{OpBitFieldUExtract(U32[1], value, ConstU32(offset), ConstU32(8U))};
-        Name(buf_offset, fmt::format("buf{}_off", binding));
-        buffer.Offset(PointerSize::B8) = buf_offset;
-
-        // The offset in the access's elements.
-        const auto scaled = [&](IR::Type type, u32 shift, PointerSize size, const char* unit) {
-            if (True(desc.used_types & type)) {
-                const Id offset{OpShiftRightLogical(U32[1], buf_offset, ConstU32(shift))};
-                Name(offset, fmt::format("buf{}_{}_off", binding, unit));
-                buffer.Offset(size) = offset;
-            }
-        };
-        scaled(IR::Type::U16, 1U, PointerSize::B16, "word");
-        scaled(IR::Type::U32, 2U, PointerSize::B32, "dword");
-        scaled(IR::Type::U64, 3U, PointerSize::B64, "qword");
+        const auto& buf_info = info.buffers[slot];
+        const u32 bind = bound.binding;
+        const u32 word_index = PushData::BufOffsetIndex + (bind >> 4);
+        const u32 component = (bind & 0xf) >> 2;
+        const u32 bit = (bind & 0x3) << 3;
+        const Id address{OpAccessChain(TypePointer(spv::StorageClass::PushConstant, U32[1]),
+                                       push_data_block, ConstU32(word_index),
+                                       ConstU32(component))};
+        const Id packed{OpLoad(U32[1], address)};
+        const Id base{OpBitFieldUExtract(U32[1], packed, ConstU32(bit), ConstU32(8U))};
+        Name(base, fmt::format("buf{}_off", bind));
+        bound.Offset(PointerSize::B8) = base;
+        shift_offset(IR::Type::U16, 1U, PointerSize::B16, "word", base, bind, bound, buf_info);
+        shift_offset(IR::Type::U32, 2U, PointerSize::B32, "dword", base, bind, bound, buf_info);
+        shift_offset(IR::Type::U64, 3U, PointerSize::B64, "qword", base, bind, bound, buf_info);
     }
 }
 
@@ -290,1162 +255,330 @@ void EmitContext::DefineAmdPerVertexAttribs() {
     if (!profile.supports_amd_shader_explicit_vertex_parameter) {
         return;
     }
-    for (s32 i = 0; i < runtime_info.hw.fs.num_inputs; i++) {
-        const auto& input = runtime_info.hw.fs.inputs[i];
-        if (input.IsDefault() || info.fs_interpolation[i].primary != Qualifier::PerVertex ||
-            !info.loads.GetAny(IR::Attribute::Param0 + i)) {
+    for (s32 slot = 0; slot < runtime_info.hw.fs.num_inputs; ++slot) {
+        const auto& in = runtime_info.hw.fs.inputs[slot];
+        if (in.IsDefault() || info.fs_interpolation[slot].primary != Qualifier::PerVertex ||
+            !info.loads.GetAny(IR::Attribute::Param0 + slot)) {
             continue;
         }
-        auto& param = input_params[i];
-        const Id pointer = param.id;
-        param.id_array[0] =
-            OpInterpolateAtVertexAMD(F32[param.num_components], pointer, ConstU32(0U));
-        param.id_array[1] =
-            OpInterpolateAtVertexAMD(F32[param.num_components], pointer, ConstU32(1U));
-        param.id_array[2] =
-            OpInterpolateAtVertexAMD(F32[param.num_components], pointer, ConstU32(2U));
+        auto& param = input_params[slot];
+        for (u32 vertex = 0; vertex < 3; ++vertex) {
+            param.id_array[vertex] = OpInterpolateAtVertexAMD(
+                F32[param.num_components], param.id, ConstU32(vertex));
+        }
         param.is_loaded = true;
     }
 }
 
 /// The flat workgroup index: x + y * nx + z * nx * ny.
 void EmitContext::DefineWorkgroupIndex() {
-    const Id workgroup_id_val{OpLoad(U32[3], workgroup_id)};
-    const Id workgroup_x{OpCompositeExtract(U32[1], workgroup_id_val, 0)};
-    const Id workgroup_y{OpCompositeExtract(U32[1], workgroup_id_val, 1)};
-    const Id workgroup_z{OpCompositeExtract(U32[1], workgroup_id_val, 2)};
-    const Id num_workgroups{OpLoad(U32[3], num_workgroups_id)};
-    const Id num_workgroups_x{OpCompositeExtract(U32[1], num_workgroups, 0)};
-    const Id num_workgroups_y{OpCompositeExtract(U32[1], num_workgroups, 1)};
-    workgroup_index_id =
-        OpIAdd(U32[1], OpIAdd(U32[1], workgroup_x, OpIMul(U32[1], workgroup_y, num_workgroups_x)),
-               OpIMul(U32[1], workgroup_z, OpIMul(U32[1], num_workgroups_x, num_workgroups_y)));
+    const auto part = [&](Id vector, u32 component) {
+        return OpCompositeExtract(U32[1], vector, component);
+    };
+    const Id group{OpLoad(U32[3], workgroup_id)};
+    const Id counts{OpLoad(U32[3], num_workgroups_id)};
+    const Id wg_x{part(group, 0)};
+    const Id wg_y{part(group, 1)};
+    const Id wg_z{part(group, 2)};
+    const Id count_x{part(counts, 0)};
+    const Id count_y{part(counts, 1)};
+    const Id plane{OpIMul(U32[1], wg_y, count_x)};
+    const Id volume{OpIMul(U32[1], wg_z, OpIMul(U32[1], count_x, count_y))};
+    workgroup_index_id = OpIAdd(U32[1], OpIAdd(U32[1], wg_x, plane), volume);
     Name(workgroup_index_id, "workgroup_index");
 }
 
 void EmitContext::DefineInputs() {
+    const auto stage_input = [&](Id spv_type, spv::BuiltIn builtin) {
+        return DefineVariable(spv_type, builtin, spv::StorageClass::Input);
+    };
+    const auto flat_input = [&](Id& target, Id spv_type, spv::BuiltIn builtin) {
+        target = stage_input(spv_type, builtin);
+        Decorate(target, spv::Decoration::Flat);
+    };
     if (info.uses_lane_id) {
-        subgroup_local_invocation_id = DefineVariable(
-            U32[1], spv::BuiltIn::SubgroupLocalInvocationId, spv::StorageClass::Input);
-        Decorate(subgroup_local_invocation_id, spv::Decoration::Flat);
+        flat_input(subgroup_local_invocation_id, U32.Get(1),
+                   spv::BuiltIn::SubgroupLocalInvocationId);
     }
     if (info.loads.GetAny(IR::Attribute::SubgroupLtMask)) {
-        subgroup_lt_mask =
-            DefineVariable(U32[4], spv::BuiltIn::SubgroupLtMask, spv::StorageClass::Input);
-        Decorate(subgroup_lt_mask, spv::Decoration::Flat);
+        flat_input(subgroup_lt_mask, U32.Get(4), spv::BuiltIn::SubgroupLtMask);
     }
+    const auto define_patch_inputs = [&](u32 stride) {
+        const u32 attrs = Common::AlignUp(stride, 16) >> 4;
+        if (attrs > 0) {
+            const Id per_vertex{TypeArray(F32[4], ConstU32(attrs))};
+            // The input patch size is not known statically: 32, as glslang does.
+            input_attr_array = DefineInput(TypeArray(per_vertex, ConstU32(32u)), 0);
+            Name(input_attr_array, "in_attrs");
+        }
+        return attrs;
+    };
     switch (sw_stage) {
     case SwStage::Vertex: {
-        vertex_index = DefineVariable(U32[1], spv::BuiltIn::VertexIndex, spv::StorageClass::Input);
-        instance_id = DefineVariable(U32[1], spv::BuiltIn::InstanceIndex, spv::StorageClass::Input);
-        if (info.loads.Get(IR::Attribute::BaseVertex)) {
-            base_vertex =
-                DefineVariable(U32[1], spv::BuiltIn::BaseVertex, spv::StorageClass::Input);
-        }
-        if (info.loads.Get(IR::Attribute::BaseInstance)) {
-            base_instance =
-                DefineVariable(U32[1], spv::BuiltIn::BaseInstance, spv::StorageClass::Input);
+        vertex_index = stage_input(U32.Get(1), spv::BuiltIn::VertexIndex);
+        instance_id = stage_input(U32.Get(1), spv::BuiltIn::InstanceIndex);
+        struct BaseInput {
+            IR::Attribute usage;
+            Id EmitContext::*slot;
+            spv::BuiltIn builtin;
+        };
+        const std::array base_inputs{
+            BaseInput{IR::Attribute::BaseVertex, &EmitContext::base_vertex,
+                      spv::BuiltIn::BaseVertex},
+            BaseInput{IR::Attribute::BaseInstance, &EmitContext::base_instance,
+                      spv::BuiltIn::BaseInstance},
+        };
+        for (const BaseInput& entry : base_inputs) {
+            if (info.loads.Get(entry.usage)) {
+                this->*entry.slot = stage_input(U32.Get(1), entry.builtin);
+            }
         }
 
         const auto fetch_shader = Gcn::ParseFetchShader(info);
         if (!fetch_shader) {
             break;
         }
-        for (const auto& attrib : fetch_shader->attributes) {
-            ASSERT(attrib.semantic < IR::NumParams);
-            const auto sharp = attrib.GetSharp(info);
-            const Id type{GetAttributeType(*this, sharp.GetNumberFmt())[4]};
-            Id id{DefineInput(type, attrib.semantic)};
-            if (attrib.GetStepRate() != Gcn::VertexAttribute::InstanceIdType::None) {
-                Name(id, fmt::format("vs_instance_attr{}", attrib.semantic));
-            } else {
-                Name(id, fmt::format("vs_in_attr{}", attrib.semantic));
-            }
-            input_params[attrib.semantic] = GetAttributeInfo(sharp.GetNumberFmt(), id, 4, false);
+        for (const auto& attr : fetch_shader->attributes) {
+            ASSERT(attr.semantic < IR::NumParams);
+            const auto sharp = attr.GetSharp(info);
+            const Id value_type{GetAttributeType(*this, sharp.GetNumberFmt())[4]};
+            Id bound_id{DefineInput(value_type, attr.semantic)};
+            const bool instanced = attr.GetStepRate() != Gcn::VertexAttribute::InstanceIdType::None;
+            Name(bound_id, fmt::format("vs_{}attr{}", instanced ? "instance_" : "in_", attr.semantic));
+            input_params[attr.semantic] = GetAttributeInfo(sharp.GetNumberFmt(), bound_id, 4, false);
         }
         break;
     }
     case SwStage::Fragment: {
-        if (FragmentMotion() || info.loads.GetAny(IR::Attribute::FragCoord) ||
+        const bool needs_frag_coord =
+            FragmentMotion() || info.loads.GetAny(IR::Attribute::FragCoord) ||
             (info.loads.GetAny(IR::Attribute::BaryCoordPullModel) &&
-             !profile.supports_amd_shader_explicit_vertex_parameter)) {
-            frag_coord = DefineVariable(F32[4], spv::BuiltIn::FragCoord, spv::StorageClass::Input);
+             !profile.supports_amd_shader_explicit_vertex_parameter);
+        if (needs_frag_coord) {
+            frag_coord = stage_input(F32.Get(4), spv::BuiltIn::FragCoord);
         }
         if (info.loads.Get(IR::Attribute::IsFrontFace)) {
-            front_facing =
-                DefineVariable(U1[1], spv::BuiltIn::FrontFacing, spv::StorageClass::Input);
+            front_facing = stage_input(U1.Get(1), spv::BuiltIn::FrontFacing);
         }
         if (info.loads.GetAny(IR::Attribute::RenderTargetIndex)) {
-            output_layer = DefineVariable(U32[1], spv::BuiltIn::Layer, spv::StorageClass::Input);
+            output_layer = stage_input(U32.Get(1), spv::BuiltIn::Layer);
             Decorate(output_layer, spv::Decoration::Flat);
         }
         if (info.loads.Get(IR::Attribute::SampleIndex)) {
-            sample_index = DefineVariable(U32[1], spv::BuiltIn::SampleId, spv::StorageClass::Input);
-            Decorate(sample_index, spv::Decoration::Flat);
+            flat_input(sample_index, U32.Get(1), spv::BuiltIn::SampleId);
         }
         if (info.loads.Get(IR::Attribute::IsHelperInvocation)) {
-            helper_invocation =
-                DefineVariable(U1[1], spv::BuiltIn::HelperInvocation, spv::StorageClass::Input);
+            const auto invocation = spv::BuiltIn::HelperInvocation;
+            helper_invocation = stage_input(U1.Get(1), invocation);
         }
         if (info.loads.Get(IR::Attribute::SampleMask)) {
-            sample_mask_in = DefineVariable(TypeArray(U32[1], u32_one_value),
-                                            spv::BuiltIn::SampleMask, spv::StorageClass::Input);
-        }
-        if (info.loads.GetAny(IR::Attribute::BaryCoordSmooth)) {
-            if (profile.supports_amd_shader_explicit_vertex_parameter) {
-                bary_coord_smooth = DefineVariable(F32[2], spv::BuiltIn::BaryCoordSmoothAMD,
-                                                   spv::StorageClass::Input);
-            } else if (profile.supports_fragment_shader_barycentric && !ValidId(bary_coord)) {
-                bary_coord =
-                    DefineVariable(F32[3], spv::BuiltIn::BaryCoordKHR, spv::StorageClass::Input);
-            }
-        }
-        if (info.loads.GetAny(IR::Attribute::BaryCoordPullModel)) {
-            if (profile.supports_amd_shader_explicit_vertex_parameter) {
-                bary_coord_pull_model = DefineVariable(F32[3], spv::BuiltIn::BaryCoordPullModelAMD,
-                                                       spv::StorageClass::Input);
-            } else if (profile.supports_fragment_shader_barycentric && !ValidId(bary_coord)) {
-                bary_coord =
-                    DefineVariable(F32[3], spv::BuiltIn::BaryCoordKHR, spv::StorageClass::Input);
-            }
-        }
-        if (info.loads.GetAny(IR::Attribute::BaryCoordSmoothCentroid)) {
-            if (profile.supports_amd_shader_explicit_vertex_parameter) {
-                bary_coord_smooth_centroid = DefineVariable(
-                    F32[2], spv::BuiltIn::BaryCoordSmoothCentroidAMD, spv::StorageClass::Input);
-            } else if (profile.supports_fragment_shader_barycentric && !ValidId(bary_coord)) {
-                bary_coord =
-                    DefineVariable(F32[3], spv::BuiltIn::BaryCoordKHR, spv::StorageClass::Input);
-            }
-        }
-        if (info.loads.GetAny(IR::Attribute::BaryCoordSmoothSample)) {
-            if (profile.supports_amd_shader_explicit_vertex_parameter) {
-                bary_coord_smooth_sample = DefineVariable(
-                    F32[2], spv::BuiltIn::BaryCoordSmoothSampleAMD, spv::StorageClass::Input);
-            } else if (profile.supports_fragment_shader_barycentric && !ValidId(bary_coord)) {
-                bary_coord =
-                    DefineVariable(F32[3], spv::BuiltIn::BaryCoordKHR, spv::StorageClass::Input);
-                // (Interpolated at the sample: needs the sample index.)
-                if (!ValidId(sample_index)) {
-                    sample_index =
-                        DefineVariable(U32[1], spv::BuiltIn::SampleId, spv::StorageClass::Input);
-                    Decorate(sample_index, spv::Decoration::Flat);
-                }
-            }
-        }
-        if (info.loads.GetAny(IR::Attribute::BaryCoordNoPersp)) {
-            if (profile.supports_amd_shader_explicit_vertex_parameter) {
-                bary_coord_nopersp = DefineVariable(F32[2], spv::BuiltIn::BaryCoordNoPerspAMD,
-                                                    spv::StorageClass::Input);
-            } else if (profile.supports_fragment_shader_barycentric) {
-                bary_coord_nopersp = DefineVariable(F32[3], spv::BuiltIn::BaryCoordNoPerspKHR,
-                                                    spv::StorageClass::Input);
-            }
-        }
-        if (info.loads.GetAny(IR::Attribute::BaryCoordNoPerspSample)) {
-            if (profile.supports_amd_shader_explicit_vertex_parameter) {
-                bary_coord_nopersp_sample = DefineVariable(
-                    F32[2], spv::BuiltIn::BaryCoordNoPerspSampleAMD, spv::StorageClass::Input);
-            } else if (profile.supports_fragment_shader_barycentric) {
-                bary_coord_nopersp_sample = DefineVariable(
-                    F32[3], spv::BuiltIn::BaryCoordNoPerspKHR, spv::StorageClass::Input);
-            }
+            sample_mask_in = stage_input(TypeArray(U32[1], u32_one_value),
+                                         spv::BuiltIn::SampleMask);
         }
 
-        const bool has_clip_distance_inputs = runtime_info.hw.fs.clip_distance_emulation;
-        // Emulated clip distances come as the last input (location 0, the others after it).
-        const auto num_inputs = runtime_info.hw.fs.num_inputs - (has_clip_distance_inputs ? 1 : 0);
-
-        for (s32 i = 0; i < num_inputs; i++) {
-            const auto& input = runtime_info.hw.fs.inputs[i];
-            if (input.IsDefault()) {
+        struct BaryInput {
+            IR::Attribute usage;
+            Id EmitContext::*field;
+            spv::BuiltIn amd;
+            spv::BuiltIn khr;
+            u32 amd_components;
+            u32 khr_components;
+            bool shares_coord;
+            bool needs_sample;
+        };
+        static constexpr BaryInput bary_inputs[] = {
+            {IR::Attribute::BaryCoordSmooth, &EmitContext::bary_coord_smooth,
+             spv::BuiltIn::BaryCoordSmoothAMD, spv::BuiltIn::BaryCoordKHR, 2, 3, true, false},
+            {IR::Attribute::BaryCoordSmoothCentroid, &EmitContext::bary_coord_smooth_centroid,
+             spv::BuiltIn::BaryCoordSmoothCentroidAMD, spv::BuiltIn::BaryCoordKHR, 2, 3, true,
+             false},
+            {IR::Attribute::BaryCoordSmoothSample, &EmitContext::bary_coord_smooth_sample,
+             spv::BuiltIn::BaryCoordSmoothSampleAMD, spv::BuiltIn::BaryCoordKHR, 2, 3, true, true},
+            {IR::Attribute::BaryCoordPullModel, &EmitContext::bary_coord_pull_model,
+             spv::BuiltIn::BaryCoordPullModelAMD, spv::BuiltIn::BaryCoordKHR, 3, 3, true, false},
+            {IR::Attribute::BaryCoordNoPersp, &EmitContext::bary_coord_nopersp,
+             spv::BuiltIn::BaryCoordNoPerspAMD, spv::BuiltIn::BaryCoordNoPerspKHR, 2, 3, false,
+             false},
+            {IR::Attribute::BaryCoordNoPerspSample, &EmitContext::bary_coord_nopersp_sample,
+             spv::BuiltIn::BaryCoordNoPerspSampleAMD, spv::BuiltIn::BaryCoordNoPerspKHR, 2, 3,
+             false, false},
+        };
+        for (const BaryInput& entry : bary_inputs) {
+            if (!info.loads.GetAny(entry.usage)) {
                 continue;
             }
-            const IR::Attribute param = IR::Attribute::Param0 + i;
+            if (profile.supports_amd_shader_explicit_vertex_parameter) {
+                this->*entry.field = DefineVariable(
+                    F32[entry.amd_components], entry.amd, spv::StorageClass::Input);
+                continue;
+            }
+            if (!profile.supports_fragment_shader_barycentric) {
+                continue;
+            }
+            if (entry.shares_coord && ValidId(bary_coord)) {
+                continue;
+            }
+            const Id target{
+                DefineVariable(F32[entry.khr_components], entry.khr, spv::StorageClass::Input)};
+            if (entry.shares_coord) {
+                bary_coord = target;
+            } else {
+                this->*entry.field = target;
+            }
+            if (entry.needs_sample && !ValidId(sample_index)) {
+                sample_index = stage_input(U32.Get(1), spv::BuiltIn::SampleId);
+                Decorate(sample_index, spv::Decoration::Flat);
+            }
+        }
+
+        const bool clip_inputs = runtime_info.hw.fs.clip_distance_emulation;
+        // Emulated clip distances come as the last input (location 0, the others after it).
+        const auto input_count = runtime_info.hw.fs.num_inputs - (clip_inputs ? 1 : 0);
+
+        for (s32 slot = 0; slot < input_count; ++slot) {
+            const auto& in = runtime_info.hw.fs.inputs[slot];
+            if (in.IsDefault()) {
+                continue;
+            }
+            const IR::Attribute usage = IR::Attribute::Param0 + slot;
             // An interpolator the shader does not read needs no input: two SPI_PS_INPUT_CNTL
             // slots may share an OFFSET (the game does: one is left unused), and two SPIR-V
             // inputs at one Location are invalid (VUID-StandaloneSpirv-OpEntryPoint-08721).
-            if (!info.loads.GetAny(param)) {
+            if (!info.loads.GetAny(usage)) {
                 continue;
             }
-            const u32 num_components = info.loads.NumComponents(param);
-            const auto [primary, auxiliary] = info.fs_interpolation[i];
-            const Id type = F32[num_components];
-            const Id attr_id = [&] {
-                const auto bind_location = input.param_index + (has_clip_distance_inputs ? 1 : 0);
-                if (primary == Qualifier::PerVertex &&
-                    profile.supports_fragment_shader_barycentric) {
-                    return Name(DefineInput(TypeArray(type, ConstU32(3U)), bind_location),
-                                fmt::format("fs_in_attr{}_p", i));
-                }
-                return Name(DefineInput(type, bind_location), fmt::format("fs_in_attr{}", i));
-            }();
-            if (primary == Qualifier::PerVertex) {
-                Decorate(attr_id, profile.supports_amd_shader_explicit_vertex_parameter
-                                      ? spv::Decoration::ExplicitInterpAMD
-                                      : spv::Decoration::PerVertexKHR);
-            } else if (primary != Qualifier::Smooth) {
-                Decorate(attr_id, primary == Qualifier::Flat ? spv::Decoration::Flat
-                                                             : spv::Decoration::NoPerspective);
+            const u32 components = info.loads.NumComponents(usage);
+            const auto [interp, auxiliary] = info.fs_interpolation[slot];
+            const Id value_type = F32[components];
+            const u32 location = in.param_index + (clip_inputs ? 1 : 0);
+            Id bound_id;
+            if (interp == Qualifier::PerVertex &&
+                profile.supports_fragment_shader_barycentric) {
+                bound_id = Name(DefineInput(TypeArray(value_type, ConstU32(3U)), location),
+                               fmt::format("fs_in_attr{}_p", slot));
+            } else {
+                bound_id = Name(DefineInput(value_type, location), fmt::format("fs_in_attr{}", slot));
+            }
+            if (interp == Qualifier::PerVertex) {
+                const auto per_vertex_deco =
+                    profile.supports_amd_shader_explicit_vertex_parameter
+                        ? spv::Decoration::ExplicitInterpAMD
+                        : spv::Decoration::PerVertexKHR;
+                Decorate(bound_id, per_vertex_deco);
+            } else if (interp != Qualifier::Smooth) {
+                const auto interp_deco = interp == Qualifier::Flat
+                                             ? spv::Decoration::Flat
+                                             : spv::Decoration::NoPerspective;
+                Decorate(bound_id, interp_deco);
             }
             if (auxiliary != Qualifier::None) {
-                Decorate(attr_id, auxiliary == Qualifier::Centroid ? spv::Decoration::Centroid
-                                                                   : spv::Decoration::Sample);
+                const auto aux_deco = auxiliary == Qualifier::Centroid
+                                          ? spv::Decoration::Centroid
+                                          : spv::Decoration::Sample;
+                Decorate(bound_id, aux_deco);
             }
-            input_params[i] = GetAttributeInfo(::Gcn::NumberFormat::Float, attr_id, num_components,
-                                               false, false, primary == Qualifier::PerVertex);
+            input_params[slot] =
+                GetAttributeInfo(::Gcn::NumberFormat::Float, bound_id, components, false, false,
+                                 interp == Qualifier::PerVertex);
         }
 
-        if (has_clip_distance_inputs) {
-            const auto type = F32[MaxEmulatedClipDistances];
-            const auto attr_id = Name(DefineInput(type, 0), fmt::format("cldist_attr{}", 0));
-            input_params[num_inputs] = GetAttributeInfo(::Gcn::NumberFormat::Float, attr_id,
-                                                        MaxEmulatedClipDistances, false);
+        if (clip_inputs) {
+            const auto clip_type = F32[MaxEmulatedClipDistances];
+            const auto clip_attr =
+                Name(DefineInput(clip_type, 0), fmt::format("cldist_attr{}", 0));
+            input_params[input_count] = GetAttributeInfo(
+                ::Gcn::NumberFormat::Float, clip_attr, MaxEmulatedClipDistances, false);
         }
         break;
     }
-    case SwStage::Compute:
-        if (info.loads.GetAny(IR::Attribute::WorkgroupIndex) ||
-            info.loads.GetAny(IR::Attribute::WorkgroupId)) {
-            workgroup_id =
-                DefineVariable(U32[3], spv::BuiltIn::WorkgroupId, spv::StorageClass::Input);
+    case SwStage::Compute: {
+        const bool needs_group = info.loads.GetAny(IR::Attribute::WorkgroupIndex);
+        if (needs_group || info.loads.GetAny(IR::Attribute::WorkgroupId)) {
+            workgroup_id = stage_input(U32.Get(3), spv::BuiltIn::WorkgroupId);
         }
-        if (info.loads.GetAny(IR::Attribute::WorkgroupIndex)) {
-            num_workgroups_id =
-                DefineVariable(U32[3], spv::BuiltIn::NumWorkgroups, spv::StorageClass::Input);
-        }
-        if (info.loads.GetAny(IR::Attribute::LocalInvocationId)) {
-            local_invocation_id =
-                DefineVariable(U32[3], spv::BuiltIn::LocalInvocationId, spv::StorageClass::Input);
+        struct ComputeInput {
+            IR::Attribute usage;
+            Id EmitContext::*slot;
+            spv::BuiltIn builtin;
+            Id spv_type;
+        };
+        const std::array group_inputs{
+            ComputeInput{IR::Attribute::WorkgroupIndex, &EmitContext::num_workgroups_id,
+                         spv::BuiltIn::NumWorkgroups, U32.Get(3)},
+            ComputeInput{IR::Attribute::LocalInvocationId, &EmitContext::local_invocation_id,
+                         spv::BuiltIn::LocalInvocationId, U32.Get(3)},
+        };
+        for (const ComputeInput& entry : group_inputs) {
+            if (info.loads.GetAny(entry.usage)) {
+                this->*entry.slot = stage_input(entry.spv_type, entry.builtin);
+            }
         }
         if (info.loads.Get(IR::Attribute::LocalInvocationIndex)) {
-            local_invocation_index = DefineVariable(U32[1], spv::BuiltIn::LocalInvocationIndex,
-                                                    spv::StorageClass::Input);
+            local_invocation_index =
+                stage_input(U32.Get(1), spv::BuiltIn::LocalInvocationIndex);
         }
         break;
+    }
     case SwStage::Geometry: {
-        primitive_id = DefineVariable(U32[1], spv::BuiltIn::PrimitiveId, spv::StorageClass::Input);
-        const auto gl_per_vertex =
-            Name(TypeStruct(F32[4], F32[1], TypeArray(F32[1], ConstU32(1u))), "gl_PerVertex");
-        MemberName(gl_per_vertex, 0, "gl_Position");
-        MemberName(gl_per_vertex, 1, "gl_PointSize");
-        MemberName(gl_per_vertex, 2, "gl_ClipDistance");
-        MemberDecorate(gl_per_vertex, 0, spv::Decoration::BuiltIn,
-                       static_cast<u32>(spv::BuiltIn::Position));
-        MemberDecorate(gl_per_vertex, 1, spv::Decoration::BuiltIn,
-                       static_cast<u32>(spv::BuiltIn::PointSize));
-        MemberDecorate(gl_per_vertex, 2, spv::Decoration::BuiltIn,
-                       static_cast<u32>(spv::BuiltIn::ClipDistance));
-        Decorate(gl_per_vertex, spv::Decoration::Block);
-        const auto num_verts_in = NumVertices(runtime_info.hw.gs.in_primitive);
-        const auto vertices_in = TypeArray(gl_per_vertex, ConstU32(num_verts_in));
-        gl_in = Name(DefineVar(vertices_in, spv::StorageClass::Input), "gl_in");
+        const auto primitive = spv::BuiltIn::PrimitiveId;
+        primitive_id = stage_input(U32.Get(1), primitive);
+        const Id clip_array{TypeArray(F32[1], ConstU32(1u))};
+        const auto block_type = Name(TypeStruct(F32[4], F32[1], clip_array), "gl_PerVertex");
+        const std::array<const char*, 3> field_names{"gl_Position", "gl_PointSize",
+                                                     "gl_ClipDistance"};
+        const std::array field_builtins{spv::BuiltIn::Position, spv::BuiltIn::PointSize,
+                                        spv::BuiltIn::ClipDistance};
+        for (u32 field = 0; field < field_names.size(); ++field) {
+            MemberName(block_type, field, field_names[field]);
+            MemberDecorate(block_type, field, spv::Decoration::BuiltIn,
+                           static_cast<u32>(field_builtins[field]));
+        }
+        Decorate(block_type, spv::Decoration::Block);
+        const auto vertex_count = NumVertices(runtime_info.hw.gs.in_primitive);
+        const auto vertex_type = TypeArray(block_type, ConstU32(vertex_count));
+        gl_in = Name(DefineVar(vertex_type, spv::StorageClass::Input), "gl_in");
         interfaces.push_back(gl_in);
 
-        const auto num_params = runtime_info.hw.gs.in_vertex_data_size / 4 - 1u;
-        for (int param_id = 0; param_id < num_params; ++param_id) {
-            const Id type{TypeArray(F32[4], ConstU32(num_verts_in))};
-            const Id id{DefineInput(type, param_id)};
-            Name(id, fmt::format("gs_in_attr{}", param_id));
-            input_params[param_id] =
-                GetAttributeInfo(::Gcn::NumberFormat::Float, id, 4, false, false, true);
+        const auto param_count = runtime_info.hw.gs.in_vertex_data_size / 4 - 1u;
+        for (int param = 0; param < param_count; ++param) {
+            const Id value_type{TypeArray(F32[4], ConstU32(vertex_count))};
+            const Id bound_id{DefineInput(value_type, param)};
+            Name(bound_id, fmt::format("gs_in_attr{}", param));
+            input_params[param] =
+                GetAttributeInfo(::Gcn::NumberFormat::Float, bound_id, 4, false, false, true);
         }
         break;
     }
     case SwStage::TessellationControl: {
-        invocation_id =
-            DefineVariable(U32[1], spv::BuiltIn::InvocationId, spv::StorageClass::Input);
-        patch_vertices =
-            DefineVariable(U32[1], spv::BuiltIn::PatchVertices, spv::StorageClass::Input);
-        primitive_id = DefineVariable(U32[1], spv::BuiltIn::PrimitiveId, spv::StorageClass::Input);
+        invocation_id = stage_input(U32.Get(1), spv::BuiltIn::InvocationId);
+        patch_vertices = stage_input(U32.Get(1), spv::BuiltIn::PatchVertices);
+        primitive_id = stage_input(U32.Get(1), spv::BuiltIn::PrimitiveId);
 
-        const u32 num_attrs = Common::AlignUp(runtime_info.sw.tcs.ls_stride, 16) >> 4;
-        if (num_attrs > 0) {
-            const Id per_vertex_type{TypeArray(F32[4], ConstU32(num_attrs))};
-            // The input patch size is not known statically: 32, as glslang does.
-            const Id patch_array_type{TypeArray(per_vertex_type, ConstU32(32u))};
-            input_attr_array = DefineInput(patch_array_type, 0);
-            Name(input_attr_array, "in_attrs");
-        }
+        define_patch_inputs(runtime_info.sw.tcs.ls_stride);
         break;
     }
     case SwStage::TessellationEval: {
-        tess_coord = DefineInput(F32[3], std::nullopt, spv::BuiltIn::TessCoord);
-        primitive_id = DefineVariable(U32[1], spv::BuiltIn::PrimitiveId, spv::StorageClass::Input);
+        const auto coord = spv::BuiltIn::TessCoord;
+        tess_coord = DefineInput(F32[3], std::nullopt, coord);
+        const auto primitive = spv::BuiltIn::PrimitiveId;
+        primitive_id = stage_input(U32.Get(1), primitive);
 
-        const u32 num_attrs = Common::AlignUp(runtime_info.sw.tes.hs_output_cp_stride, 16) >> 4;
-        if (num_attrs > 0) {
-            const Id per_vertex_type{TypeArray(F32[4], ConstU32(num_attrs))};
-            // The input patch size is not known statically: 32, as glslang does.
-            const Id patch_array_type{TypeArray(per_vertex_type, ConstU32(32u))};
-            input_attr_array = DefineInput(patch_array_type, 0);
-            Name(input_attr_array, "in_attrs");
-        }
-
-        const u32 patch_base_location = num_attrs;
-        for (size_t index = 0; index < 30; ++index) {
-            if (!(info.uses_patches & (1U << index))) {
+        const u32 base_location =
+            define_patch_inputs(runtime_info.sw.tes.hs_output_cp_stride);
+        for (size_t slot = 0; slot < 30; ++slot) {
+            if (!(info.uses_patches & (1U << slot))) {
                 continue;
             }
-            const Id id{DefineInput(F32[4], patch_base_location + index)};
-            Decorate(id, spv::Decoration::Patch);
-            Name(id, fmt::format("patch_in{}", index));
-            patches[index] = id;
+            const Id patch_var{DefineInput(F32[4], base_location + slot)};
+            Decorate(patch_var, spv::Decoration::Patch);
+            Name(patch_var, fmt::format("patch_in{}", slot));
+            patches[slot] = patch_var;
         }
         break;
     }
     default:
         break;
     }
-}
-
-void EmitContext::DefineVertexBlock() {
-    const std::array<Id, 8> zero{f32_zero_value, f32_zero_value, f32_zero_value, f32_zero_value,
-                                 f32_zero_value, f32_zero_value, f32_zero_value, f32_zero_value};
-    output_position = DefineVariable(F32[4], spv::BuiltIn::Position, spv::StorageClass::Output);
-    const bool needs_clip_distance_emulation = sw_stage == SwStage::Vertex &&
-                                               hw_stage == HwStage::Vertex &&
-                                               profile.needs_clip_distance_emulation;
-    const auto has_clip_distance_outputs = info.stores.GetAny(IR::Attribute::ClipDistance);
-    if (has_clip_distance_outputs && !needs_clip_distance_emulation) {
-        const Id type{TypeArray(F32[1], ConstU32(8U))};
-        const Id initializer{ConstantComposite(type, zero)};
-        clip_distances = DefineVariable(type, spv::BuiltIn::ClipDistance, spv::StorageClass::Output,
-                                        initializer);
-    }
-    if (info.stores.GetAny(IR::Attribute::CullDistance)) {
-        const Id type{TypeArray(F32[1], ConstU32(8U))};
-        const Id initializer{ConstantComposite(type, zero)};
-        cull_distances = DefineVariable(type, spv::BuiltIn::CullDistance, spv::StorageClass::Output,
-                                        initializer);
-    }
-    if (info.stores.GetAny(IR::Attribute::PointSize)) {
-        output_point_size =
-            DefineVariable(F32[1], spv::BuiltIn::PointSize, spv::StorageClass::Output);
-    }
-    if (info.stores.GetAny(IR::Attribute::RenderTargetIndex)) {
-        output_layer = DefineVariable(U32[1], spv::BuiltIn::Layer, spv::StorageClass::Output);
-    }
-    if (info.stores.GetAny(IR::Attribute::ViewportIndex)) {
-        output_viewport_index =
-            DefineVariable(U32[1], spv::BuiltIn::ViewportIndex, spv::StorageClass::Output);
-    }
-}
-
-void EmitContext::DefineOutputs() {
-    switch (sw_stage) {
-    case SwStage::Vertex: {
-        DefineVertexBlock();
-        if (hw_stage == Shader::HwStage::Local) {
-            const u32 num_attrs = Common::AlignUp(runtime_info.hw.ls.ls_stride, 16) >> 4;
-            if (num_attrs > 0) {
-                const Id type{TypeArray(F32[4], ConstU32(num_attrs))};
-                output_attr_array = DefineOutput(type, 0);
-                Name(output_attr_array, "out_attrs");
-            }
-        } else {
-            const bool needs_clip_distance_emulation =
-                hw_stage == HwStage::Vertex && profile.needs_clip_distance_emulation &&
-                info.stores.GetAny(IR::Attribute::ClipDistance);
-            u32 num_attrs = 0u;
-            for (u32 i = 0; i < IR::NumParams; i++) {
-                const IR::Attribute param{IR::Attribute::Param0 + i};
-                if (!info.stores.GetAny(param)) {
-                    continue;
-                }
-                const u32 num_components = info.stores.NumComponents(param);
-                const Id id{
-                    DefineOutput(F32[num_components], i + (needs_clip_distance_emulation ? 1 : 0))};
-                Name(id, fmt::format("out_attr{}", i));
-                output_params[i] =
-                    GetAttributeInfo(::Gcn::NumberFormat::Float, id, num_components, true);
-                ++num_attrs;
-            }
-
-            if (VertexMotion()) {
-                motion_out_cur = DefineOutput(F32[4], MotionVectors::CurrentLocation);
-                motion_out_prev = DefineOutput(F32[4], MotionVectors::PreviousLocation);
-                Name(motion_out_cur, "motion_cur");
-                Name(motion_out_prev, "motion_prev");
-            }
-            if (needs_clip_distance_emulation) {
-                clip_distances = Id{DefineOutput(F32[MaxEmulatedClipDistances], 0)};
-                output_params[num_attrs] = GetAttributeInfo(
-                    ::Gcn::NumberFormat::Float, clip_distances, MaxEmulatedClipDistances, true);
-                Name(clip_distances, fmt::format("cldist_attr{}", 0));
-            }
-        }
-        break;
-    }
-    case SwStage::TessellationControl: {
-        if (info.stores_tess_level_outer) {
-            const Id type{TypeArray(F32[1], ConstU32(4U))};
-            output_tess_level_outer =
-                DefineOutput(type, std::nullopt, spv::BuiltIn::TessLevelOuter);
-            Decorate(output_tess_level_outer, spv::Decoration::Patch);
-        }
-        if (info.stores_tess_level_inner) {
-            const Id type{TypeArray(F32[1], ConstU32(2U))};
-            output_tess_level_inner =
-                DefineOutput(type, std::nullopt, spv::BuiltIn::TessLevelInner);
-            Decorate(output_tess_level_inner, spv::Decoration::Patch);
-        }
-
-        const u32 num_attrs = Common::AlignUp(runtime_info.sw.tcs.hs_output_cp_stride, 16) >> 4;
-        if (num_attrs > 0) {
-            const Id per_vertex_type{TypeArray(F32[4], ConstU32(num_attrs))};
-            const Id patch_array_type{
-                TypeArray(per_vertex_type, ConstU32(runtime_info.sw.tcs.NumOutputControlPoints()))};
-            output_attr_array = DefineOutput(patch_array_type, 0);
-            Name(output_attr_array, "out_attrs");
-        }
-
-        const u32 patch_base_location = num_attrs;
-        for (size_t index = 0; index < 30; ++index) {
-            if (!(info.uses_patches & (1U << index))) {
-                continue;
-            }
-            const Id id{DefineOutput(F32[4], patch_base_location + index)};
-            Decorate(id, spv::Decoration::Patch);
-            Name(id, fmt::format("patch_out{}", index));
-            patches[index] = id;
-        }
-        break;
-    }
-    case SwStage::TessellationEval: {
-        DefineVertexBlock();
-        for (u32 i = 0; i < IR::NumParams; i++) {
-            const IR::Attribute param{IR::Attribute::Param0 + i};
-            if (!info.stores.GetAny(param)) {
-                continue;
-            }
-            const u32 num_components = info.stores.NumComponents(param);
-            const Id id{DefineOutput(F32[num_components], i)};
-            Name(id, fmt::format("out_attr{}", i));
-            output_params[i] =
-                GetAttributeInfo(::Gcn::NumberFormat::Float, id, num_components, true);
-        }
-        break;
-    }
-    case SwStage::Fragment: {
-        if (info.stores.Get(IR::Attribute::Depth)) {
-            frag_depth = DefineVariable(F32[1], spv::BuiltIn::FragDepth, spv::StorageClass::Output);
-        }
-        if (info.stores.Get(IR::Attribute::SampleMask)) {
-            sample_mask = DefineVariable(TypeArray(U32[1], u32_one_value), spv::BuiltIn::SampleMask,
-                                         spv::StorageClass::Output);
-        }
-        if (info.stores.Get(IR::Attribute::StencilRef) && profile.supports_shader_stencil_export) {
-            stencil_ref =
-                DefineVariable(S32[1], spv::BuiltIn::FragStencilRefEXT, spv::StorageClass::Output);
-        }
-        u32 num_render_targets = 0;
-        for (u32 i = 0; i < IR::NumRenderTargets; i++) {
-            const IR::Attribute mrt{IR::Attribute::RenderTarget0 + i};
-            if (!info.stores.GetAny(mrt)) {
-                continue;
-            }
-            const u32 num_components = info.stores.NumComponents(mrt);
-            const ::Gcn::NumberFormat num_format{runtime_info.hw.fs.color_buffers[i].num_format};
-            const Id type{GetAttributeType(*this, num_format)[num_components]};
-            Id id;
-            if (runtime_info.hw.fs.dual_source_blending) {
-                id = DefineOutput(type, 0);
-                Decorate(id, spv::Decoration::Index, i);
-            } else {
-                id = DefineOutput(type, i);
-            }
-            Name(id, fmt::format("frag_color{}", i));
-            frag_outputs[i] = GetAttributeInfo(num_format, id, num_components, true);
-            ++num_render_targets;
-        }
-        if (FragmentMotion() && !Sirit::ValidId(frag_outputs[MotionVectors::Output].id)) {
-            motion_frag_out = DefineOutput(U32[2], MotionVectors::Output);
-            motion_in_cur = DefineInput(F32[4], MotionVectors::CurrentLocation);
-            motion_in_prev = DefineInput(F32[4], MotionVectors::PreviousLocation);
-            Name(motion_frag_out, "motion_vector");
-        }
-        // Dual source blending: at most the two sources.
-        ASSERT_MSG(!runtime_info.hw.fs.dual_source_blending || num_render_targets <= 2,
-                   "Dual source blending enabled, there must be at most two MRT exports");
-        break;
-    }
-    case SwStage::Geometry: {
-        DefineVertexBlock();
-        for (u32 attr_id = 0; attr_id < info.gs_copy_data.num_attrs; attr_id++) {
-            const Id id{DefineOutput(F32[4], attr_id)};
-            Name(id, fmt::format("out_attr{}", attr_id));
-            output_params[attr_id] = GetAttributeInfo(::Gcn::NumberFormat::Float, id, 4, true);
-        }
-        break;
-    }
-    case SwStage::Compute:
-        break;
-    default:
-        UNREACHABLE();
-    }
-}
-
-/// The push constant block (PushData): viewport transform, user data registers, buffer
-/// offsets, motion parameter, scene size.
-void EmitContext::DefinePushDataBlock() {
-    const Id struct_type{Name(TypeStruct(F32[1], F32[1], F32[1], F32[1], U32[4], U32[4], U32[4],
-                                         U32[4], U32[4], U32[4], U32[2], U32[1], U32[1]),
-                              "AuxData")};
-    Decorate(struct_type, spv::Decoration::Block);
-    struct Member {
-        u32 index;
-        const char* name;
-        u32 offset;
-    };
-    static constexpr std::array Members{
-        Member{PushData::XOffsetIndex, "xoffset", 0U},
-        Member{PushData::YOffsetIndex, "yoffset", 4U},
-        Member{PushData::XScaleIndex, "xscale", 8U},
-        Member{PushData::YScaleIndex, "yscale", 12U},
-        Member{PushData::UdRegsIndex + 0, "ud_regs0", 16U},
-        Member{PushData::UdRegsIndex + 1, "ud_regs1", 32U},
-        Member{PushData::UdRegsIndex + 2, "ud_regs2", 48U},
-        Member{PushData::UdRegsIndex + 3, "ud_regs3", 64U},
-        Member{PushData::BufOffsetIndex + 0, "buf_offsets0", 80U},
-        Member{PushData::BufOffsetIndex + 1, "buf_offsets1", 96U},
-        Member{PushData::BufOffsetIndex + 2, "buf_offsets2", 112U},
-        Member{PushData::MotionParamIndex, "motion_param", 120U},
-        Member{PushData::SceneSizeIndex, "scene_size", 124U},
-    };
-    for (const Member& member : Members) {
-        MemberName(struct_type, member.index, member.name);
-        MemberDecorate(struct_type, member.index, spv::Decoration::Offset, member.offset);
-    }
-    push_data_block = DefineVar(struct_type, spv::StorageClass::PushConstant);
-    Name(push_data_block, "push_data");
-    interfaces.push_back(push_data_block);
-}
-
-EmitContext::BufferSpv EmitContext::DefineBuffer(bool is_written, bool is_coherent, u32 elem_shift,
-                                                 BufferType buffer_type, Id data_type) {
-    const Id record_array_type{TypeRuntimeArray(data_type)};
-    // (Types are shared between buffers: decorate them once.)
-    const Id struct_type{TypeStruct(record_array_type)};
-    if (std::ranges::find(buf_type_ids, record_array_type.value, &Id::value) ==
-        buf_type_ids.end()) {
-        Decorate(record_array_type, spv::Decoration::ArrayStride, 1 << elem_shift);
-        Decorate(struct_type, spv::Decoration::Block);
-        MemberName(struct_type, 0, "data");
-        MemberDecorate(struct_type, 0, spv::Decoration::Offset, 0U);
-        buf_type_ids.push_back(record_array_type);
-    }
-    constexpr auto storage_class = spv::StorageClass::StorageBuffer;
-    const Id struct_pointer_type{TypePointer(storage_class, struct_type)};
-    const Id pointer_type = TypePointer(storage_class, data_type);
-    const Id id{AddGlobalVariable(struct_pointer_type, storage_class)};
-    Decorate(id, spv::Decoration::Binding, binding.unified);
-    Decorate(id, spv::Decoration::DescriptorSet, 0U);
-    if (!is_written) {
-        Decorate(id, spv::Decoration::NonWritable);
-    } else if (is_coherent) {
-        // Shared between invocations (V# MTYPE): no caching across barriers.
-        Decorate(id, spv::Decoration::Coherent);
-    }
-    switch (buffer_type) {
-    case BufferType::GdsBuffer:
-        Name(id, "gds_buffer");
-        break;
-    case BufferType::Flatbuf:
-        Name(id, "srt_flatbuf");
-        break;
-    case BufferType::ClipPlanes:
-        Name(id, "clip_planes");
-        break;
-    case BufferType::BdaPagetable:
-        Name(id, "bda_pagetable");
-        break;
-    case BufferType::FaultBuffer:
-        Name(id, "fault_buffer");
-        break;
-    case BufferType::SharedMemory:
-        Name(id, "ssbo_shmem");
-        break;
-    default:
-        Name(id, fmt::format("ssbo_{}", SlotAt(binding.buffer, 0)));
-        break;
-    }
-    interfaces.push_back(id);
-    return {id, pointer_type};
-};
-
-void EmitContext::DefineBuffers() {
-    for (const auto& desc : info.buffers) {
-        const auto buf_sharp = desc.GetSharp(info);
-        // MTYPE 3: shared between invocations (and LDS lowered to a buffer).
-        const bool is_coherent =
-            desc.buffer_type == BufferType::SharedMemory || buf_sharp.mtype == 3;
-
-        if (desc.buffer_type == BufferType::Flatbuf) {
-            flatbuf_index = buffers.size();
-        } else if (desc.buffer_type == BufferType::BdaPagetable) {
-            bda_pagetable_index = buffers.size();
-        } else if (desc.buffer_type == BufferType::FaultBuffer) {
-            fault_buffer_index = buffers.size();
-        }
-
-        // One view per element type the shader uses.
-        auto& spv_buffer = buffers.emplace_back(TakeSlot(binding.buffer), desc.buffer_type);
-        // BB_LAYER_MEMORY: the descriptor holds the page table record (read as U32).
-        spv_buffer.paged = desc.buffer_type == BufferType::Guest &&
-                           IsPagedBuffer(profile.paged_buffers, buf_sharp, desc.is_formatted,
-                                         info.pgm_hash);
-        if (spv_buffer.paged) {
-            spv_buffer.Alias(PointerType::U32) =
-                DefineBuffer(false, false, 2, desc.buffer_type, U32[1]);
-            ++binding.unified;
-            continue;
-        }
-        if (True(desc.used_types & IR::Type::U64)) {
-            spv_buffer.Alias(PointerType::U64) =
-                DefineBuffer(desc.is_written, is_coherent, 3, desc.buffer_type, U64);
-        }
-        if (True(desc.used_types & IR::Type::U32)) {
-            spv_buffer.Alias(PointerType::U32) =
-                DefineBuffer(desc.is_written, is_coherent, 2, desc.buffer_type, U32[1]);
-        }
-        if (True(desc.used_types & IR::Type::F32)) {
-            spv_buffer.Alias(PointerType::F32) =
-                DefineBuffer(desc.is_written, is_coherent, 2, desc.buffer_type, F32[1]);
-        }
-        if (True(desc.used_types & IR::Type::U16)) {
-            spv_buffer.Alias(PointerType::U16) =
-                DefineBuffer(desc.is_written, is_coherent, 1, desc.buffer_type, U16);
-        }
-        if (True(desc.used_types & IR::Type::U8)) {
-            spv_buffer.Alias(PointerType::U8) =
-                DefineBuffer(desc.is_written, is_coherent, 0, desc.buffer_type, U8);
-        }
-        ++binding.unified;
-    }
-}
-
-/// The SPIR-V format of a storage image used with atomics (others are read without format).
-spv::ImageFormat GetFormat(const ::Gcn::Image& image) {
-    using ::Gcn::DataFormat;
-    using ::Gcn::NumberFormat;
-    struct Entry {
-        DataFormat data_format;
-        NumberFormat num_format;
-        spv::ImageFormat format;
-    };
-    static constexpr std::array Formats{
-        Entry{DataFormat::Format32, NumberFormat::Uint, spv::ImageFormat::R32ui},
-        Entry{DataFormat::Format32, NumberFormat::Sint, spv::ImageFormat::R32i},
-        Entry{DataFormat::Format32, NumberFormat::Float, spv::ImageFormat::R32f},
-        Entry{DataFormat::Format32_32, NumberFormat::Float, spv::ImageFormat::Rg32f},
-        Entry{DataFormat::Format32_32, NumberFormat::Uint, spv::ImageFormat::Rg32ui},
-        Entry{DataFormat::Format32_32_32_32, NumberFormat::Uint, spv::ImageFormat::Rgba32ui},
-        Entry{DataFormat::Format16, NumberFormat::Float, spv::ImageFormat::R16f},
-        Entry{DataFormat::Format16, NumberFormat::Uint, spv::ImageFormat::R16ui},
-        Entry{DataFormat::Format16_16, NumberFormat::Float, spv::ImageFormat::Rg16f},
-        Entry{DataFormat::Format16_16, NumberFormat::Snorm, spv::ImageFormat::Rg16Snorm},
-        Entry{DataFormat::Format8_8, NumberFormat::Unorm, spv::ImageFormat::Rg8},
-        Entry{DataFormat::Format16_16_16_16, NumberFormat::Float, spv::ImageFormat::Rgba16f},
-        Entry{DataFormat::Format16_16_16_16, NumberFormat::Unorm, spv::ImageFormat::Rgba16},
-        Entry{DataFormat::Format8, NumberFormat::Unorm, spv::ImageFormat::R8},
-        Entry{DataFormat::Format8_8_8_8, NumberFormat::Unorm, spv::ImageFormat::Rgba8},
-        Entry{DataFormat::Format8_8_8_8, NumberFormat::Uint, spv::ImageFormat::Rgba8ui},
-        Entry{DataFormat::Format10_11_11, NumberFormat::Float, spv::ImageFormat::R11fG11fB10f},
-        Entry{DataFormat::Format32_32_32_32, NumberFormat::Float, spv::ImageFormat::Rgba32f},
-    };
-    for (const Entry& entry : Formats) {
-        if (image.GetDataFmt() == entry.data_format && image.GetNumberFmt() == entry.num_format) {
-            return entry.format;
-        }
-    }
-    UNREACHABLE_MSG("Unknown storage format data_format={}, num_format={}", image.GetDataFmt(),
-                    image.GetNumberFmt());
-}
-
-Id ImageType(EmitContext& ctx, const ImageResource& desc, Id sampled_type) {
-    const auto image = desc.GetSharp(ctx.info);
-    const auto format = desc.is_atomic ? GetFormat(image) : spv::ImageFormat::Unknown;
-    const auto type = image.GetViewType(desc.is_array);
-    const u32 sampled = desc.is_written ? 2 : 1;
-    switch (type) {
-    case ::Gcn::ImageType::Color1D:
-        return ctx.TypeImage(sampled_type, spv::Dim::Dim1D, false, false, false, sampled, format);
-    case ::Gcn::ImageType::Color1DArray:
-        return ctx.TypeImage(sampled_type, spv::Dim::Dim1D, false, true, false, sampled, format);
-    case ::Gcn::ImageType::Color2D:
-        return ctx.TypeImage(sampled_type, spv::Dim::Dim2D, false, false, false, sampled, format);
-    case ::Gcn::ImageType::Color2DArray:
-        return ctx.TypeImage(sampled_type, spv::Dim::Dim2D, false, true, false, sampled, format);
-    case ::Gcn::ImageType::Color2DMsaa:
-        return ctx.TypeImage(sampled_type, spv::Dim::Dim2D, false, false, true, sampled, format);
-    case ::Gcn::ImageType::Color3D:
-        return ctx.TypeImage(sampled_type, spv::Dim::Dim3D, false, false, false, sampled, format);
-    default:
-        break;
-    }
-    UNREACHABLE_MSG("Invalid texture type {}", type);
-}
-
-void EmitContext::DefineImagesAndSamplers() {
-    for (const auto& image_desc : info.images) {
-        const auto sharp = image_desc.GetSharp(info);
-        const auto nfmt = sharp.GetNumberFmt();
-        const bool is_integer = ::Gcn::IsInteger(nfmt);
-        const bool is_storage = image_desc.is_written;
-        const MipStorageFallbackMode mip_fallback_mode = image_desc.mip_fallback_mode;
-        const VectorIds& data_types = GetAttributeType(*this, nfmt);
-        const Id sampled_type = data_types[1];
-        const Id image_type{ImageType(*this, image_desc, sampled_type)};
-
-        const u32 num_bindings = image_desc.NumBindings(info);
-        Id pointee_type = image_type;
-        if (mip_fallback_mode == MipStorageFallbackMode::DynamicIndex) {
-            pointee_type = TypeArray(pointee_type, ConstU32(num_bindings));
-        }
-
-        const Id pointer_type{TypePointer(spv::StorageClass::UniformConstant, pointee_type)};
-        const Id id{AddGlobalVariable(pointer_type, spv::StorageClass::UniformConstant)};
-        Decorate(id, spv::Decoration::Binding, binding.unified);
-        binding.unified += num_bindings;
-        Decorate(id, spv::Decoration::DescriptorSet, 0U);
-        Name(id, fmt::format("{}_{}{}", hw_stage, "img", images.size()));
-        images.push_back({
-            .data_types = &data_types,
-            .id = id,
-            .sampled_type = is_storage ? sampled_type : TypeSampledImage(image_type),
-            .image_type = image_type,
-            .view_type = sharp.GetViewType(image_desc.is_array),
-            .is_integer = is_integer,
-            .is_storage = is_storage,
-            .mip_fallback_mode = mip_fallback_mode,
-        });
-        interfaces.push_back(id);
-    }
-    if (std::ranges::any_of(info.images,
-                            [](const ImageResource& image) { return image.is_atomic; })) {
-        image_u32 = TypePointer(spv::StorageClass::Image, U32[1]);
-        image_f32 = TypePointer(spv::StorageClass::Image, F32[1]);
-    }
-    if (info.samplers.empty()) {
-        return;
-    }
-    sampler_type = TypeSampler();
-    sampler_pointer_type = TypePointer(spv::StorageClass::UniformConstant, sampler_type);
-    for (const auto& samp_desc : info.samplers) {
-        const Id id{AddGlobalVariable(sampler_pointer_type, spv::StorageClass::UniformConstant)};
-        Decorate(id, spv::Decoration::Binding, binding.unified++);
-        Decorate(id, spv::Decoration::DescriptorSet, 0U);
-        Name(id, fmt::format("{}_{}{}", hw_stage, "samp", samplers.size()));
-        samplers.push_back(id);
-        interfaces.push_back(id);
-    }
-}
-
-void EmitContext::DefineSharedMemory() {
-    const auto num_types = std::popcount(static_cast<u32>(info.shared_types));
-    if (num_types == 0) {
-        return;
-    }
-    ASSERT(info.hw_stage == HwStage::Compute);
-    const u32 shared_memory_size =
-        runtime_info.hw.cs.shared_memory_size + info.shared_memory_scratch_size;
-
-    const auto make_type = [&](IR::Type type, Id element_type, u32 element_size,
-                               std::string_view name) {
-        if (False(info.shared_types & type)) {
-            return std::make_tuple(Id{}, Id{}, Id{});
-        }
-
-        const u32 num_elements{Common::DivCeil(shared_memory_size, element_size)};
-        const Id array_type{TypeArray(element_type, ConstU32(num_elements))};
-
-        const auto mem_type = [&] {
-            if (num_types > 1) {
-                const Id struct_type{TypeStruct(array_type)};
-                Decorate(struct_type, spv::Decoration::Block);
-                MemberDecorate(struct_type, 0u, spv::Decoration::Offset, 0u);
-                return struct_type;
-            } else {
-                return array_type;
-            }
-        }();
-
-        const Id pointer = TypePointer(spv::StorageClass::Workgroup, mem_type);
-        const Id element_pointer = TypePointer(spv::StorageClass::Workgroup, element_type);
-        const Id variable = AddGlobalVariable(pointer, spv::StorageClass::Workgroup);
-        Name(variable, name);
-        interfaces.push_back(variable);
-
-        if (num_types > 1) {
-            Decorate(array_type, spv::Decoration::ArrayStride, element_size);
-            Decorate(variable, spv::Decoration::Aliased);
-        }
-
-        return std::make_tuple(variable, element_pointer, pointer);
-    };
-    std::tie(shared_memory_u16, shared_u16, shared_memory_u16_type) =
-        make_type(IR::Type::U16, U16, 2u, "shared_mem_u16");
-    std::tie(shared_memory_u32, shared_u32, shared_memory_u32_type) =
-        make_type(IR::Type::U32, U32[1], 4u, "shared_mem_u32");
-    std::tie(shared_memory_u64, shared_u64, shared_memory_u64_type) =
-        make_type(IR::Type::U64, U64, 8u, "shared_mem_u64");
-}
-
-/// F32 to an unsigned float with a 5-bit exponent (11 or 10 bits): zero for negatives,
-/// NaN/infinity kept, denormals below 2^-14, overflowing mantissas rounding up the exponent.
-Id EmitContext::DefineFloat32ToUfloatM5(u32 mantissa_bits, const std::string_view name) {
-    const auto func_type{TypeFunction(U32[1], F32[1])};
-    const auto func{OpFunction(U32[1], spv::FunctionControlMask::MaskNone, func_type)};
-    const auto value{OpFunctionParameter(F32[1])};
-    Name(func, name);
-    AddLabel();
-
-    const auto raw_value{OpBitcast(U32[1], value)};
-    const auto exponent{
-        OpBitcast(S32[1], OpBitFieldSExtract(U32[1], raw_value, ConstU32(23U), ConstU32(8U)))};
-    const auto sign{OpBitFieldUExtract(U32[1], raw_value, ConstU32(31U), ConstU32(1U))};
-
-    const auto is_zero{OpLogicalOr(U1[1], OpIEqual(U1[1], raw_value, ConstU32(0U)),
-                                   OpIEqual(U1[1], sign, ConstU32(1U)))};
-    const auto is_nan{OpIsNan(U1[1], value)};
-    const auto is_inf{OpIsInf(U1[1], value)};
-    const auto is_denorm{OpSLessThanEqual(U1[1], exponent, ConstS32(-15))};
-
-    const auto denorm_mantissa{OpConvertFToU(
-        U32[1],
-        OpRoundEven(F32[1], OpFMul(F32[1], value,
-                                   ConstF32(static_cast<float>(1 << (mantissa_bits + 14))))))};
-    const auto denorm_overflow{
-        OpINotEqual(U1[1], OpShiftRightLogical(U32[1], denorm_mantissa, ConstU32(mantissa_bits)),
-                    ConstU32(0U))};
-    const auto denorm{
-        OpSelect(U32[1], denorm_overflow, ConstU32(1U << mantissa_bits), denorm_mantissa)};
-
-    const auto norm_mantissa{OpConvertFToU(
-        U32[1],
-        OpRoundEven(F32[1],
-                    OpLdexp(F32[1], value,
-                            OpISub(S32[1], ConstS32(static_cast<int>(mantissa_bits)), exponent))))};
-    const auto norm_overflow{
-        OpUGreaterThanEqual(U1[1], norm_mantissa, ConstU32(2U << mantissa_bits))};
-    const auto norm_final_mantissa{OpBitwiseAnd(
-        U32[1],
-        OpSelect(U32[1], norm_overflow, OpShiftRightLogical(U32[1], norm_mantissa, ConstU32(1U)),
-                 norm_mantissa),
-        ConstU32((1U << mantissa_bits) - 1))};
-    const auto norm_final_exponent{OpBitcast(
-        U32[1],
-        OpIAdd(S32[1],
-               OpSelect(S32[1], norm_overflow, OpIAdd(S32[1], exponent, ConstS32(1)), exponent),
-               ConstS32(15)))};
-    const auto norm{OpBitFieldInsert(U32[1], norm_final_mantissa, norm_final_exponent,
-                                     ConstU32(mantissa_bits), ConstU32(5U))};
-
-    const auto result{OpSelect(U32[1], is_zero, ConstU32(0U),
-                               OpSelect(U32[1], is_nan, ConstU32(31u << mantissa_bits | 1U),
-                                        OpSelect(U32[1], is_inf, ConstU32(31U << mantissa_bits),
-                                                 OpSelect(U32[1], is_denorm, denorm, norm))))};
-
-    OpReturnValue(result);
-    OpFunctionEnd();
-    return func;
-}
-
-/// An unsigned float with a 5-bit exponent to F32.
-Id EmitContext::DefineUfloatM5ToFloat32(u32 mantissa_bits, const std::string_view name) {
-    const auto func_type{TypeFunction(F32[1], U32[1])};
-    const auto func{OpFunction(F32[1], spv::FunctionControlMask::MaskNone, func_type)};
-    const auto value{OpFunctionParameter(U32[1])};
-    Name(func, name);
-    AddLabel();
-
-    const Id exponent{OpBitFieldUExtract(U32[1], value, ConstU32(mantissa_bits), ConstU32(5U))};
-    const Id mantissa{OpBitFieldUExtract(U32[1], value, ConstU32(0U), ConstU32(mantissa_bits))};
-    const Id mantissa_f{OpConvertUToF(F32[1], mantissa)};
-    const Id a{OpSelect(F32[1], OpINotEqual(U1[1], mantissa, u32_zero_value),
-                        OpFMul(F32[1], ConstF32(1.f / (1 << (14 + mantissa_bits))), mantissa_f),
-                        f32_zero_value)};
-    const Id b{OpBitcast(F32[1], OpBitwiseOr(U32[1], mantissa, ConstU32(0x7f800000U)))};
-    const Id exponent_c{OpISub(U32[1], exponent, ConstU32(15U))};
-    const Id scale_a{
-        OpFDiv(F32[1], ConstF32(1.f),
-               OpConvertUToF(F32[1], OpShiftLeftLogical(U32[1], u32_one_value,
-                                                        OpSNegate(U32[1], exponent_c))))};
-    const Id scale_b{OpConvertUToF(F32[1], OpShiftLeftLogical(U32[1], u32_one_value, exponent_c))};
-    const Id scale{
-        OpSelect(F32[1], OpSLessThan(U1[1], exponent_c, u32_zero_value), scale_a, scale_b)};
-    const Id c{OpFMul(F32[1], scale,
-                      OpFAdd(F32[1], ConstF32(1.f),
-                             OpFDiv(F32[1], mantissa_f, ConstF32(f32(1 << mantissa_bits)))))};
-    const Id result{OpSelect(F32[1], OpIEqual(U1[1], exponent, u32_zero_value), a,
-                             OpSelect(F32[1], OpIEqual(U1[1], exponent, ConstU32(31U)), b, c))};
-    OpReturnValue(result);
-    OpFunctionEnd();
-    return func;
-}
-
-/// DMA: the host address of a guest address through the page table; on a page not resident,
-/// the fault buffer gets the page's bit and the result is 0.
-Id EmitContext::DefineGetBdaPointer() {
-    const auto caching_pagebits{Constant(U64, static_cast<u64>(profile.sparse_page_shift))};
-    const auto caching_pagemask{
-        Constant(U64, static_cast<u64>((1u << profile.sparse_page_shift) - 1))};
-
-    const auto func_type{TypeFunction(U64, U64)};
-    const auto func{OpFunction(U64, spv::FunctionControlMask::MaskNone, func_type)};
-    const auto address{OpFunctionParameter(U64)};
-    Name(func, "get_bda_pointer");
-    AddLabel();
-
-    const auto fault_label{OpLabel()};
-    const auto available_label{OpLabel()};
-    const auto merge_label{OpLabel()};
-
-    const auto page{OpShiftRightLogical(U64, address, caching_pagebits)};
-    const auto page32{OpUConvert(U32[1], page)}; // the fault buffer's bit (all of the space)
-    // The table covers [PageTableBase, +PageTableSpan) only: outside it, not resident.
-    const auto window_offset{OpISub(U64, address, Constant(U64, PageTableBase))};
-    const auto in_window{OpULessThan(U1[1], window_offset, Constant(U64, PageTableSpan))};
-    const auto table_page{OpSelect(
-        U32[1], in_window, OpUConvert(U32[1], OpShiftRightLogical(U64, window_offset, caching_pagebits)),
-        u32_zero_value)};
-    const auto& bda_buffer{buffers[bda_pagetable_index]};
-    const auto [bda_buffer_id, bda_pointer_type] = bda_buffer.Alias(PointerType::U64);
-    const auto bda_ptr{OpAccessChain(bda_pointer_type, bda_buffer_id, u32_zero_value, table_page)};
-    const auto bda{OpSelect(U64, in_window, OpLoad(U64, bda_ptr), u64_zero_value)};
-
-    const auto is_fault{OpIEqual(U1[1], bda, u64_zero_value)};
-    OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
-    OpBranchConditional(is_fault, fault_label, available_label);
-
-    AddLabel(fault_label);
-    const auto& fault_buffer{buffers[fault_buffer_index]};
-    const auto [fault_buffer_id, fault_pointer_type] = fault_buffer.Alias(PointerType::U32);
-    const auto page_div32{OpShiftRightLogical(U32[1], page32, ConstU32(5U))};
-    const auto page_mod32{OpBitwiseAnd(U32[1], page32, ConstU32(31U))};
-    const auto page_mask{OpShiftLeftLogical(U32[1], u32_one_value, page_mod32)};
-    const auto fault_ptr{
-        OpAccessChain(fault_pointer_type, fault_buffer_id, u32_zero_value, page_div32)};
-    const auto fault_value{OpLoad(U32[1], fault_ptr)};
-    const auto fault_value_masked{OpBitwiseOr(U32[1], fault_value, page_mask)};
-    OpStore(fault_ptr, fault_value_masked);
-
-    const auto fallback_result{u64_zero_value};
-    OpBranch(merge_label);
-
-    AddLabel(available_label);
-    const auto offset_in_bda{OpBitwiseAnd(U64, address, caching_pagemask)};
-    const auto addr{OpIAdd(U64, bda, offset_in_bda)};
-    OpBranch(merge_label);
-
-    AddLabel(merge_label);
-    const auto result{OpPhi(U64, addr, available_label, fallback_result, fault_label)};
-    OpReturnValue(result);
-    OpFunctionEnd();
-    return func;
-}
-
-/// A constant read through a 64-bit pointer: by DMA, or else the flat user data slot (or 0).
-Id EmitContext::DefineReadConst(bool dynamic) {
-    const auto func_type{!dynamic ? TypeFunction(U32[1], U32[2], U32[1], U32[1])
-                                  : TypeFunction(U32[1], U32[2], U32[1])};
-    const auto func{OpFunction(U32[1], spv::FunctionControlMask::MaskNone, func_type)};
-    const auto base{OpFunctionParameter(U32[2])};
-    const auto offset{OpFunctionParameter(U32[1])};
-    const auto flatbuf_offset{!dynamic ? OpFunctionParameter(U32[1]) : Id{}};
-    Name(func, dynamic ? "read_const_dynamic" : "read_const");
-    AddLabel();
-
-    const auto base_lo{OpUConvert(U64, OpCompositeExtract(U32[1], base, 0))};
-    const auto base_hi{OpUConvert(U64, OpCompositeExtract(U32[1], base, 1))};
-    const auto base_shift{OpShiftLeftLogical(U64, base_hi, ConstU32(32U))};
-    const auto base_addr{OpBitwiseOr(U64, base_lo, base_shift)};
-    const auto offset_bytes{OpShiftLeftLogical(U32[1], offset, ConstU32(2U))};
-    const auto addr{OpIAdd(U64, base_addr, OpUConvert(U64, offset_bytes))};
-
-    const auto result = EmitDwordMemoryRead(addr, [&]() {
-        if (dynamic) {
-            return u32_zero_value;
-        } else {
-            return EmitFlatbufferLoad(flatbuf_offset);
-        }
-    });
-
-    OpReturnValue(result);
-    OpFunctionEnd();
-    return func;
-}
-
-void EmitContext::DefineFunctions() {
-    if (info.uses_pack_10_11_11) {
-        f32_to_uf11 = DefineFloat32ToUfloatM5(6, "f32_to_uf11");
-        f32_to_uf10 = DefineFloat32ToUfloatM5(5, "f32_to_uf10");
-    }
-    if (info.uses_unpack_10_11_11) {
-        uf11_to_f32 = DefineUfloatM5ToFloat32(6, "uf11_to_f32");
-        uf10_to_f32 = DefineUfloatM5ToFloat32(5, "uf10_to_f32");
-    }
-    if (info.uses_dma) {
-        get_bda_pointer = DefineGetBdaPointer();
-    }
-
-    if (True(info.readconst_types & Info::ReadConstType::Immediate)) {
-        LOG_DEBUG(Render_Recompiler, "Shader {:#x} uses immediate ReadConst", info.pgm_hash);
-        read_const = DefineReadConst(false);
-    }
-    if (True(info.readconst_types & Info::ReadConstType::Dynamic)) {
-        LOG_DEBUG(Render_Recompiler, "Shader {:#x} uses dynamic ReadConst", info.pgm_hash);
-        read_const_dynamic = DefineReadConst(true);
-    }
-}
-
-
-Id EmitContext::PhysicalPointer(Id pointee) {
-    auto [it, added] = physical_pointer_types.try_emplace(pointee.value);
-    if (added) {
-        it->second = TypePointer(spv::StorageClass::PhysicalStorageBuffer, pointee);
-    }
-    return it->second;
-}
-
-namespace {
-
-/// The record: {guest address lo, hi, size, write-through, trash address lo, hi,
-///              guest page-table start (entries), reserved}.
-EmitContext::BufferDefinition::PagedRecord LoadPagedRecord(
-    EmitContext& ctx, const EmitContext::BufferDefinition& buffer) {
-    const auto [record, record_pointer] = buffer.Alias(EmitContext::PointerType::U32);
-    const auto word = [&](u32 i) {
-        return ctx.OpLoad(ctx.U32[1], ctx.OpAccessChain(record_pointer, record,
-                                                        ctx.u32_zero_value, ctx.ConstU32(i)));
-    };
-    const auto wide = [&](Id lo, Id hi) {
-        return ctx.OpBitwiseOr(ctx.U64, ctx.OpUConvert(ctx.U64, lo),
-                               ctx.OpShiftLeftLogical(ctx.U64, ctx.OpUConvert(ctx.U64, hi),
-                                                      ctx.ConstU32(32U)));
-    };
-    return {.base = wide(word(0), word(1)),
-            .size = word(2),
-            .write = word(3),
-            .trash = wide(word(4), word(5)),
-            .table_start = word(6)};
-}
-
-} // Anonymous namespace
-
-void EmitContext::DefinePagedRecords() {
-    for (auto& buffer : buffers) {
-        if (buffer.paged) {
-            buffer.record = LoadPagedRecord(*this, buffer);
-        }
-    }
-}
-
-EmitContext::PagedAccess EmitContext::PagedPointer(const BufferDefinition& buffer, Id byte_offset,
-                                                   u32 access_bytes, Id pointee, bool guest_write) {
-    if (access_bytes == 4) {
-        return PagedDwords(buffer, byte_offset, 1, pointee, guest_write)[0];
-    }
-    // Programs without a prologue (none known) read the record here.
-    const auto record =
-        Sirit::ValidId(buffer.record.base) ? buffer.record : LoadPagedRecord(*this, buffer);
-    // Within the buffer: offset < size and offset + access <= size (PS4 range checking: reads
-    // outside give zero, writes outside are dropped).
-    // Subtraction avoids accepting a wrapped offset + access_bytes at the 4 GiB boundary.
-    Id in_range = OpLogicalAnd(
-        U1[1], OpULessThanEqual(U1[1], ConstU32(access_bytes), record.size),
-        OpULessThanEqual(U1[1], byte_offset, OpISub(U32[1], record.size, ConstU32(access_bytes))));
-    if (guest_write) {
-        in_range = OpLogicalAnd(U1[1], in_range, OpINotEqual(U1[1], record.write, u32_zero_value));
-    }
-    const Id address = OpIAdd(U64, record.base, OpUConvert(U64, byte_offset));
-    const u32 shift = profile.sparse_page_shift;
-    // The table covers [PageTableBase, +PageTableSpan) only: outside it, as out of range.
-    const Id window_offset = OpISub(U64, address, Constant(U64, PageTableBase));
-    in_range = OpLogicalAnd(U1[1], in_range,
-                            OpULessThan(U1[1], window_offset, Constant(U64, PageTableSpan)));
-    const Id page =
-        OpUConvert(U32[1], OpShiftRightLogical(U64, window_offset, Constant(U64, u64{shift})));
-    const auto [table, table_pointer] = buffers[bda_pagetable_index].Alias(PointerType::U64);
-    const Id table_index = guest_write ? OpIAdd(U32[1], page, record.table_start) : page;
-    // Reject the access before indexing too: a wrapped/out-of-range offset can address a page
-    // beyond the table, even though the final pointer would select trash.
-    const Id safe_index = OpSelect(U32[1], in_range, table_index, u32_zero_value);
-    const Id entry = OpLoad(U64, OpAccessChain(table_pointer, table, u32_zero_value, safe_index));
-    const Id guard = OpLogicalAnd(U1[1], in_range, OpINotEqual(U1[1], entry, u64_zero_value));
-    const Id in_page = OpBitwiseAnd(U64, address, Constant(U64, (u64{1} << shift) - 1));
-    const Id target = OpSelect(U64, guard, OpIAdd(U64, entry, in_page), record.trash);
-    return {OpConvertUToPtr(PhysicalPointer(pointee), target), guard};
-}
-
-boost::container::static_vector<EmitContext::PagedAccess, 4> EmitContext::PagedDwords(
-    const BufferDefinition& buffer, Id byte_offset, u32 count, Id pointee, bool guest_write) {
-    ASSERT(count >= 1 && count <= 4);
-    const auto record =
-        Sirit::ValidId(buffer.record.base) ? buffer.record : LoadPagedRecord(*this, buffer);
-    const u32 shift = profile.sparse_page_shift;
-    const auto [table, table_pointer] = buffers[bda_pagetable_index].Alias(PointerType::U64);
-    const Id write_on =
-        guest_write ? OpINotEqual(U1[1], record.write, u32_zero_value) : Id{};
-    // The page of a guest address (in the table's window or not) and its entry. The index is
-    // checked against the window only: the buffer's range is checked per dword below, and a dword
-    // in range shares its page (and so its window) with the first or the last one.
-    struct Lookup {
-        Id window_offset;
-        Id page;
-        Id entry;
-    };
-    const auto lookup = [&](Id address) {
-        const Id window_offset = OpISub(U64, address, Constant(U64, PageTableBase));
-        const Id in_window = OpULessThan(U1[1], window_offset, Constant(U64, PageTableSpan));
-        const Id page =
-            OpUConvert(U32[1], OpShiftRightLogical(U64, window_offset, Constant(U64, u64{shift})));
-        const Id table_index = guest_write ? OpIAdd(U32[1], page, record.table_start) : page;
-        const Id safe_index = OpSelect(U32[1], in_window, table_index, u32_zero_value);
-        const Id entry =
-            OpLoad(U64, OpAccessChain(table_pointer, table, u32_zero_value, safe_index));
-        return Lookup{window_offset, page, entry};
-    };
-    const Id first_address = OpIAdd(U64, record.base, OpUConvert(U64, byte_offset));
-    const Lookup first = lookup(first_address);
-    // 4-aligned dwords: up to 16 bytes, so at most two pages (the first and the last dword's).
-    const Lookup last =
-        count == 1 ? first
-                   : lookup(OpIAdd(U64, first_address, Constant(U64, u64{(count - 1) * 4})));
-    const Id page_mask = Constant(U64, (u64{1} << shift) - 1);
-    const Id dword_limit = OpISub(U32[1], record.size, ConstU32(4U));
-    const Id fits_dword = OpULessThanEqual(U1[1], ConstU32(4U), record.size);
-    const Id pointer_type = PhysicalPointer(pointee);
-    boost::container::static_vector<PagedAccess, 4> accesses;
-    for (u32 i = 0; i < count; ++i) {
-        const Id offset_i = i == 0 ? byte_offset : OpIAdd(U32[1], byte_offset, ConstU32(i * 4));
-        const Id address_i =
-            i == 0 ? first_address : OpIAdd(U64, first_address, Constant(U64, u64{i * 4}));
-        // Within the buffer (PS4 range checking per dword: reads outside give zero, writes
-        // outside are dropped); subtraction avoids a wrapped offset + 4 at the 4 GiB boundary.
-        Id in_range = OpLogicalAnd(U1[1], fits_dword,
-                                   OpULessThanEqual(U1[1], offset_i, dword_limit));
-        if (guest_write) {
-            in_range = OpLogicalAnd(U1[1], in_range, write_on);
-        }
-        Id window_offset = first.window_offset;
-        Id entry = first.entry;
-        if (i != 0 && count > 1) {
-            const Id window_offset_i = OpISub(U64, address_i, Constant(U64, PageTableBase));
-            const Id page_i = OpUConvert(
-                U32[1], OpShiftRightLogical(U64, window_offset_i, Constant(U64, u64{shift})));
-            entry = OpSelect(U64, OpIEqual(U1[1], page_i, first.page), first.entry, last.entry);
-            window_offset = window_offset_i;
-        }
-        in_range = OpLogicalAnd(U1[1], in_range,
-                                OpULessThan(U1[1], window_offset, Constant(U64, PageTableSpan)));
-        const Id guard = OpLogicalAnd(U1[1], in_range, OpINotEqual(U1[1], entry, u64_zero_value));
-        const Id in_page = OpBitwiseAnd(U64, address_i, page_mask);
-        const Id target = OpSelect(U64, guard, OpIAdd(U64, entry, in_page), record.trash);
-        accesses.push_back({OpConvertUToPtr(pointer_type, target), guard});
-    }
-    return accesses;
 }
 
 } // namespace Shader::Backend::SPIRV

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Reads and writes of the shader's interface: user data (push constants), the flattened user
 // data, constant buffers, input/output attributes and builtins, tessellation attributes and
-// patches, and buffer loads/stores (bound buffers, or the page table for paged ones).
+// patches, and bound loads/stores (bound buffers, or the page table for paged ones).
 #include <bit>
 
 #include <magic_enum/magic_enum.hpp>
@@ -18,680 +18,660 @@
 #include "shader/backend/spirv/spirv_emit_context.h"
 
 namespace Shader::Backend::SPIRV {
-
+namespace {
 using PointerType = EmitContext::PointerType;
 using PointerSize = EmitContext::PointerSize;
+} // Anonymous namespace
 
 /// The scalar type of an output attribute, and whether stores bitcast to it.
-static std::pair<Id, bool> OutputAttrComponentType(EmitContext& ctx, IR::Attribute attr) {
-    if (IR::IsParam(attr)) {
-        const u32 index{u32(attr) - u32(IR::Attribute::Param0)};
-        const auto& info{ctx.output_params.at(index)};
-        return {info.component_type, info.is_integer};
+static std::pair<Id, bool> OutputAttrComponentType(EmitContext& context, IR::Attribute attribute) {
+    if (IR::IsParam(attribute)) {
+        const u32 slot{u32(attribute) - u32(IR::Attribute::Param0)};
+        const auto& details{context.output_params.at(slot)};
+        return {details.component_type, details.is_integer};
     }
-    if (IR::IsMrt(attr)) {
-        const u32 index{u32(attr) - u32(IR::Attribute::RenderTarget0)};
-        const auto& info{ctx.frag_outputs.at(index)};
-        return {info.component_type, info.is_integer};
+    if (IR::IsMrt(attribute)) {
+        const u32 slot{u32(attribute) - u32(IR::Attribute::RenderTarget0)};
+        const auto& details{context.frag_outputs.at(slot)};
+        return {details.component_type, details.is_integer};
     }
-    switch (attr) {
-    case IR::Attribute::Position0:
-    case IR::Attribute::ClipDistance:
-    case IR::Attribute::CullDistance:
+    switch (attribute) {
     case IR::Attribute::Depth:
     case IR::Attribute::PointSize:
-        return {ctx.F32[1], false};
-    case IR::Attribute::RenderTargetIndex:
-    case IR::Attribute::ViewportIndex:
+    case IR::Attribute::CullDistance:
+    case IR::Attribute::ClipDistance:
+    case IR::Attribute::Position0:
+        return std::pair<Id, bool>{context.F32[1], false};
     case IR::Attribute::SampleMask:
-        return {ctx.U32[1], true};
+    case IR::Attribute::ViewportIndex:
+    case IR::Attribute::RenderTargetIndex:
+        return std::pair<Id, bool>{context.U32[1], true};
     case IR::Attribute::StencilRef:
-        return {ctx.S32[1], true};
+        return std::pair<Id, bool>{context.S32[1], true};
     default:
-        UNREACHABLE_MSG("Write attribute {}", attr);
+        UNREACHABLE_MSG("Write attribute {}", attribute);
     }
 }
 
 /// The user data registers the shader reads are packed into the push data (uvec4s).
-Id EmitGetUserData(EmitContext& ctx, IR::ScalarReg reg) {
-    const u32 index = SlotAt(ctx.binding.user_data, ctx.info.ud_mask.Index(reg));
-    const u32 half = PushData::UdRegsIndex + (index >> 2);
-    const Id ud_ptr{ctx.OpAccessChain(ctx.TypePointer(spv::StorageClass::PushConstant, ctx.U32[1]),
-                                      ctx.push_data_block, ctx.ConstU32(half),
-                                      ctx.ConstU32(index & 3))};
-    const Id ud_reg{ctx.OpLoad(ctx.U32[1], ud_ptr)};
-    ctx.Name(ud_reg, fmt::format("ud_{}", u32(reg)));
-    return ud_reg;
+Id EmitGetUserData(EmitContext& context, IR::ScalarReg reg) {
+    const u32 slot = SlotAt(context.binding.user_data, context.info.ud_mask.Index(reg));
+    const u32 vec_index = PushData::UdRegsIndex + (slot >> 2);
+    const Id reg_ptr{context.OpAccessChain(context.TypePointer(spv::StorageClass::PushConstant, context.U32[1]),
+                                      context.push_data_block, context.ConstU32(vec_index),
+                                      context.ConstU32(slot & 3))};
+    const Id reg_value{context.OpLoad(context.U32[1], reg_ptr)};
+    context.Name(reg_value, fmt::format("ud_{}", u32(reg)));
+    return reg_value;
 }
 
-/// Flattened reads come from the flat buffer; without a slot (and DMA enabled) a dynamic read
+/// Flattened reads come from the flat bound; without a slot (and DMA enabled) a dynamic read
 /// through the page table.
-Id EmitReadConst(EmitContext& ctx, IR::Inst* inst, Id addr, Id offset) {
-    const u32 flatbuf_off_dw = inst->Flags<u32>();
+Id EmitReadConst(EmitContext& context, IR::Inst* instruction, Id addr, Id offset) {
+    const u32 flatbuf_off_dw = instruction->Flags<u32>();
     if (!EmulatorSettings.IsDirectMemoryAccessEnabled()) {
-        return ctx.EmitFlatbufferLoad(ctx.ConstU32(flatbuf_off_dw));
+        return context.EmitFlatbufferLoad(context.ConstU32(flatbuf_off_dw));
     }
     if (flatbuf_off_dw == 0) {
-        return ctx.OpFunctionCall(ctx.U32[1], ctx.read_const_dynamic, addr, offset);
+        return context.OpFunctionCall(context.U32[1], context.read_const_dynamic, addr, offset);
     } else {
-        return ctx.EmitFlatbufferLoad(ctx.ConstU32(flatbuf_off_dw));
+        return context.EmitFlatbufferLoad(context.ConstU32(flatbuf_off_dw));
     }
 }
 
-Id EmitReadConstBuffer(EmitContext& ctx, u32 handle, Id index) {
-    const auto& buffer = ctx.buffers[handle];
-    if (const Id offset = buffer.Offset(PointerSize::B32); Sirit::ValidId(offset)) {
-        index = ctx.OpIAdd(ctx.U32[1], index, offset);
+Id EmitReadConstBuffer(EmitContext& context, u32 buf_index, Id slot) {
+    const auto& bound = context.buffers[buf_index];
+    if (const Id offset = bound.Offset(PointerSize::B32); Sirit::ValidId(offset)) {
+        slot = context.OpIAdd(context.U32[1], slot, offset);
     }
-    const auto [id, pointer_type] = buffer.Alias(PointerType::U32);
-    const Id ptr{ctx.OpAccessChain(pointer_type, id, ctx.u32_zero_value, index)};
-    const Id result{ctx.OpLoad(ctx.U32[1], ptr)};
+    const auto [id, ptr_type] = bound.Alias(PointerType::U32);
+    const Id ptr{context.OpAccessChain(ptr_type, id, context.u32_zero_value, slot)};
+    const Id result{context.OpLoad(context.U32[1], ptr)};
     return result;
 }
 
-Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, u32 comp, u32 index) {
-    if (IR::IsParam(attr)) {
-        const u32 param_index{u32(attr) - u32(IR::Attribute::Param0)};
-        const auto& param{ctx.input_params.at(param_index)};
+Id EmitGetAttribute(EmitContext& context, IR::Attribute attribute, u32 component, u32 slot) {
+    if (IR::IsParam(attribute)) {
+        const u32 input_slot{u32(attribute) - u32(IR::Attribute::Param0)};
+        const auto& input{context.input_params.at(input_slot)};
         const Id value = [&] {
-            if (param.is_array) {
-                ASSERT(param.num_components > 1);
-                if (param.is_loaded) {
-                    return ctx.OpCompositeExtract(param.component_type, param.id_array[index],
-                                                  comp);
+            if (input.is_array) {
+                ASSERT(input.num_components > 1);
+                if (input.is_loaded) {
+                    return context.OpCompositeExtract(input.component_type, input.id_array[slot],
+                                                  component);
                 } else {
-                    return ctx.OpLoad(param.component_type,
-                                      ctx.OpAccessChain(param.pointer_type, param.id,
-                                                        ctx.ConstU32(index), ctx.ConstU32(comp)));
+                    return context.OpLoad(input.component_type,
+                                      context.OpAccessChain(input.pointer_type, input.id,
+                                                        context.ConstU32(slot), context.ConstU32(component)));
                 }
             } else {
-                ASSERT(!param.is_loaded);
-                if (param.num_components > 1) {
-                    return ctx.OpLoad(
-                        param.component_type,
-                        ctx.OpAccessChain(param.pointer_type, param.id, ctx.ConstU32(comp)));
+                ASSERT(!input.is_loaded);
+                if (input.num_components > 1) {
+                    return context.OpLoad(
+                        input.component_type,
+                        context.OpAccessChain(input.pointer_type, input.id, context.ConstU32(component)));
                 } else {
-                    return ctx.OpLoad(param.component_type, param.id);
+                    return context.OpLoad(input.component_type, input.id);
                 }
             }
         }();
-        return param.is_integer ? ctx.OpBitcast(ctx.F32[1], value) : value;
+        return input.is_integer ? context.OpBitcast(context.F32[1], value) : value;
     }
-    if (IR::IsBarycentricCoord(attr) && attr != IR::Attribute::BaryCoordPullModel &&
-        ctx.profile.supports_fragment_shader_barycentric) {
-        ++comp;
+    if (IR::IsBarycentricCoord(attribute) && attribute != IR::Attribute::BaryCoordPullModel &&
+        context.profile.supports_fragment_shader_barycentric) {
+        ++component;
     }
-    switch (attr) {
+    switch (attribute) {
     case IR::Attribute::Position0:
-        ASSERT(ctx.sw_stage == SwStage::Geometry);
-        return ctx.OpLoad(ctx.F32[1],
-                          ctx.OpAccessChain(ctx.input_f32, ctx.gl_in, ctx.ConstU32(index),
-                                            ctx.ConstU32(0U), ctx.ConstU32(comp)));
+        ASSERT(context.sw_stage == SwStage::Geometry);
+        return context.OpLoad(context.F32[1],
+                          context.OpAccessChain(context.input_f32, context.gl_in, context.ConstU32(slot),
+                                            context.ConstU32(0U), context.ConstU32(component)));
     case IR::Attribute::FragCoord: {
-        const Id value = ctx.OpLoad(ctx.F32[1],
-            ctx.OpAccessChain(ctx.input_f32, ctx.frag_coord, ctx.ConstU32(comp)));
-        if (comp >= 2) return value;
-        // Shaders address native-size textures: on a reduced framebuffer, pixel coordinates
+        const Id value = context.OpLoad(context.F32[1],
+            context.OpAccessChain(context.input_f32, context.frag_coord, context.ConstU32(component)));
+        if (component >= 2) return value;
+        // Shaders byte_addr native-size textures: on a reduced framebuffer, pixel coordinates
         // are scaled back to the native size.
-        const Id packed = ctx.OpLoad(ctx.U32[1], ctx.OpAccessChain(
-            ctx.TypePointer(spv::StorageClass::PushConstant, ctx.U32[1]),
-            ctx.push_data_block, ctx.ConstU32(PushData::SceneSizeIndex)));
-        const Id dimension = comp == 0
-            ? ctx.OpBitwiseAnd(ctx.U32[1], packed, ctx.ConstU32(65535u))
-            : ctx.OpShiftRightLogical(ctx.U32[1], packed, ctx.ConstU32(16u));
-        const Id native = ctx.ConstU32(comp == 0 ? 1920u : 1080u);
-        const Id safe = ctx.OpSelect(ctx.U32[1],
-            ctx.OpIEqual(ctx.U1[1], dimension, ctx.u32_zero_value), native, dimension);
-        return ctx.OpFMul(ctx.F32[1], value, ctx.OpFDiv(ctx.F32[1],
-            ctx.OpConvertUToF(ctx.F32[1], native), ctx.OpConvertUToF(ctx.F32[1], safe)));
+        const Id packed = context.OpLoad(context.U32[1], context.OpAccessChain(
+            context.TypePointer(spv::StorageClass::PushConstant, context.U32[1]),
+            context.push_data_block, context.ConstU32(PushData::SceneSizeIndex)));
+        const Id dimension = component == 0
+            ? context.OpBitwiseAnd(context.U32[1], packed, context.ConstU32(65535u))
+            : context.OpShiftRightLogical(context.U32[1], packed, context.ConstU32(16u));
+        const Id native = context.ConstU32(component == 0 ? 1920u : 1080u);
+        const Id safe = context.OpSelect(context.U32[1],
+            context.OpIEqual(context.U1[1], dimension, context.u32_zero_value), native, dimension);
+        return context.OpFMul(context.F32[1], value, context.OpFDiv(context.F32[1],
+            context.OpConvertUToF(context.F32[1], native), context.OpConvertUToF(context.F32[1], safe)));
     }
     case IR::Attribute::TessellationEvaluationPointU:
-        return ctx.OpLoad(ctx.F32[1],
-                          ctx.OpAccessChain(ctx.input_f32, ctx.tess_coord, ctx.u32_zero_value));
+        return context.OpLoad(context.F32[1],
+                          context.OpAccessChain(context.input_f32, context.tess_coord, context.u32_zero_value));
     case IR::Attribute::TessellationEvaluationPointV:
-        return ctx.OpLoad(ctx.F32[1],
-                          ctx.OpAccessChain(ctx.input_f32, ctx.tess_coord, ctx.ConstU32(1U)));
+        return context.OpLoad(context.F32[1],
+                          context.OpAccessChain(context.input_f32, context.tess_coord, context.ConstU32(1U)));
     case IR::Attribute::BaryCoordSmooth:
-        if (ctx.profile.supports_amd_shader_explicit_vertex_parameter) {
-            return ctx.OpLoad(ctx.F32[1], ctx.OpAccessChain(ctx.input_f32, ctx.bary_coord_smooth,
-                                                            ctx.ConstU32(comp)));
+        if (context.profile.supports_amd_shader_explicit_vertex_parameter) {
+            return context.OpLoad(context.F32[1], context.OpAccessChain(context.input_f32, context.bary_coord_smooth,
+                                                            context.ConstU32(component)));
         } else {
-            return ctx.OpCompositeExtract(ctx.F32[1], ctx.OpLoad(ctx.F32[3], ctx.bary_coord), comp);
+            return context.OpCompositeExtract(context.F32[1], context.OpLoad(context.F32[3], context.bary_coord), component);
         }
     case IR::Attribute::BaryCoordSmoothCentroid:
-        if (ctx.profile.supports_amd_shader_explicit_vertex_parameter) {
-            return ctx.OpLoad(ctx.F32[1],
-                              ctx.OpAccessChain(ctx.input_f32, ctx.bary_coord_smooth_centroid,
-                                                ctx.ConstU32(comp)));
+        if (context.profile.supports_amd_shader_explicit_vertex_parameter) {
+            return context.OpLoad(context.F32[1],
+                              context.OpAccessChain(context.input_f32, context.bary_coord_smooth_centroid,
+                                                context.ConstU32(component)));
         } else {
-            return ctx.OpCompositeExtract(
-                ctx.F32[1], ctx.OpInterpolateAtCentroid(ctx.F32[3], ctx.bary_coord), comp);
+            return context.OpCompositeExtract(
+                context.F32[1], context.OpInterpolateAtCentroid(context.F32[3], context.bary_coord), component);
         }
     case IR::Attribute::BaryCoordSmoothSample:
-        if (ctx.profile.supports_amd_shader_explicit_vertex_parameter) {
-            return ctx.OpLoad(
-                ctx.F32[1],
-                ctx.OpAccessChain(ctx.input_f32, ctx.bary_coord_smooth_sample, ctx.ConstU32(comp)));
+        if (context.profile.supports_amd_shader_explicit_vertex_parameter) {
+            return context.OpLoad(
+                context.F32[1],
+                context.OpAccessChain(context.input_f32, context.bary_coord_smooth_sample, context.ConstU32(component)));
         } else {
-            return ctx.OpCompositeExtract(
-                ctx.F32[1],
-                ctx.OpInterpolateAtSample(ctx.F32[3], ctx.bary_coord,
-                                          ctx.OpLoad(ctx.U32[1], ctx.sample_index)),
-                comp);
+            return context.OpCompositeExtract(
+                context.F32[1],
+                context.OpInterpolateAtSample(context.F32[3], context.bary_coord,
+                                          context.OpLoad(context.U32[1], context.sample_index)),
+                component);
         }
     case IR::Attribute::BaryCoordNoPersp:
-        return ctx.OpLoad(ctx.F32[1], ctx.OpAccessChain(ctx.input_f32, ctx.bary_coord_nopersp,
-                                                        ctx.ConstU32(comp)));
+        return context.OpLoad(context.F32[1], context.OpAccessChain(context.input_f32, context.bary_coord_nopersp,
+                                                        context.ConstU32(component)));
     case IR::Attribute::BaryCoordNoPerspSample:
-        return ctx.OpLoad(
-            ctx.F32[1],
-            ctx.OpAccessChain(ctx.input_f32, ctx.bary_coord_nopersp_sample, ctx.ConstU32(comp)));
+        return context.OpLoad(
+            context.F32[1],
+            context.OpAccessChain(context.input_f32, context.bary_coord_nopersp_sample, context.ConstU32(component)));
     case IR::Attribute::BaryCoordPullModel: {
-        ASSERT_MSG(comp < 3, "Invalid BaryCoordPullModel component {}", comp);
+        ASSERT_MSG(component < 3, "Invalid BaryCoordPullModel component {}", component);
 
-        if (ctx.profile.supports_amd_shader_explicit_vertex_parameter) {
-            return ctx.OpLoad(
-                ctx.F32[1],
-                ctx.OpAccessChain(ctx.input_f32, ctx.bary_coord_pull_model, ctx.ConstU32(comp)));
+        if (context.profile.supports_amd_shader_explicit_vertex_parameter) {
+            return context.OpLoad(
+                context.F32[1],
+                context.OpAccessChain(context.input_f32, context.bary_coord_pull_model, context.ConstU32(component)));
         }
 
         // Pull model: I/W, J/W and 1/W. FragCoord.w is 1/W, and the perspective barycentrics
         // times it give the first two.
-        const Id inv_w = ctx.OpLoad(
-            ctx.F32[1], ctx.OpAccessChain(ctx.input_f32, ctx.frag_coord, ctx.ConstU32(3U)));
-        if (comp == 2) {
+        const Id inv_w = context.OpLoad(
+            context.F32[1], context.OpAccessChain(context.input_f32, context.frag_coord, context.ConstU32(3U)));
+        if (component == 2) {
             return inv_w;
         }
         const Id ij =
-            ctx.OpCompositeExtract(ctx.F32[1], ctx.OpLoad(ctx.F32[3], ctx.bary_coord), comp + 1);
-        return ctx.OpFMul(ctx.F32[1], ij, inv_w);
+            context.OpCompositeExtract(context.F32[1], context.OpLoad(context.F32[3], context.bary_coord), component + 1);
+        return context.OpFMul(context.F32[1], ij, inv_w);
     }
     default:
-        UNREACHABLE_MSG("Read attribute {}", attr);
+        UNREACHABLE_MSG("Read attribute {}", attribute);
     }
 }
 
-Id EmitGetAttributeU1(EmitContext& ctx, IR::Attribute attr, u32 comp) {
-    ASSERT(comp == 0);
-    switch (attr) {
+Id EmitGetAttributeU1(EmitContext& context, IR::Attribute attribute, u32 component) {
+    ASSERT(component == 0);
+    switch (attribute) {
     case IR::Attribute::IsFrontFace:
-        return ctx.OpLoad(ctx.U1[1], ctx.front_facing);
+        return context.OpLoad(context.U1[1], context.front_facing);
     case IR::Attribute::IsHelperInvocation:
-        return ctx.OpLoad(ctx.U1[1], ctx.helper_invocation);
+        return context.OpLoad(context.U1[1], context.helper_invocation);
     default:
-        UNREACHABLE_MSG("Unsupported U1 attribute {}", attr);
+        UNREACHABLE_MSG("Unsupported U1 attribute {}", attribute);
     }
 }
 
-Id EmitGetAttributeU32(EmitContext& ctx, IR::Attribute attr, u32 comp) {
-    switch (attr) {
+Id EmitGetAttributeU32(EmitContext& context, IR::Attribute attribute, u32 component) {
+    switch (attribute) {
     case IR::Attribute::VertexId:
-        return ctx.OpLoad(ctx.U32[1], ctx.vertex_index);
+        return context.OpLoad(context.U32[1], context.vertex_index);
     case IR::Attribute::InstanceId:
-        return ctx.OpLoad(ctx.U32[1], ctx.instance_id);
+        return context.OpLoad(context.U32[1], context.instance_id);
     case IR::Attribute::BaseVertex:
-        return ctx.OpLoad(ctx.U32[1], ctx.base_vertex);
+        return context.OpLoad(context.U32[1], context.base_vertex);
     case IR::Attribute::BaseInstance:
-        return ctx.OpLoad(ctx.U32[1], ctx.base_instance);
+        return context.OpLoad(context.U32[1], context.base_instance);
     case IR::Attribute::WorkgroupIndex:
-        return ctx.workgroup_index_id;
+        return context.workgroup_index_id;
     case IR::Attribute::WorkgroupId:
-        return ctx.OpCompositeExtract(ctx.U32[1], ctx.OpLoad(ctx.U32[3], ctx.workgroup_id), comp);
+        return context.OpCompositeExtract(context.U32[1], context.OpLoad(context.U32[3], context.workgroup_id), component);
     case IR::Attribute::LocalInvocationId:
-        return ctx.OpCompositeExtract(ctx.U32[1], ctx.OpLoad(ctx.U32[3], ctx.local_invocation_id),
-                                      comp);
+        return context.OpCompositeExtract(context.U32[1], context.OpLoad(context.U32[3], context.local_invocation_id),
+                                      component);
     case IR::Attribute::LocalInvocationIndex:
-        return ctx.OpLoad(ctx.U32[1], ctx.local_invocation_index);
+        return context.OpLoad(context.U32[1], context.local_invocation_index);
     case IR::Attribute::SampleIndex:
-        return ctx.OpLoad(ctx.U32[1], ctx.sample_index);
+        return context.OpLoad(context.U32[1], context.sample_index);
     case IR::Attribute::SampleMask:
-        return ctx.OpLoad(ctx.U32[1],
-                          ctx.OpAccessChain(ctx.input_u32, ctx.sample_mask_in, ctx.u32_zero_value));
+        return context.OpLoad(context.U32[1],
+                          context.OpAccessChain(context.input_u32, context.sample_mask_in, context.u32_zero_value));
     case IR::Attribute::RenderTargetIndex:
-        return ctx.OpLoad(ctx.U32[1], ctx.output_layer);
+        return context.OpLoad(context.U32[1], context.output_layer);
     case IR::Attribute::PrimitiveId:
-        return ctx.OpLoad(ctx.U32[1], ctx.primitive_id);
+        return context.OpLoad(context.U32[1], context.primitive_id);
     case IR::Attribute::InvocationId:
-        ASSERT(ctx.info.sw_stage == SwStage::Geometry ||
-               ctx.info.sw_stage == SwStage::TessellationControl);
-        return ctx.OpLoad(ctx.U32[1], ctx.invocation_id);
+        ASSERT(context.info.sw_stage == SwStage::Geometry ||
+               context.info.sw_stage == SwStage::TessellationControl);
+        return context.OpLoad(context.U32[1], context.invocation_id);
     case IR::Attribute::SubgroupLtMask:
-        return ctx.OpLoad(
-            ctx.U32[1], ctx.OpAccessChain(ctx.input_u32, ctx.subgroup_lt_mask, ctx.ConstU32(comp)));
+        return context.OpLoad(
+            context.U32[1], context.OpAccessChain(context.input_u32, context.subgroup_lt_mask, context.ConstU32(component)));
     case IR::Attribute::PatchVertices:
-        ASSERT(ctx.info.sw_stage == SwStage::TessellationControl);
-        return ctx.OpLoad(ctx.U32[1], ctx.patch_vertices);
+        ASSERT(context.info.sw_stage == SwStage::TessellationControl);
+        return context.OpLoad(context.U32[1], context.patch_vertices);
     case IR::Attribute::PackedHullInvocationInfo: {
-        ASSERT(ctx.info.sw_stage == SwStage::TessellationControl);
-        // Patch id in the VGT group [7:0] (0 here: addresses are within the patch), output
-        // control point [12:8]. A passthrough shader runs once per patch on GCN but once per
+        ASSERT(context.info.sw_stage == SwStage::TessellationControl);
+        // Patch id in the VGT group [7:0] (0 here: addresses are within the lod), output
+        // control point [12:8]. A passthrough shader runs once per lod on GCN but once per
         // control point here: all of them see 0.
-        if (ctx.runtime_info.sw.tcs.IsPassthrough()) {
-            return ctx.u32_zero_value;
+        if (context.runtime_info.sw.tcs.IsPassthrough()) {
+            return context.u32_zero_value;
         } else {
-            const Id invocation_id = ctx.OpLoad(ctx.U32[1], ctx.invocation_id);
-            return ctx.OpShiftLeftLogical(ctx.U32[1], invocation_id, ctx.ConstU32(8u));
+            const Id invocation_id = context.OpLoad(context.U32[1], context.invocation_id);
+            return context.OpShiftLeftLogical(context.U32[1], invocation_id, context.ConstU32(8u));
         }
     }
     default:
-        UNREACHABLE_MSG("Read U32 attribute {}", attr);
+        UNREACHABLE_MSG("Read U32 attribute {}", attribute);
     }
 }
 
-Id EmitGetOutputAttribute(EmitContext& ctx, IR::Attribute attr, u32 comp) {
-    const u32 index{u32(attr) - u32(IR::Attribute::RenderTarget0)};
-    const auto& info{ctx.frag_outputs.at(index)};
-    ASSERT(info.num_components > comp);
+Id EmitGetOutputAttribute(EmitContext& context, IR::Attribute attribute, u32 component) {
+    const u32 slot{u32(attribute) - u32(IR::Attribute::RenderTarget0)};
+    const auto& details{context.frag_outputs.at(slot)};
+    ASSERT(details.num_components > component);
     Id value;
-    if (info.num_components == 1) {
-        value = ctx.OpLoad(info.component_type, info.id);
+    if (details.num_components == 1) {
+        value = context.OpLoad(details.component_type, details.id);
     } else {
-        value = ctx.OpLoad(
-            info.component_type,
-            ctx.OpAccessChain(info.pointer_type, info.id, ctx.ConstU32(comp)));
+        value = context.OpLoad(
+            details.component_type,
+            context.OpAccessChain(details.pointer_type, details.id, context.ConstU32(component)));
     }
-    if (info.is_integer) {
-        value = ctx.OpBitcast(ctx.F32[1], value);
+    if (details.is_integer) {
+        value = context.OpBitcast(context.F32[1], value);
     }
     return value;
 }
 
-void EmitSetAttribute(EmitContext& ctx, IR::Attribute attr, Id value, u32 element) {
-    const auto op_store = [&](Id pointer) {
-        const auto [component_type, is_integer] = OutputAttrComponentType(ctx, attr);
+void EmitSetAttribute(EmitContext& context, IR::Attribute attribute, Id value, u32 element) {
+    const auto store_component = [&](Id ptr) {
+        const auto [component_type, is_integer] = OutputAttrComponentType(context, attribute);
         if (is_integer) {
-            ctx.OpStore(pointer, ctx.OpBitcast(component_type, value));
+            context.OpStore(ptr, context.OpBitcast(component_type, value));
         } else {
-            ctx.OpStore(pointer, value);
+            context.OpStore(ptr, value);
         }
     };
-    if (IR::IsParam(attr)) {
-        const u32 attr_index{u32(attr) - u32(IR::Attribute::Param0)};
-        if (ctx.hw_stage == HwStage::Local) {
-            const auto component_ptr = ctx.TypePointer(spv::StorageClass::Output, ctx.F32[1]);
-            return op_store(ctx.OpAccessChain(component_ptr, ctx.output_attr_array,
-                                              ctx.ConstU32(attr_index), ctx.ConstU32(element)));
+    if (IR::IsParam(attribute)) {
+        const u32 attr_index{u32(attribute) - u32(IR::Attribute::Param0)};
+        if (context.hw_stage == HwStage::Local) {
+            const auto component_ptr = context.TypePointer(spv::StorageClass::Output, context.F32[1]);
+            return store_component(context.OpAccessChain(component_ptr, context.output_attr_array,
+                                              context.ConstU32(attr_index), context.ConstU32(element)));
         } else {
-            const auto& info{ctx.output_params.at(attr_index)};
-            ASSERT(info.num_components > 0);
-            if (info.num_components == 1) {
-                return op_store(info.id);
+            const auto& details{context.output_params.at(attr_index)};
+            ASSERT(details.num_components > 0);
+            if (details.num_components == 1) {
+                return store_component(details.id);
             } else {
-                return op_store(
-                    ctx.OpAccessChain(info.pointer_type, info.id, ctx.ConstU32(element)));
+                return store_component(
+                    context.OpAccessChain(details.pointer_type, details.id, context.ConstU32(element)));
             }
         }
     }
-    if (IR::IsMrt(attr)) {
-        const u32 index{u32(attr) - u32(IR::Attribute::RenderTarget0)};
-        const auto& info{ctx.frag_outputs.at(index)};
+    if (IR::IsMrt(attribute)) {
+        const u32 slot{u32(attribute) - u32(IR::Attribute::RenderTarget0)};
+        const auto& details{context.frag_outputs.at(slot)};
         if (!AbiV2::Enabled() && element < 3 &&
-            ctx.runtime_info.hw.fs.color_buffers[index].blend_self_scale) {
+            context.runtime_info.hw.fs.color_buffers[slot].blend_self_scale) {
             // GCN's factor-scaled min/max blend: min/max(src*src, dst*dst).
-            value = ctx.OpFMul(ctx.F32[1], value, value);
+            value = context.OpFMul(context.F32[1], value, value);
         }
-        if (info.num_components == 1) {
-            return op_store(info.id);
+        if (details.num_components == 1) {
+            return store_component(details.id);
         } else {
-            return op_store(ctx.OpAccessChain(info.pointer_type, info.id, ctx.ConstU32(element)));
+            return store_component(context.OpAccessChain(details.pointer_type, details.id, context.ConstU32(element)));
         }
     }
-    switch (attr) {
+    switch (attribute) {
     case IR::Attribute::Position0:
-        return op_store(
-            ctx.OpAccessChain(ctx.output_f32, ctx.output_position, ctx.ConstU32(element)));
+        return store_component(
+            context.OpAccessChain(context.output_f32, context.output_position, context.ConstU32(element)));
     case IR::Attribute::ClipDistance:
-        return op_store(
-            ctx.OpAccessChain(ctx.output_f32, ctx.clip_distances, ctx.ConstU32(element)));
+        return store_component(
+            context.OpAccessChain(context.output_f32, context.clip_distances, context.ConstU32(element)));
     case IR::Attribute::CullDistance:
-        return op_store(
-            ctx.OpAccessChain(ctx.output_f32, ctx.cull_distances, ctx.ConstU32(element)));
+        return store_component(
+            context.OpAccessChain(context.output_f32, context.cull_distances, context.ConstU32(element)));
     case IR::Attribute::PointSize:
-        return op_store(ctx.output_point_size);
+        return store_component(context.output_point_size);
     case IR::Attribute::RenderTargetIndex:
-        return op_store(ctx.output_layer);
+        return store_component(context.output_layer);
     case IR::Attribute::ViewportIndex:
-        return op_store(ctx.output_viewport_index);
+        return store_component(context.output_viewport_index);
     case IR::Attribute::Depth:
-        return op_store(ctx.frag_depth);
+        return store_component(context.frag_depth);
     case IR::Attribute::SampleMask:
-        return op_store(ctx.OpAccessChain(ctx.output_u32, ctx.sample_mask, ctx.u32_zero_value));
+        return store_component(context.OpAccessChain(context.output_u32, context.sample_mask, context.u32_zero_value));
     case IR::Attribute::StencilRef:
-        if (ctx.profile.supports_shader_stencil_export) {
-            return op_store(ctx.stencil_ref);
+        if (context.profile.supports_shader_stencil_export) {
+            return store_component(context.stencil_ref);
         }
         return;
     default:
-        UNREACHABLE_MSG("Write attribute {}", attr);
+        UNREACHABLE_MSG("Write attribute {}", attribute);
     }
 }
 
-Id EmitGetTessGenericAttribute(EmitContext& ctx, Id vertex_index, Id attr_index, Id comp_index) {
-    const auto attr_comp_ptr = ctx.TypePointer(spv::StorageClass::Input, ctx.F32[1]);
-    return ctx.OpLoad(ctx.F32[1], ctx.OpAccessChain(attr_comp_ptr, ctx.input_attr_array,
+Id EmitGetTessGenericAttribute(EmitContext& context, Id vertex_index, Id attr_index, Id comp_index) {
+    const auto attr_comp_ptr = context.TypePointer(spv::StorageClass::Input, context.F32[1]);
+    return context.OpLoad(context.F32[1], context.OpAccessChain(attr_comp_ptr, context.input_attr_array,
                                                     vertex_index, attr_index, comp_index));
 }
 
-Id EmitReadTcsGenericOuputAttribute(EmitContext& ctx, Id vertex_index, Id attr_index,
+Id EmitReadTcsGenericOuputAttribute(EmitContext& context, Id vertex_index, Id attr_index,
                                     Id comp_index) {
-    const auto attr_comp_ptr = ctx.TypePointer(spv::StorageClass::Output, ctx.F32[1]);
-    return ctx.OpLoad(ctx.F32[1], ctx.OpAccessChain(attr_comp_ptr, ctx.output_attr_array,
+    const auto attr_comp_ptr = context.TypePointer(spv::StorageClass::Output, context.F32[1]);
+    return context.OpLoad(context.F32[1], context.OpAccessChain(attr_comp_ptr, context.output_attr_array,
                                                     vertex_index, attr_index, comp_index));
 }
 
-void EmitSetTcsGenericAttribute(EmitContext& ctx, Id value, Id attr_index, Id comp_index) {
+void EmitSetTcsGenericAttribute(EmitContext& context, Id value, Id attr_index, Id comp_index) {
     // The control point is the invocation's.
-    const auto component_ptr = ctx.TypePointer(spv::StorageClass::Output, ctx.F32[1]);
-    Id pointer =
-        ctx.OpAccessChain(component_ptr, ctx.output_attr_array,
-                          ctx.OpLoad(ctx.U32[1], ctx.invocation_id), attr_index, comp_index);
-    ctx.OpStore(pointer, value);
+    const auto component_ptr = context.TypePointer(spv::StorageClass::Output, context.F32[1]);
+    Id ptr =
+        context.OpAccessChain(component_ptr, context.output_attr_array,
+                          context.OpLoad(context.U32[1], context.invocation_id), attr_index, comp_index);
+    context.OpStore(ptr, value);
 }
 
-Id EmitGetPatch(EmitContext& ctx, IR::Patch patch) {
-    const u32 index{IR::GenericPatchIndex(patch)};
-    const Id element{ctx.ConstU32(IR::GenericPatchElement(patch))};
-    const Id type{ctx.sw_stage == SwStage::TessellationControl ? ctx.output_f32 : ctx.input_f32};
-    const Id pointer{ctx.OpAccessChain(type, ctx.patches.at(index), element)};
-    return ctx.OpLoad(ctx.F32[1], pointer);
+Id EmitGetPatch(EmitContext& context, IR::Patch lod) {
+    const u32 slot{IR::GenericPatchIndex(lod)};
+    const Id element{context.ConstU32(IR::GenericPatchElement(lod))};
+    const Id type{context.sw_stage == SwStage::TessellationControl ? context.output_f32 : context.input_f32};
+    const Id ptr{context.OpAccessChain(type, context.patches.at(slot), element)};
+    return context.OpLoad(context.F32[1], ptr);
 }
 
-void EmitSetPatch(EmitContext& ctx, IR::Patch patch, Id value) {
-    const Id pointer{[&] {
-        if (IR::IsGeneric(patch)) {
-            const u32 index{IR::GenericPatchIndex(patch)};
-            const Id element{ctx.ConstU32(IR::GenericPatchElement(patch))};
-            return ctx.OpAccessChain(ctx.output_f32, ctx.patches.at(index), element);
+void EmitSetPatch(EmitContext& context, IR::Patch lod, Id value) {
+    const Id ptr{[&] {
+        if (IR::IsGeneric(lod)) {
+            const u32 slot{IR::GenericPatchIndex(lod)};
+            const Id element{context.ConstU32(IR::GenericPatchElement(lod))};
+            return context.OpAccessChain(context.output_f32, context.patches.at(slot), element);
         }
-        switch (patch) {
-        case IR::Patch::TessellationLodLeft:
+        switch (lod) {
         case IR::Patch::TessellationLodRight:
-        case IR::Patch::TessellationLodTop:
-        case IR::Patch::TessellationLodBottom: {
-            const u32 index{static_cast<u32>(patch) - u32(IR::Patch::TessellationLodLeft)};
-            const Id index_id{ctx.ConstU32(index)};
-            return ctx.OpAccessChain(ctx.output_f32, ctx.output_tess_level_outer, index_id);
+        case IR::Patch::TessellationLodBottom:
+        case IR::Patch::TessellationLodLeft:
+        case IR::Patch::TessellationLodTop: {
+            const u32 slot{static_cast<u32>(lod) - u32(IR::Patch::TessellationLodLeft)};
+            const Id index_id{context.ConstU32(slot)};
+            return context.OpAccessChain(context.output_f32, context.output_tess_level_outer, index_id);
         }
         case IR::Patch::TessellationLodInteriorU:
-            return ctx.OpAccessChain(ctx.output_f32, ctx.output_tess_level_inner,
-                                     ctx.u32_zero_value);
+            return context.OpAccessChain(context.output_f32, context.output_tess_level_inner,
+                                     context.u32_zero_value);
         case IR::Patch::TessellationLodInteriorV:
-            return ctx.OpAccessChain(ctx.output_f32, ctx.output_tess_level_inner, ctx.ConstU32(1u));
+            return context.OpAccessChain(context.output_f32, context.output_tess_level_inner, context.ConstU32(1u));
         default:
-            UNREACHABLE_MSG("Patch {}", u32(patch));
+            UNREACHABLE_MSG("Patch {}", u32(lod));
         }
     }()};
-    ctx.OpStore(pointer, value);
+    context.OpStore(ptr, value);
 }
 
-/// The buffer index with the binding's offset below the alignment (push data) added.
-static Id WithBufferOffset(EmitContext& ctx, const EmitContext::BufferDefinition& buffer,
-                           PointerSize size, Id address) {
-    if (const Id offset = buffer.Offset(size); Sirit::ValidId(offset)) {
-        address = ctx.OpIAdd(ctx.U32[1], address, offset);
+/// The bound slot with the binding's offset below the alignment (push data) added.
+static Id WithBufferOffset(EmitContext& context, const EmitContext::BufferDefinition& bound,
+                           PointerSize size, Id byte_addr) {
+    if (const Id offset = bound.Offset(size); Sirit::ValidId(offset)) {
+        byte_addr = context.OpIAdd(context.U32[1], byte_addr, offset);
     }
-    return address;
+    return byte_addr;
 }
 
-// BB_LAYER_MEMORY: accesses of paged buffers (EmitContext::PagedPointer). `index` is in
+// BB_LAYER_MEMORY: accesses of paged buffers (EmitContext::PagedPointer). `slot` is in
 // units of the access (as for the bound buffers); zero is read where the guard fails.
-static Id PagedLoad(EmitContext& ctx, const EmitContext::BufferDefinition& buffer, Id index,
+static Id PagedLoad(EmitContext& context, const EmitContext::BufferDefinition& bound, Id slot,
                     u32 bytes, Id type, Id zero) {
-    const Id byte_offset =
-        ctx.OpShiftLeftLogical(ctx.U32[1], index, ctx.ConstU32(u32(std::countr_zero(bytes))));
-    const auto access = ctx.PagedPointer(buffer, byte_offset, bytes, type);
-    const Id value = ctx.OpLoad(type, access.pointer, spv::MemoryAccessMask::Aligned, bytes);
-    return ctx.OpSelect(type, access.guard, value, zero);
+    const Id offset_bytes =
+        context.OpShiftLeftLogical(context.U32[1], slot, context.ConstU32(u32(std::countr_zero(bytes))));
+    const auto access = context.PagedPointer(bound, offset_bytes, bytes, type);
+    const Id value = context.OpLoad(type, access.pointer, spv::MemoryAccessMask::Aligned, bytes);
+    return context.OpSelect(type, access.guard, value, zero);
 }
 
-/// The game's buffer copy shader: its destinations include data the CPU reads, so the guest
+/// The game's bound copy shader: its destinations include data the CPU reads, so the guest
 /// bytes are written as well as the VRAM view (other shaders keep the mirror bookkeeping).
-static bool IsBufferCopyShader(const EmitContext& ctx) {
-    return ctx.profile.buffer_copy_shader_hash != 0 &&
-           ctx.info.pgm_hash == ctx.profile.buffer_copy_shader_hash;
+static bool IsBufferCopyShader(const EmitContext& context) {
+    return context.profile.buffer_copy_shader_hash != 0 &&
+           context.info.pgm_hash == context.profile.buffer_copy_shader_hash;
 }
 
-static void PagedStore(EmitContext& ctx, const EmitContext::BufferDefinition& buffer, Id index,
+static void PagedStore(EmitContext& context, const EmitContext::BufferDefinition& bound, Id slot,
                        u32 bytes, Id type, Id value) {
-    const Id byte_offset =
-        ctx.OpShiftLeftLogical(ctx.U32[1], index, ctx.ConstU32(u32(std::countr_zero(bytes))));
-    const auto access = ctx.PagedPointer(buffer, byte_offset, bytes, type);
-    ctx.OpStore(access.pointer, value, spv::MemoryAccessMask::Aligned, bytes);
-    if (IsBufferCopyShader(ctx)) {
-        const auto guest = ctx.PagedPointer(buffer, byte_offset, bytes, type, true);
-        ctx.OpStore(guest.pointer, value, spv::MemoryAccessMask::Aligned, bytes);
+    const Id offset_bytes =
+        context.OpShiftLeftLogical(context.U32[1], slot, context.ConstU32(u32(std::countr_zero(bytes))));
+    const auto access = context.PagedPointer(bound, offset_bytes, bytes, type);
+    context.OpStore(access.pointer, value, spv::MemoryAccessMask::Aligned, bytes);
+    if (IsBufferCopyShader(context)) {
+        const auto guest = context.PagedPointer(bound, offset_bytes, bytes, type, true);
+        context.OpStore(guest.pointer, value, spv::MemoryAccessMask::Aligned, bytes);
     }
 }
 
 /// 32-bit loads of N consecutive dwords.
 template <u32 N, PointerType alias>
-static Id EmitLoadBufferB32xN(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
-    const auto& spv_buffer = ctx.buffers[handle];
-    address = WithBufferOffset(ctx, spv_buffer, PointerSize::B32, address);
-    const auto& data_types = alias == PointerType::U32 ? ctx.U32 : ctx.F32;
-    const auto [id, pointer_type] = spv_buffer.Alias(alias);
+static Id EmitLoadBufferB32xN(EmitContext& context, IR::Inst* instruction, u32 buf_index, Id byte_addr) {
+    const auto& bound_buffer = context.buffers[buf_index];
+    byte_addr = WithBufferOffset(context, bound_buffer, PointerSize::B32, byte_addr);
+    const auto& component_types = alias == PointerType::U32 ? context.U32 : context.F32;
+    const auto [id, ptr_type] = bound_buffer.Alias(alias);
 
-    boost::container::static_vector<Id, N> ids;
-    if (spv_buffer.paged) {
+    boost::container::static_vector<Id, N> loaded_ids;
+    if (bound_buffer.paged) {
         // One page table lookup for the dwords of a page (PagedDwords).
-        const Id zero = alias == PointerType::U32 ? ctx.u32_zero_value : ctx.f32_zero_value;
-        const Id byte_offset = ctx.OpShiftLeftLogical(ctx.U32[1], address, ctx.ConstU32(2U));
-        for (const auto& access : ctx.PagedDwords(spv_buffer, byte_offset, N, data_types[1])) {
+        const Id zero = alias == PointerType::U32 ? context.u32_zero_value : context.f32_zero_value;
+        const Id offset_bytes = context.OpShiftLeftLogical(context.U32[1], byte_addr, context.ConstU32(2U));
+        for (const auto& access : context.PagedDwords(bound_buffer, offset_bytes, N, component_types[1])) {
             const Id value =
-                ctx.OpLoad(data_types[1], access.pointer, spv::MemoryAccessMask::Aligned, 4U);
-            ids.push_back(ctx.OpSelect(data_types[1], access.guard, value, zero));
+                context.OpLoad(component_types[1], access.pointer, spv::MemoryAccessMask::Aligned, 4U);
+            loaded_ids.push_back(context.OpSelect(component_types[1], access.guard, value, zero));
         }
-        return N == 1 ? ids[0] : ctx.OpCompositeConstruct(data_types[N], ids);
+        return N == 1 ? loaded_ids[0] : context.OpCompositeConstruct(component_types[N], loaded_ids);
     }
     for (u32 i = 0; i < N; i++) {
-        const Id index_i = i == 0 ? address : ctx.OpIAdd(ctx.U32[1], address, ctx.ConstU32(i));
-        const Id ptr_i = ctx.OpAccessChain(pointer_type, id, ctx.u32_zero_value, index_i);
-        const Id result_i = ctx.OpLoad(data_types[1], ptr_i);
-        ids.push_back(result_i);
+        const Id address_i = i == 0 ? byte_addr : context.OpIAdd(context.U32[1], byte_addr, context.ConstU32(i));
+        const Id address_ptr = context.OpAccessChain(ptr_type, id, context.u32_zero_value, address_i);
+        const Id loaded_i = context.OpLoad(component_types[1], address_ptr);
+        loaded_ids.push_back(loaded_i);
     }
 
-    const Id result = N == 1 ? ids[0] : ctx.OpCompositeConstruct(data_types[N], ids);
+    const Id result = N == 1 ? loaded_ids[0] : context.OpCompositeConstruct(component_types[N], loaded_ids);
     return result;
 }
 
 /// An 8/16/64-bit load; `zero` makes the value of failed paged reads, `first_index` is the
-/// buffer struct's member index constant.
+/// bound struct's member slot constant.
 template <typename MakeZero>
-static Id LoadScalar(EmitContext& ctx, u32 handle, Id address, PointerSize size, PointerType alias,
+static Id LoadScalar(EmitContext& context, u32 buf_index, Id byte_addr, PointerSize size, PointerType alias,
                      u32 bytes, Id type, MakeZero&& zero, Id first_index) {
-    const auto& buffer = ctx.buffers[handle];
-    address = WithBufferOffset(ctx, buffer, size, address);
-    if (buffer.paged) {
-        return PagedLoad(ctx, buffer, address, bytes, type, zero());
+    const auto& bound = context.buffers[buf_index];
+    byte_addr = WithBufferOffset(context, bound, size, byte_addr);
+    if (bound.paged) {
+        return PagedLoad(context, bound, byte_addr, bytes, type, zero());
     }
-    const auto [id, pointer_type] = buffer.Alias(alias);
-    const Id ptr{ctx.OpAccessChain(pointer_type, id, first_index, address)};
-    return ctx.OpLoad(type, ptr);
+    const auto [id, ptr_type] = bound.Alias(alias);
+    const Id ptr{context.OpAccessChain(ptr_type, id, first_index, byte_addr)};
+    return context.OpLoad(type, ptr);
 }
 
-static void StoreScalar(EmitContext& ctx, u32 handle, Id address, PointerSize size,
+static void StoreScalar(EmitContext& context, u32 buf_index, Id byte_addr, PointerSize size,
                         PointerType alias, u32 bytes, Id type, Id value, Id first_index) {
-    const auto& buffer = ctx.buffers[handle];
-    address = WithBufferOffset(ctx, buffer, size, address);
-    if (buffer.paged) {
-        PagedStore(ctx, buffer, address, bytes, type, value);
+    const auto& bound = context.buffers[buf_index];
+    byte_addr = WithBufferOffset(context, bound, size, byte_addr);
+    if (bound.paged) {
+        PagedStore(context, bound, byte_addr, bytes, type, value);
         return;
     }
-    const auto [id, pointer_type] = buffer.Alias(alias);
-    const Id ptr{ctx.OpAccessChain(pointer_type, id, first_index, address)};
-    ctx.OpStore(ptr, value);
+    const auto [id, ptr_type] = bound.Alias(alias);
+    const Id ptr{context.OpAccessChain(ptr_type, id, first_index, byte_addr)};
+    context.OpStore(ptr, value);
 }
 
-Id EmitLoadBufferU8(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
-    return LoadScalar(ctx, handle, address, PointerSize::B8, PointerType::U8, 1, ctx.U8,
-                      [&] { return ctx.Constant(ctx.U8, 0U); }, ctx.u32_zero_value);
+Id EmitLoadBufferU8(EmitContext& context, IR::Inst* instruction, u32 buf_index, Id byte_addr) {
+    return LoadScalar(context, buf_index, byte_addr, PointerSize::B8, PointerType::U8, 1, context.U8,
+                      [&] { return context.Constant(context.U8, 0U); }, context.u32_zero_value);
 }
 
-Id EmitLoadBufferU16(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
-    return LoadScalar(ctx, handle, address, PointerSize::B16, PointerType::U16, 2, ctx.U16,
-                      [&] { return ctx.Constant(ctx.U16, 0U); }, ctx.u32_zero_value);
+Id EmitLoadBufferU16(EmitContext& context, IR::Inst* instruction, u32 buf_index, Id byte_addr) {
+    return LoadScalar(context, buf_index, byte_addr, PointerSize::B16, PointerType::U16, 2, context.U16,
+                      [&] { return context.Constant(context.U16, 0U); }, context.u32_zero_value);
 }
 
-Id EmitLoadBufferU32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
-    return EmitLoadBufferB32xN<1, PointerType::U32>(ctx, inst, handle, address);
+Id EmitLoadBufferU32(EmitContext& context, IR::Inst* instruction, u32 buf_index, Id byte_addr) {
+    return EmitLoadBufferB32xN<1, PointerType::U32>(context, instruction, buf_index, byte_addr);
 }
 
-Id EmitLoadBufferU32x2(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
-    return EmitLoadBufferB32xN<2, PointerType::U32>(ctx, inst, handle, address);
+Id EmitLoadBufferU32x2(EmitContext& context, IR::Inst* instruction, u32 buf_index, Id byte_addr) {
+    return EmitLoadBufferB32xN<2, PointerType::U32>(context, instruction, buf_index, byte_addr);
 }
 
-Id EmitLoadBufferU32x3(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
-    return EmitLoadBufferB32xN<3, PointerType::U32>(ctx, inst, handle, address);
+Id EmitLoadBufferU32x3(EmitContext& context, IR::Inst* instruction, u32 buf_index, Id byte_addr) {
+    return EmitLoadBufferB32xN<3, PointerType::U32>(context, instruction, buf_index, byte_addr);
 }
 
-Id EmitLoadBufferU32x4(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
-    return EmitLoadBufferB32xN<4, PointerType::U32>(ctx, inst, handle, address);
+Id EmitLoadBufferU32x4(EmitContext& context, IR::Inst* instruction, u32 buf_index, Id byte_addr) {
+    return EmitLoadBufferB32xN<4, PointerType::U32>(context, instruction, buf_index, byte_addr);
 }
 
-Id EmitLoadBufferU64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
-    return LoadScalar(ctx, handle, address, PointerSize::B64, PointerType::U64, 8, ctx.U64,
-                      [&] { return ctx.u64_zero_value; }, ctx.u64_zero_value);
+Id EmitLoadBufferU64(EmitContext& context, IR::Inst* instruction, u32 buf_index, Id byte_addr) {
+    return LoadScalar(context, buf_index, byte_addr, PointerSize::B64, PointerType::U64, 8, context.U64,
+                      [&] { return context.u64_zero_value; }, context.u64_zero_value);
 }
 
-Id EmitLoadBufferF32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
-    return EmitLoadBufferB32xN<1, PointerType::F32>(ctx, inst, handle, address);
+Id EmitLoadBufferF32(EmitContext& context, IR::Inst* instruction, u32 buf_index, Id byte_addr) {
+    return EmitLoadBufferB32xN<1, PointerType::F32>(context, instruction, buf_index, byte_addr);
 }
 
-Id EmitLoadBufferF32x2(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
-    return EmitLoadBufferB32xN<2, PointerType::F32>(ctx, inst, handle, address);
+Id EmitLoadBufferF32x2(EmitContext& context, IR::Inst* instruction, u32 buf_index, Id byte_addr) {
+    return EmitLoadBufferB32xN<2, PointerType::F32>(context, instruction, buf_index, byte_addr);
 }
 
-Id EmitLoadBufferF32x3(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
-    return EmitLoadBufferB32xN<3, PointerType::F32>(ctx, inst, handle, address);
+Id EmitLoadBufferF32x3(EmitContext& context, IR::Inst* instruction, u32 buf_index, Id byte_addr) {
+    return EmitLoadBufferB32xN<3, PointerType::F32>(context, instruction, buf_index, byte_addr);
 }
 
-Id EmitLoadBufferF32x4(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
-    return EmitLoadBufferB32xN<4, PointerType::F32>(ctx, inst, handle, address);
+Id EmitLoadBufferF32x4(EmitContext& context, IR::Inst* instruction, u32 buf_index, Id byte_addr) {
+    return EmitLoadBufferB32xN<4, PointerType::F32>(context, instruction, buf_index, byte_addr);
 }
 
-Id EmitLoadBufferFormatF32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
+Id EmitLoadBufferFormatF32(EmitContext& context, IR::Inst* instruction, u32 buf_index, Id byte_addr) {
     UNREACHABLE_MSG("SPIR-V instruction");
 }
 
 template <u32 N, PointerType alias>
-static void EmitStoreBufferB32xN(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address,
+static void EmitStoreBufferB32xN(EmitContext& context, IR::Inst* instruction, u32 buf_index, Id byte_addr,
                                  Id value) {
-    const auto& spv_buffer = ctx.buffers[handle];
-    address = WithBufferOffset(ctx, spv_buffer, PointerSize::B32, address);
-    const auto& data_types = alias == PointerType::U32 ? ctx.U32 : ctx.F32;
-    const auto [id, pointer_type] = spv_buffer.Alias(alias);
+    const auto& bound_buffer = context.buffers[buf_index];
+    byte_addr = WithBufferOffset(context, bound_buffer, PointerSize::B32, byte_addr);
+    const auto& component_types = alias == PointerType::U32 ? context.U32 : context.F32;
+    const auto [id, ptr_type] = bound_buffer.Alias(alias);
 
-    if (spv_buffer.paged) {
+    if (bound_buffer.paged) {
         // One page table lookup for the dwords of a page (PagedDwords), the VRAM view's and
-        // (the game's buffer copy shader) the guest bytes'.
-        const Id byte_offset = ctx.OpShiftLeftLogical(ctx.U32[1], address, ctx.ConstU32(2U));
+        // (the game's bound copy shader) the guest bytes'.
+        const Id offset_bytes = context.OpShiftLeftLogical(context.U32[1], byte_addr, context.ConstU32(2U));
         const auto value_at = [&](u32 i) {
-            return N == 1 ? value : ctx.OpCompositeExtract(data_types[1], value, i);
+            return N == 1 ? value : context.OpCompositeExtract(component_types[1], value, i);
         };
         const auto store_all = [&](bool guest_write) {
             const auto accesses =
-                ctx.PagedDwords(spv_buffer, byte_offset, N, data_types[1], guest_write);
+                context.PagedDwords(bound_buffer, offset_bytes, N, component_types[1], guest_write);
             for (u32 i = 0; i < N; i++) {
-                ctx.OpStore(accesses[i].pointer, value_at(i), spv::MemoryAccessMask::Aligned, 4U);
+                context.OpStore(accesses[i].pointer, value_at(i), spv::MemoryAccessMask::Aligned, 4U);
             }
         };
         store_all(false);
-        if (IsBufferCopyShader(ctx)) {
+        if (IsBufferCopyShader(context)) {
             store_all(true);
         }
         return;
     }
     for (u32 i = 0; i < N; i++) {
-        const Id index_i = i == 0 ? address : ctx.OpIAdd(ctx.U32[1], address, ctx.ConstU32(i));
-        const Id value_i = N == 1 ? value : ctx.OpCompositeExtract(data_types[1], value, i);
-        const Id ptr_i = ctx.OpAccessChain(pointer_type, id, ctx.u32_zero_value, index_i);
-        ctx.OpStore(ptr_i, value_i);
+        const Id address_i = i == 0 ? byte_addr : context.OpIAdd(context.U32[1], byte_addr, context.ConstU32(i));
+        const Id value_i = N == 1 ? value : context.OpCompositeExtract(component_types[1], value, i);
+        const Id address_ptr = context.OpAccessChain(ptr_type, id, context.u32_zero_value, address_i);
+        context.OpStore(address_ptr, value_i);
     }
 }
 
-void EmitStoreBufferU8(EmitContext& ctx, IR::Inst*, u32 handle, Id address, Id value) {
-    StoreScalar(ctx, handle, address, PointerSize::B8, PointerType::U8, 1, ctx.U8, value,
-                ctx.u32_zero_value);
+void EmitStoreBufferU8(EmitContext& context, IR::Inst*, u32 buf_index, Id byte_addr, Id value) {
+    StoreScalar(context, buf_index, byte_addr, PointerSize::B8, PointerType::U8, 1, context.U8, value,
+                context.u32_zero_value);
 }
 
-void EmitStoreBufferU16(EmitContext& ctx, IR::Inst*, u32 handle, Id address, Id value) {
-    StoreScalar(ctx, handle, address, PointerSize::B16, PointerType::U16, 2, ctx.U16, value,
-                ctx.u32_zero_value);
+void EmitStoreBufferU16(EmitContext& context, IR::Inst*, u32 buf_index, Id byte_addr, Id value) {
+    StoreScalar(context, buf_index, byte_addr, PointerSize::B16, PointerType::U16, 2, context.U16, value,
+                context.u32_zero_value);
 }
 
-void EmitStoreBufferU32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value) {
-    EmitStoreBufferB32xN<1, PointerType::U32>(ctx, inst, handle, address, value);
+void EmitStoreBufferU32(EmitContext& context, IR::Inst* instruction, u32 buf_index, Id byte_addr, Id value) {
+    EmitStoreBufferB32xN<1, PointerType::U32>(context, instruction, buf_index, byte_addr, value);
 }
 
-void EmitStoreBufferU32x2(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value) {
-    EmitStoreBufferB32xN<2, PointerType::U32>(ctx, inst, handle, address, value);
+void EmitStoreBufferU32x2(EmitContext& context, IR::Inst* instruction, u32 buf_index, Id byte_addr, Id value) {
+    EmitStoreBufferB32xN<2, PointerType::U32>(context, instruction, buf_index, byte_addr, value);
 }
 
-void EmitStoreBufferU32x3(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value) {
-    EmitStoreBufferB32xN<3, PointerType::U32>(ctx, inst, handle, address, value);
+void EmitStoreBufferU32x3(EmitContext& context, IR::Inst* instruction, u32 buf_index, Id byte_addr, Id value) {
+    EmitStoreBufferB32xN<3, PointerType::U32>(context, instruction, buf_index, byte_addr, value);
 }
 
-void EmitStoreBufferU32x4(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value) {
-    EmitStoreBufferB32xN<4, PointerType::U32>(ctx, inst, handle, address, value);
+void EmitStoreBufferU32x4(EmitContext& context, IR::Inst* instruction, u32 buf_index, Id byte_addr, Id value) {
+    EmitStoreBufferB32xN<4, PointerType::U32>(context, instruction, buf_index, byte_addr, value);
 }
 
-void EmitStoreBufferU64(EmitContext& ctx, IR::Inst*, u32 handle, Id address, Id value) {
-    StoreScalar(ctx, handle, address, PointerSize::B64, PointerType::U64, 8, ctx.U64, value,
-                ctx.u64_zero_value);
+void EmitStoreBufferU64(EmitContext& context, IR::Inst*, u32 buf_index, Id byte_addr, Id value) {
+    StoreScalar(context, buf_index, byte_addr, PointerSize::B64, PointerType::U64, 8, context.U64, value,
+                context.u64_zero_value);
 }
 
-void EmitStoreBufferF32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value) {
-    EmitStoreBufferB32xN<1, PointerType::F32>(ctx, inst, handle, address, value);
+void EmitStoreBufferF32(EmitContext& context, IR::Inst* instruction, u32 buf_index, Id byte_addr, Id value) {
+    EmitStoreBufferB32xN<1, PointerType::F32>(context, instruction, buf_index, byte_addr, value);
 }
 
-void EmitStoreBufferF32x2(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value) {
-    EmitStoreBufferB32xN<2, PointerType::F32>(ctx, inst, handle, address, value);
+void EmitStoreBufferF32x2(EmitContext& context, IR::Inst* instruction, u32 buf_index, Id byte_addr, Id value) {
+    EmitStoreBufferB32xN<2, PointerType::F32>(context, instruction, buf_index, byte_addr, value);
 }
 
-void EmitStoreBufferF32x3(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value) {
-    EmitStoreBufferB32xN<3, PointerType::F32>(ctx, inst, handle, address, value);
+void EmitStoreBufferF32x3(EmitContext& context, IR::Inst* instruction, u32 buf_index, Id byte_addr, Id value) {
+    EmitStoreBufferB32xN<3, PointerType::F32>(context, instruction, buf_index, byte_addr, value);
 }
 
-void EmitStoreBufferF32x4(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value) {
-    EmitStoreBufferB32xN<4, PointerType::F32>(ctx, inst, handle, address, value);
+void EmitStoreBufferF32x4(EmitContext& context, IR::Inst* instruction, u32 buf_index, Id byte_addr, Id value) {
+    EmitStoreBufferB32xN<4, PointerType::F32>(context, instruction, buf_index, byte_addr, value);
 }
 
-void EmitStoreBufferFormatF32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value) {
-    UNREACHABLE_MSG("SPIR-V instruction");
+void EmitStoreBufferFormatF32(EmitContext& context, IR::Inst* instruction, u32 buf_index,
+                              Id byte_addr, Id value) {
+    UNREACHABLE_MSG("SPIR-V has no format-converting store");
 }
 
-// Register accesses are gone after SSA construction.
-
-void EmitGetScalarRegister(EmitContext&) {
-    UNREACHABLE_MSG("Unreachable instruction");
-}
-
-void EmitSetScalarRegister(EmitContext&) {
-    UNREACHABLE_MSG("Unreachable instruction");
-}
-
-void EmitGetVectorRegister(EmitContext& ctx) {
-    UNREACHABLE_MSG("Unreachable instruction");
-}
-
-void EmitSetVectorRegister(EmitContext& ctx) {
-    UNREACHABLE_MSG("Unreachable instruction");
-}
-
-void EmitSetVirtualRegister(EmitContext& ctx) {
-    UNREACHABLE_MSG("Unreachable instruction");
-}
-
-void EmitGetVirtualRegister(EmitContext& ctx) {
-    UNREACHABLE_MSG("Unreachable instruction");
-}
-
-void EmitSetGotoVariable(EmitContext&) {
-    UNREACHABLE_MSG("Unreachable instruction");
-}
-
-void EmitGetGotoVariable(EmitContext&) {
-    UNREACHABLE_MSG("Unreachable instruction");
-}
+// Register accesses are gone after SSA construction: the remaining emitters are stubs.
+#define BB_DEAD_EMIT(name) void name(EmitContext&) { UNREACHABLE_MSG("SSA removed it"); }
+BB_DEAD_EMIT(EmitGetScalarRegister)
+BB_DEAD_EMIT(EmitSetScalarRegister)
+BB_DEAD_EMIT(EmitGetVectorRegister)
+BB_DEAD_EMIT(EmitSetVectorRegister)
+BB_DEAD_EMIT(EmitSetVirtualRegister)
+BB_DEAD_EMIT(EmitGetVirtualRegister)
+BB_DEAD_EMIT(EmitSetGotoVariable)
+BB_DEAD_EMIT(EmitGetGotoVariable)
+#undef BB_DEAD_EMIT
 
 } // namespace Shader::Backend::SPIRV
