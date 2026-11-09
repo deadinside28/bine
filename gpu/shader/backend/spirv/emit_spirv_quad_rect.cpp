@@ -112,12 +112,12 @@ public:
     void EmitQuadListTCS() {
         DefineEntry(spv::ExecutionModel::TessellationControl);
         const Id ptr_func_int{TypePointer(spv::StorageClass::Function, int_id)};
-        const Id invocation_id{OpLoad(int_id, gl_invocation_id)};
         const Id array_type{TypeArray(int_id, S32(4))};
         const Id order{ConstantComposite(array_type, S32(1), S32(2), S32(0), S32(3))};
         const Id indices{AddLocalVariable(TypePointer(spv::StorageClass::Function, array_type),
                                           spv::StorageClass::Function, order)};
         StoreUnitTessFactors();
+        const Id invocation_id{OpLoad(int_id, gl_invocation_id)};
         const Id ptr_out{TypePointer(spv::StorageClass::Output, vec4_id)};
         const Id ptr_in{TypePointer(spv::StorageClass::Input, vec4_id)};
         const Id index{OpLoad(int_id, OpAccessChain(ptr_func_int, indices, invocation_id))};
