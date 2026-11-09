@@ -16,7 +16,7 @@ namespace Shader {
 using PFN_SrtWalker = void PS4_SYSV_ABI (*)(const u32* /*user_data*/, u32* /*flat_dst*/);
 
 /// Makes `size` bytes of walker code at `ptr` executable; the function to call.
-PFN_SrtWalker RegisterWalkerCode(const u8* ptr, size_t size);
+PFN_SrtWalker RegisterWalkerCode(const u8* bine_ptr, size_t bine_size);
 
 struct PersistentSrtInfo {
     /// A fetch shader's vertex buffer descriptors kept in place (instance step rates).
@@ -30,8 +30,8 @@ struct PersistentSrtInfo {
     size_t walker_func_size{};
     u32 flattened_bufsize_dw = 16; ///< the user data registers, then the walked descriptors
 
-    void Serialize(Serialization::Archive& ar) const;
-    bool Deserialize(Serialization::Archive& ar);
+    void Serialize(Serialization::Archive& bine_ar) const;
+    bool Deserialize(Serialization::Archive& bine_ar);
 };
 
 } // namespace Shader

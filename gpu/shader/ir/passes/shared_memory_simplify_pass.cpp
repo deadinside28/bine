@@ -11,20 +11,26 @@ namespace Shader::Optimization {
 
 namespace {
 
-bool Is64BitSharedAtomic(IR::Opcode op) {
-    switch (op) {
+bool Is64BitSharedAtomic(IR::Opcode bine_op) {
+    switch (bine_op) {
+    case IR::Opcode::SharedAtomicXor64:
+    case IR::Opcode::SharedAtomicAnd64:
+    [[fallthrough]];
+    case IR::Opcode::SharedAtomicDec64:
     case IR::Opcode::SharedAtomicIAdd64:
+    [[fallthrough]];
     case IR::Opcode::SharedAtomicISub64:
     case IR::Opcode::SharedAtomicSMin64:
+    [[fallthrough]];
     case IR::Opcode::SharedAtomicUMin64:
     case IR::Opcode::SharedAtomicSMax64:
+    [[fallthrough]];
     case IR::Opcode::SharedAtomicUMax64:
     case IR::Opcode::SharedAtomicInc64:
-    case IR::Opcode::SharedAtomicDec64:
-    case IR::Opcode::SharedAtomicAnd64:
+    [[fallthrough]];
     case IR::Opcode::SharedAtomicOr64:
-    case IR::Opcode::SharedAtomicXor64:
     case IR::Opcode::SharedAtomicCmpSwap64:
+    [[fallthrough]];
         return true;
     default:
         return false;
@@ -32,74 +38,74 @@ bool Is64BitSharedAtomic(IR::Opcode op) {
 }
 
 /// The types shared atomics need (there are no 16-bit ones).
-IR::Type AtomicTypes(const IR::Program& program) {
-    IR::Type types = IR::Type::Void;
-    for (const IR::Block* block : program.blocks) {
-        for (const IR::Inst& inst : block->Instructions()) {
-            if (Is64BitSharedAtomic(inst.GetOpcode())) {
-                types |= IR::Type::U64;
+IR::Type AtomicTypes(const IR::Program& bine_program) {
+    IR::Type bine_types = IR::Type::Void;
+    for (const IR::Block* bine_block : bine_program.blocks) {
+        for (const IR::Inst& bine_inst : bine_block->Instructions()) {
+            if (Is64BitSharedAtomic(bine_inst.GetOpcode())) {
+                bine_types |= IR::Type::U64;
             }
         }
     }
-    return types;
+    return bine_types;
 }
 
 } // namespace
 
-void SharedMemorySimplifyPass(IR::Program& program, const Profile& profile) {
-    if (program.info.hw_stage != HwStage::Compute ||
-        profile.supports_workgroup_explicit_memory_layout) {
+void SharedMemorySimplifyPass(IR::Program& bine_program, const Profile& bine_profile) {
+    if (bine_program.info.hw_stage != HwStage::Compute ||
+        bine_profile.supports_workgroup_explicit_memory_layout) {
         return;
     }
-    const IR::Type atomic_types = AtomicTypes(program);
-    const bool keep_16 = True(atomic_types & IR::Type::U16);
-    const bool keep_64 = True(atomic_types & IR::Type::U64);
-    if (keep_16 && keep_64) {
+    const IR::Type bine_atomicTypes = AtomicTypes(bine_program);
+    const bool bine_keep16 = True(bine_atomicTypes & IR::Type::U16);
+    const bool bine_keep64 = True(bine_atomicTypes & IR::Type::U64);
+    if (bine_keep16 && bine_keep64) {
         return;
     }
-    for (IR::Block* const block : program.blocks) {
-        for (IR::Inst& inst : block->Instructions()) {
-            const IR::Opcode op = inst.GetOpcode();
-            if (op != IR::Opcode::LoadSharedU16 && op != IR::Opcode::LoadSharedU64 &&
-                op != IR::Opcode::WriteSharedU16 && op != IR::Opcode::WriteSharedU64) {
+    for (IR::Block* const bine_block : bine_program.blocks) {
+        for (IR::Inst& bine_inst : bine_block->Instructions()) {
+            const IR::Opcode bine_op = bine_inst.GetOpcode();
+            if (bine_op != IR::Opcode::LoadSharedU16 && bine_op != IR::Opcode::LoadSharedU64 &&
+                bine_op != IR::Opcode::WriteSharedU16 && bine_op != IR::Opcode::WriteSharedU64) {
                 continue;
             }
-            IR::IREmitter ir{*block, IR::Block::InstructionList::s_iterator_to(inst)};
-            const IR::U32 offset{inst.Arg(0)};
-            if (!keep_16 && op == IR::Opcode::LoadSharedU16) {
+            IR::IREmitter bine_ir{*bine_block, IR::Block::InstructionList::s_iterator_to(bine_inst)};
+            const IR::U32 bine_offset{bine_inst.Arg(0)};
+            if (!bine_keep16 && bine_op == IR::Opcode::LoadSharedU16) {
                 // The half of the aligned dword.
-                const IR::U32 dword_offset{ir.BitwiseAnd(offset, ir.Imm32(~3U))};
-                const IR::U32 dword{ir.LoadShared(32, false, dword_offset)};
-                const IR::U32 bit_offset{ir.IMul(ir.BitwiseAnd(offset, ir.Imm32(2U)), ir.Imm32(8U))};
-                const IR::U32 value{ir.BitFieldExtract(dword, bit_offset, ir.Imm32(16U))};
-                inst.ReplaceUsesWithAndRemove(ir.UConvert(16, value));
+                const IR::U32 bine_dwordOffset{bine_ir.BitwiseAnd(bine_offset, bine_ir.Imm32(~3U))};
+                const IR::U32 bine_dword{bine_ir.LoadShared(32, false, bine_dwordOffset)};
+                const IR::U32 bine_bitOffset{bine_ir.IMul(bine_ir.BitwiseAnd(bine_offset, bine_ir.Imm32(2U)), bine_ir.Imm32(8U))};
+                const IR::U32 bine_value{bine_ir.BitFieldExtract(bine_dword, bine_bitOffset, bine_ir.Imm32(16U))};
+                bine_inst.ReplaceUsesWithAndRemove(bine_ir.UConvert(16, bine_value));
                 continue;
             }
-            if (!keep_16 && op == IR::Opcode::WriteSharedU16) {
+            if (!bine_keep16 && bine_op == IR::Opcode::WriteSharedU16) {
                 // Read, insert the half, write back.
-                const IR::U32 value{ir.UConvert(32, IR::U16{inst.Arg(1)})};
-                const IR::U32 bit_offset{ir.IMul(ir.BitwiseAnd(offset, ir.Imm32(2U)), ir.Imm32(8U))};
-                const IR::U32 dword_offset{ir.BitwiseAnd(offset, ir.Imm32(~3U))};
-                const IR::U32 dword{ir.LoadShared(32, false, ir.BitwiseAnd(offset, dword_offset))};
-                const IR::U32 merged{ir.BitFieldInsert(dword, value, bit_offset, ir.Imm32(16U))};
-                ir.WriteShared(32, merged, dword_offset);
-                inst.Invalidate();
+                const IR::U32 bine_value{bine_ir.UConvert(32, IR::U16{bine_inst.Arg(1)})};
+                const IR::U32 bine_bitOffset{bine_ir.IMul(bine_ir.BitwiseAnd(bine_offset, bine_ir.Imm32(2U)), bine_ir.Imm32(8U))};
+                const IR::U32 bine_dwordOffset{bine_ir.BitwiseAnd(bine_offset, bine_ir.Imm32(~3U))};
+                const IR::U32 bine_dword{bine_ir.LoadShared(32, false, bine_ir.BitwiseAnd(bine_offset, bine_dwordOffset))};
+                const IR::U32 bine_merged{bine_ir.BitFieldInsert(bine_dword, bine_value, bine_bitOffset, bine_ir.Imm32(16U))};
+                bine_ir.WriteShared(32, bine_merged, bine_dwordOffset);
+                bine_inst.Invalidate();
                 continue;
             }
-            if (!keep_64 && op == IR::Opcode::LoadSharedU64) {
-                const IR::U32 lo{ir.LoadShared(32, false, offset)};
-                const IR::U32 hi{ir.LoadShared(32, false, ir.IAdd(offset, ir.Imm32(4U)))};
-                const IR::Value value{ir.PackUint2x32(ir.CompositeConstruct(lo, hi))};
-                inst.ReplaceUsesWithAndRemove(value);
+            if (!bine_keep64 && bine_op == IR::Opcode::LoadSharedU64) {
+                const IR::U32 bine_lo{bine_ir.LoadShared(32, false, bine_offset)};
+                const IR::U32 bine_hi{bine_ir.LoadShared(32, false, bine_ir.IAdd(bine_offset, bine_ir.Imm32(4U)))};
+                const IR::Value bine_value{bine_ir.PackUint2x32(bine_ir.CompositeConstruct(bine_lo, bine_hi))};
+                bine_inst.ReplaceUsesWithAndRemove(bine_value);
                 continue;
             }
-            if (!keep_64 && op == IR::Opcode::WriteSharedU64) {
-                const IR::Value halves{ir.UnpackUint2x32(IR::U64{inst.Arg(1)})};
-                const IR::U32 lo{ir.CompositeExtract(halves, 0)};
-                const IR::U32 hi{ir.CompositeExtract(halves, 1)};
-                ir.WriteShared(32, lo, offset);
-                ir.WriteShared(32, hi, ir.IAdd(offset, ir.Imm32(4U)));
-                inst.Invalidate();
+            if (!bine_keep64 && bine_op == IR::Opcode::WriteSharedU64) {
+                const IR::Value bine_halves{bine_ir.UnpackUint2x32(IR::U64{bine_inst.Arg(1)})};
+                const IR::U32 bine_lo{bine_ir.CompositeExtract(bine_halves, 0)};
+                const IR::U32 bine_hi{bine_ir.CompositeExtract(bine_halves, 1)};
+                bine_ir.WriteShared(32, bine_lo, bine_offset);
+                bine_ir.WriteShared(32, bine_hi, bine_ir.IAdd(bine_offset, bine_ir.Imm32(4U)));
+                bine_inst.Invalidate();
             }
         }
     }

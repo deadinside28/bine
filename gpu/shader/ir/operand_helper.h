@@ -24,19 +24,19 @@ constexpr size_t Data = 2;
 static_assert(LoadBufferArgs::Handle == StoreBufferArgs::Handle);
 static_assert(LoadBufferArgs::Address == StoreBufferArgs::Address);
 
-inline U32 GetBufferAddressComponent(const Inst* buffer_inst, u32 component) {
-    const Inst* address = buffer_inst->Arg(LoadBufferArgs::Address).Inst();
-    ASSERT(address->GetOpcode() == Opcode::CompositeConstructU32x3);
-    return U32{address->Arg(component)};
+inline U32 GetBufferAddressComponent(const Inst* bine_bufferInst, u32 bine_component) {
+    const Inst* bine_address = bine_bufferInst->Arg(LoadBufferArgs::Address).Inst();
+    ASSERT(bine_address->GetOpcode() == Opcode::CompositeConstructU32x3);
+    return U32{bine_address->Arg(bine_component)};
 }
-inline U32 GetBufferIndexArg(const Inst* buffer_inst) {
-    return GetBufferAddressComponent(buffer_inst, 0);
+inline U32 GetBufferIndexArg(const Inst* bine_bufferInst) {
+    return GetBufferAddressComponent(bine_bufferInst, 0);
 }
-inline U32 GetBufferVOffsetArg(const Inst* buffer_inst) {
-    return GetBufferAddressComponent(buffer_inst, 1);
+inline U32 GetBufferVOffsetArg(const Inst* bine_bufferInst) {
+    return GetBufferAddressComponent(bine_bufferInst, 1);
 }
-inline U32 GetBufferSOffsetArg(const Inst* buffer_inst) {
-    return GetBufferAddressComponent(buffer_inst, 2);
+inline U32 GetBufferSOffsetArg(const Inst* bine_bufferInst) {
+    return GetBufferAddressComponent(bine_bufferInst, 2);
 }
 
 } // namespace Shader::IR

@@ -13,52 +13,52 @@
 namespace Shader::IR {
 
 template <typename StageRuntimeInfo>
-inline void ExportPosition(IREmitter& ir, const StageRuntimeInfo& stage,
-                           bool tess_emulated_primitive, Attribute attribute, u32 comp,
-                           const F32& value) {
-    if (attribute == Attribute::Position0) {
-        ir.SetAttribute(attribute, value, comp);
+inline void ExportPosition(IREmitter& bine_ir, const StageRuntimeInfo& bine_stage,
+                           bool bine_tessEmulatedPrimitive, Attribute bine_attribute, u32 bine_comp,
+                           const F32& bine_value) {
+    if (bine_attribute == Attribute::Position0) {
+        bine_ir.SetAttribute(bine_attribute, bine_value, bine_comp);
         return;
     }
-    const u32 index = u32(attribute) - u32(Attribute::Position1);
-    const auto output = stage.outputs[index][comp];
+    const u32 bine_index = u32(bine_attribute) - u32(Attribute::Position1);
+    const auto bine_output = bine_stage.outputs[bine_index][bine_comp];
     if constexpr (std::is_same_v<StageRuntimeInfo, HwVertexRuntimeInfo>) {
         // These belong to the last pre-rasterization stage: with rect and quad lists drawn by a
         // tessellation stage after this one they are not passed on (not done yet).
-        const bool last_stage_only = output == Output::PointSize ||
-                                     output == Output::RenderTargetIndex ||
-                                     output == Output::ViewportIndex;
-        if (tess_emulated_primitive && last_stage_only) {
+        const bool bine_lastStageOnly = bine_output == Output::PointSize ||
+                                     bine_output == Output::RenderTargetIndex ||
+                                     bine_output == Output::ViewportIndex;
+        if (bine_tessEmulatedPrimitive && bine_lastStageOnly) {
             LOG_WARNING(Render, "{} exported by a vertex shader while primitives are emulated by "
                                 "tessellation: not passed on",
-                        magic_enum::enum_name(output));
+                        magic_enum::enum_name(bine_output));
             return;
         }
     }
-    if (output >= Output::ClipDist0 && output <= Output::ClipDist7) {
-        ir.SetAttribute(Attribute::ClipDistance, value, u32(output) - u32(Output::ClipDist0));
+    if (bine_output >= Output::ClipDist0 && bine_output <= Output::ClipDist7) {
+        bine_ir.SetAttribute(Attribute::ClipDistance, bine_value, u32(bine_output) - u32(Output::ClipDist0));
         return;
     }
-    if (output >= Output::CullDist0 && output <= Output::CullDist7) {
-        ir.SetAttribute(Attribute::CullDistance, value, u32(output) - u32(Output::CullDist0));
+    if (bine_output >= Output::CullDist0 && bine_output <= Output::CullDist7) {
+        bine_ir.SetAttribute(Attribute::CullDistance, bine_value, u32(bine_output) - u32(Output::CullDist0));
         return;
     }
-    switch (output) {
+    switch (bine_output) {
     case Output::PointSize:
-        ir.SetAttribute(Attribute::PointSize, value);
+        bine_ir.SetAttribute(Attribute::PointSize, bine_value);
         break;
     case Output::RenderTargetIndex:
-        ir.SetAttribute(Attribute::RenderTargetIndex, value);
+        bine_ir.SetAttribute(Attribute::RenderTargetIndex, bine_value);
         break;
     case Output::ViewportIndex:
-        ir.SetAttribute(Attribute::ViewportIndex, value);
+        bine_ir.SetAttribute(Attribute::ViewportIndex, bine_value);
         break;
     case Output::None:
         LOG_WARNING(Render_Recompiler, "The {} component of {} isn't mapped, skipping",
-                    "xyzw"[comp], NameOf(attribute));
+                    "xyzw"[bine_comp], NameOf(bine_attribute));
         break;
     default:
-        UNREACHABLE_MSG("Unhandled output {} on attribute {}", u32(output), NameOf(attribute));
+        UNREACHABLE_MSG("Unhandled output {} on attribute {}", u32(bine_output), NameOf(bine_attribute));
     }
 }
 

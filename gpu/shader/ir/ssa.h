@@ -16,59 +16,59 @@ namespace Shader::IR {
 
 /// Register kinds; the intrusive ones (below IntrusiveEnd) have a slot each in SsaState.
 enum class RegType {
-    ScalarReg,
-    VectorReg = ScalarReg + NumScalarRegs,
+    ScalarReg = 0,
+    VectorReg = NumScalarRegs,
     Scc = VectorReg + NumVectorRegs,
-    Exec,
-    VccLo,
-    VccHi,
-    M0,
-    IntrusiveEnd,
-    GotoVariable,
-    VirtualReg,
-    None,
+    Exec = Scc + 1,
+    VccLo = Exec + 1,
+    VccHi = VccLo + 1,
+    M0 = VccHi + 1,
+    IntrusiveEnd = M0 + 1,
+    GotoVariable = IntrusiveEnd + 1,
+    VirtualReg = GotoVariable + 1,
+    None = VirtualReg + 1,
 };
 
 struct SsaState {
-    static constexpr size_t NumValues = static_cast<size_t>(RegType::IntrusiveEnd);
+    static constexpr size_t NumValues = size_t(RegType::IntrusiveEnd);
     std::array<Value, NumValues> values;
 
     void Reset() {
-        std::memset(static_cast<void*>(this), 0, sizeof(SsaState));
+        std::memset(this, 0, sizeof(*this));
     }
 };
 
 struct RegTag {
     RegType type{RegType::None};
     union {
-        u32 index{};
-        IR::ScalarReg sreg;
-        IR::VectorReg vreg;
         IR::VirtualReg reg;
+        IR::VectorReg vreg;
+        IR::ScalarReg sreg;
+        u32 index{};
     };
 
     RegTag() = default;
-    RegTag(IR::ScalarReg reg) : type{RegType::ScalarReg}, sreg{reg} {}
-    RegTag(IR::VectorReg reg) : type{RegType::VectorReg}, vreg{reg} {}
-    RegTag(IR::VirtualReg reg_) : type{RegType::VirtualReg}, reg{reg_} {}
-    RegTag(RegType type_, u32 index_ = 0) : type{type_}, index{index_} {}
+    RegTag(IR::ScalarReg bine_reg) : type{RegType::ScalarReg}, sreg{bine_reg} {}
+    RegTag(IR::VectorReg bine_reg) : type{RegType::VectorReg}, vreg{bine_reg} {}
+    RegTag(IR::VirtualReg bine_reg) : type{RegType::VirtualReg}, reg{bine_reg} {}
+    RegTag(RegType bine_type, u32 bine_index = 0) : type{bine_type}, index{bine_index} {}
 
     bool IsIntrusive() const {
-        return type < RegType::IntrusiveEnd;
+        return static_cast<u32>(type) < static_cast<u32>(RegType::IntrusiveEnd);
     }
     /// The slot in SsaState.
     u32 Index() const {
         DEBUG_ASSERT(IsIntrusive());
-        return static_cast<u32>(type) + index;
+        return index + static_cast<u32>(type);
     }
-    bool operator==(const RegTag& other) const {
-        return type == other.type && index == other.index;
+    bool operator==(const RegTag& bine_other) const {
+        return bine_other.type == type && bine_other.index == index;
     }
     explicit operator bool() const {
-        return type != RegType::None;
+        return RegType::None != type;
     }
 };
 
-static constexpr RegTag EMPTY_REG_TAG{};
+inline constexpr RegTag EMPTY_REG_TAG{};
 
 } // namespace Shader::IR

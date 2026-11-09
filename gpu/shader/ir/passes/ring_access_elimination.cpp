@@ -17,113 +17,113 @@ namespace Shader::Optimization {
 namespace {
 
 /// Ring accesses are buffer accesses with both coherence bits set.
-bool IsRingAccess(const IR::Inst& inst) {
-    const auto flags = inst.Flags<IR::BufferInstInfo>();
-    return flags.system_coherent && flags.globally_coherent;
+bool IsRingAccess(const IR::Inst& bine_inst) {
+    const auto bine_flags = bine_inst.Flags<IR::BufferInstInfo>();
+    return bine_flags.system_coherent && bine_flags.globally_coherent;
 }
 
 template <typename Func>
-void ForEachInstruction(const IR::Program& program, Func&& func) {
-    for (IR::Block* block : program.blocks) {
-        for (IR::Inst& inst : block->Instructions()) {
-            IR::IREmitter ir{*block, IR::Block::InstructionList::s_iterator_to(inst)};
-            func(ir, inst);
+void ForEachInstruction(const IR::Program& bine_program, Func&& bine_func) {
+    for (IR::Block* bine_block : bine_program.blocks) {
+        for (IR::Inst& bine_inst : bine_block->Instructions()) {
+            IR::IREmitter bine_ir{*bine_block, IR::Block::InstructionList::s_iterator_to(bine_inst)};
+            bine_func(bine_ir, bine_inst);
         }
     }
 }
 
 /// Local stage: LDS writes at a constant offset are the outputs, 16 bytes per parameter.
-void LocalStage(const IR::Program& program) {
-    ForEachInstruction(program, [](IR::IREmitter& ir, IR::Inst& inst) {
-        const auto opcode = inst.GetOpcode();
-        if (opcode != IR::Opcode::WriteSharedU32 && opcode != IR::Opcode::WriteSharedU64) {
+void LocalStage(const IR::Program& bine_program) {
+    ForEachInstruction(bine_program, [](IR::IREmitter& bine_ir, IR::Inst& bine_inst) {
+        const auto bine_opcode = bine_inst.GetOpcode();
+        if (bine_opcode != IR::Opcode::WriteSharedU32 && bine_opcode != IR::Opcode::WriteSharedU64) {
             return;
         }
-        const bool pair = opcode == IR::Opcode::WriteSharedU64;
-        ASSERT(inst.Arg(0).IsImmediate());
-        u32 offset = inst.Arg(0).U32();
-        const IR::Value data = pair ? ir.UnpackUint2x32(IR::U64{inst.Arg(1)}) : inst.Arg(1);
-        for (s32 i = 0; i < (pair ? 2 : 1); ++i) {
-            const auto attribute = IR::Attribute::Param0 + (offset / 16);
-            const auto comp = (offset / 4) % 4;
-            const IR::U32 value = IR::U32{pair ? ir.CompositeExtract(data, i) : data};
-            ir.SetAttribute(attribute, ir.BitCast<IR::F32, IR::U32>(value), comp);
-            offset += 4;
+        const bool bine_pair = bine_opcode == IR::Opcode::WriteSharedU64;
+        ASSERT(bine_inst.Arg(0).IsImmediate());
+        u32 bine_offset = bine_inst.Arg(0).U32();
+        const IR::Value bine_data = bine_pair ? bine_ir.UnpackUint2x32(IR::U64{bine_inst.Arg(1)}) : bine_inst.Arg(1);
+        for (s32 bine_i = 0; bine_i < (bine_pair ? 2 : 1); ++bine_i) {
+            const auto bine_attribute = IR::Attribute::Param0 + (bine_offset / 16);
+            const auto bine_comp = (bine_offset / 4) % 4;
+            const IR::U32 bine_value = IR::U32{bine_pair ? bine_ir.CompositeExtract(bine_data, bine_i) : bine_data};
+            bine_ir.SetAttribute(bine_attribute, bine_ir.BitCast<IR::F32, IR::U32>(bine_value), bine_comp);
+            bine_offset += 4;
         }
-        inst.Invalidate();
+        bine_inst.Invalidate();
     });
 }
 
 /// Export stage: ES ring stores; the first 16 bytes the position, then the parameters.
-void ExportStage(const IR::Program& program, const RuntimeInfo& runtime_info) {
-    ForEachInstruction(program, [&](IR::IREmitter& ir, IR::Inst& inst) {
-        if (inst.GetOpcode() != IR::Opcode::StoreBufferU32 || !IsRingAccess(inst)) {
+void ExportStage(const IR::Program& bine_program, const RuntimeInfo& bine_runtimeInfo) {
+    ForEachInstruction(bine_program, [&](IR::IREmitter& bine_ir, IR::Inst& bine_inst) {
+        if (bine_inst.GetOpcode() != IR::Opcode::StoreBufferU32 || !IsRingAccess(bine_inst)) {
             return;
         }
-        const auto offset = inst.Flags<IR::BufferInstInfo>().inst_offset.Value();
-        ASSERT(offset < runtime_info.hw.es.vertex_data_size * 4);
-        const auto data = ir.BitCast<IR::F32>(IR::U32{inst.Arg(2)});
-        const auto attribute = IR::Value{offset < 16 ? IR::Attribute::Position0
-                                                     : IR::Attribute::Param0 + (offset / 16 - 1)};
-        const u32 comp = (offset / 4) % 4;
-        inst.ReplaceOpcode(IR::Opcode::SetAttribute);
-        inst.ClearArgs();
-        inst.SetArg(0, attribute);
-        inst.SetArg(1, data);
-        inst.SetArg(2, ir.Imm32(comp));
+        const auto bine_offset = bine_inst.Flags<IR::BufferInstInfo>().inst_offset.Value();
+        ASSERT(bine_offset < bine_runtimeInfo.hw.es.vertex_data_size * 4);
+        const auto bine_data = bine_ir.BitCast<IR::F32>(IR::U32{bine_inst.Arg(2)});
+        const auto bine_attribute = IR::Value{bine_offset < 16 ? IR::Attribute::Position0
+                                                     : IR::Attribute::Param0 + (bine_offset / 16 - 1)};
+        const u32 bine_comp = (bine_offset / 4) % 4;
+        bine_inst.ReplaceOpcode(IR::Opcode::SetAttribute);
+        bine_inst.ClearArgs();
+        bine_inst.SetArg(0, bine_attribute);
+        bine_inst.SetArg(1, bine_data);
+        bine_inst.SetArg(2, bine_ir.Imm32(bine_comp));
     });
 }
 
 /// Geometry stage: ES ring reads (256 bytes per component bucket) are input attributes; GS-VS
 /// ring stores are outputs, at the attributes the copy shader reads them to.
-void GeometryStage(const IR::Program& program, const RuntimeInfo& runtime_info) {
-    auto& info = program.info;
-    const auto& gs = runtime_info.hw.gs;
-    info.gs_copy_data = Shader::ParseCopyShader(gs.vs_copy);
-    u32 dwords_per_vertex = gs.out_vertex_data_size;
-    if (info.gs_copy_data.num_comps && info.gs_copy_data.num_comps > dwords_per_vertex) {
+void GeometryStage(const IR::Program& bine_program, const RuntimeInfo& bine_runtimeInfo) {
+    auto& bine_info = bine_program.info;
+    const auto& bine_gs = bine_runtimeInfo.hw.gs;
+    bine_info.gs_copy_data = Shader::ParseCopyShader(bine_gs.vs_copy);
+    u32 bine_dwordsPerVertex = bine_gs.out_vertex_data_size;
+    if (bine_info.gs_copy_data.num_comps && bine_info.gs_copy_data.num_comps > bine_dwordsPerVertex) {
         LOG_WARNING(Render_Vulkan,
                     "VERT_ITEMSIZE {} is different than actual number of dwords per vertex {}",
-                    dwords_per_vertex, info.gs_copy_data.num_comps);
-        dwords_per_vertex = info.gs_copy_data.num_comps;
+                    bine_dwordsPerVertex, bine_info.gs_copy_data.num_comps);
+        bine_dwordsPerVertex = bine_info.gs_copy_data.num_comps;
     }
-    ForEachInstruction(program, [&](IR::IREmitter& ir, IR::Inst& inst) {
-        switch (inst.GetOpcode()) {
+    ForEachInstruction(bine_program, [&](IR::IREmitter& bine_ir, IR::Inst& bine_inst) {
+        switch (bine_inst.GetOpcode()) {
         case IR::Opcode::LoadBufferU32: {
-            if (!IsRingAccess(inst)) {
+            if (!IsRingAccess(bine_inst)) {
                 break;
             }
-            const auto flags = inst.Flags<IR::BufferInstInfo>();
-            const auto vertex_id = (flags.index_enable ? IR::GetBufferIndexArg(&inst)
-                                                       : IR::GetBufferVOffsetArg(&inst))
+            const auto bine_flags = bine_inst.Flags<IR::BufferInstInfo>();
+            const auto bine_vertexId = (bine_flags.index_enable ? IR::GetBufferIndexArg(&bine_inst)
+                                                       : IR::GetBufferVOffsetArg(&bine_inst))
                                        .U32() >>
                                    2;
-            const auto bucket = IR::GetBufferSOffsetArg(&inst).U32() / 256u;
-            const auto attribute = bucket < 4 ? IR::Attribute::Position0
-                                              : IR::Attribute::Param0 + (bucket / 4 - 1);
-            const auto value = ir.GetAttribute(attribute, bucket % 4, vertex_id);
-            inst.ReplaceOpcode(IR::Opcode::BitCastU32F32);
-            inst.ClearArgs();
-            inst.SetArg(0, value);
+            const auto bine_bucket = IR::GetBufferSOffsetArg(&bine_inst).U32() / 256u;
+            const auto bine_attribute = bine_bucket < 4 ? IR::Attribute::Position0
+                                              : IR::Attribute::Param0 + (bine_bucket / 4 - 1);
+            const auto bine_value = bine_ir.GetAttribute(bine_attribute, bine_bucket % 4, bine_vertexId);
+            bine_inst.ReplaceOpcode(IR::Opcode::BitCastU32F32);
+            bine_inst.ClearArgs();
+            bine_inst.SetArg(0, bine_value);
             break;
         }
         case IR::Opcode::StoreBufferU32: {
-            if (!IsRingAccess(inst)) {
+            if (!IsRingAccess(bine_inst)) {
                 break;
             }
-            const auto offset = inst.Flags<IR::BufferInstInfo>().inst_offset.Value();
-            const auto data = ir.BitCast<IR::F32>(IR::U32{inst.Arg(2)});
-            const auto comp_stride = info.gs_copy_data.output_vertices * sizeof(u32);
-            const auto output_size = gs.output_vertices * dwords_per_vertex * sizeof(u32);
-            const auto read_offset = (((offset / comp_stride) * comp_stride) % output_size) * 16u;
-            const auto it = info.gs_copy_data.attr_map.find(read_offset);
-            ASSERT(it != info.gs_copy_data.attr_map.cend());
-            const auto& [attribute, comp] = it->second;
-            inst.Invalidate();
+            const auto bine_offset = bine_inst.Flags<IR::BufferInstInfo>().inst_offset.Value();
+            const auto bine_data = bine_ir.BitCast<IR::F32>(IR::U32{bine_inst.Arg(2)});
+            const auto bine_compStride = bine_info.gs_copy_data.output_vertices * sizeof(u32);
+            const auto bine_outputSize = bine_gs.output_vertices * bine_dwordsPerVertex * sizeof(u32);
+            const auto bine_readOffset = (((bine_offset / bine_compStride) * bine_compStride) % bine_outputSize) * 16u;
+            const auto bine_it = bine_info.gs_copy_data.attr_map.find(bine_readOffset);
+            ASSERT(bine_it != bine_info.gs_copy_data.attr_map.cend());
+            const auto& [attribute, comp] = bine_it->second;
+            bine_inst.Invalidate();
             if (IsPosition(attribute)) {
-                ExportPosition(ir, gs, false, attribute, comp, data);
+                ExportPosition(bine_ir, bine_gs, false, attribute, comp, bine_data);
             } else {
-                ir.SetAttribute(attribute, data, comp);
+                bine_ir.SetAttribute(attribute, bine_data, comp);
             }
             break;
         }
@@ -135,16 +135,16 @@ void GeometryStage(const IR::Program& program, const RuntimeInfo& runtime_info) 
 
 } // namespace
 
-void RingAccessElimination(const IR::Program& program, const RuntimeInfo& runtime_info) {
-    switch (program.info.hw_stage) {
+void RingAccessElimination(const IR::Program& bine_program, const RuntimeInfo& bine_runtimeInfo) {
+    switch (bine_program.info.hw_stage) {
     case HwStage::Local:
-        LocalStage(program);
+        LocalStage(bine_program);
         break;
     case HwStage::Export:
-        ExportStage(program, runtime_info);
+        ExportStage(bine_program, bine_runtimeInfo);
         break;
     case HwStage::Geometry:
-        GeometryStage(program, runtime_info);
+        GeometryStage(bine_program, bine_runtimeInfo);
         break;
     default:
         break;

@@ -107,15 +107,15 @@ constexpr size_t NumVectorRegs = static_cast<std::size_t>(VectorReg::Max);
 /// A register of the translator: an index and a type.
 struct VirtualReg {
     explicit VirtualReg() = default;
-    explicit VirtualReg(u32 reg_index, Type reg_type) : index{reg_index}, type{reg_type} {
-        ASSERT(reg_type != Type::Opaque);
+    explicit VirtualReg(u32 bine_regIndex, Type bine_regType) : index{bine_regIndex}, type{bine_regType} {
+        ASSERT(bine_regType != Type::Opaque);
     }
 
-    auto operator<=>(const VirtualReg& other) const noexcept {
-        if (index != other.index) {
-            return index <=> other.index;
+    auto operator<=>(const VirtualReg& bine_other) const noexcept {
+        if (index != bine_other.index) {
+            return index <=> bine_other.index;
         }
-        return type <=> other.type;
+        return type <=> bine_other.type;
     }
 
     constexpr u64 Key() const noexcept {
@@ -131,56 +131,56 @@ template <class T>
 concept RegT = std::is_same_v<ScalarReg, T> || std::is_same_v<VectorReg, T>;
 
 template <RegT Register>
-[[nodiscard]] constexpr Register operator+(Register reg, int num) {
-    const int sum = static_cast<int>(reg) + num;
-    ASSERT_MSG(sum >= 0 && sum < static_cast<int>(Register::Max), "register {} + {} out of range",
-               static_cast<int>(reg), num);
-    return static_cast<Register>(sum);
+[[nodiscard]] constexpr Register operator+(Register bine_reg, int bine_num) {
+    const int bine_sum = static_cast<int>(bine_reg) + bine_num;
+    ASSERT_MSG(bine_sum >= 0 && bine_sum < static_cast<int>(Register::Max), "register {} + {} out of range",
+               static_cast<int>(bine_reg), bine_num);
+    return static_cast<Register>(bine_sum);
 }
 
 template <RegT Register>
-[[nodiscard]] constexpr Register operator-(Register reg, int num) {
-    return operator+<Register>(reg, -num);
+[[nodiscard]] constexpr Register operator-(Register bine_reg, int bine_num) {
+    return operator+<Register>(bine_reg, -bine_num);
 }
 
 template <RegT Register>
-constexpr Register operator++(Register& reg) {
-    reg = operator+<Register>(reg, 1);
-    return reg;
+constexpr Register operator++(Register& bine_reg) {
+    bine_reg = operator+<Register>(bine_reg, 1);
+    return bine_reg;
 }
 
 template <RegT Register>
-constexpr Register operator++(Register& reg, int) {
-    const Register previous = reg;
-    reg = operator+<Register>(reg, 1);
-    return previous;
+constexpr Register operator++(Register& bine_reg, int) {
+    const Register bine_previous = bine_reg;
+    bine_reg = operator+<Register>(bine_reg, 1);
+    return bine_previous;
 }
 
 template <RegT Register>
-[[nodiscard]] constexpr size_t RegIndex(Register reg) noexcept {
-    return static_cast<size_t>(static_cast<u32>(reg));
+[[nodiscard]] constexpr size_t RegIndex(Register bine_reg) noexcept {
+    return static_cast<size_t>(static_cast<u32>(bine_reg));
 }
 
 } // namespace Shader::IR
 
 template <>
 struct fmt::formatter<Shader::IR::ScalarReg> : fmt::formatter<u32> {
-    auto format(Shader::IR::ScalarReg reg, format_context& ctx) const {
-        const u32 number = static_cast<u32>(reg);
-        return fmt::format_to(ctx.out(), "SGPR{}", number);
+    auto format(Shader::IR::ScalarReg bine_reg, format_context& bine_ctx) const {
+        const u32 bine_number = static_cast<u32>(bine_reg);
+        return fmt::format_to(bine_ctx.out(), "SGPR{}", bine_number);
     }
 };
 template <>
 struct fmt::formatter<Shader::IR::VectorReg> : fmt::formatter<u32> {
-    auto format(Shader::IR::VectorReg reg, format_context& ctx) const {
-        const u32 number = static_cast<u32>(reg);
-        return fmt::format_to(ctx.out(), "VGPR{}", number);
+    auto format(Shader::IR::VectorReg bine_reg, format_context& bine_ctx) const {
+        const u32 bine_number = static_cast<u32>(bine_reg);
+        return fmt::format_to(bine_ctx.out(), "VGPR{}", bine_number);
     }
 };
 template <>
 struct fmt::formatter<Shader::IR::VirtualReg> : fmt::formatter<u32> {
-    auto format(Shader::IR::VirtualReg reg, format_context& ctx) const {
-        const u32 reg_index = reg.index;
-        return fmt::format_to(ctx.out(), "REG{}_{}", reg_index, reg.type);
+    auto format(Shader::IR::VirtualReg bine_reg, format_context& bine_ctx) const {
+        const u32 bine_regIndex = bine_reg.index;
+        return fmt::format_to(bine_ctx.out(), "REG{}_{}", bine_regIndex, bine_reg.type);
     }
 };

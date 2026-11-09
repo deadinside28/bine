@@ -65,20 +65,20 @@ using Sirit::Id;
 
 /// The ids of a scalar type and its vectors, indexed by component count (1-4).
 struct VectorIds {
-    [[nodiscard]] Id& operator[](u32 component) {
-        return entries[component - 1];
+    [[nodiscard]] Id& operator[](u32 bine_component) {
+        return entries[bine_component - 1];
     }
 
-    [[nodiscard]] const Id& operator[](u32 component) const {
-        return entries[component - 1];
+    [[nodiscard]] const Id& operator[](u32 bine_component) const {
+        return entries[bine_component - 1];
     }
 
-    [[nodiscard]] Id& Get(u32 component) {
-        return (*this)[component];
+    [[nodiscard]] Id& Get(u32 bine_component) {
+        return (*this)[bine_component];
     }
 
-    [[nodiscard]] const Id& Get(u32 component) const {
-        return (*this)[component];
+    [[nodiscard]] const Id& Get(u32 bine_component) const {
+        return (*this)[bine_component];
     }
 
     std::array<Id, 4> entries;
@@ -90,138 +90,138 @@ public:
     void DefineAmdPerVertexAttribs();
     void DefineBufferProperties();
 
-    explicit EmitContext(const Profile& shader_profile, const RuntimeInfo& shader_runtime,
-                         Info& shader_info, Bindings& bindings_out);
+    explicit EmitContext(const Profile& bine_shaderProfile, const RuntimeInfo& bine_shaderRuntime,
+                         Info& bine_shaderInfo, Bindings& bine_bindingsOut);
     ~EmitContext();
 
-    Id Def(const IR::Value& value);
+    Id Def(const IR::Value& bine_value);
 
-    [[nodiscard]] Id DefineInput(Id type, std::optional<u32> slot = std::nullopt,
-                                 std::optional<spv::BuiltIn> builtin = std::nullopt) {
-        const Id var{DefineVariable(type, builtin, spv::StorageClass::Input)};
-        if (slot.has_value()) {
-            Decorate(var, spv::Decoration::Location, *slot);
+    [[nodiscard]] Id DefineInput(Id bine_type, std::optional<u32> bine_slot = std::nullopt,
+                                 std::optional<spv::BuiltIn> bine_builtin = std::nullopt) {
+        const Id bine_var{DefineVariable(bine_type, bine_builtin, spv::StorageClass::Input)};
+        if (bine_slot.has_value()) {
+            Decorate(bine_var, spv::Decoration::Location, *bine_slot);
         }
-        return var;
+        return bine_var;
     }
 
-    [[nodiscard]] Id DefineOutput(Id type, std::optional<u32> slot = std::nullopt,
-                                  std::optional<spv::BuiltIn> builtin = std::nullopt) {
-        const Id var{DefineVariable(type, builtin, spv::StorageClass::Output)};
-        if (slot.has_value()) {
-            Decorate(var, spv::Decoration::Location, *slot);
+    [[nodiscard]] Id DefineOutput(Id bine_type, std::optional<u32> bine_slot = std::nullopt,
+                                  std::optional<spv::BuiltIn> bine_builtin = std::nullopt) {
+        const Id bine_var{DefineVariable(bine_type, bine_builtin, spv::StorageClass::Output)};
+        if (bine_slot.has_value()) {
+            Decorate(bine_var, spv::Decoration::Location, *bine_slot);
         }
-        return var;
+        return bine_var;
     }
 
-    [[nodiscard]] Id DefineUniformConst(Id type, u32 set, u32 slot, bool readonly = false) {
-        const Id var{DefineVar(type, spv::StorageClass::UniformConstant)};
-        Decorate(var, spv::Decoration::DescriptorSet, set);
-        Decorate(var, spv::Decoration::Binding, slot);
-        if (readonly) {
-            Decorate(var, spv::Decoration::NonWritable);
+    [[nodiscard]] Id DefineUniformConst(Id bine_type, u32 bine_set, u32 bine_slot, bool bine_readonly = false) {
+        const Id bine_var{DefineVar(bine_type, spv::StorageClass::UniformConstant)};
+        Decorate(bine_var, spv::Decoration::DescriptorSet, bine_set);
+        Decorate(bine_var, spv::Decoration::Binding, bine_slot);
+        if (bine_readonly) {
+            Decorate(bine_var, spv::Decoration::NonWritable);
         }
-        return var;
+        return bine_var;
     }
 
     template <bool global = true>
-    [[nodiscard]] Id DefineVar(Id type, spv::StorageClass storage,
-                               std::optional<Id> init = std::nullopt) {
-        const Id pointer{TypePointer(storage, type)};
-        return global ? AddGlobalVariable(pointer, storage, init)
-                      : AddLocalVariable(pointer, storage, init);
+    [[nodiscard]] Id DefineVar(Id bine_type, spv::StorageClass bine_storage,
+                               std::optional<Id> bine_init = std::nullopt) {
+        const Id bine_pointer{TypePointer(bine_storage, bine_type)};
+        return global ? AddGlobalVariable(bine_pointer, bine_storage, bine_init)
+                      : AddLocalVariable(bine_pointer, bine_storage, bine_init);
     }
 
-    [[nodiscard]] Id DefineVariable(Id type, std::optional<spv::BuiltIn> builtin,
-                                    spv::StorageClass storage,
-                                    std::optional<Id> init = std::nullopt) {
-        const Id var{DefineVar(type, storage, init)};
-        if (builtin.has_value()) {
-            Decorate(var, spv::Decoration::BuiltIn, *builtin);
+    [[nodiscard]] Id DefineVariable(Id bine_type, std::optional<spv::BuiltIn> bine_builtin,
+                                    spv::StorageClass bine_storage,
+                                    std::optional<Id> bine_init = std::nullopt) {
+        const Id bine_var{DefineVar(bine_type, bine_storage, bine_init)};
+        if (bine_builtin.has_value()) {
+            Decorate(bine_var, spv::Decoration::BuiltIn, *bine_builtin);
         }
-        interfaces.push_back(var);
-        return var;
+        interfaces.push_back(bine_var);
+        return bine_var;
     }
 
-    [[nodiscard]] Id ConstU32(u32 scalar_value) {
-        return Constant(U32.Get(1), scalar_value);
+    [[nodiscard]] Id ConstU32(u32 bine_scalarValue) {
+        return Constant(U32.Get(1), bine_scalarValue);
     }
 
     /// A u32 specialization constant, declared once per SpecId. The default is the id (a
     /// different word per constant, so Sirit's declaration cache cannot merge two ids); every
     /// pipeline overrides it through VkSpecializationInfo.
-    [[nodiscard]] Id SpecConstantU32(u32 spec_id);
+    [[nodiscard]] Id SpecConstantU32(u32 bine_specId);
 
     template <typename... Args>
-    [[nodiscard]] Id ConstU32(Args&&... args) {
-        return ConstVector(U32, args...);
+    [[nodiscard]] Id ConstU32(Args&&... bine_args) {
+        return ConstVector(U32, bine_args...);
     }
 
-    [[nodiscard]] Id ConstS32(s32 scalar_value) {
-        return Constant(S32.Get(1), scalar_value);
-    }
-
-    template <typename... Args>
-    [[nodiscard]] Id ConstS32(Args&&... args) {
-        return ConstVector(S32, args...);
-    }
-
-    [[nodiscard]] Id ConstF32(f32 scalar_value) {
-        return Constant(F32.Get(1), scalar_value);
+    [[nodiscard]] Id ConstS32(s32 bine_scalarValue) {
+        return Constant(S32.Get(1), bine_scalarValue);
     }
 
     template <typename... Args>
-    [[nodiscard]] Id ConstF32(Args... args) {
-        return ConstVector(F32, args...);
+    [[nodiscard]] Id ConstS32(Args&&... bine_args) {
+        return ConstVector(S32, bine_args...);
+    }
+
+    [[nodiscard]] Id ConstF32(f32 bine_scalarValue) {
+        return Constant(F32.Get(1), bine_scalarValue);
+    }
+
+    template <typename... Args>
+    [[nodiscard]] Id ConstF32(Args... bine_args) {
+        return ConstVector(F32, bine_args...);
     }
 
     inline Id AddLabel() {
         return last_label = Module::AddLabel();
     }
 
-    inline Id AddLabel(Id target) {
-        return last_label = Module::AddLabel(target);
+    inline Id AddLabel(Id bine_target) {
+        return last_label = Module::AddLabel(bine_target);
     }
 
     /// A dword read by DMA (through the page table), or `fallback()` where the page is absent.
-    Id EmitDwordMemoryRead(Id guest_addr, auto&& on_missing) {
-        const Id ok_label = OpLabel();
-        const Id miss_label = OpLabel();
-        const Id join_label = OpLabel();
+    Id EmitDwordMemoryRead(Id bine_guestAddr, auto&& bine_onMissing) {
+        const Id bine_okLabel = OpLabel();
+        const Id bine_missLabel = OpLabel();
+        const Id bine_joinLabel = OpLabel();
 
-        const Id mapped = OpFunctionCall(U64, get_bda_pointer, guest_addr);
-        const Id present = OpINotEqual(U1[1], mapped, u64_zero_value);
-        OpSelectionMerge(join_label, spv::SelectionControlMask::MaskNone);
-        OpBranchConditional(present, ok_label, miss_label);
+        const Id bine_mapped = OpFunctionCall(U64, get_bda_pointer, bine_guestAddr);
+        const Id bine_present = OpINotEqual(U1[1], bine_mapped, u64_zero_value);
+        OpSelectionMerge(bine_joinLabel, spv::SelectionControlMask::MaskNone);
+        OpBranchConditional(bine_present, bine_okLabel, bine_missLabel);
 
-        AddLabel(ok_label);
-        const Id physical = OpConvertUToPtr(physical_pointer_type_u32, mapped);
-        const Id dword = OpLoad(U32[1], physical, spv::MemoryAccessMask::Aligned, 4u);
-        OpBranch(join_label);
+        AddLabel(bine_okLabel);
+        const Id bine_physical = OpConvertUToPtr(physical_pointer_type_u32, bine_mapped);
+        const Id bine_dword = OpLoad(U32[1], bine_physical, spv::MemoryAccessMask::Aligned, 4u);
+        OpBranch(bine_joinLabel);
 
-        AddLabel(miss_label);
-        const Id missing = on_missing();
-        OpBranch(join_label);
+        AddLabel(bine_missLabel);
+        const Id bine_missing = bine_onMissing();
+        OpBranch(bine_joinLabel);
 
-        AddLabel(join_label);
-        return OpPhi(U32[1], missing, miss_label, dword, ok_label);
+        AddLabel(bine_joinLabel);
+        return OpPhi(U32[1], bine_missing, bine_missLabel, bine_dword, bine_okLabel);
     }
 
     /// An LDS element pointer (inside the block struct when several types alias LDS).
-    Id EmitSharedMemoryAccess(const Id pointer_type, const Id block, const Id slot) {
+    Id EmitSharedMemoryAccess(const Id bine_pointerType, const Id bine_block, const Id bine_slot) {
         if (std::popcount(u32(info.shared_types)) > 1) {
-            return OpAccessChain(pointer_type, block, u32_zero_value, slot);
+            return OpAccessChain(bine_pointerType, bine_block, u32_zero_value, bine_slot);
         }
-        return OpAccessChain(pointer_type, block, slot);
+        return OpAccessChain(bine_pointerType, bine_block, bine_slot);
     }
 
     /// A dword of the flattened user data.
-    Id EmitFlatbufferLoad(Id dword_offset) {
-        const auto& flat_buffer{buffers[flatbuf_index]};
-        ASSERT(flat_buffer.binding >= 0 && flat_buffer.buffer_type == BufferType::Flatbuf);
-        const auto [buffer_id, pointer_type] = flat_buffer.aliases[u32(PointerType::U32)];
-        const auto element{OpAccessChain(pointer_type, buffer_id, u32_zero_value, dword_offset)};
-        return OpLoad(U32[1], element);
+    Id EmitFlatbufferLoad(Id bine_dwordOffset) {
+        const auto& bine_flatBuffer{buffers[flatbuf_index]};
+        ASSERT(bine_flatBuffer.binding >= 0 && bine_flatBuffer.buffer_type == BufferType::Flatbuf);
+        const auto [buffer_id, pointer_type] = bine_flatBuffer.aliases[u32(PointerType::U32)];
+        const auto bine_element{OpAccessChain(pointer_type, buffer_id, u32_zero_value, bine_dwordOffset)};
+        return OpLoad(U32[1], bine_element);
     }
 
     Info& info;
@@ -347,13 +347,13 @@ public:
 
 
         template <class Self>
-        auto& Alias(this Self& self, PointerType view) {
-            return self.aliases[u32(view)];
+        auto& Alias(this Self& bine_self, PointerType bine_view) {
+            return bine_self.aliases[u32(bine_view)];
         }
 
         template <class Self>
-        auto& Offset(this Self& self, PointerSize bytes) {
-            return self.offsets[u32(bytes)];
+        auto& Offset(this Self& bine_self, PointerSize bine_bytes) {
+            return bine_self.offsets[u32(bine_bytes)];
         }
     };
     /// BB_LAYER_MEMORY: an access of `access_bytes` at `byte_offset` of a paged buffer:
@@ -364,17 +364,17 @@ public:
         Id pointer;
         Id guard;
     };
-    PagedAccess PagedPointer(const BufferDefinition& buffer, Id byte_offset, u32 access_bytes,
-                             Id pointee, bool guest_write = false);
+    PagedAccess PagedPointer(const BufferDefinition& bine_buffer, Id bine_byteOffset, u32 bine_accessBytes,
+                             Id bine_pointee, bool bine_guestWrite = false);
     /// `count` consecutive dwords from `byte_offset` (4-aligned): two page table lookups (the
     /// first and the last dword's page; 16 bytes never span more) instead of one per dword.
-    boost::container::static_vector<PagedAccess, 4> PagedDwords(const BufferDefinition& buffer,
-                                                               Id byte_offset, u32 count,
-                                                               Id pointee, bool guest_write = false);
+    boost::container::static_vector<PagedAccess, 4> PagedDwords(const BufferDefinition& bine_buffer,
+                                                               Id bine_byteOffset, u32 bine_count,
+                                                               Id bine_pointee, bool bine_guestWrite = false);
     /// The paged buffers' records loaded in the entry block (EmitPrologue).
     void DefinePagedRecords();
     /// A PhysicalStorageBuffer pointer to `pointee` (cached per type).
-    Id PhysicalPointer(Id pointee);
+    Id PhysicalPointer(Id bine_pointee);
 
 
     using BufTypeIds = boost::container::small_vector<Id, 16>;
@@ -429,12 +429,12 @@ public:
 
 private:
     template <typename... Args>
-    [[nodiscard]] Id ConstVector(const VectorIds& scalar, Args&&... args) {
-        constexpr u32 count = static_cast<u32>(sizeof...(args));
-        static_assert(count >= 2);
-        const std::array parts{Constant(scalar[1], args)...};
-        const Id array_type = count <= 4 ? scalar[count] : TypeArray(scalar[1], ConstU32(count));
-        return ConstantComposite(array_type, parts);
+    [[nodiscard]] Id ConstVector(const VectorIds& bine_scalar, Args&&... bine_args) {
+        constexpr u32 bine_count = static_cast<u32>(sizeof...(bine_args));
+        static_assert(bine_count >= 2);
+        const std::array bine_parts{Constant(bine_scalar[1], bine_args)...};
+        const Id bine_arrayType = bine_count <= 4 ? bine_scalar[bine_count] : TypeArray(bine_scalar[1], ConstU32(bine_count));
+        return ConstantComposite(bine_arrayType, bine_parts);
     }
 
 #define BB_CTX_DEFINE_HEADERS(X)                                                                  \
@@ -446,20 +446,20 @@ private:
 #undef BB_CTX_DEFINE
 #undef BB_CTX_DEFINE_HEADERS
 
-    SpirvAttribute GetAttributeInfo(::Gcn::NumberFormat fmt, Id attribute_id, u32 components,
-                                    bool is_output, bool is_loaded = false, bool is_array = false);
+    SpirvAttribute GetAttributeInfo(::Gcn::NumberFormat bine_fmt, Id bine_attributeId, u32 bine_components,
+                                    bool bine_isOutput, bool bine_isLoaded = false, bool bine_isArray = false);
 
-    BufferSpv DefineBuffer(bool written, bool coherent, u32 shift, BufferType kind, Id data);
+    BufferSpv DefineBuffer(bool bine_written, bool bine_coherent, u32 bine_shift, BufferType bine_kind, Id bine_data);
 
-    Id DefineFloat32ToUfloatM5(u32 mantissa_bits, std::string_view debug_name);
-    Id DefineUfloatM5ToFloat32(u32 mantissa_bits, std::string_view debug_name);
+    Id DefineFloat32ToUfloatM5(u32 bine_mantissaBits, std::string_view bine_debugName);
+    Id DefineUfloatM5ToFloat32(u32 bine_mantissaBits, std::string_view bine_debugName);
 
     [[nodiscard]] Id DefineGetBdaPointer();
     std::unordered_map<u32, Id> physical_pointer_types; ///< by pointee Id (PhysicalPointer)
 
-    Id DefineReadConst(bool dynamic);
+    Id DefineReadConst(bool bine_dynamic);
 
-    Id GetBufferSize(u32 sharp_idx);
+    Id GetBufferSize(u32 bine_sharpIdx);
 };
 
 } // namespace Shader::Backend::SPIRV

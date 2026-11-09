@@ -28,15 +28,15 @@ using IR::RegType;
 /// the others in maps.
 class DefTable {
 public:
-    IR::Value& Def(IR::Block* block, IR::RegTag tag) {
-        if (tag.IsIntrusive()) {
-            return block->ssa_state.values[tag.Index()];
+    IR::Value& Def(IR::Block* bine_block, IR::RegTag bine_tag) {
+        if (bine_tag.IsIntrusive()) {
+            return bine_block->ssa_state.values[bine_tag.Index()];
         }
-        switch (tag.type) {
+        switch (bine_tag.type) {
         case RegType::GotoVariable:
-            return goto_vars[tag.index][block];
+            return goto_vars[bine_tag.index][bine_block];
         case RegType::VirtualReg:
-            return virtual_regs[tag.reg.Key()][block];
+            return virtual_regs[bine_tag.reg.Key()][bine_block];
         default:
             UNREACHABLE();
         }
@@ -48,27 +48,27 @@ private:
     std::unordered_map<u64, PerBlock> virtual_regs;
 };
 
-IR::Type TypeOf(IR::RegTag tag) {
-    switch (tag.type) {
-    case RegType::ScalarReg:
-    case RegType::VectorReg:
-    case RegType::VccLo:
-    case RegType::VccHi:
+IR::Type TypeOf(IR::RegTag bine_tag) {
+    switch (bine_tag.type) {
     case RegType::M0:
+    case RegType::VccHi:
+    case RegType::VccLo:
+    case RegType::VectorReg:
+    case RegType::ScalarReg:
         return IR::Type::U32;
-    case RegType::Scc:
-    case RegType::Exec:
     case RegType::GotoVariable:
+    case RegType::Exec:
+    case RegType::Scc:
         return IR::Type::U1;
     case RegType::VirtualReg:
-        return tag.reg.type;
+        return bine_tag.reg.type;
     default:
         UNREACHABLE();
     }
 }
 
-Opcode UndefOpcode(IR::RegTag tag) {
-    switch (TypeOf(tag)) {
+Opcode UndefOpcode(IR::RegTag bine_tag) {
+    switch (TypeOf(bine_tag)) {
     case IR::Type::U1:
         return Opcode::UndefU1;
     case IR::Type::U32:
@@ -84,8 +84,8 @@ Opcode UndefOpcode(IR::RegTag tag) {
     case IR::Type::F32:
         return Opcode::UndefF32;
     default:
-        UNREACHABLE_MSG("No undefined value of {} for {}", TypeOf(tag),
-                        magic_enum::enum_name(tag.type));
+        UNREACHABLE_MSG("No undefined value of {} for {}", TypeOf(bine_tag),
+                        magic_enum::enum_name(bine_tag.type));
     }
 }
 
@@ -95,24 +95,24 @@ struct RegAccess {
     bool write{};
 };
 
-RegAccess AccessOf(const IR::Inst& inst) {
-    switch (inst.GetOpcode()) {
+RegAccess AccessOf(const IR::Inst& bine_inst) {
+    switch (bine_inst.GetOpcode()) {
     case Opcode::SetScalarRegister:
-        return {IR::RegTag{inst.Arg(0).ScalarReg()}, true};
+        return {IR::RegTag{bine_inst.Arg(0).ScalarReg()}, true};
     case Opcode::GetScalarRegister:
-        return {IR::RegTag{inst.Arg(0).ScalarReg()}};
+        return {IR::RegTag{bine_inst.Arg(0).ScalarReg()}};
     case Opcode::SetVectorRegister:
-        return {IR::RegTag{inst.Arg(0).VectorReg()}, true};
+        return {IR::RegTag{bine_inst.Arg(0).VectorReg()}, true};
     case Opcode::GetVectorRegister:
-        return {IR::RegTag{inst.Arg(0).VectorReg()}};
+        return {IR::RegTag{bine_inst.Arg(0).VectorReg()}};
     case Opcode::SetVirtualRegister:
-        return {IR::RegTag{inst.Arg(0).VirtualReg()}, true};
+        return {IR::RegTag{bine_inst.Arg(0).VirtualReg()}, true};
     case Opcode::GetVirtualRegister:
-        return {IR::RegTag{inst.Arg(0).VirtualReg()}};
+        return {IR::RegTag{bine_inst.Arg(0).VirtualReg()}};
     case Opcode::SetGotoVariable:
-        return {IR::RegTag{RegType::GotoVariable, inst.Arg(0).U32()}, true};
+        return {IR::RegTag{RegType::GotoVariable, bine_inst.Arg(0).U32()}, true};
     case Opcode::GetGotoVariable:
-        return {IR::RegTag{RegType::GotoVariable, inst.Arg(0).U32()}};
+        return {IR::RegTag{RegType::GotoVariable, bine_inst.Arg(0).U32()}};
     case Opcode::SetExec:
         return {IR::RegTag{RegType::Exec}, true};
     case Opcode::GetExec:
@@ -140,93 +140,93 @@ RegAccess AccessOf(const IR::Inst& inst) {
 
 class SsaBuilder {
 public:
-    void Write(IR::RegTag tag, IR::Block* block, const IR::Value& value) {
-        defs.Def(block, tag) = value;
+    void Write(IR::RegTag bine_tag, IR::Block* bine_block, const IR::Value& bine_value) {
+        defs.Def(bine_block, bine_tag) = bine_value;
     }
 
-    IR::Value Read(IR::RegTag tag, IR::Block* block) {
+    IR::Value Read(IR::RegTag bine_tag, IR::Block* bine_block) {
         // Blocks with one predecessor passed on the way take the value found.
-        boost::container::small_vector<IR::Block*, 16> chain;
-        IR::Value result{};
-        while (block) {
-            if (const IR::Value& def = defs.Def(block, tag); !def.IsEmpty()) {
-                result = def;
+        boost::container::small_vector<IR::Block*, 16> bine_chain;
+        IR::Value bine_result{};
+        while (bine_block) {
+            if (const IR::Value& bine_def = defs.Def(bine_block, bine_tag); !bine_def.IsEmpty()) {
+                bine_result = bine_def;
                 break;
             }
-            const auto preds = block->ImmPredecessors();
-            if (preds.size() == 1) {
-                chain.push_back(std::exchange(block, preds.front()));
+            const auto bine_preds = bine_block->ImmPredecessors();
+            if (bine_preds.size() == 1) {
+                bine_chain.push_back(std::exchange(bine_block, bine_preds.front()));
                 continue;
             }
-            if (preds.empty()) {
+            if (bine_preds.empty()) {
                 // Read before any write.
-                result = IR::Value{&*block->PrependNewInst(block->begin(), UndefOpcode(tag))};
+                bine_result = IR::Value{&*bine_block->PrependNewInst(bine_block->begin(), UndefOpcode(bine_tag))};
             } else {
                 // A join: a phi, the block's value from now on (which ends cycles).
-                IR::Inst* const phi = &*block->PrependNewInst(block->begin(), Opcode::Phi);
-                phi->SetFlags(TypeOf(tag));
-                phi->SetRegTag(tag);
-                pending_phis.push_back(phi);
-                result = IR::Value{phi};
+                IR::Inst* const bine_phi = &*bine_block->PrependNewInst(bine_block->begin(), Opcode::Phi);
+                bine_phi->SetFlags(TypeOf(bine_tag));
+                bine_phi->SetRegTag(bine_tag);
+                pending_phis.push_back(bine_phi);
+                bine_result = IR::Value{bine_phi};
             }
-            Write(tag, block, result);
+            Write(bine_tag, bine_block, bine_result);
             break;
         }
-        for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
-            Write(tag, *it, result);
+        for (auto bine_it = bine_chain.rbegin(); bine_it != bine_chain.rend(); ++bine_it) {
+            Write(bine_tag, *bine_it, bine_result);
         }
-        return result;
+        return bine_result;
     }
 
     /// Fills the phis' operands (reads may add phis on the way).
     void FillPhis() {
-        for (size_t i = 0; i < pending_phis.size(); i++) {
-            IR::Inst* const phi = pending_phis[i];
-            for (IR::Block* const pred : phi->GetParent()->ImmPredecessors()) {
-                phi->AddPhiOperand(pred, Read(phi->GetRegTag(), pred));
+        for (size_t bine_i = 0; bine_i < pending_phis.size(); bine_i++) {
+            IR::Inst* const bine_phi = pending_phis[bine_i];
+            for (IR::Block* const bine_pred : bine_phi->GetParent()->ImmPredecessors()) {
+                bine_phi->AddPhiOperand(bine_pred, Read(bine_phi->GetRegTag(), bine_pred));
             }
         }
     }
 
     /// Removes phis merging one value besides themselves, and the ones that become so.
     void RemoveTrivialPhis() {
-        std::vector<IR::Inst*> worklist = std::move(pending_phis);
-        while (!worklist.empty()) {
-            IR::Inst* const phi = worklist.back();
-            worklist.pop_back();
-            if (phi->GetOpcode() == Opcode::Void) {
+        std::vector<IR::Inst*> bine_worklist = std::move(pending_phis);
+        while (!bine_worklist.empty()) {
+            IR::Inst* const bine_phi = bine_worklist.back();
+            bine_worklist.pop_back();
+            if (bine_phi->GetOpcode() == Opcode::Void) {
                 continue;
             }
-            IR::Value same;
-            bool trivial = true;
-            for (size_t i = 0; i < phi->NumArgs(); ++i) {
-                const IR::Value op = phi->Arg(i);
-                if (op == same || op == IR::Value{phi}) {
+            IR::Value bine_same;
+            bool bine_trivial = true;
+            for (size_t bine_i = 0; bine_i < bine_phi->NumArgs(); ++bine_i) {
+                const IR::Value bine_op = bine_phi->Arg(bine_i);
+                if (bine_op == bine_same || bine_op == IR::Value{bine_phi}) {
                     continue;
                 }
-                if (!same.IsEmpty()) {
-                    trivial = false;
+                if (!bine_same.IsEmpty()) {
+                    bine_trivial = false;
                     break;
                 }
-                same = op;
+                bine_same = bine_op;
             }
-            if (!trivial) {
+            if (!bine_trivial) {
                 continue;
             }
-            IR::Block* const block = phi->GetParent();
-            if (same.IsEmpty()) {
+            IR::Block* const bine_block = bine_phi->GetParent();
+            if (bine_same.IsEmpty()) {
                 // Only itself: undefined, placed after the block's phis.
-                const auto after_phis = std::ranges::find_if_not(block->Instructions(), IR::IsPhi);
-                same = IR::Value{
-                    &*block->PrependNewInst(after_phis, UndefOpcode(phi->GetRegTag()))};
+                const auto bine_afterPhis = std::ranges::find_if_not(bine_block->Instructions(), IR::IsPhi);
+                bine_same = IR::Value{
+                    &*bine_block->PrependNewInst(bine_afterPhis, UndefOpcode(bine_phi->GetRegTag()))};
             }
-            for (const auto& [user, operand] : phi->Uses()) {
-                if (user->GetOpcode() == Opcode::Phi && user != phi) {
-                    worklist.push_back(user);
+            for (const auto& [user, operand] : bine_phi->Uses()) {
+                if (user->GetOpcode() == Opcode::Phi && user != bine_phi) {
+                    bine_worklist.push_back(user);
                 }
             }
-            phi->ReplaceUsesWithAndRemove(same);
-            block->Instructions().erase(IR::Block::InstructionList::s_iterator_to(*phi));
+            bine_phi->ReplaceUsesWithAndRemove(bine_same);
+            bine_block->Instructions().erase(IR::Block::InstructionList::s_iterator_to(*bine_phi));
         }
     }
 
@@ -237,25 +237,25 @@ private:
 
 } // namespace
 
-void SsaRewritePass(IR::Program& program) {
-    SsaBuilder builder;
-    for (auto it = program.post_order_blocks.rbegin(); it != program.post_order_blocks.rend();
-         ++it) {
-        IR::Block* const block = *it;
-        for (IR::Inst& inst : block->Instructions()) {
-            const RegAccess access = AccessOf(inst);
-            if (!access.tag) {
+void SsaRewritePass(IR::Program& bine_program) {
+    SsaBuilder bine_builder;
+    for (auto bine_it = bine_program.post_order_blocks.rbegin(); bine_it != bine_program.post_order_blocks.rend();
+         ++bine_it) {
+        IR::Block* const bine_block = *bine_it;
+        for (IR::Inst& bine_inst : bine_block->Instructions()) {
+            const RegAccess bine_access = AccessOf(bine_inst);
+            if (!bine_access.tag) {
                 continue;
             }
-            if (access.write) {
-                builder.Write(access.tag, block, inst.Arg(inst.NumArgs() - 1));
+            if (bine_access.write) {
+                bine_builder.Write(bine_access.tag, bine_block, bine_inst.Arg(bine_inst.NumArgs() - 1));
             } else {
-                inst.ReplaceUsesWithAndRemove(builder.Read(access.tag, block));
+                bine_inst.ReplaceUsesWithAndRemove(bine_builder.Read(bine_access.tag, bine_block));
             }
         }
     }
-    builder.FillPhis();
-    builder.RemoveTrivialPhis();
+    bine_builder.FillPhis();
+    bine_builder.RemoveTrivialPhis();
 }
 
 } // namespace Shader::Optimization
