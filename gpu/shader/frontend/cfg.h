@@ -56,7 +56,7 @@ public:
         using reference = Block&;
 
         iterator() = default;
-        explicit iterator(std::vector<Block*>::const_iterator it_) : it{it_} {}
+        explicit iterator(std::vector<Block*>::const_iterator bine_it) : it{bine_it} {}
         Block& operator*() const {
             return **it;
         }
@@ -93,7 +93,7 @@ private:
 
 class CFG {
 public:
-    CFG(Common::ObjectPool<Block>& block_pool, std::span<const GcnInst> inst_list);
+    CFG(Common::ObjectPool<Block>& bine_blockPool, std::span<const GcnInst> bine_instList);
 
     BlockList::iterator begin() const {
         return blocks.begin();
@@ -112,8 +112,8 @@ private:
     void RemoveUnreachableBlocks();
 
     /// The index of the instruction at byte address `pc` (or of the first one after it).
-    u32 IndexOf(u32 pc) const;
-    Block& BlockAt(u32 pc);
+    u32 IndexOf(u32 bine_pc) const;
+    Block& BlockAt(u32 bine_pc);
 
     Common::ObjectPool<Block>& block_pool;
     std::span<const GcnInst> inst_list;

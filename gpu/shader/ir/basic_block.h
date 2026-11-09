@@ -37,7 +37,7 @@ public:
     using const_reverse_iterator = InstructionList::const_reverse_iterator;
     using reverse_iterator = InstructionList::reverse_iterator;
 
-    explicit Block(Common::ObjectPool<Inst>& pool);
+    explicit Block(Common::ObjectPool<Inst>& bine_pool);
     ~Block();
 
     Block(Block&&) = default;
@@ -45,14 +45,14 @@ public:
     Block(const Block&) = delete;
     Block& operator=(const Block&) = delete;
 
-    void AppendNewInst(Opcode op, std::initializer_list<Value> arguments);
+    void AppendNewInst(Opcode bine_op, std::initializer_list<Value> bine_arguments);
     /// A new instruction before `insertion_point`.
-    iterator PrependNewInst(iterator point, const Inst& base);
-    iterator PrependNewInst(iterator point, Opcode op,
-                            std::initializer_list<Value> arguments = {}, u32 extra_flags = 0);
+    iterator PrependNewInst(iterator bine_point, const Inst& bine_base);
+    iterator PrependNewInst(iterator bine_point, Opcode bine_op,
+                            std::initializer_list<Value> bine_arguments = {}, u32 bine_extraFlags = 0);
 
     /// An edge to `target`.
-    void AddBranch(Block* target);
+    void AddBranch(Block* bine_target);
 
     /// The instruction list itself.
 #define BB_BLOCK_LIST_REF(Type)                                                                   \
@@ -68,8 +68,8 @@ public:
 #undef BB_BLOCK_SPAN
 
     template <typename T>
-    void SetDefinition(T value) {
-        definition = std::bit_cast<u32>(value);
+    void SetDefinition(T bine_value) {
+        definition = std::bit_cast<u32>(bine_value);
     }
     template <typename T>
     [[nodiscard]] T Definition() const noexcept {
@@ -114,9 +114,9 @@ public:
 using BlockList = std::vector<class Block*>;
 
 /// Text forms of a block for shader dumps.
-[[nodiscard]] std::string DumpBlock(const Block& blk);
-[[nodiscard]] std::string DumpBlock(const Block& blk,
-                                    const std::map<const Block*, size_t>& block_indices,
-                                    std::map<const Inst*, size_t>& inst_indices, size_t& index);
+[[nodiscard]] std::string DumpBlock(const Block& bine_blk);
+[[nodiscard]] std::string DumpBlock(const Block& bine_blk,
+                                    const std::map<const Block*, size_t>& bine_blockIndices,
+                                    std::map<const Inst*, size_t>& bine_instIndices, size_t& bine_index);
 
 } // namespace Shader::IR

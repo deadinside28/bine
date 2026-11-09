@@ -88,252 +88,252 @@ static constexpr size_t InterpLaneCount = 16;
 
 class Translator {
 public:
-    explicit Translator(Info& lf_info, const RuntimeInfo& lf_runtime,
-                        const Profile& lf_profile);
+    explicit Translator(Info& bine_lfInfo, const RuntimeInfo& bine_lfRuntime,
+                        const Profile& bine_lfProfile);
 
-    void Translate(IR::Block* lf_block, const u32 lf_pc, IR::Condition lf_cond,
-                   std::span<const GcnInst> lf_inst_list);
-    void TranslateInstruction(const GcnInst& lf_inst);
+    void Translate(IR::Block* bine_lfBlock, const u32 bine_lfPc, IR::Condition bine_lfCond,
+                   std::span<const GcnInst> bine_lfInstList);
+    void TranslateInstruction(const GcnInst& bine_lfInst);
 
     // Instruction categories
-    void EmitPrologue(IR::Block* lf_first_block);
-    void EmitFetch(const GcnInst& lf_inst);
-    void EmitExport(const GcnInst& lf_inst);
-    void EmitFlowControl(const GcnInst& lf_inst);
-    void EmitScalarAlu(const GcnInst& lf_inst);
-    void EmitScalarMemory(const GcnInst& lf_inst);
-    void EmitVectorAlu(const GcnInst& lf_inst);
-    void EmitVectorInterpolation(const GcnInst& lf_inst);
-    void EmitDataShare(const GcnInst& lf_inst);
-    void EmitVectorMemory(const GcnInst& lf_inst);
+    void EmitPrologue(IR::Block* bine_lfFirstBlock);
+    void EmitFetch(const GcnInst& bine_lfInst);
+    void EmitExport(const GcnInst& bine_lfInst);
+    void EmitFlowControl(const GcnInst& bine_lfInst);
+    void EmitScalarAlu(const GcnInst& bine_lfInst);
+    void EmitScalarMemory(const GcnInst& bine_lfInst);
+    void EmitVectorAlu(const GcnInst& bine_lfInst);
+    void EmitVectorInterpolation(const GcnInst& bine_lfInst);
+    void EmitDataShare(const GcnInst& bine_lfInst);
+    void EmitVectorMemory(const GcnInst& bine_lfInst);
 
     // Instruction encodings
-    void EmitSOPC(const GcnInst& lf_inst);
-    void EmitSOPK(const GcnInst& lf_inst);
+    void EmitSOPC(const GcnInst& bine_lfInst);
+    void EmitSOPK(const GcnInst& bine_lfInst);
 
     // Scalar ALU
     // SOP2
-    void S_ADD_U32(const GcnInst& lf_inst);
-    void S_SUB_U32(const GcnInst& lf_inst);
-    void S_SUBB_U32(const GcnInst& lf_inst);
-    void S_ADD_I32(const GcnInst& lf_inst);
-    void S_SUB_I32(const GcnInst& lf_inst);
-    void S_ADDC_U32(const GcnInst& lf_inst);
-    void S_MIN_U32(bool lf_is_signed, const GcnInst& lf_inst);
-    void S_MAX_U32(bool lf_is_signed, const GcnInst& lf_inst);
-    void S_CSELECT_B32(const GcnInst& lf_inst);
-    void S_CSELECT_B64(const GcnInst& lf_inst);
-    void S_AND_B32(NegateMode lf_negate, const GcnInst& lf_inst);
-    void S_AND_B64(NegateMode lf_negate, const GcnInst& lf_inst);
-    void S_OR_B32(const GcnInst& lf_inst);
-    void S_OR_B64(NegateMode lf_negate, bool lf_is_xor, const GcnInst& lf_inst);
-    void S_XOR_B32(const GcnInst& lf_inst);
-    void S_LSHL_B32(const GcnInst& lf_inst);
-    void S_LSHL_B64(const GcnInst& lf_inst);
-    void S_LSHR_B32(const GcnInst& lf_inst);
-    void S_ASHR_I32(const GcnInst& lf_inst);
-    void S_ASHR_I64(const GcnInst& lf_inst);
-    void S_BFM_B32(const GcnInst& lf_inst);
-    void S_MUL_I32(const GcnInst& lf_inst);
-    void S_BFE(const GcnInst& lf_inst, bool lf_is_signed);
-    void S_BFE_I32(const GcnInst& lf_inst);
-    void S_ABSDIFF_I32(const GcnInst& lf_inst);
-    void S_NOT_B32(const GcnInst& lf_inst);
+    void S_ADD_U32(const GcnInst& bine_lfInst);
+    void S_SUB_U32(const GcnInst& bine_lfInst);
+    void S_SUBB_U32(const GcnInst& bine_lfInst);
+    void S_ADD_I32(const GcnInst& bine_lfInst);
+    void S_SUB_I32(const GcnInst& bine_lfInst);
+    void S_ADDC_U32(const GcnInst& bine_lfInst);
+    void S_MIN_U32(bool bine_lfIsSigned, const GcnInst& bine_lfInst);
+    void S_MAX_U32(bool bine_lfIsSigned, const GcnInst& bine_lfInst);
+    void S_CSELECT_B32(const GcnInst& bine_lfInst);
+    void S_CSELECT_B64(const GcnInst& bine_lfInst);
+    void S_AND_B32(NegateMode bine_lfNegate, const GcnInst& bine_lfInst);
+    void S_AND_B64(NegateMode bine_lfNegate, const GcnInst& bine_lfInst);
+    void S_OR_B32(const GcnInst& bine_lfInst);
+    void S_OR_B64(NegateMode bine_lfNegate, bool bine_lfIsXor, const GcnInst& bine_lfInst);
+    void S_XOR_B32(const GcnInst& bine_lfInst);
+    void S_LSHL_B32(const GcnInst& bine_lfInst);
+    void S_LSHL_B64(const GcnInst& bine_lfInst);
+    void S_LSHR_B32(const GcnInst& bine_lfInst);
+    void S_ASHR_I32(const GcnInst& bine_lfInst);
+    void S_ASHR_I64(const GcnInst& bine_lfInst);
+    void S_BFM_B32(const GcnInst& bine_lfInst);
+    void S_MUL_I32(const GcnInst& bine_lfInst);
+    void S_BFE(const GcnInst& bine_lfInst, bool bine_lfIsSigned);
+    void S_BFE_I32(const GcnInst& bine_lfInst);
+    void S_ABSDIFF_I32(const GcnInst& bine_lfInst);
+    void S_NOT_B32(const GcnInst& bine_lfInst);
 
     // SOPK
-    void S_MOVK(const GcnInst& lf_inst, bool lf_is_conditional);
-    void S_CMPK(ConditionOp lf_cond, bool lf_is_signed, const GcnInst& lf_inst);
-    void S_ADDK_I32(const GcnInst& lf_inst);
-    void S_MULK_I32(const GcnInst& lf_inst);
+    void S_MOVK(const GcnInst& bine_lfInst, bool bine_lfIsConditional);
+    void S_CMPK(ConditionOp bine_lfCond, bool bine_lfIsSigned, const GcnInst& bine_lfInst);
+    void S_ADDK_I32(const GcnInst& bine_lfInst);
+    void S_MULK_I32(const GcnInst& bine_lfInst);
 
     // SOP1
-    void S_MOV(const GcnInst& lf_inst);
-    void S_MOV_B64(const GcnInst& lf_inst);
-    void S_NOT_B64(const GcnInst& lf_inst);
-    void S_BREV_B32(const GcnInst& lf_inst);
-    void S_BCNT1_I32_B32(const GcnInst& lf_inst);
-    void S_BCNT1_I32_B64(const GcnInst& lf_inst);
-    void S_FF1_I32_B32(const GcnInst& lf_inst);
-    void S_FF1_I32_B64(const GcnInst& lf_inst);
-    void S_FLBIT_I32_B32(const GcnInst& lf_inst);
-    void S_FLBIT_I32_B64(const GcnInst& lf_inst);
-    void S_BITSET_B32(const GcnInst& lf_inst, u32 lf_bit_value);
-    void S_BITSET_B64(const GcnInst& lf_inst, u32 lf_bit_value);
-    void S_GETPC_B64(const GcnInst& lf_inst);
-    void S_SAVEEXEC_B64(NegateMode lf_negate, bool lf_is_or, const GcnInst& lf_inst);
-    void S_ABS_I32(const GcnInst& lf_inst);
+    void S_MOV(const GcnInst& bine_lfInst);
+    void S_MOV_B64(const GcnInst& bine_lfInst);
+    void S_NOT_B64(const GcnInst& bine_lfInst);
+    void S_BREV_B32(const GcnInst& bine_lfInst);
+    void S_BCNT1_I32_B32(const GcnInst& bine_lfInst);
+    void S_BCNT1_I32_B64(const GcnInst& bine_lfInst);
+    void S_FF1_I32_B32(const GcnInst& bine_lfInst);
+    void S_FF1_I32_B64(const GcnInst& bine_lfInst);
+    void S_FLBIT_I32_B32(const GcnInst& bine_lfInst);
+    void S_FLBIT_I32_B64(const GcnInst& bine_lfInst);
+    void S_BITSET_B32(const GcnInst& bine_lfInst, u32 bine_lfBitValue);
+    void S_BITSET_B64(const GcnInst& bine_lfInst, u32 bine_lfBitValue);
+    void S_GETPC_B64(const GcnInst& bine_lfInst);
+    void S_SAVEEXEC_B64(NegateMode bine_lfNegate, bool bine_lfIsOr, const GcnInst& bine_lfInst);
+    void S_ABS_I32(const GcnInst& bine_lfInst);
 
     // SOPC
-    void S_CMP(ConditionOp lf_cond, bool lf_is_signed, const GcnInst& lf_inst);
-    void S_BITCMP(bool lf_compare_mode, u32 lf_bits, const GcnInst& lf_inst);
+    void S_CMP(ConditionOp bine_lfCond, bool bine_lfIsSigned, const GcnInst& bine_lfInst);
+    void S_BITCMP(bool bine_lfCompareMode, u32 bine_lfBits, const GcnInst& bine_lfInst);
 
     // SOPP
     void S_BARRIER();
-    void S_SENDMSG(const GcnInst& lf_inst);
+    void S_SENDMSG(const GcnInst& bine_lfInst);
 
     // Scalar Memory
     // SMRD
-    void S_LOAD_DWORD(int lf_num_dwords, const GcnInst& lf_inst);
-    void S_BUFFER_LOAD_DWORD(int lf_num_dwords, const GcnInst& lf_inst);
-    void S_MEMTIME(const GcnInst& lf_inst);
+    void S_LOAD_DWORD(int bine_lfNumDwords, const GcnInst& bine_lfInst);
+    void S_BUFFER_LOAD_DWORD(int bine_lfNumDwords, const GcnInst& bine_lfInst);
+    void S_MEMTIME(const GcnInst& bine_lfInst);
 
     // Vector ALU: the plain arithmetic goes through the Vop* templates in EmitVectorAlu; these
     // are the instructions with their own semantics.
     // VOP2
-    void V_CNDMASK_B32(const GcnInst& lf_inst);
-    void V_READLANE_B32(const GcnInst& lf_inst);
-    void V_WRITELANE_B32(const GcnInst& lf_inst);
-    void V_MUL_F32(const GcnInst& lf_inst);
-    void V_MUL_LEGACY_F32(const GcnInst& lf_inst);
-    void V_MAC_LEGACY_F32(const GcnInst& lf_inst);
-    void V_MUL_I32_I24(const GcnInst& lf_inst, bool lf_is_signed);
-    void V_MIN_F32(const GcnInst& lf_inst, bool is_legacy = false);
-    void V_MAX_F32(const GcnInst& lf_inst, bool is_legacy = false);
-    void V_BFM_B32(const GcnInst& lf_inst);
-    void V_MAC_F32(const GcnInst& lf_inst);
-    void V_ADD_I32(const GcnInst& lf_inst);
-    void V_SUB_I32(const GcnInst& lf_inst);
-    void V_SUBREV_I32(const GcnInst& lf_inst);
-    void V_ADDC_U32(const GcnInst& lf_inst);
-    void V_SUBB_U32(const GcnInst& lf_inst);
-    void V_SUBBREV_U32(const GcnInst& lf_inst);
-    void V_LDEXP_F32(const GcnInst& lf_inst);
-    void V_CVT_PKNORM_U16_F32(const GcnInst& lf_inst);
-    void V_CVT_PKNORM_I16_F32(const GcnInst& lf_inst);
-    void V_CVT_PKRTZ_F16_F32(const GcnInst& lf_inst);
+    void V_CNDMASK_B32(const GcnInst& bine_lfInst);
+    void V_READLANE_B32(const GcnInst& bine_lfInst);
+    void V_WRITELANE_B32(const GcnInst& bine_lfInst);
+    void V_MUL_F32(const GcnInst& bine_lfInst);
+    void V_MUL_LEGACY_F32(const GcnInst& bine_lfInst);
+    void V_MAC_LEGACY_F32(const GcnInst& bine_lfInst);
+    void V_MUL_I32_I24(const GcnInst& bine_lfInst, bool bine_lfIsSigned);
+    void V_MIN_F32(const GcnInst& bine_lfInst, bool bine_isLegacy = false);
+    void V_MAX_F32(const GcnInst& bine_lfInst, bool bine_isLegacy = false);
+    void V_BFM_B32(const GcnInst& bine_lfInst);
+    void V_MAC_F32(const GcnInst& bine_lfInst);
+    void V_ADD_I32(const GcnInst& bine_lfInst);
+    void V_SUB_I32(const GcnInst& bine_lfInst);
+    void V_SUBREV_I32(const GcnInst& bine_lfInst);
+    void V_ADDC_U32(const GcnInst& bine_lfInst);
+    void V_SUBB_U32(const GcnInst& bine_lfInst);
+    void V_SUBBREV_U32(const GcnInst& bine_lfInst);
+    void V_LDEXP_F32(const GcnInst& bine_lfInst);
+    void V_CVT_PKNORM_U16_F32(const GcnInst& bine_lfInst);
+    void V_CVT_PKNORM_I16_F32(const GcnInst& bine_lfInst);
+    void V_CVT_PKRTZ_F16_F32(const GcnInst& bine_lfInst);
 
     // VOP1
-    void V_MOV(const GcnInst& lf_inst);
-    void V_READFIRSTLANE_B32(const GcnInst& lf_inst);
-    void V_CVT_F16_F32(const GcnInst& lf_inst);
-    void V_CVT_F32_F16(const GcnInst& lf_inst);
-    void V_CVT_OFF_F32_I4(const GcnInst& lf_inst);
-    void V_CVT_F32_UBYTE(u32 lf_index, const GcnInst& lf_inst);
-    void V_RCP_LEGACY_F32(const GcnInst& lf_inst);
-    void V_RCP_CLAMP_F32(const GcnInst& lf_inst);
-    void V_RSQ_CLAMP_F32(const GcnInst& lf_inst);
-    void V_FFBH_U32(const GcnInst& lf_inst);
-    void V_FFBH_I32(const GcnInst& lf_inst);
-    void V_MOVRELD_B32(const GcnInst& lf_inst);
-    void V_MOVRELS_B32(const GcnInst& lf_inst);
-    void V_MOVRELSD_B32(const GcnInst& lf_inst);
+    void V_MOV(const GcnInst& bine_lfInst);
+    void V_READFIRSTLANE_B32(const GcnInst& bine_lfInst);
+    void V_CVT_F16_F32(const GcnInst& bine_lfInst);
+    void V_CVT_F32_F16(const GcnInst& bine_lfInst);
+    void V_CVT_OFF_F32_I4(const GcnInst& bine_lfInst);
+    void V_CVT_F32_UBYTE(u32 bine_lfIndex, const GcnInst& bine_lfInst);
+    void V_RCP_LEGACY_F32(const GcnInst& bine_lfInst);
+    void V_RCP_CLAMP_F32(const GcnInst& bine_lfInst);
+    void V_RSQ_CLAMP_F32(const GcnInst& bine_lfInst);
+    void V_FFBH_U32(const GcnInst& bine_lfInst);
+    void V_FFBH_I32(const GcnInst& bine_lfInst);
+    void V_MOVRELD_B32(const GcnInst& bine_lfInst);
+    void V_MOVRELS_B32(const GcnInst& bine_lfInst);
+    void V_MOVRELSD_B32(const GcnInst& bine_lfInst);
 
     // VOPC
     /// `negated`: a V_CMP_N* form, whose compare is unordered (true for NaN) under BB_GCN_NAN.
     template <typename T>
-    void V_CMP(ConditionOp lf_op, bool lf_is_signed, bool lf_set_exec, const GcnInst& lf_inst,
-               bool negated = false);
-    void V_CMP_CLASS_F32(const GcnInst& lf_inst);
+    void V_CMP(ConditionOp bine_lfOp, bool bine_lfIsSigned, bool bine_lfSetExec, const GcnInst& bine_lfInst,
+               bool bine_negated = false);
+    void V_CMP_CLASS_F32(const GcnInst& bine_lfInst);
 
     // VOP3a
-    void V_MAD_LEGACY_F32(const GcnInst& lf_inst);
-    void V_MAD_I32_I24(const GcnInst& lf_inst, bool lf_is_signed = true);
-    void V_CUBEID_F32(const GcnInst& lf_inst);
-    void V_CUBESC_F32(const GcnInst& lf_inst);
-    void V_CUBETC_F32(const GcnInst& lf_inst);
-    void V_CUBEMA_F32(const GcnInst& lf_inst);
-    void V_BFE_U32(bool lf_is_signed, const GcnInst& lf_inst);
-    void V_SAD_U32(const GcnInst& lf_inst);
-    void V_CVT_PK_U16_U32(const GcnInst& lf_inst);
-    void V_CVT_PK_I16_I32(const GcnInst& lf_inst);
-    void V_CVT_PK_U8_F32(const GcnInst& lf_inst);
-    void V_ALIGNBIT_B32(const GcnInst& lf_inst);
-    void V_ALIGNBYTE_B32(const GcnInst& lf_inst);
-    void V_MAD_U64_U32(const GcnInst& lf_inst);
+    void V_MAD_LEGACY_F32(const GcnInst& bine_lfInst);
+    void V_MAD_I32_I24(const GcnInst& bine_lfInst, bool bine_lfIsSigned = true);
+    void V_CUBEID_F32(const GcnInst& bine_lfInst);
+    void V_CUBESC_F32(const GcnInst& bine_lfInst);
+    void V_CUBETC_F32(const GcnInst& bine_lfInst);
+    void V_CUBEMA_F32(const GcnInst& bine_lfInst);
+    void V_BFE_U32(bool bine_lfIsSigned, const GcnInst& bine_lfInst);
+    void V_SAD_U32(const GcnInst& bine_lfInst);
+    void V_CVT_PK_U16_U32(const GcnInst& bine_lfInst);
+    void V_CVT_PK_I16_I32(const GcnInst& bine_lfInst);
+    void V_CVT_PK_U8_F32(const GcnInst& bine_lfInst);
+    void V_ALIGNBIT_B32(const GcnInst& bine_lfInst);
+    void V_ALIGNBYTE_B32(const GcnInst& bine_lfInst);
+    void V_MAD_U64_U32(const GcnInst& bine_lfInst);
 
     // VOP3P
-    void V_MAD_MIX_F32(const GcnInst& lf_inst);
-    void V_MAD_MIXLO_F16(const GcnInst& lf_inst);
-    void V_MAD_MIXHI_F16(const GcnInst& lf_inst);
+    void V_MAD_MIX_F32(const GcnInst& bine_lfInst);
+    void V_MAD_MIXLO_F16(const GcnInst& bine_lfInst);
+    void V_MAD_MIXHI_F16(const GcnInst& bine_lfInst);
 
     // Vector interpolation
     // VINTRP
-    void V_INTERP_P1_F32(const GcnInst& lf_inst);
-    void V_INTERP_P2_F32(const GcnInst& lf_inst);
-    void V_INTERP_MOV_F32(const GcnInst& lf_inst);
+    void V_INTERP_P1_F32(const GcnInst& bine_lfInst);
+    void V_INTERP_P2_F32(const GcnInst& bine_lfInst);
+    void V_INTERP_MOV_F32(const GcnInst& bine_lfInst);
 
     // Data share
     // DS
     template <typename T = IR::U32>
-    void DS_OP(const GcnInst& lf_inst, AtomicOp lf_op, bool lf_rtn);
-    void DS_WRITE(int lf_bit_size, bool lf_is_signed, bool lf_is_pair, bool lf_stride64, const GcnInst& lf_inst);
-    void DS_READ(int lf_bit_size, bool lf_is_signed, bool lf_is_pair, bool lf_stride64, const GcnInst& lf_inst);
-    void DS_SWIZZLE_B32(const GcnInst& lf_inst);
-    void DS_APPEND(const GcnInst& lf_inst);
-    void DS_CONSUME(const GcnInst& lf_inst);
-    void DS_CMPST(int lf_bit_size, bool lf_rtn, const GcnInst& lf_inst);
+    void DS_OP(const GcnInst& bine_lfInst, AtomicOp bine_lfOp, bool bine_lfRtn);
+    void DS_WRITE(int bine_lfBitSize, bool bine_lfIsSigned, bool bine_lfIsPair, bool bine_lfStride64, const GcnInst& bine_lfInst);
+    void DS_READ(int bine_lfBitSize, bool bine_lfIsSigned, bool bine_lfIsPair, bool bine_lfStride64, const GcnInst& bine_lfInst);
+    void DS_SWIZZLE_B32(const GcnInst& bine_lfInst);
+    void DS_APPEND(const GcnInst& bine_lfInst);
+    void DS_CONSUME(const GcnInst& bine_lfInst);
+    void DS_CMPST(int bine_lfBitSize, bool bine_lfRtn, const GcnInst& bine_lfInst);
 
     // Buffer Memory
     // MUBUF / MTBUF
-    void BUFFER_LOAD(u32 lf_num_dwords, bool lf_is_inst_typed, bool lf_is_buffer_typed, const GcnInst& lf_inst,
-                     u32 scalar_width = 32, bool lf_is_signed = false);
-    void BUFFER_STORE(u32 lf_num_dwords, bool lf_is_inst_typed, bool lf_is_buffer_typed, const GcnInst& lf_inst,
-                      u32 scalar_width = 32);
+    void BUFFER_LOAD(u32 bine_lfNumDwords, bool bine_lfIsInstTyped, bool bine_lfIsBufferTyped, const GcnInst& bine_lfInst,
+                     u32 bine_scalarWidth = 32, bool bine_lfIsSigned = false);
+    void BUFFER_STORE(u32 bine_lfNumDwords, bool bine_lfIsInstTyped, bool bine_lfIsBufferTyped, const GcnInst& bine_lfInst,
+                      u32 bine_scalarWidth = 32);
     template <typename T = IR::U32>
-    void BUFFER_ATOMIC(AtomicOp lf_op, const GcnInst& lf_inst);
+    void BUFFER_ATOMIC(AtomicOp bine_lfOp, const GcnInst& bine_lfInst);
 
     // Image Memory
     // MIMG
-    void IMAGE_LOAD(bool lf_has_mip, const GcnInst& lf_inst);
-    void IMAGE_STORE(bool lf_has_mip, const GcnInst& lf_inst);
-    void IMAGE_GET_RESINFO(const GcnInst& lf_inst);
-    void IMAGE_ATOMIC(AtomicOp lf_op, const GcnInst& lf_inst);
-    void IMAGE_SAMPLE(const GcnInst& lf_inst);
-    void IMAGE_GATHER(const GcnInst& lf_inst);
-    void IMAGE_GET_LOD(const GcnInst& lf_inst);
+    void IMAGE_LOAD(bool bine_lfHasMip, const GcnInst& bine_lfInst);
+    void IMAGE_STORE(bool bine_lfHasMip, const GcnInst& bine_lfInst);
+    void IMAGE_GET_RESINFO(const GcnInst& bine_lfInst);
+    void IMAGE_ATOMIC(AtomicOp bine_lfOp, const GcnInst& bine_lfInst);
+    void IMAGE_SAMPLE(const GcnInst& bine_lfInst);
+    void IMAGE_GATHER(const GcnInst& bine_lfInst);
+    void IMAGE_GET_LOD(const GcnInst& bine_lfInst);
 
 private:
     template <typename T = IR::U32>
-    [[nodiscard]] T GetSrc(const InstOperand& lf_operand);
+    [[nodiscard]] T GetSrc(const InstOperand& bine_lfOperand);
     template <typename T = IR::U32, bool lf_is_signed = false>
-    [[nodiscard]] T GetSrc16(const InstOperand& lf_operand);
+    [[nodiscard]] T GetSrc16(const InstOperand& bine_lfOperand);
     template <typename T = IR::U64>
-    [[nodiscard]] T GetSrc64(const InstOperand& lf_operand);
-    [[nodiscard]] IR::F32 GetSrcMix(const InstOperand& lf_operand);
+    [[nodiscard]] T GetSrc64(const InstOperand& bine_lfOperand);
+    [[nodiscard]] IR::F32 GetSrcMix(const InstOperand& bine_lfOperand);
     template <typename T = IR::U32, bool lf_is_signed = false>
-    [[nodiscard]] pk_type<T> GetSrcPk(const InstOperand& lf_operand);
-    void SetDst(const InstOperand& lf_operand, const IR::U32F32& lf_value);
+    [[nodiscard]] pk_type<T> GetSrcPk(const InstOperand& bine_lfOperand);
+    void SetDst(const InstOperand& bine_lfOperand, const IR::U32F32& bine_lfValue);
     template <bool lf_is_signed = false>
-    void SetDst16(const InstOperand& lf_operand, const IR::U32F32& lf_value);
-    void SetDst64(const InstOperand& lf_operand, const IR::U64F64& lf_value_raw);
+    void SetDst16(const InstOperand& bine_lfOperand, const IR::U32F32& bine_lfValue);
+    void SetDst64(const InstOperand& bine_lfOperand, const IR::U64F64& bine_lfValueRaw);
     template <typename T = IR::U32, bool lf_is_signed = false>
-    void SetDstPk(const InstOperand& lf_operand, const pk_type<T>& lf_value);
+    void SetDstPk(const InstOperand& bine_lfOperand, const pk_type<T>& bine_lfValue);
 
     /// A MUBUF/MTBUF address: (index, VGPR offset, SGPR offset), absent parts 0.
-    IR::Value BufferAddress(const GcnInst& lf_inst);
+    IR::Value BufferAddress(const GcnInst& bine_lfInst);
 
     // Vector ALU helpers
     /// An operand of type T (U32/F32, or U64/F64 from a register pair).
     template <typename T>
-    T ReadSrc(const InstOperand& lf_operand);
+    T ReadSrc(const InstOperand& bine_lfOperand);
     /// D = op(S0[, S1[, S2]]): sources of type T read in order, written as 64 bits if dst64.
     template <typename T, bool dst64 = false, typename Op>
-    void VopUnary(const GcnInst& lf_inst, Op&& lf_op);
+    void VopUnary(const GcnInst& bine_lfInst, Op&& bine_lfOp);
     template <typename T, bool dst64 = false, typename Op>
-    void VopBinary(const GcnInst& lf_inst, Op&& lf_op);
+    void VopBinary(const GcnInst& bine_lfInst, Op&& bine_lfOp);
     template <typename T, bool dst64 = false, typename Op>
-    void VopTernary(const GcnInst& lf_inst, Op&& lf_op);
+    void VopTernary(const GcnInst& bine_lfInst, Op&& bine_lfOp);
     /// The same on 16-bit halves (OP_SEL), the result into a half of D.
     template <typename T, bool lf_is_signed = false, typename Op>
-    void Vop16(const GcnInst& lf_inst, Op&& lf_op);
+    void Vop16(const GcnInst& bine_lfInst, Op&& bine_lfOp);
     /// VOP3P: op on the low and the high lanes of packed sources.
     template <typename T, bool lf_is_signed = false, typename Op>
-    void VopPacked(const GcnInst& lf_inst, Op&& lf_op);
-    IR::U32 GetCarryIn(const GcnInst& lf_inst);
-    void SetCarryOut(const GcnInst& lf_inst, const IR::U1& lf_carry);
-    IR::F32 LegacyMul(const IR::F32& lf_a, const IR::F32& lf_b);
-    IR::F32 ClampInfToMax(const IR::F32& lf_value);
-    IR::U32 VMovRelSHelper(u32 lf_src_vgprno, const IR::U32 lf_m0);
-    void VMovRelDHelper(u32 lf_dst_vgprno, const IR::U32 lf_src_val, const IR::U32 lf_m0);
+    void VopPacked(const GcnInst& bine_lfInst, Op&& bine_lfOp);
+    IR::U32 GetCarryIn(const GcnInst& bine_lfInst);
+    void SetCarryOut(const GcnInst& bine_lfInst, const IR::U1& bine_lfCarry);
+    IR::F32 LegacyMul(const IR::F32& bine_lfA, const IR::F32& bine_lfB);
+    IR::F32 ClampInfToMax(const IR::F32& bine_lfValue);
+    IR::U32 VMovRelSHelper(u32 bine_lfSrcVgprno, const IR::U32 bine_lfM0);
+    void VMovRelDHelper(u32 bine_lfDstVgprno, const IR::U32 bine_lfSrcVal, const IR::U32 bine_lfM0);
 
-    IR::F32 SelectCubeResult(const IR::F32& lf_x, const IR::F32& lf_y, const IR::F32& lf_z,
-                             const IR::F32& lf_x_res, const IR::F32& lf_y_res, const IR::F32& lf_z_res);
+    IR::F32 SelectCubeResult(const IR::F32& bine_lfX, const IR::F32& bine_lfY, const IR::F32& bine_lfZ,
+                             const IR::F32& bine_lfXRes, const IR::F32& bine_lfYRes, const IR::F32& bine_lfZRes);
 
-    void ExportRenderTarget(const GcnInst& lf_inst);
-    void ExportDepth(const GcnInst& lf_inst);
-    void LogMissingOpcode(const GcnInst& lf_inst);
+    void ExportRenderTarget(const GcnInst& bine_lfInst);
+    void ExportDepth(const GcnInst& bine_lfInst);
+    void LogMissingOpcode(const GcnInst& bine_lfInst);
 
-    IR::VectorReg GetScratchVgpr(u32 lf_offset);
+    IR::VectorReg GetScratchVgpr(u32 bine_lfOffset);
 
 private:
     IR::IREmitter ir;

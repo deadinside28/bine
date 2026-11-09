@@ -15,7 +15,7 @@
 namespace Shader::IR {
 
 struct Program {
-    explicit Program(Info& info_) : info{info_} {}
+    explicit Program(Info& bine_info) : info{bine_info} {}
 
     AbstractSyntaxList syntax_list;
     BlockList blocks;
@@ -27,6 +27,6 @@ struct Program {
 
 /// BB_DUMP_SHADERS: writes the program (blocks and structure) to the shader dump directory,
 /// `type` naming the stage of the translation.
-void DumpProgram(const Program& program, const Info& info, const std::string& type = "");
+void DumpProgram(const Program& bine_program, const Info& bine_info, const std::string& bine_type = "");
 
 } // namespace Shader::IR

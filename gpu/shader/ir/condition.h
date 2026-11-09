@@ -23,17 +23,17 @@ enum class Condition : u32 {
     Execnz,
 };
 
-constexpr std::string_view NameOf(Condition condition) {
-    constexpr std::string_view names[]{"False", "True",  "Scc0",  "Scc1",
+constexpr std::string_view NameOf(Condition bine_condition) {
+    constexpr std::string_view bine_names[]{"False", "True",  "Scc0",  "Scc1",
                                        "Vccz",  "Vccnz", "Execz", "Execnz"};
-    return u32(condition) < std::size(names) ? names[u32(condition)] : "?";
+    return u32(bine_condition) < std::size(bine_names) ? bine_names[u32(bine_condition)] : "?";
 }
 
 } // namespace Shader::IR
 
 template <>
 struct fmt::formatter<Shader::IR::Condition> : fmt::formatter<std::string_view> {
-    auto format(Shader::IR::Condition condition, format_context& ctx) const {
-        return fmt::formatter<std::string_view>::format(NameOf(condition), ctx);
+    auto format(Shader::IR::Condition bine_condition, format_context& bine_ctx) const {
+        return fmt::formatter<std::string_view>::format(NameOf(bine_condition), bine_ctx);
     }
 };

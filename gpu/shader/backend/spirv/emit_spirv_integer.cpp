@@ -59,65 +59,65 @@ BINARY(UMin32, OpUMin, ctx.U32[1])
 BINARY(SMax32, OpSMax, ctx.U32[1])
 BINARY(UMax32, OpUMax, ctx.U32[1])
 
-Id EmitSMulHi(EmitContext& ctx, Id a, Id b) {
-    const auto signed_a{ctx.OpBitcast(ctx.S32[1], a)};
-    const auto signed_b{ctx.OpBitcast(ctx.S32[1], b)};
-    const auto product{ctx.OpSMulExtended(ctx.full_result_i32x2, signed_a, signed_b)};
-    const auto signed_hi{ctx.OpCompositeExtract(ctx.S32[1], product, 1)};
-    return ctx.OpBitcast(ctx.U32[1], signed_hi);
+Id EmitSMulHi(EmitContext& bine_ctx, Id bine_a, Id bine_b) {
+    const auto bine_signedA{bine_ctx.OpBitcast(bine_ctx.S32[1], bine_a)};
+    const auto bine_signedB{bine_ctx.OpBitcast(bine_ctx.S32[1], bine_b)};
+    const auto bine_product{bine_ctx.OpSMulExtended(bine_ctx.full_result_i32x2, bine_signedA, bine_signedB)};
+    const auto bine_signedHi{bine_ctx.OpCompositeExtract(bine_ctx.S32[1], bine_product, 1)};
+    return bine_ctx.OpBitcast(bine_ctx.U32[1], bine_signedHi);
 }
 
-Id EmitUMulHi(EmitContext& ctx, Id a, Id b) {
-    const auto product{ctx.OpUMulExtended(ctx.full_result_u32x2, a, b)};
-    return ctx.OpCompositeExtract(ctx.U32[1], product, 1);
+Id EmitUMulHi(EmitContext& bine_ctx, Id bine_a, Id bine_b) {
+    const auto bine_product{bine_ctx.OpUMulExtended(bine_ctx.full_result_u32x2, bine_a, bine_b)};
+    return bine_ctx.OpCompositeExtract(bine_ctx.U32[1], bine_product, 1);
 }
 
-Id EmitBitFieldInsert32(EmitContext& ctx, Id base, Id insert, Id offset, Id count) {
-    return ctx.OpBitFieldInsert(ctx.U32[1], base, insert, offset, count);
+Id EmitBitFieldInsert32(EmitContext& bine_ctx, Id bine_base, Id bine_insert, Id bine_offset, Id bine_count) {
+    return bine_ctx.OpBitFieldInsert(bine_ctx.U32[1], bine_base, bine_insert, bine_offset, bine_count);
 }
 
-Id EmitBitFieldInsert64(EmitContext& ctx, Id base, Id insert, Id offset, Id count) {
-    return ctx.OpBitFieldInsert(ctx.U64, base, insert, offset, count);
+Id EmitBitFieldInsert64(EmitContext& bine_ctx, Id bine_base, Id bine_insert, Id bine_offset, Id bine_count) {
+    return bine_ctx.OpBitFieldInsert(bine_ctx.U64, bine_base, bine_insert, bine_offset, bine_count);
 }
 
-Id EmitBitFieldSExtract(EmitContext& ctx, IR::Inst*, Id base, Id offset, Id count) {
-    return ctx.OpBitFieldSExtract(ctx.U32[1], base, offset, count);
+Id EmitBitFieldSExtract(EmitContext& bine_ctx, IR::Inst*, Id bine_base, Id bine_offset, Id bine_count) {
+    return bine_ctx.OpBitFieldSExtract(bine_ctx.U32[1], bine_base, bine_offset, bine_count);
 }
 
-Id EmitBitFieldUExtract(EmitContext& ctx, IR::Inst*, Id base, Id offset, Id count) {
-    return ctx.OpBitFieldUExtract(ctx.U32[1], base, offset, count);
+Id EmitBitFieldUExtract(EmitContext& bine_ctx, IR::Inst*, Id bine_base, Id bine_offset, Id bine_count) {
+    return bine_ctx.OpBitFieldUExtract(bine_ctx.U32[1], bine_base, bine_offset, bine_count);
 }
 
-Id EmitBitCount64(EmitContext& ctx, Id value) {
-    const Id halves{ctx.OpBitcast(ctx.U32[2], value)};
-    const Id lo{ctx.OpCompositeExtract(ctx.U32[1], halves, 0U)};
-    const Id hi{ctx.OpCompositeExtract(ctx.U32[1], halves, 1U)};
-    const Id lo_count{ctx.OpBitCount(ctx.U32[1], lo)};
-    const Id hi_count{ctx.OpBitCount(ctx.U32[1], hi)};
-    return ctx.OpIAdd(ctx.U32[1], lo_count, hi_count);
+Id EmitBitCount64(EmitContext& bine_ctx, Id bine_value) {
+    const Id bine_halves{bine_ctx.OpBitcast(bine_ctx.U32[2], bine_value)};
+    const Id bine_lo{bine_ctx.OpCompositeExtract(bine_ctx.U32[1], bine_halves, 0U)};
+    const Id bine_hi{bine_ctx.OpCompositeExtract(bine_ctx.U32[1], bine_halves, 1U)};
+    const Id bine_loCount{bine_ctx.OpBitCount(bine_ctx.U32[1], bine_lo)};
+    const Id bine_hiCount{bine_ctx.OpBitCount(bine_ctx.U32[1], bine_hi)};
+    return bine_ctx.OpIAdd(bine_ctx.U32[1], bine_loCount, bine_hiCount);
 }
 
 /// The high half's MSB + 32 if it has one, else the low half's (0 is handled by the IR).
-Id EmitFindUMsb64(EmitContext& ctx, Id value) {
-    const Id halves{ctx.OpBitcast(ctx.U32[2], value)};
-    const Id hi{ctx.OpCompositeExtract(ctx.U32[1], halves, 1U)};
-    const Id lo{ctx.OpCompositeExtract(ctx.U32[1], halves, 0U)};
-    const Id hi_msb{ctx.OpFindUMsb(ctx.U32[1], hi)};
-    const Id lo_msb{ctx.OpFindUMsb(ctx.U32[1], lo)};
-    const Id found_hi{ctx.OpINotEqual(ctx.U1[1], hi_msb, ctx.ConstU32(u32(-1)))};
-    const Id shifted_hi{ctx.OpIAdd(ctx.U32[1], hi_msb, ctx.ConstU32(32u))};
-    return ctx.OpSelect(ctx.U32[1], found_hi, shifted_hi, lo_msb);
+Id EmitFindUMsb64(EmitContext& bine_ctx, Id bine_value) {
+    const Id bine_halves{bine_ctx.OpBitcast(bine_ctx.U32[2], bine_value)};
+    const Id bine_hi{bine_ctx.OpCompositeExtract(bine_ctx.U32[1], bine_halves, 1U)};
+    const Id bine_lo{bine_ctx.OpCompositeExtract(bine_ctx.U32[1], bine_halves, 0U)};
+    const Id bine_hiMsb{bine_ctx.OpFindUMsb(bine_ctx.U32[1], bine_hi)};
+    const Id bine_loMsb{bine_ctx.OpFindUMsb(bine_ctx.U32[1], bine_lo)};
+    const Id bine_foundHi{bine_ctx.OpINotEqual(bine_ctx.U1[1], bine_hiMsb, bine_ctx.ConstU32(u32(-1)))};
+    const Id bine_shiftedHi{bine_ctx.OpIAdd(bine_ctx.U32[1], bine_hiMsb, bine_ctx.ConstU32(32u))};
+    return bine_ctx.OpSelect(bine_ctx.U32[1], bine_foundHi, bine_shiftedHi, bine_loMsb);
 }
 
 /// The low half's LSB if it has one, else the high half's.
-Id EmitFindILsb64(EmitContext& ctx, Id value) {
-    const Id halves{ctx.OpBitcast(ctx.U32[2], value)};
-    const Id lo{ctx.OpCompositeExtract(ctx.U32[1], halves, 0U)};
-    const Id hi{ctx.OpCompositeExtract(ctx.U32[1], halves, 1U)};
-    const Id lo_lsb{ctx.OpFindILsb(ctx.U32[1], lo)};
-    const Id hi_lsb{ctx.OpFindILsb(ctx.U32[1], hi)};
-    const Id found_lo{ctx.OpINotEqual(ctx.U1[1], lo_lsb, ctx.ConstU32(u32(-1)))};
-    return ctx.OpSelect(ctx.U32[1], found_lo, lo_lsb, hi_lsb);
+Id EmitFindILsb64(EmitContext& bine_ctx, Id bine_value) {
+    const Id bine_halves{bine_ctx.OpBitcast(bine_ctx.U32[2], bine_value)};
+    const Id bine_lo{bine_ctx.OpCompositeExtract(bine_ctx.U32[1], bine_halves, 0U)};
+    const Id bine_hi{bine_ctx.OpCompositeExtract(bine_ctx.U32[1], bine_halves, 1U)};
+    const Id bine_loLsb{bine_ctx.OpFindILsb(bine_ctx.U32[1], bine_lo)};
+    const Id bine_hiLsb{bine_ctx.OpFindILsb(bine_ctx.U32[1], bine_hi)};
+    const Id bine_foundLo{bine_ctx.OpINotEqual(bine_ctx.U1[1], bine_loLsb, bine_ctx.ConstU32(u32(-1)))};
+    return bine_ctx.OpSelect(bine_ctx.U32[1], bine_foundLo, bine_loLsb, bine_hiLsb);
 }
 
 // Three-operand min/max/median: AMD's instructions where available.
@@ -137,39 +137,39 @@ TRI_MINMAX(UMaxTri32, OpUMax3AMD, OpUMax)
 
 #undef TRI_MINMAX
 
-Id EmitSMedTri32(EmitContext& ctx, Id a, Id b, Id c) {
-    if (ctx.profile.supports_trinary_minmax) {
-        return ctx.OpSMid3AMD(ctx.U32[1], a, b, c);
+Id EmitSMedTri32(EmitContext& bine_ctx, Id bine_a, Id bine_b, Id bine_c) {
+    if (bine_ctx.profile.supports_trinary_minmax) {
+        return bine_ctx.OpSMid3AMD(bine_ctx.U32[1], bine_a, bine_b, bine_c);
     }
-    const Id upper{ctx.OpSMin(ctx.U32[1], ctx.OpSMax(ctx.U32[1], a, b), c)};
-    return ctx.OpSMax(ctx.U32[1], ctx.OpSMin(ctx.U32[1], a, b), upper);
+    const Id bine_upper{bine_ctx.OpSMin(bine_ctx.U32[1], bine_ctx.OpSMax(bine_ctx.U32[1], bine_a, bine_b), bine_c)};
+    return bine_ctx.OpSMax(bine_ctx.U32[1], bine_ctx.OpSMin(bine_ctx.U32[1], bine_a, bine_b), bine_upper);
 }
 
-Id EmitUMedTri32(EmitContext& ctx, Id a, Id b, Id c) {
-    if (ctx.profile.supports_trinary_minmax) {
-        return ctx.OpUMid3AMD(ctx.U32[1], a, b, c);
+Id EmitUMedTri32(EmitContext& bine_ctx, Id bine_a, Id bine_b, Id bine_c) {
+    if (bine_ctx.profile.supports_trinary_minmax) {
+        return bine_ctx.OpUMid3AMD(bine_ctx.U32[1], bine_a, bine_b, bine_c);
     }
-    const Id upper{ctx.OpUMin(ctx.U32[1], ctx.OpUMax(ctx.U32[1], a, b), c)};
-    return ctx.OpUMax(ctx.U32[1], ctx.OpUMin(ctx.U32[1], a, b), upper);
+    const Id bine_upper{bine_ctx.OpUMin(bine_ctx.U32[1], bine_ctx.OpUMax(bine_ctx.U32[1], bine_a, bine_b), bine_c)};
+    return bine_ctx.OpUMax(bine_ctx.U32[1], bine_ctx.OpUMin(bine_ctx.U32[1], bine_a, bine_b), bine_upper);
 }
 
 /// Clamps; drivers with broken clamp instructions get min/max (signed on signed types).
-Id EmitSClamp32(EmitContext& ctx, IR::Inst*, Id value, Id min, Id max) {
-    if (!ctx.profile.has_broken_spirv_clamp) {
-        return ctx.OpSClamp(ctx.U32[1], value, min, max);
+Id EmitSClamp32(EmitContext& bine_ctx, IR::Inst*, Id bine_value, Id bine_min, Id bine_max) {
+    if (!bine_ctx.profile.has_broken_spirv_clamp) {
+        return bine_ctx.OpSClamp(bine_ctx.U32[1], bine_value, bine_min, bine_max);
     }
-    value = ctx.OpBitcast(ctx.S32[1], value);
-    min = ctx.OpBitcast(ctx.S32[1], min);
-    max = ctx.OpBitcast(ctx.S32[1], max);
-    const Id result = ctx.OpSMax(ctx.S32[1], ctx.OpSMin(ctx.S32[1], value, max), min);
-    return ctx.OpBitcast(ctx.U32[1], result);
+    bine_value = bine_ctx.OpBitcast(bine_ctx.S32[1], bine_value);
+    bine_min = bine_ctx.OpBitcast(bine_ctx.S32[1], bine_min);
+    bine_max = bine_ctx.OpBitcast(bine_ctx.S32[1], bine_max);
+    const Id bine_result = bine_ctx.OpSMax(bine_ctx.S32[1], bine_ctx.OpSMin(bine_ctx.S32[1], bine_value, bine_max), bine_min);
+    return bine_ctx.OpBitcast(bine_ctx.U32[1], bine_result);
 }
 
-Id EmitUClamp32(EmitContext& ctx, IR::Inst*, Id value, Id min, Id max) {
-    if (!ctx.profile.has_broken_spirv_clamp) {
-        return ctx.OpUClamp(ctx.U32[1], value, min, max);
+Id EmitUClamp32(EmitContext& bine_ctx, IR::Inst*, Id bine_value, Id bine_min, Id bine_max) {
+    if (!bine_ctx.profile.has_broken_spirv_clamp) {
+        return bine_ctx.OpUClamp(bine_ctx.U32[1], bine_value, bine_min, bine_max);
     }
-    return ctx.OpUMax(ctx.U32[1], ctx.OpUMin(ctx.U32[1], value, max), min);
+    return bine_ctx.OpUMax(bine_ctx.U32[1], bine_ctx.OpUMin(bine_ctx.U32[1], bine_value, bine_max), bine_min);
 }
 
 #define COMPARE(name, op)                                                                          \
@@ -188,7 +188,7 @@ COMPARE(SGreaterThanEqual, OpSGreaterThanEqual)
 COMPARE(UGreaterThanEqual, OpUGreaterThanEqual)
 
 /// (Lowered by the hardware intrinsics pass.)
-Id EmitMaskedBitCount32(EmitContext& ctx, Id value, Id addend, bool hi) {
+Id EmitMaskedBitCount32(EmitContext& bine_ctx, Id bine_value, Id bine_addend, bool bine_hi) {
     UNREACHABLE_MSG("Unreachable instruction");
 }
 

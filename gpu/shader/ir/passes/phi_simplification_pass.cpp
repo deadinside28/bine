@@ -31,9 +31,9 @@ namespace {
 using IR::Opcode;
 using InstList = boost::container::small_vector<IR::Inst*, 4>;
 
-bool IsCompositeExtract(Opcode op) {
-    return op == Opcode::CompositeExtractU32x2 || op == Opcode::CompositeExtractU32x3 ||
-           op == Opcode::CompositeExtractU32x4;
+bool IsCompositeExtract(Opcode bine_op) {
+    return bine_op == Opcode::CompositeExtractU32x2 || bine_op == Opcode::CompositeExtractU32x3 ||
+           bine_op == Opcode::CompositeExtractU32x4;
 }
 
 /// The instruction applied to every outside operand of an SCC.
@@ -42,13 +42,13 @@ struct CommonOp {
     u32 extract_comp{};
 };
 
-bool InSameScc(const IR::Inst* arg, const IR::Inst* phi) {
-    return arg->GetOpcode() == Opcode::Phi && arg->scc_index == phi->scc_index;
+bool InSameScc(const IR::Inst* bine_arg, const IR::Inst* bine_phi) {
+    return bine_arg->GetOpcode() == Opcode::Phi && bine_arg->scc_index == bine_phi->scc_index;
 }
 
 /// The index of `phi` in `phis`.
-std::ptrdiff_t PositionIn(const InstList& phis, const IR::Inst* phi) {
-    return std::distance(phis.begin(), std::ranges::find(phis, phi));
+std::ptrdiff_t PositionIn(const InstList& bine_phis, const IR::Inst* bine_phi) {
+    return std::distance(bine_phis.begin(), std::ranges::find(bine_phis, bine_phi));
 }
 
 struct PhiScc {
@@ -59,86 +59,86 @@ struct PhiScc {
 
     /// Whether every outside operand is the same one-operand instruction (or the same component
     /// extract); InverseBallot stays (the ballot passes need it at the operand).
-    bool FindCommonOp(CommonOp& out) const {
-        out = {};
-        for (const IR::Inst* const phi : phis) {
-            for (size_t i = 0; i < phi->NumArgs(); ++i) {
-                if (phi->Arg(i).IsImmediate()) {
+    bool FindCommonOp(CommonOp& bine_out) const {
+        bine_out = {};
+        for (const IR::Inst* const bine_phi : phis) {
+            for (size_t bine_i = 0; bine_i < bine_phi->NumArgs(); ++bine_i) {
+                if (bine_phi->Arg(bine_i).IsImmediate()) {
                     return false;
                 }
-                const IR::Inst* const arg = phi->Arg(i).Inst();
-                if (arg->GetOpcode() == Opcode::Phi) {
-                    if (InSameScc(arg, phi)) {
+                const IR::Inst* const bine_arg = bine_phi->Arg(bine_i).Inst();
+                if (bine_arg->GetOpcode() == Opcode::Phi) {
+                    if (InSameScc(bine_arg, bine_phi)) {
                         continue;
                     }
                     return false;
                 }
-                const Opcode op = arg->GetOpcode();
-                if (out.op == Opcode::Void) {
-                    out.op = op;
-                    if (IsCompositeExtract(op)) {
-                        out.extract_comp = arg->Arg(1).U32();
-                    } else if (arg->NumArgs() != 1 || op == Opcode::InverseBallot) {
+                const Opcode bine_op = bine_arg->GetOpcode();
+                if (bine_out.op == Opcode::Void) {
+                    bine_out.op = bine_op;
+                    if (IsCompositeExtract(bine_op)) {
+                        bine_out.extract_comp = bine_arg->Arg(1).U32();
+                    } else if (bine_arg->NumArgs() != 1 || bine_op == Opcode::InverseBallot) {
                         return false;
                     }
-                } else if (op != out.op ||
-                           (IsCompositeExtract(op) && arg->Arg(1).U32() != out.extract_comp)) {
+                } else if (bine_op != bine_out.op ||
+                           (IsCompositeExtract(bine_op) && bine_arg->Arg(1).U32() != bine_out.extract_comp)) {
                     return false;
                 }
             }
         }
-        ASSERT(out.op != Opcode::Void);
+        ASSERT(bine_out.op != Opcode::Void);
         return true;
     }
 
     /// The phis of other SCCs using this one.
     InstList OutsidePhiUsers() const {
-        InstList users;
-        for (const IR::Inst* const phi : phis) {
-            for (const auto& [user, operand] : phi->Uses()) {
-                if (user->GetOpcode() == Opcode::Phi && user->scc_index != phi->scc_index) {
-                    users.push_back(user);
+        InstList bine_users;
+        for (const IR::Inst* const bine_phi : phis) {
+            for (const auto& [user, operand] : bine_phi->Uses()) {
+                if (user->GetOpcode() == Opcode::Phi && user->scc_index != bine_phi->scc_index) {
+                    bine_users.push_back(user);
                 }
             }
         }
-        return users;
+        return bine_users;
     }
 
     /// Phis merge the operands' operands; the outside uses take the common op applied after the
     /// phis.
-    void FoldCommonOp(const CommonOp& common) {
-        const IR::Type type = IR::ArgTypeOf(common.op, 0);
-        for (IR::Inst* const phi : phis) {
-            for (size_t i = 0; i < phi->NumArgs(); ++i) {
-                const IR::Inst* const arg = phi->Arg(i).Inst();
-                if (arg->GetOpcode() != Opcode::Phi) {
-                    phi->SetArg(i, arg->Arg(0));
+    void FoldCommonOp(const CommonOp& bine_common) {
+        const IR::Type bine_type = IR::ArgTypeOf(bine_common.op, 0);
+        for (IR::Inst* const bine_phi : phis) {
+            for (size_t bine_i = 0; bine_i < bine_phi->NumArgs(); ++bine_i) {
+                const IR::Inst* const bine_arg = bine_phi->Arg(bine_i).Inst();
+                if (bine_arg->GetOpcode() != Opcode::Phi) {
+                    bine_phi->SetArg(bine_i, bine_arg->Arg(0));
                 }
             }
-            phi->SetRegTag(IR::EMPTY_REG_TAG);
-            phi->SetFlags(type);
+            bine_phi->SetRegTag(IR::EMPTY_REG_TAG);
+            bine_phi->SetFlags(bine_type);
 
-            IR::Block* const block = phi->GetParent();
-            IR::Inst* replacement{};
+            IR::Block* const bine_block = bine_phi->GetParent();
+            IR::Inst* bine_replacement{};
             // (New uses go to the front: the replacement's own use is not visited.)
-            const auto& uses = phi->Uses();
-            for (auto it = uses.begin(); it != uses.end();) {
-                const auto [user, operand] = *it++;
-                if (InSameScc(user, phi)) {
+            const auto& bine_uses = bine_phi->Uses();
+            for (auto bine_it = bine_uses.begin(); bine_it != bine_uses.end();) {
+                const auto [user, operand] = *bine_it++;
+                if (InSameScc(user, bine_phi)) {
                     continue;
                 }
-                if (!replacement) {
-                    const auto after_phis = std::ranges::find_if_not(block->Instructions(), IR::IsPhi);
-                    if (IsCompositeExtract(common.op)) {
-                        replacement = &*block->PrependNewInst(
-                            after_phis, common.op,
-                            {IR::Value{phi}, IR::Value{common.extract_comp}});
+                if (!bine_replacement) {
+                    const auto bine_afterPhis = std::ranges::find_if_not(bine_block->Instructions(), IR::IsPhi);
+                    if (IsCompositeExtract(bine_common.op)) {
+                        bine_replacement = &*bine_block->PrependNewInst(
+                            bine_afterPhis, bine_common.op,
+                            {IR::Value{bine_phi}, IR::Value{bine_common.extract_comp}});
                     } else {
-                        replacement =
-                            &*block->PrependNewInst(after_phis, common.op, {IR::Value{phi}});
+                        bine_replacement =
+                            &*bine_block->PrependNewInst(bine_afterPhis, bine_common.op, {IR::Value{bine_phi}});
                     }
                 }
-                user->SetArg(operand, IR::Value{replacement});
+                user->SetArg(operand, IR::Value{bine_replacement});
             }
         }
     }
@@ -147,70 +147,70 @@ struct PhiScc {
     /// and the internal edges.
     void ComputeShapeHash() {
         hash = HashCombine(0ull, phis.size());
-        for (const IR::Inst* const phi : phis) {
-            const IR::Block* const block = phi->GetParent();
-            hash = HashCombine(hash, block->cfg_block ? u64(block->cfg_block->begin)
-                                                      : u64(block->po_index));
-            for (size_t i = 0; i < phi->NumArgs(); ++i) {
-                const IR::Value arg = phi->Arg(i);
-                hash = HashCombine(hash, arg.IsImmediate());
-                if (arg.IsImmediate()) {
-                    hash = HashCombine(hash, arg.Hash());
+        for (const IR::Inst* const bine_phi : phis) {
+            const IR::Block* const bine_block = bine_phi->GetParent();
+            hash = HashCombine(hash, bine_block->cfg_block ? u64(bine_block->cfg_block->begin)
+                                                      : u64(bine_block->po_index));
+            for (size_t bine_i = 0; bine_i < bine_phi->NumArgs(); ++bine_i) {
+                const IR::Value bine_arg = bine_phi->Arg(bine_i);
+                hash = HashCombine(hash, bine_arg.IsImmediate());
+                if (bine_arg.IsImmediate()) {
+                    hash = HashCombine(hash, bine_arg.Hash());
                     continue;
                 }
-                const bool internal = InSameScc(arg.Inst(), phi);
-                hash = HashCombine(hash, internal);
-                if (internal) {
-                    hash = HashCombine(hash, PositionIn(phis, arg.Inst()));
+                const bool bine_internal = InSameScc(bine_arg.Inst(), bine_phi);
+                hash = HashCombine(hash, bine_internal);
+                if (bine_internal) {
+                    hash = HashCombine(hash, PositionIn(phis, bine_arg.Inst()));
                 }
             }
         }
     }
 
     /// The same shape with the same outside operands.
-    bool IsSameAs(const PhiScc& other) const {
-        if (phis.size() != other.phis.size()) {
+    bool IsSameAs(const PhiScc& bine_other) const {
+        if (phis.size() != bine_other.phis.size()) {
             return false;
         }
-        for (size_t i = 0; i < phis.size(); ++i) {
-            const IR::Inst* const a = phis[i];
-            const IR::Inst* const b = other.phis[i];
-            if (a->GetParent() != b->GetParent()) {
+        for (size_t bine_i = 0; bine_i < phis.size(); ++bine_i) {
+            const IR::Inst* const bine_a = phis[bine_i];
+            const IR::Inst* const bine_b = bine_other.phis[bine_i];
+            if (bine_a->GetParent() != bine_b->GetParent()) {
                 return false;
             }
-            for (size_t j = 0; j < a->NumArgs(); ++j) {
-                const IR::Value value_a = a->Arg(j);
-                const IR::Value value_b = b->Arg(j);
-                if (value_a.IsImmediate() != value_b.IsImmediate()) {
+            for (size_t bine_j = 0; bine_j < bine_a->NumArgs(); ++bine_j) {
+                const IR::Value bine_valueA = bine_a->Arg(bine_j);
+                const IR::Value bine_valueB = bine_b->Arg(bine_j);
+                if (bine_valueA.IsImmediate() != bine_valueB.IsImmediate()) {
                     return false;
                 }
-                if (value_a.IsImmediate()) {
-                    if (value_a.Hash() != value_b.Hash()) {
+                if (bine_valueA.IsImmediate()) {
+                    if (bine_valueA.Hash() != bine_valueB.Hash()) {
                         return false;
                     }
                     continue;
                 }
-                const IR::Inst* const arg_a = value_a.Inst();
-                const IR::Inst* const arg_b = value_b.Inst();
-                if (arg_a->GetOpcode() != arg_b->GetOpcode()) {
+                const IR::Inst* const bine_argA = bine_valueA.Inst();
+                const IR::Inst* const bine_argB = bine_valueB.Inst();
+                if (bine_argA->GetOpcode() != bine_argB->GetOpcode()) {
                     return false;
                 }
-                if (arg_a->GetOpcode() == Opcode::Phi) {
-                    if (arg_a->Flags<IR::Type>() != arg_b->Flags<IR::Type>()) {
+                if (bine_argA->GetOpcode() == Opcode::Phi) {
+                    if (bine_argA->Flags<IR::Type>() != bine_argB->Flags<IR::Type>()) {
                         return false;
                     }
-                    const bool internal = arg_a->scc_index == a->scc_index;
-                    if (internal != (arg_b->scc_index == b->scc_index)) {
+                    const bool bine_internal = bine_argA->scc_index == bine_a->scc_index;
+                    if (bine_internal != (bine_argB->scc_index == bine_b->scc_index)) {
                         return false;
                     }
-                    if (internal) {
-                        if (PositionIn(phis, arg_a) != PositionIn(other.phis, arg_b)) {
+                    if (bine_internal) {
+                        if (PositionIn(phis, bine_argA) != PositionIn(bine_other.phis, bine_argB)) {
                             return false;
                         }
                         continue;
                     }
                 }
-                if (arg_a != arg_b) {
+                if (bine_argA != bine_argB) {
                     return false;
                 }
             }
@@ -222,16 +222,16 @@ struct PhiScc {
 /// Tarjan's algorithm over the phi graph (iterative), numbering the phis' scc_index.
 class SccFinder {
 public:
-    explicit SccFinder(std::span<IR::Inst* const> all_phis) {
-        nodes.reserve(all_phis.size());
-        for (IR::Inst* const phi : all_phis) {
-            if (nodes[phi].index == Unvisited) {
-                Visit(phi);
+    explicit SccFinder(std::span<IR::Inst* const> bine_allPhis) {
+        nodes.reserve(bine_allPhis.size());
+        for (IR::Inst* const bine_phi : bine_allPhis) {
+            if (nodes[bine_phi].index == Unvisited) {
+                Visit(bine_phi);
             }
         }
-        for (u32 i = 0; i < sccs.size(); i++) {
-            for (IR::Inst* const phi : sccs[i].phis) {
-                phi->scc_index = i;
+        for (u32 bine_i = 0; bine_i < sccs.size(); bine_i++) {
+            for (IR::Inst* const bine_phi : sccs[bine_i].phis) {
+                bine_phi->scc_index = bine_i;
             }
         }
     }
@@ -251,55 +251,55 @@ private:
         size_t next_arg;
     };
 
-    void Push(IR::Inst* phi, Node& node) {
-        node.index = counter;
-        node.lowlink = counter++;
-        node.on_stack = true;
-        stack.push_back(phi);
-        dfs.push_back({phi, 0});
+    void Push(IR::Inst* bine_phi, Node& bine_node) {
+        bine_node.index = counter;
+        bine_node.lowlink = counter++;
+        bine_node.on_stack = true;
+        stack.push_back(bine_phi);
+        dfs.push_back({bine_phi, 0});
     }
 
-    void Visit(IR::Inst* root) {
-        Push(root, nodes[root]);
+    void Visit(IR::Inst* bine_root) {
+        Push(bine_root, nodes[bine_root]);
         while (!dfs.empty()) {
             auto& [phi, next_arg] = dfs.back();
-            Node& node = nodes[phi];
-            bool descended = false;
+            Node& bine_node = nodes[phi];
+            bool bine_descended = false;
             for (; next_arg < phi->NumArgs(); next_arg++) {
-                const IR::Value value = phi->Arg(next_arg);
-                if (value.IsImmediate() || value.Inst()->GetOpcode() != Opcode::Phi) {
+                const IR::Value bine_value = phi->Arg(next_arg);
+                if (bine_value.IsImmediate() || bine_value.Inst()->GetOpcode() != Opcode::Phi) {
                     continue;
                 }
-                IR::Inst* const arg = value.Inst();
-                Node& arg_node = nodes[arg];
-                if (arg_node.index == Unvisited) {
+                IR::Inst* const bine_arg = bine_value.Inst();
+                Node& bine_argNode = nodes[bine_arg];
+                if (bine_argNode.index == Unvisited) {
                     next_arg++;
-                    Push(arg, arg_node);
-                    descended = true;
+                    Push(bine_arg, bine_argNode);
+                    bine_descended = true;
                     break;
                 }
-                if (arg_node.on_stack) {
-                    node.lowlink = std::min(node.lowlink, arg_node.index);
+                if (bine_argNode.on_stack) {
+                    bine_node.lowlink = std::min(bine_node.lowlink, bine_argNode.index);
                 }
             }
-            if (descended) {
+            if (bine_descended) {
                 continue;
             }
-            if (node.lowlink == node.index) {
-                PhiScc& scc = sccs.emplace_back();
-                IR::Inst* member;
+            if (bine_node.lowlink == bine_node.index) {
+                PhiScc& bine_scc = sccs.emplace_back();
+                IR::Inst* bine_member;
                 do {
-                    member = stack.back();
+                    bine_member = stack.back();
                     stack.pop_back();
-                    nodes[member].on_stack = false;
-                    scc.phis.push_back(member);
-                } while (member != phi);
+                    nodes[bine_member].on_stack = false;
+                    bine_scc.phis.push_back(bine_member);
+                } while (bine_member != phi);
             }
-            const u32 lowlink = node.lowlink;
+            const u32 bine_lowlink = bine_node.lowlink;
             dfs.pop_back();
             if (!dfs.empty()) {
-                Node& parent = nodes[dfs.back().phi];
-                parent.lowlink = std::min(parent.lowlink, lowlink);
+                Node& bine_parent = nodes[dfs.back().phi];
+                bine_parent.lowlink = std::min(bine_parent.lowlink, bine_lowlink);
             }
         }
     }
@@ -310,93 +310,93 @@ private:
     u32 counter{0};
 };
 
-void FoldCommonOps(std::vector<PhiScc>& sccs) {
-    std::vector<u32> worklist;
-    worklist.reserve(sccs.size());
-    for (u32 i = 0; i < sccs.size(); i++) {
-        worklist.push_back(i);
-        sccs[i].queued = true;
+void FoldCommonOps(std::vector<PhiScc>& bine_sccs) {
+    std::vector<u32> bine_worklist;
+    bine_worklist.reserve(bine_sccs.size());
+    for (u32 bine_i = 0; bine_i < bine_sccs.size(); bine_i++) {
+        bine_worklist.push_back(bine_i);
+        bine_sccs[bine_i].queued = true;
     }
-    while (!worklist.empty()) {
-        PhiScc& scc = sccs[worklist.back()];
-        worklist.pop_back();
-        scc.queued = false;
+    while (!bine_worklist.empty()) {
+        PhiScc& bine_scc = bine_sccs[bine_worklist.back()];
+        bine_worklist.pop_back();
+        bine_scc.queued = false;
 
-        CommonOp op;
-        if (!scc.FindCommonOp(op)) {
+        CommonOp bine_op;
+        if (!bine_scc.FindCommonOp(bine_op)) {
             continue;
         }
-        const InstList users = scc.OutsidePhiUsers();
+        const InstList bine_users = bine_scc.OutsidePhiUsers();
         do {
-            scc.FoldCommonOp(op);
-        } while (scc.FindCommonOp(op));
-        for (IR::Inst* const user : users) {
-            if (!std::exchange(sccs[user->scc_index].queued, true)) {
-                worklist.push_back(user->scc_index);
+            bine_scc.FoldCommonOp(bine_op);
+        } while (bine_scc.FindCommonOp(bine_op));
+        for (IR::Inst* const bine_user : bine_users) {
+            if (!std::exchange(bine_sccs[bine_user->scc_index].queued, true)) {
+                bine_worklist.push_back(bine_user->scc_index);
             }
         }
     }
 }
 
-void Deduplicate(std::vector<PhiScc>& sccs) {
+void Deduplicate(std::vector<PhiScc>& bine_sccs) {
     struct Group {
-        boost::container::small_vector<u32, 4> sccs;
-        bool queued{};
+        boost::container::small_vector<u32, 4> members;
+        bool pending{};
     };
     // Keyed by the shape hash itself; the worklist follows this map's order.
-    std::unordered_map<u64, Group, std::identity> groups;
-    for (size_t i = 0; i < sccs.size(); ++i) {
-        sccs[i].ComputeShapeHash();
-        groups[sccs[i].hash].sccs.emplace_back(i);
+    std::unordered_map<u64, Group, std::identity> bine_groups;
+    for (size_t bine_i = 0; bine_i < bine_sccs.size(); ++bine_i) {
+        bine_sccs[bine_i].ComputeShapeHash();
+        bine_groups[bine_sccs[bine_i].hash].members.emplace_back(bine_i);
     }
-    std::vector<Group*> worklist;
-    worklist.reserve(groups.size());
-    for (auto& [hash, group] : groups) {
-        if (group.sccs.size() > 1) {
-            worklist.push_back(&group);
-            group.queued = true;
+    std::vector<Group*> bine_worklist;
+    bine_worklist.reserve(bine_groups.size());
+    for (auto& [hash, group] : bine_groups) {
+        if (group.members.size() > 1) {
+            bine_worklist.push_back(&group);
+            group.pending = true;
         }
     }
 
     // The uses of `dup` take `keep`; SCCs using `dup` may have become duplicates.
-    const auto replace = [&](const PhiScc& keep, const PhiScc& dup) {
-        for (size_t k = 0; k < dup.phis.size(); k++) {
-            IR::Inst* const old_phi = dup.phis[k];
-            const auto uses = old_phi->Uses();
-            for (const auto& [user, operand] : uses) {
+    const auto bine_replace = [&](const PhiScc& bine_keep, const PhiScc& bine_dup) {
+        for (size_t bine_k = 0; bine_k < bine_dup.phis.size(); bine_k++) {
+            IR::Inst* const bine_oldPhi = bine_dup.phis[bine_k];
+            const auto bine_uses = bine_oldPhi->Uses();
+            for (const auto& [user, operand] : bine_uses) {
                 if (user->GetOpcode() == Opcode::Phi) {
-                    if (user->scc_index == old_phi->scc_index) {
+                    if (user->scc_index == bine_oldPhi->scc_index) {
                         continue;
                     }
-                    Group& user_group = groups[sccs[user->scc_index].hash];
-                    if (!std::exchange(user_group.queued, true)) {
-                        worklist.push_back(&user_group);
+                    Group& bine_userGroup = bine_groups[bine_sccs[user->scc_index].hash];
+                    if (!std::exchange(bine_userGroup.pending, true)) {
+                        bine_worklist.push_back(&bine_userGroup);
                     }
                 }
                 if (user->GetOpcode() != Opcode::Void) {
-                    user->SetArg(operand, IR::Value{keep.phis[k]});
+                    user->SetArg(operand, IR::Value{bine_keep.phis[bine_k]});
                     RunLocalCSE(user->GetParent());
                 }
             }
         }
     };
 
-    while (!worklist.empty()) {
-        Group* const group = worklist.back();
-        worklist.pop_back();
-        group->queued = false;
-        for (size_t i = 0; i < group->sccs.size(); ++i) {
-            const PhiScc& keep = sccs[group->sccs[i]];
-            if (keep.dead) {
+    while (!bine_worklist.empty()) {
+        Group* const bine_group = bine_worklist.back();
+        bine_worklist.pop_back();
+        bine_group->pending = false;
+        for (size_t bine_i = 0; bine_i < bine_group->members.size(); ++bine_i) {
+            const PhiScc& bine_keep = bine_sccs[bine_group->members[bine_i]];
+            if (bine_keep.dead) {
                 continue;
             }
-            for (size_t j = i + 1; j < group->sccs.size(); ++j) {
-                PhiScc& dup = sccs[group->sccs[j]];
-                if (dup.dead || !keep.IsSameAs(dup)) {
+            for (size_t bine_j = bine_i + 1; bine_j < bine_group->members.size(); ++bine_j) {
+                PhiScc& bine_dup = bine_sccs[bine_group->members[bine_j]];
+                if (bine_dup.dead || !bine_keep.IsSameAs(bine_dup)) {
                     continue;
                 }
-                replace(keep, dup);
-                dup.dead = true;
+                bine_replace(bine_keep, bine_dup);
+                bine_dup.dead = true;
             }
         }
     }
@@ -404,19 +404,19 @@ void Deduplicate(std::vector<PhiScc>& sccs) {
 
 } // namespace
 
-void PhiSimplificationPass(IR::Program& program) {
-    std::vector<IR::Inst*> all_phis;
-    for (IR::Block* const block : program.blocks) {
-        for (IR::Inst& inst : block->Instructions()) {
-            if (inst.GetOpcode() != Opcode::Phi) {
+void PhiSimplificationPass(IR::Program& bine_program) {
+    std::vector<IR::Inst*> bine_allPhis;
+    for (IR::Block* const bine_block : bine_program.blocks) {
+        for (IR::Inst& bine_inst : bine_block->Instructions()) {
+            if (bine_inst.GetOpcode() != Opcode::Phi) {
                 break;
             }
-            all_phis.push_back(&inst);
+            bine_allPhis.push_back(&bine_inst);
         }
     }
-    SccFinder finder{all_phis};
-    FoldCommonOps(finder.sccs);
-    Deduplicate(finder.sccs);
+    SccFinder bine_finder{bine_allPhis};
+    FoldCommonOps(bine_finder.sccs);
+    Deduplicate(bine_finder.sccs);
 }
 
 } // namespace Shader::Optimization
