@@ -511,10 +511,13 @@ private:
         if (name == "clip") {
             out.op = ExprOp::Clip;
             out.type = Type::Vec4;
+        } else if (name == "vertex_pos") {
+            out.op = ExprOp::VertexPos;
+            out.type = Type::Vec3;
         } else if (name == "time") {
             out.op = ExprOp::Time;
             out.type = Type::Float;
-        } else if (name == "params") {
+        } else if (name == "params" || name == "mod_params") {
             if (!Expect("[") || Peek().kind != Token::Kind::Number) {
                 return Fail("expected params[0..3]");
             }
