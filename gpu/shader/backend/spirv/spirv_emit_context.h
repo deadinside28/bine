@@ -12,6 +12,7 @@
 #include <boost/container/static_vector.hpp>
 #include <sirit/sirit.h>
 
+#include "gcn/xmacro.h"
 #include "shader/backend/bindings.h"
 #include "shader/info.h"
 #include "shader/ir/value.h"
@@ -21,88 +22,129 @@ namespace Shader::Backend::SPIRV {
 
 using Sirit::Id;
 
+// The context's id members come in groups; a table keeps the declaration order (and any
+// initializer) visible in one place.
+#define BB_CTX_TYPE_IDS(X) X(void_id) X(U8) X(S8) X(U16) X(S16) X(U64)
+#define BB_CTX_TYPE_VECTORS(X) X(F16) X(F32) X(F64) X(S32) X(U32) X(U1)
+#define BB_CTX_CONSTANTS(X)                                                                       \
+    X(true_value) X(false_value) X(u8_one_value) X(u8_zero_value) X(u16_zero_value)               \
+    X(u32_one_value) X(u32_zero_value) X(f32_zero_value) X(u64_one_value) X(u64_zero_value)
+#define BB_CTX_SHARED_IDS(X) X(shared_u16) X(shared_u32) X(shared_u64)
+#define BB_CTX_INTERFACE_IDS(X)                                                                   \
+    X(input_u32) X(input_f32) X(input_s32) X(output_u32) X(output_f32) X(output_s32)
+#define BB_CTX_OUTPUT_IDS(X)                                                                      \
+    X(output_position) X(output_point_size) X(output_layer) X(output_viewport_index)              \
+    X(primitive_id) X(vertex_index) X(instance_id) X(push_data_block) X(motion_out_cur)           \
+    X(motion_out_prev) X(motion_in_cur) X(motion_in_prev) X(motion_frag_out)
+#define BB_CTX_BUILTIN_IDS(X)                                                                     \
+    X(base_vertex) X(base_instance) X(frag_coord) X(front_facing) X(frag_depth) X(stencil_ref)    \
+    X(sample_mask) X(sample_mask_in) X(helper_invocation) X(sample_index) X(clip_distances)       \
+    X(cull_distances)
+#define BB_CTX_PATCH_IDS(X)                                                                       \
+    X(patch_vertices) X(output_tess_level_outer) X(output_tess_level_inner) X(tess_coord)
+#define BB_CTX_WORKGROUP_IDS(X)                                                                   \
+    X(workgroup_id) X(num_workgroups_id) X(workgroup_index_id) X(local_invocation_id)             \
+    X(local_invocation_index) X(invocation_id) X(subgroup_local_invocation_id)                    \
+    X(subgroup_lt_mask) X(image_u32) X(image_f32)
+#define BB_CTX_SHARED_MEMORY_IDS(X)                                                               \
+    X(shared_memory_u16) X(shared_memory_u32) X(shared_memory_u64) X(shared_memory_u16_type)      \
+    X(shared_memory_u32_type) X(shared_memory_u64_type)
+#define BB_CTX_BARY_IDS(X)                                                                        \
+    X(bary_coord) X(bary_coord_smooth) X(bary_coord_smooth_centroid)                              \
+    X(bary_coord_smooth_sample) X(bary_coord_pull_model) X(bary_coord_nopersp)                    \
+    X(bary_coord_nopersp_sample)
+#define BB_CTX_LAYOUT_IDS(X)                                                                      \
+    X(flatbuf_index) X(bda_pagetable_index) X(fault_buffer_index) X(physical_pointer_type_u32)
+#define BB_CTX_SAMPLER_IDS(X) X(sampler_type) X(sampler_pointer_type)
+#define BB_CTX_ATTRIBUTE_FIELDS(X)                                                                \
+    X(Id, input_attr_array, ) X(Id, output_attr_array, )                                          \
+    X(AttrArray, input_params, {}) X(SpecConstantMap, spec_constants, {})                         \
+    X(AttrArray, output_params, {}) X(FragAttrArray, frag_outputs, {})
+#define BB_CTX_UF_IDS(X) X(uf11_to_f32) X(f32_to_uf11) X(uf10_to_f32) X(f32_to_uf10)
+#define BB_CTX_BDA_IDS(X) X(get_bda_pointer) X(read_const) X(read_const_dynamic)
+
 /// The ids of a scalar type and its vectors, indexed by component count (1-4).
 struct VectorIds {
-    [[nodiscard]] Id& operator[](u32 index) {
-        return ids[index - 1];
+    [[nodiscard]] Id& operator[](u32 component) {
+        return entries[component - 1];
     }
 
-    [[nodiscard]] const Id& operator[](u32 index) const {
-        return ids[index - 1];
+    [[nodiscard]] const Id& operator[](u32 component) const {
+        return entries[component - 1];
     }
 
-    [[nodiscard]] Id& Get(u32 index) {
-        return ids[index - 1];
+    [[nodiscard]] Id& Get(u32 component) {
+        return (*this)[component];
     }
 
-    [[nodiscard]] const Id& Get(u32 index) const {
-        return ids[index - 1];
+    [[nodiscard]] const Id& Get(u32 component) const {
+        return (*this)[component];
     }
 
-    std::array<Id, 4> ids;
+    std::array<Id, 4> entries;
 };
 
 class EmitContext final : public Sirit::Module {
 public:
-    explicit EmitContext(const Profile& profile, const RuntimeInfo& runtime_info, Info& info,
-                         Bindings& binding);
+    void DefineWorkgroupIndex();
+    void DefineAmdPerVertexAttribs();
+    void DefineBufferProperties();
+
+    explicit EmitContext(const Profile& shader_profile, const RuntimeInfo& shader_runtime,
+                         Info& shader_info, Bindings& bindings_out);
     ~EmitContext();
 
     Id Def(const IR::Value& value);
 
-    void DefineBufferProperties();
-    void DefineAmdPerVertexAttribs();
-    void DefineWorkgroupIndex();
-
-    [[nodiscard]] Id DefineInput(Id type, std::optional<u32> location = std::nullopt,
+    [[nodiscard]] Id DefineInput(Id type, std::optional<u32> slot = std::nullopt,
                                  std::optional<spv::BuiltIn> builtin = std::nullopt) {
-        const Id input_id{DefineVariable(type, builtin, spv::StorageClass::Input)};
-        if (location) {
-            Decorate(input_id, spv::Decoration::Location, *location);
+        const Id var{DefineVariable(type, builtin, spv::StorageClass::Input)};
+        if (slot.has_value()) {
+            Decorate(var, spv::Decoration::Location, *slot);
         }
-        return input_id;
+        return var;
     }
 
-    [[nodiscard]] Id DefineOutput(Id type, std::optional<u32> location = std::nullopt,
+    [[nodiscard]] Id DefineOutput(Id type, std::optional<u32> slot = std::nullopt,
                                   std::optional<spv::BuiltIn> builtin = std::nullopt) {
-        const Id output_id{DefineVariable(type, builtin, spv::StorageClass::Output)};
-        if (location) {
-            Decorate(output_id, spv::Decoration::Location, *location);
+        const Id var{DefineVariable(type, builtin, spv::StorageClass::Output)};
+        if (slot.has_value()) {
+            Decorate(var, spv::Decoration::Location, *slot);
         }
-        return output_id;
+        return var;
     }
 
-    [[nodiscard]] Id DefineUniformConst(Id type, u32 set, u32 binding, bool readonly = false) {
-        const Id uniform_id{DefineVar(type, spv::StorageClass::UniformConstant)};
-        Decorate(uniform_id, spv::Decoration::DescriptorSet, set);
-        Decorate(uniform_id, spv::Decoration::Binding, binding);
+    [[nodiscard]] Id DefineUniformConst(Id type, u32 set, u32 slot, bool readonly = false) {
+        const Id var{DefineVar(type, spv::StorageClass::UniformConstant)};
+        Decorate(var, spv::Decoration::DescriptorSet, set);
+        Decorate(var, spv::Decoration::Binding, slot);
         if (readonly) {
-            Decorate(uniform_id, spv::Decoration::NonWritable);
+            Decorate(var, spv::Decoration::NonWritable);
         }
-        return uniform_id;
+        return var;
     }
 
     template <bool global = true>
-    [[nodiscard]] Id DefineVar(Id type, spv::StorageClass storage_class,
-                               std::optional<Id> initializer = std::nullopt) {
-        const Id pointer_type_id{TypePointer(storage_class, type)};
-        return global ? AddGlobalVariable(pointer_type_id, storage_class, initializer)
-                      : AddLocalVariable(pointer_type_id, storage_class, initializer);
+    [[nodiscard]] Id DefineVar(Id type, spv::StorageClass storage,
+                               std::optional<Id> init = std::nullopt) {
+        const Id pointer{TypePointer(storage, type)};
+        return global ? AddGlobalVariable(pointer, storage, init)
+                      : AddLocalVariable(pointer, storage, init);
     }
 
     [[nodiscard]] Id DefineVariable(Id type, std::optional<spv::BuiltIn> builtin,
-                                    spv::StorageClass storage_class,
-                                    std::optional<Id> initializer = std::nullopt) {
-        const Id id{DefineVar(type, storage_class, initializer)};
-        if (builtin) {
-            Decorate(id, spv::Decoration::BuiltIn, *builtin);
+                                    spv::StorageClass storage,
+                                    std::optional<Id> init = std::nullopt) {
+        const Id var{DefineVar(type, storage, init)};
+        if (builtin.has_value()) {
+            Decorate(var, spv::Decoration::BuiltIn, *builtin);
         }
-        interfaces.push_back(id);
-        return id;
+        interfaces.push_back(var);
+        return var;
     }
 
-    [[nodiscard]] Id ConstU32(u32 value) {
-        return Constant(U32[1], value);
+    [[nodiscard]] Id ConstU32(u32 scalar_value) {
+        return Constant(U32.Get(1), scalar_value);
     }
 
     /// A u32 specialization constant, declared once per SpecId. The default is the id (a
@@ -111,93 +153,75 @@ public:
     [[nodiscard]] Id SpecConstantU32(u32 spec_id);
 
     template <typename... Args>
-    [[nodiscard]] Id ConstU32(Args&&... values) {
-        constexpr u32 size = static_cast<u32>(sizeof...(values));
-        static_assert(size >= 2);
-        const std::array constituents{Constant(U32[1], values)...};
-        const Id type = size <= 4 ? U32[size] : TypeArray(U32[1], ConstU32(size));
-        return ConstantComposite(type, constituents);
+    [[nodiscard]] Id ConstU32(Args&&... args) {
+        return ConstVector(U32, args...);
     }
 
-    [[nodiscard]] Id ConstS32(s32 value) {
-        return Constant(S32[1], value);
+    [[nodiscard]] Id ConstS32(s32 scalar_value) {
+        return Constant(S32.Get(1), scalar_value);
     }
 
     template <typename... Args>
-    [[nodiscard]] Id ConstS32(Args&&... values) {
-        constexpr u32 size = static_cast<u32>(sizeof...(values));
-        static_assert(size >= 2);
-        const std::array constituents{Constant(S32[1], values)...};
-        const Id type = size <= 4 ? S32[size] : TypeArray(S32[1], ConstU32(size));
-        return ConstantComposite(type, constituents);
+    [[nodiscard]] Id ConstS32(Args&&... args) {
+        return ConstVector(S32, args...);
     }
 
-    [[nodiscard]] Id ConstF32(f32 value) {
-        return Constant(F32[1], value);
+    [[nodiscard]] Id ConstF32(f32 scalar_value) {
+        return Constant(F32.Get(1), scalar_value);
     }
 
     template <typename... Args>
-    [[nodiscard]] Id ConstF32(Args... values) {
-        constexpr u32 size = static_cast<u32>(sizeof...(values));
-        static_assert(size >= 2);
-        const std::array constituents{Constant(F32[1], values)...};
-        const Id type = size <= 4 ? F32[size] : TypeArray(F32[1], ConstU32(size));
-        return ConstantComposite(type, constituents);
+    [[nodiscard]] Id ConstF32(Args... args) {
+        return ConstVector(F32, args...);
     }
 
     inline Id AddLabel() {
-        last_label = Module::AddLabel();
-        return last_label;
+        return last_label = Module::AddLabel();
     }
 
-    inline Id AddLabel(Id label) {
-        last_label = Module::AddLabel(label);
-        return last_label;
+    inline Id AddLabel(Id target) {
+        return last_label = Module::AddLabel(target);
     }
 
     /// A dword read by DMA (through the page table), or `fallback()` where the page is absent.
-    Id EmitDwordMemoryRead(Id address, auto&& fallback) {
-        const Id available_label = OpLabel();
-        const Id fallback_label = OpLabel();
-        const Id merge_label = OpLabel();
+    Id EmitDwordMemoryRead(Id guest_addr, auto&& on_missing) {
+        const Id ok_label = OpLabel();
+        const Id miss_label = OpLabel();
+        const Id join_label = OpLabel();
 
-        const Id addr = OpFunctionCall(U64, get_bda_pointer, address);
-        const Id is_available = OpINotEqual(U1[1], addr, u64_zero_value);
-        OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
-        OpBranchConditional(is_available, available_label, fallback_label);
+        const Id mapped = OpFunctionCall(U64, get_bda_pointer, guest_addr);
+        const Id present = OpINotEqual(U1[1], mapped, u64_zero_value);
+        OpSelectionMerge(join_label, spv::SelectionControlMask::MaskNone);
+        OpBranchConditional(present, ok_label, miss_label);
 
-        AddLabel(available_label);
-        const Id addr_ptr = OpConvertUToPtr(physical_pointer_type_u32, addr);
-        const Id result = OpLoad(U32[1], addr_ptr, spv::MemoryAccessMask::Aligned, 4u);
-        OpBranch(merge_label);
+        AddLabel(ok_label);
+        const Id physical = OpConvertUToPtr(physical_pointer_type_u32, mapped);
+        const Id dword = OpLoad(U32[1], physical, spv::MemoryAccessMask::Aligned, 4u);
+        OpBranch(join_label);
 
-        AddLabel(fallback_label);
-        const Id fallback_result = fallback();
-        OpBranch(merge_label);
+        AddLabel(miss_label);
+        const Id missing = on_missing();
+        OpBranch(join_label);
 
-        AddLabel(merge_label);
-        const Id final_result =
-            OpPhi(U32[1], fallback_result, fallback_label, result, available_label);
-        return final_result;
+        AddLabel(join_label);
+        return OpPhi(U32[1], missing, miss_label, dword, ok_label);
     }
 
     /// An LDS element pointer (inside the block struct when several types alias LDS).
-    Id EmitSharedMemoryAccess(const Id result_type, const Id shared_mem, const Id index) {
-        if (std::popcount(static_cast<u32>(info.shared_types)) > 1) {
-            return OpAccessChain(result_type, shared_mem, u32_zero_value, index);
+    Id EmitSharedMemoryAccess(const Id pointer_type, const Id block, const Id slot) {
+        if (std::popcount(u32(info.shared_types)) > 1) {
+            return OpAccessChain(pointer_type, block, u32_zero_value, slot);
         }
-        return OpAccessChain(result_type, shared_mem, index);
+        return OpAccessChain(pointer_type, block, slot);
     }
 
     /// A dword of the flattened user data.
-    Id EmitFlatbufferLoad(Id flatbuf_offset) {
-        const auto& flatbuf_buffer{buffers[flatbuf_index]};
-        ASSERT(flatbuf_buffer.binding >= 0 && flatbuf_buffer.buffer_type == BufferType::Flatbuf);
-        const auto [flatbuf_buffer_id, flatbuf_pointer_type] =
-            flatbuf_buffer.aliases[u32(PointerType::U32)];
-        const auto ptr{
-            OpAccessChain(flatbuf_pointer_type, flatbuf_buffer_id, u32_zero_value, flatbuf_offset)};
-        return OpLoad(U32[1], ptr);
+    Id EmitFlatbufferLoad(Id dword_offset) {
+        const auto& flat_buffer{buffers[flatbuf_index]};
+        ASSERT(flat_buffer.binding >= 0 && flat_buffer.buffer_type == BufferType::Flatbuf);
+        const auto [buffer_id, pointer_type] = flat_buffer.aliases[u32(PointerType::U32)];
+        const auto element{OpAccessChain(pointer_type, buffer_id, u32_zero_value, dword_offset)};
+        return OpLoad(U32[1], element);
     }
 
     Info& info;
@@ -208,18 +232,12 @@ public:
 
     Id last_label{};
 
-    Id void_id{};
-    Id U8{};
-    Id S8{};
-    Id U16{};
-    Id S16{};
-    Id U64{};
-    VectorIds F16{};
-    VectorIds F32{};
-    VectorIds F64{};
-    VectorIds S32{};
-    VectorIds U32{};
-    VectorIds U1{};
+#define BB_CTX_ID(name) Id name{};
+    BB_CTX_TYPE_IDS(BB_CTX_ID)
+#undef BB_CTX_ID
+#define BB_CTX_VECTOR(name) VectorIds name{};
+    BB_CTX_TYPE_VECTORS(BB_CTX_VECTOR)
+#undef BB_CTX_VECTOR
 
     Id full_result_i32x2;
     Id full_result_u32x2;
@@ -228,46 +246,25 @@ public:
 
     Id pi_x2;
 
-    Id true_value{};
-    Id false_value{};
-    Id u8_one_value{};
-    Id u8_zero_value{};
-    Id u16_zero_value{};
-    Id u32_one_value{};
-    Id u32_zero_value{};
-    Id f32_zero_value{};
-    Id u64_one_value{};
-    Id u64_zero_value{};
+#define BB_CTX_MEMBER(name) Id name{};
+    BB_CTX_CONSTANTS(BB_CTX_MEMBER)
+#undef BB_CTX_MEMBER
 
-    Id shared_u16{};
-    Id shared_u32{};
-    Id shared_u64{};
+#define BB_CTX_MEMBER(name) Id name{};
+    BB_CTX_SHARED_IDS(BB_CTX_MEMBER)
+#undef BB_CTX_MEMBER
 
-    Id input_u32{};
-    Id input_f32{};
-    Id input_s32{};
-    Id output_u32{};
-    Id output_f32{};
-    Id output_s32{};
+#define BB_CTX_MEMBER(name) Id name{};
+    BB_CTX_INTERFACE_IDS(BB_CTX_MEMBER)
+#undef BB_CTX_MEMBER
 
     Id gl_in{};
 
     boost::container::small_vector<Id, 16> interfaces;
 
-    Id output_position{};
-    Id output_point_size{};
-    Id output_layer{};
-    Id output_viewport_index{};
-    Id primitive_id{};
-    Id vertex_index{};
-    Id instance_id{};
-    Id push_data_block{};
-    // Object motion vectors (runtime_info.h, MotionVectors).
-    Id motion_out_cur{};
-    Id motion_out_prev{};
-    Id motion_in_cur{};
-    Id motion_in_prev{};
-    Id motion_frag_out{};
+#define BB_CTX_MEMBER(name) Id name{};
+    BB_CTX_OUTPUT_IDS(BB_CTX_MEMBER)
+#undef BB_CTX_MEMBER
     [[nodiscard]] bool VertexMotion() const {
         return sw_stage == SwStage::Vertex && hw_stage == HwStage::Vertex &&
                runtime_info.hw.vs.motion_vectors && MotionVectors::positions_address != 0;
@@ -275,95 +272,64 @@ public:
     [[nodiscard]] bool FragmentMotion() const {
         return sw_stage == SwStage::Fragment && runtime_info.hw.fs.motion_vectors;
     }
-    Id base_vertex{};
-    Id base_instance{};
-    Id frag_coord{};
-    Id front_facing{};
-    Id frag_depth{};
-    Id stencil_ref{};
-    Id sample_mask{};
-    Id sample_mask_in{};
-    Id helper_invocation{};
-    Id sample_index{};
-    Id clip_distances{};
-    Id cull_distances{};
+#define BB_CTX_MEMBER(name) Id name{};
+    BB_CTX_BUILTIN_IDS(BB_CTX_MEMBER)
+#undef BB_CTX_MEMBER
 
-    Id patch_vertices{};
-    Id output_tess_level_outer{};
-    Id output_tess_level_inner{};
-    Id tess_coord;
+#define BB_CTX_MEMBER(name) Id name{};
+    BB_CTX_PATCH_IDS(BB_CTX_MEMBER)
+#undef BB_CTX_MEMBER
     std::array<Id, 30> patches{};
 
-    Id workgroup_id{};
-    Id num_workgroups_id{};
-    Id workgroup_index_id{};
-    Id local_invocation_id{};
-    Id local_invocation_index{};
-    Id invocation_id{};
-    Id subgroup_local_invocation_id{};
-    Id subgroup_lt_mask{};
-    Id image_u32{};
-    Id image_f32{};
+#define BB_CTX_MEMBER(name) Id name{};
+    BB_CTX_WORKGROUP_IDS(BB_CTX_MEMBER)
+#undef BB_CTX_MEMBER
 
-    Id shared_memory_u16{};
-    Id shared_memory_u32{};
-    Id shared_memory_u64{};
+#define BB_CTX_MEMBER(name) Id name{};
+    BB_CTX_SHARED_MEMORY_IDS(BB_CTX_MEMBER)
+#undef BB_CTX_MEMBER
 
-    Id shared_memory_u16_type{};
-    Id shared_memory_u32_type{};
-    Id shared_memory_u64_type{};
-
-    Id bary_coord{};
-    Id bary_coord_smooth{};
-    Id bary_coord_smooth_centroid{};
-    Id bary_coord_smooth_sample{};
-    Id bary_coord_pull_model{};
-    Id bary_coord_nopersp{};
-    Id bary_coord_nopersp_sample{};
+#define BB_CTX_MEMBER(name) Id name{};
+    BB_CTX_BARY_IDS(BB_CTX_MEMBER)
+#undef BB_CTX_MEMBER
 
     /// A bound image: its variable, types and how it is accessed.
+#define BB_CTX_TEXDEF_FIELDS(X)                                                                   \
+    X(const VectorIds*, data_types, ) X(Id, id, ) X(Id, sampled_type, ) X(Id, image_type, )        \
+    X(::Gcn::ImageType, view_type, ) X(bool, is_integer, = false) X(bool, is_storage, = false)    \
+    X(MipStorageFallbackMode, mip_fallback_mode, {})
+    /// A bound image: its variable, types and how it is accessed.
     struct TextureDefinition {
-        const VectorIds* data_types;
-        Id id;
-        Id sampled_type;
-        Id image_type;
-        ::Gcn::ImageType view_type;
-        bool is_integer = false;
-        bool is_storage = false;
-        MipStorageFallbackMode mip_fallback_mode{};
+        BB_CTX_TEXDEF_FIELDS(BB_X_DECL)
     };
+#undef BB_CTX_TEXDEF_FIELDS
 
+#define BB_CTX_POINTER_TYPES(X) X(U8, 0) X(U16, 1) X(U32, 2) X(F32, 3) X(U64, 4) X(F64, 5)         \
+    X(NumAlias, 6)
+#define BB_CTX_POINTER_SIZES(X) X(B8, 0) X(B16, 1) X(B32, 2) X(B64, 3) X(NumClass, 4)
     /// The element types a buffer is viewed as.
     enum class PointerType : u32 {
-        U8,
-        U16,
-        U32,
-        F32,
-        U64,
-        F64,
-        NumAlias,
+        BB_CTX_POINTER_TYPES(BB_X_VALUE)
     };
 
     enum class PointerSize : u32 {
-        B8,
-        B16,
-        B32,
-        B64,
-        NumClass,
+        BB_CTX_POINTER_SIZES(BB_X_VALUE)
     };
 
     struct BufferSpv {
         Id id;
         Id pointer_type;
     };
+    using OffsetArray = std::array<Id, u32(PointerSize::NumClass)>;
+    using AliasArray = std::array<BufferSpv, u32(PointerType::NumAlias)>;
 
     /// A bound buffer: its views per element type, and its offset below the alignment per
     /// access size (push data).
     struct BufferDefinition {
         u32 binding;
         BufferType buffer_type;
-        std::array<Id, u32(PointerSize::NumClass)> offsets;
-        std::array<BufferSpv, u32(PointerType::NumAlias)> aliases;
+        OffsetArray offsets;
+        AliasArray aliases;
         /// BB_LAYER_MEMORY: reached through the page table (IsPagedBuffer); the descriptor
         /// holds {guest address lo, hi, size, write-through, trash address lo, hi} (PagedPointer).
         bool paged = false;
@@ -381,13 +347,13 @@ public:
 
 
         template <class Self>
-        auto& Alias(this Self& self, PointerType alias) {
-            return self.aliases[u32(alias)];
+        auto& Alias(this Self& self, PointerType view) {
+            return self.aliases[u32(view)];
         }
 
         template <class Self>
-        auto& Offset(this Self& self, PointerSize size) {
-            return self.offsets[u32(size)];
+        auto& Offset(this Self& self, PointerSize bytes) {
+            return self.offsets[u32(bytes)];
         }
     };
     /// BB_LAYER_MEMORY: an access of `access_bytes` at `byte_offset` of a paged buffer:
@@ -411,73 +377,84 @@ public:
     Id PhysicalPointer(Id pointee);
 
 
-    Bindings& binding;
-    boost::container::small_vector<Id, 16> buf_type_ids;
-    boost::container::small_vector<BufferDefinition, 16> buffers;
-    boost::container::small_vector<TextureDefinition, 8> images;
-    boost::container::small_vector<Id, 4> samplers;
-    std::unordered_map<u32, Id> first_to_last_label_map;
+    using BufTypeIds = boost::container::small_vector<Id, 16>;
+    using BufferList = boost::container::small_vector<BufferDefinition, 16>;
+    using ImageList = boost::container::small_vector<TextureDefinition, 8>;
+    using SamplerList = boost::container::small_vector<Id, 4>;
+    using FirstLastMap = std::unordered_map<u32, Id>;
 
-    size_t flatbuf_index{};
-    size_t bda_pagetable_index{};
-    size_t fault_buffer_index{};
-    Id physical_pointer_type_u32;
+#define BB_CTX_RESOURCE_FIELDS(X)                                                                 \
+    X(Bindings&, binding, ) X(BufTypeIds, buf_type_ids, ) X(BufferList, buffers, )                \
+    X(ImageList, images, ) X(SamplerList, samplers, ) X(FirstLastMap, first_to_last_label_map, {})
+    BB_CTX_RESOURCE_FIELDS(BB_X_DECL)
+#undef BB_CTX_RESOURCE_FIELDS
 
-    Id sampler_type{};
-    Id sampler_pointer_type{};
+#define BB_CTX_LAYOUT_FIELDS(X)                                                                   \
+    X(size_t, flatbuf_index, {}) X(size_t, bda_pagetable_index, {})                               \
+    X(size_t, fault_buffer_index, {}) X(Id, physical_pointer_type_u32, )
+    BB_CTX_LAYOUT_FIELDS(BB_X_DECL)
+#undef BB_CTX_LAYOUT_FIELDS
 
+#define BB_CTX_MEMBER(name) Id name{};
+    BB_CTX_SAMPLER_IDS(BB_CTX_MEMBER)
+#undef BB_CTX_MEMBER
+
+    using IdTriple = std::array<Id, 3>;
+#define BB_CTX_ATTR_UNION(X) X(Id, id) X(IdTriple, id_array)
+#define BB_CTX_ATTR_FIELDS(X)                                                                     \
+    X(Id, pointer_type, ) X(Id, component_type, ) X(u32, num_components, )                        \
+    X(bool, is_integer, {}) X(bool, is_loaded, {}) X(bool, is_array, {})
     /// An input or output attribute (a vector, or per-vertex values in id_array).
     struct SpirvAttribute {
         union {
-            Id id;
-            std::array<Id, 3> id_array;
+            BB_CTX_ATTR_UNION(BB_X_ALIAS)
         };
-        Id pointer_type;
-        Id component_type;
-        u32 num_components;
-        bool is_integer{};
-        bool is_loaded{};
-        bool is_array{};
+        BB_CTX_ATTR_FIELDS(BB_X_DECL)
     };
-    Id input_attr_array;
-    Id output_attr_array;
-    std::array<SpirvAttribute, IR::NumParams> input_params{};
-    std::unordered_map<u32, Id> spec_constants;
-    std::array<SpirvAttribute, IR::NumParams> output_params{};
-    std::array<SpirvAttribute, IR::NumRenderTargets> frag_outputs{};
+#undef BB_CTX_ATTR_FIELDS
+#undef BB_CTX_ATTR_UNION
+    using AttrArray = std::array<SpirvAttribute, IR::NumParams>;
+    using FragAttrArray = std::array<SpirvAttribute, IR::NumRenderTargets>;
+    using SpecConstantMap = std::unordered_map<u32, Id>;
 
-    Id uf11_to_f32{};
-    Id f32_to_uf11{};
-    Id uf10_to_f32{};
-    Id f32_to_uf10{};
+    BB_CTX_ATTRIBUTE_FIELDS(BB_X_DECL)
 
-    Id get_bda_pointer{};
+#define BB_CTX_MEMBER(name) Id name{};
+    BB_CTX_UF_IDS(BB_CTX_MEMBER)
+#undef BB_CTX_MEMBER
 
-    Id read_const{};
-    Id read_const_dynamic{};
+#define BB_CTX_BDA_MEMBER(name) Id name{};
+    BB_CTX_BDA_IDS(BB_CTX_BDA_MEMBER)
+#undef BB_CTX_BDA_MEMBER
 
 private:
-    void DefineArithmeticTypes();
-    void DefineInterfaces();
-    void DefineInputs();
-    void DefineVertexBlock();
-    void DefineOutputs();
-    void DefinePushDataBlock();
-    void DefineBuffers();
-    void DefineImagesAndSamplers();
-    void DefineSharedMemory();
-    void DefineFunctions();
+    template <typename... Args>
+    [[nodiscard]] Id ConstVector(const VectorIds& scalar, Args&&... args) {
+        constexpr u32 count = static_cast<u32>(sizeof...(args));
+        static_assert(count >= 2);
+        const std::array parts{Constant(scalar[1], args)...};
+        const Id array_type = count <= 4 ? scalar[count] : TypeArray(scalar[1], ConstU32(count));
+        return ConstantComposite(array_type, parts);
+    }
 
-    SpirvAttribute GetAttributeInfo(::Gcn::NumberFormat fmt, Id id, u32 num_components,
-                                    bool output, bool loaded = false, bool array = false);
+#define BB_CTX_DEFINE_HEADERS(X)                                                                  \
+    X(DefineArithmeticTypes) X(DefineInterfaces) X(DefineInputs) X(DefineVertexBlock)             \
+    X(DefineOutputs) X(DefinePushDataBlock) X(DefineBuffers) X(DefineImagesAndSamplers)           \
+    X(DefineSharedMemory) X(DefineFunctions)
+#define BB_CTX_DEFINE(name) void name();
+    BB_CTX_DEFINE_HEADERS(BB_CTX_DEFINE)
+#undef BB_CTX_DEFINE
+#undef BB_CTX_DEFINE_HEADERS
 
-    BufferSpv DefineBuffer(bool is_written, bool is_coherent, u32 elem_shift,
-                           BufferType buffer_type, Id data_type);
+    SpirvAttribute GetAttributeInfo(::Gcn::NumberFormat fmt, Id attribute_id, u32 components,
+                                    bool is_output, bool is_loaded = false, bool is_array = false);
 
-    Id DefineFloat32ToUfloatM5(u32 mantissa_bits, std::string_view name);
-    Id DefineUfloatM5ToFloat32(u32 mantissa_bits, std::string_view name);
+    BufferSpv DefineBuffer(bool written, bool coherent, u32 shift, BufferType kind, Id data);
 
-    Id DefineGetBdaPointer();
+    Id DefineFloat32ToUfloatM5(u32 mantissa_bits, std::string_view debug_name);
+    Id DefineUfloatM5ToFloat32(u32 mantissa_bits, std::string_view debug_name);
+
+    [[nodiscard]] Id DefineGetBdaPointer();
     std::unordered_map<u32, Id> physical_pointer_types; ///< by pointee Id (PhysicalPointer)
 
     Id DefineReadConst(bool dynamic);
