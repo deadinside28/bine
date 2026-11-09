@@ -9,153 +9,153 @@
 
 namespace Shader::Gcn {
 
-void Translator::EmitDataShare(const GcnInst& inst) {
-    switch (inst.opcode) {
+void Translator::EmitDataShare(const GcnInst& lf_inst) {
+    switch (lf_inst.opcode) {
     case Opcode::DS_ADD_U32:
-        return DS_OP(inst, AtomicOp::Add, false);
+        return DS_OP(lf_inst, AtomicOp::Add, false);
     case Opcode::DS_ADD_U64:
-        return DS_OP<IR::U64>(inst, AtomicOp::Add, false);
+        return DS_OP<IR::U64>(lf_inst, AtomicOp::Add, false);
     case Opcode::DS_SUB_U32:
-        return DS_OP(inst, AtomicOp::Sub, false);
+        return DS_OP(lf_inst, AtomicOp::Sub, false);
     case Opcode::DS_INC_U32:
-        return DS_OP(inst, AtomicOp::Inc, false);
+        return DS_OP(lf_inst, AtomicOp::Inc, false);
     case Opcode::DS_DEC_U32:
-        return DS_OP(inst, AtomicOp::Dec, false);
+        return DS_OP(lf_inst, AtomicOp::Dec, false);
     case Opcode::DS_MIN_I32:
-        return DS_OP(inst, AtomicOp::Smin, false);
+        return DS_OP(lf_inst, AtomicOp::Smin, false);
     case Opcode::DS_MAX_I32:
-        return DS_OP(inst, AtomicOp::Smax, false);
+        return DS_OP(lf_inst, AtomicOp::Smax, false);
     case Opcode::DS_MIN_U32:
-        return DS_OP(inst, AtomicOp::Umin, false);
+        return DS_OP(lf_inst, AtomicOp::Umin, false);
     case Opcode::DS_MAX_U32:
-        return DS_OP(inst, AtomicOp::Umax, false);
+        return DS_OP(lf_inst, AtomicOp::Umax, false);
     case Opcode::DS_AND_B32:
-        return DS_OP(inst, AtomicOp::And, false);
+        return DS_OP(lf_inst, AtomicOp::And, false);
     case Opcode::DS_OR_B32:
-        return DS_OP(inst, AtomicOp::Or, false);
+        return DS_OP(lf_inst, AtomicOp::Or, false);
     case Opcode::DS_XOR_B32:
-        return DS_OP(inst, AtomicOp::Xor, false);
+        return DS_OP(lf_inst, AtomicOp::Xor, false);
     case Opcode::DS_ADD_RTN_U32:
-        return DS_OP(inst, AtomicOp::Add, true);
+        return DS_OP(lf_inst, AtomicOp::Add, true);
     case Opcode::DS_SUB_RTN_U32:
-        return DS_OP(inst, AtomicOp::Sub, true);
+        return DS_OP(lf_inst, AtomicOp::Sub, true);
     case Opcode::DS_MIN_RTN_U32:
-        return DS_OP(inst, AtomicOp::Umin, true);
+        return DS_OP(lf_inst, AtomicOp::Umin, true);
     case Opcode::DS_MAX_RTN_U32:
-        return DS_OP(inst, AtomicOp::Umax, true);
+        return DS_OP(lf_inst, AtomicOp::Umax, true);
     case Opcode::DS_AND_RTN_B32:
-        return DS_OP(inst, AtomicOp::And, true);
+        return DS_OP(lf_inst, AtomicOp::And, true);
     case Opcode::DS_OR_RTN_B32:
-        return DS_OP(inst, AtomicOp::Or, true);
+        return DS_OP(lf_inst, AtomicOp::Or, true);
     case Opcode::DS_XOR_RTN_B32:
-        return DS_OP(inst, AtomicOp::Xor, true);
+        return DS_OP(lf_inst, AtomicOp::Xor, true);
     case Opcode::DS_CMPST_B32:
-        return DS_CMPST(32, false, inst);
+        return DS_CMPST(32, false, lf_inst);
     case Opcode::DS_CMPST_RTN_B32:
-        return DS_CMPST(32, true, inst);
+        return DS_CMPST(32, true, lf_inst);
     case Opcode::DS_CMPST_B64:
-        return DS_CMPST(64, false, inst);
+        return DS_CMPST(64, false, lf_inst);
     case Opcode::DS_CMPST_RTN_B64:
-        return DS_CMPST(64, true, inst);
+        return DS_CMPST(64, true, lf_inst);
     case Opcode::DS_WRITE_B16:
-        return DS_WRITE(16, false, false, false, inst);
+        return DS_WRITE(16, false, false, false, lf_inst);
     case Opcode::DS_WRITE_B32:
-        return DS_WRITE(32, false, false, false, inst);
+        return DS_WRITE(32, false, false, false, lf_inst);
     case Opcode::DS_WRITE2_B32:
-        return DS_WRITE(32, false, true, false, inst);
+        return DS_WRITE(32, false, true, false, lf_inst);
     case Opcode::DS_WRITE2ST64_B32:
-        return DS_WRITE(32, false, true, true, inst);
+        return DS_WRITE(32, false, true, true, lf_inst);
     case Opcode::DS_WRITE_B64:
-        return DS_WRITE(64, false, false, false, inst);
+        return DS_WRITE(64, false, false, false, lf_inst);
     case Opcode::DS_WRITE2_B64:
-        return DS_WRITE(64, false, true, false, inst);
+        return DS_WRITE(64, false, true, false, lf_inst);
     case Opcode::DS_WRITE2ST64_B64:
-        return DS_WRITE(64, false, true, true, inst);
+        return DS_WRITE(64, false, true, true, lf_inst);
     case Opcode::DS_READ_U16:
-        return DS_READ(16, false, false, false, inst);
+        return DS_READ(16, false, false, false, lf_inst);
     case Opcode::DS_READ_B32:
-        return DS_READ(32, false, false, false, inst);
+        return DS_READ(32, false, false, false, lf_inst);
     case Opcode::DS_READ2_B32:
-        return DS_READ(32, false, true, false, inst);
+        return DS_READ(32, false, true, false, lf_inst);
     case Opcode::DS_READ2ST64_B32:
-        return DS_READ(32, false, true, true, inst);
+        return DS_READ(32, false, true, true, lf_inst);
     case Opcode::DS_READ_B64:
-        return DS_READ(64, false, false, false, inst);
+        return DS_READ(64, false, false, false, lf_inst);
     case Opcode::DS_READ2_B64:
-        return DS_READ(64, false, true, false, inst);
+        return DS_READ(64, false, true, false, lf_inst);
     case Opcode::DS_READ2ST64_B64:
-        return DS_READ(64, false, true, true, inst);
+        return DS_READ(64, false, true, true, lf_inst);
     case Opcode::DS_SWIZZLE_B32:
-        return DS_SWIZZLE_B32(inst);
+        return DS_SWIZZLE_B32(lf_inst);
     case Opcode::DS_CONSUME:
-        return DS_CONSUME(inst);
+        return DS_CONSUME(lf_inst);
     case Opcode::DS_APPEND:
-        return DS_APPEND(inst);
+        return DS_APPEND(lf_inst);
     default:
-        LogMissingOpcode(inst);
+        LogMissingOpcode(lf_inst);
     }
 }
 
-void Translator::V_READFIRSTLANE_B32(const GcnInst& inst) {
-    const IR::U32 value{GetSrc(inst.src[0])};
-    SetDst(inst.dst[0], ir.ReadFirstLane(value));
+void Translator::V_READFIRSTLANE_B32(const GcnInst& lf_inst) {
+    const IR::U32 lf_value{GetSrc(lf_inst.src[0])};
+    SetDst(lf_inst.dst[0], ir.ReadFirstLane(lf_value));
 }
 
-void Translator::V_READLANE_B32(const GcnInst& inst) {
-    ASSERT(inst.src[0].field == OperandField::VectorGPR);
-    const IR::U32 value{GetSrc(inst.src[0])};
-    const IR::U32 lane{GetSrc(inst.src[1])};
-    SetDst(inst.dst[0], ir.ReadLane(value, lane));
+void Translator::V_READLANE_B32(const GcnInst& lf_inst) {
+    ASSERT(lf_inst.src[0].field == OperandField::VectorGPR);
+    const IR::U32 lf_value{GetSrc(lf_inst.src[0])};
+    const IR::U32 lf_lane{GetSrc(lf_inst.src[1])};
+    SetDst(lf_inst.dst[0], ir.ReadLane(lf_value, lf_lane));
 }
 
-void Translator::V_WRITELANE_B32(const GcnInst& inst) {
-    const IR::VectorReg dst{inst.dst[0].code};
-    const IR::U32 value{GetSrc(inst.src[0])};
-    const IR::U32 lane{GetSrc(inst.src[1])};
-    const IR::U32 old_value{GetSrc(inst.dst[0])};
-    ir.SetVectorReg(dst, ir.WriteLane(old_value, value, lane));
+void Translator::V_WRITELANE_B32(const GcnInst& lf_inst) {
+    const IR::VectorReg lf_dst{lf_inst.dst[0].code};
+    const IR::U32 lf_value{GetSrc(lf_inst.src[0])};
+    const IR::U32 lf_lane{GetSrc(lf_inst.src[1])};
+    const IR::U32 lf_old_value{GetSrc(lf_inst.dst[0])};
+    ir.SetVectorReg(lf_dst, ir.WriteLane(lf_old_value, lf_value, lf_lane));
 }
 
 namespace {
 
 /// The 16-bit offset of DS instructions (offset1:offset0).
-u32 DsOffset(const GcnInst& inst) {
-    return (u32(inst.control.ds.offset1) << 8u) + u32(inst.control.ds.offset0);
+u32 DsOffset(const GcnInst& lf_inst) {
+    return (u32(lf_inst.control.ds.offset1) << 8u) + u32(lf_inst.control.ds.offset0);
 }
 
 /// Writes VGPR `data` (a pair for 64 bits) to LDS at `addr`.
-void WriteLds(IR::IREmitter& ir, int bit_size, IR::VectorReg data, const IR::U32& addr,
-              bool is_gds) {
-    switch (bit_size) {
+void WriteLds(IR::IREmitter& ir, int lf_bit_size, IR::VectorReg lf_data, const IR::U32& lf_addr,
+              bool lf_is_gds) {
+    switch (lf_bit_size) {
     case 64:
         ir.WriteShared(
             64,
-            ir.PackUint2x32(ir.CompositeConstruct(ir.GetVectorReg(data), ir.GetVectorReg(data + 1))),
-            addr, is_gds);
+            ir.PackUint2x32(ir.CompositeConstruct(ir.GetVectorReg(lf_data), ir.GetVectorReg(lf_data + 1))),
+            lf_addr, lf_is_gds);
         break;
     case 32:
-        ir.WriteShared(32, ir.GetVectorReg(data), addr, is_gds);
+        ir.WriteShared(32, ir.GetVectorReg(lf_data), lf_addr, lf_is_gds);
         break;
     case 16:
-        ir.WriteShared(16, ir.UConvert(16, ir.GetVectorReg(data)), addr, is_gds);
+        ir.WriteShared(16, ir.UConvert(16, ir.GetVectorReg(lf_data)), lf_addr, lf_is_gds);
         break;
     }
 }
 
 /// Stores an LDS read to VGPRs from `dst` on (two for 64 bits), advancing it.
-void SetLdsResult(IR::IREmitter& ir, int bit_size, const IR::Value& data, IR::VectorReg& dst) {
-    switch (bit_size) {
+void SetLdsResult(IR::IREmitter& ir, int lf_bit_size, const IR::Value& lf_data, IR::VectorReg& lf_dst) {
+    switch (lf_bit_size) {
     case 64: {
-        const auto halves = ir.UnpackUint2x32(IR::U64{data});
-        ir.SetVectorReg(dst++, IR::U32{ir.CompositeExtract(halves, 0)});
-        ir.SetVectorReg(dst++, IR::U32{ir.CompositeExtract(halves, 1)});
+        const auto lf_halves = ir.UnpackUint2x32(IR::U64{lf_data});
+        ir.SetVectorReg(lf_dst++, IR::U32{ir.CompositeExtract(lf_halves, 0)});
+        ir.SetVectorReg(lf_dst++, IR::U32{ir.CompositeExtract(lf_halves, 1)});
         break;
     }
     case 32:
-        ir.SetVectorReg(dst++, IR::U32{data});
+        ir.SetVectorReg(lf_dst++, IR::U32{lf_data});
         break;
     case 16:
-        ir.SetVectorReg(dst++, IR::U32{ir.UConvert(32, IR::U16{data})});
+        ir.SetVectorReg(lf_dst++, IR::U32{ir.UConvert(32, IR::U16{lf_data})});
         break;
     }
 }
@@ -163,175 +163,175 @@ void SetLdsResult(IR::IREmitter& ir, int bit_size, const IR::Value& data, IR::Ve
 } // namespace
 
 template <typename T>
-void Translator::DS_OP(const GcnInst& inst, AtomicOp op, bool rtn) {
-    const bool is_gds = inst.control.ds.gds;
-    const IR::U32 addr{GetSrc(inst.src[0])};
-    const T data = [&] {
-        if (op == AtomicOp::Inc || op == AtomicOp::Dec) {
+void Translator::DS_OP(const GcnInst& lf_inst, AtomicOp lf_op, bool lf_rtn) {
+    const bool lf_is_gds = lf_inst.control.ds.gds;
+    const IR::U32 lf_addr{GetSrc(lf_inst.src[0])};
+    const T lf_data = [&] {
+        if (lf_op == AtomicOp::Inc || lf_op == AtomicOp::Dec) {
             return T{};
         }
         if constexpr (std::is_same_v<T, IR::U32>) {
-            return GetSrc(inst.src[1]);
+            return GetSrc(lf_inst.src[1]);
         } else {
-            return GetSrc64(inst.src[1]);
+            return GetSrc64(lf_inst.src[1]);
         }
     }();
-    const IR::U32 address = ir.IAdd(addr, ir.Imm32(DsOffset(inst)));
-    const T original = [&] -> T {
-        switch (op) {
+    const IR::U32 lf_address = ir.IAdd(lf_addr, ir.Imm32(DsOffset(lf_inst)));
+    const T lf_original = [&] -> T {
+        switch (lf_op) {
         case AtomicOp::Add:
-            return ir.SharedAtomicIAdd(address, data, is_gds);
+            return ir.SharedAtomicIAdd(lf_address, lf_data, lf_is_gds);
         case AtomicOp::Sub:
-            return ir.SharedAtomicISub(address, data, is_gds);
+            return ir.SharedAtomicISub(lf_address, lf_data, lf_is_gds);
         case AtomicOp::Umin:
         case AtomicOp::Smin:
-            return ir.SharedAtomicIMin(address, data, op == AtomicOp::Smin, is_gds);
+            return ir.SharedAtomicIMin(lf_address, lf_data, lf_op == AtomicOp::Smin, lf_is_gds);
         case AtomicOp::Umax:
         case AtomicOp::Smax:
-            return ir.SharedAtomicIMax(address, data, op == AtomicOp::Smax, is_gds);
+            return ir.SharedAtomicIMax(lf_address, lf_data, lf_op == AtomicOp::Smax, lf_is_gds);
         case AtomicOp::And:
-            return ir.SharedAtomicAnd(address, data, is_gds);
+            return ir.SharedAtomicAnd(lf_address, lf_data, lf_is_gds);
         case AtomicOp::Or:
-            return ir.SharedAtomicOr(address, data, is_gds);
+            return ir.SharedAtomicOr(lf_address, lf_data, lf_is_gds);
         case AtomicOp::Xor:
-            return ir.SharedAtomicXor(address, data, is_gds);
+            return ir.SharedAtomicXor(lf_address, lf_data, lf_is_gds);
         case AtomicOp::Inc:
-            return ir.SharedAtomicInc<T>(address, is_gds);
+            return ir.SharedAtomicInc<T>(lf_address, lf_is_gds);
         case AtomicOp::Dec:
-            return ir.SharedAtomicDec<T>(address, is_gds);
+            return ir.SharedAtomicDec<T>(lf_address, lf_is_gds);
         default:
             UNREACHABLE();
         }
     }();
-    if (!rtn) {
+    if (!lf_rtn) {
         return;
     }
     if constexpr (std::is_same_v<T, IR::U32>) {
-        SetDst(inst.dst[0], original);
+        SetDst(lf_inst.dst[0], lf_original);
     } else {
-        SetDst64(inst.dst[0], original);
+        SetDst64(lf_inst.dst[0], lf_original);
     }
 }
 
-void Translator::DS_CMPST(int bit_size, bool rtn, const GcnInst& inst) {
-    const bool is_gds = inst.control.ds.gds;
-    const IR::U32 addr{GetSrc(inst.src[0])};
-    const IR::U32 address = ir.IAdd(addr, ir.Imm32(DsOffset(inst)));
-    if (bit_size == 64) {
-        const IR::U64 cmp{GetSrc64(inst.src[1])};
-        const IR::U64 value{GetSrc64(inst.src[2])};
-        const IR::U64 original = ir.SharedAtomicCmpSwap(address, value, cmp, is_gds);
-        if (rtn) {
-            SetDst64(inst.dst[0], original);
+void Translator::DS_CMPST(int lf_bit_size, bool lf_rtn, const GcnInst& lf_inst) {
+    const bool lf_is_gds = lf_inst.control.ds.gds;
+    const IR::U32 lf_addr{GetSrc(lf_inst.src[0])};
+    const IR::U32 lf_address = ir.IAdd(lf_addr, ir.Imm32(DsOffset(lf_inst)));
+    if (lf_bit_size == 64) {
+        const IR::U64 lf_cmp{GetSrc64(lf_inst.src[1])};
+        const IR::U64 lf_value{GetSrc64(lf_inst.src[2])};
+        const IR::U64 lf_original = ir.SharedAtomicCmpSwap(lf_address, lf_value, lf_cmp, lf_is_gds);
+        if (lf_rtn) {
+            SetDst64(lf_inst.dst[0], lf_original);
         }
         return;
     }
-    const IR::U32 cmp{GetSrc(inst.src[1])};
-    const IR::U32 value{GetSrc(inst.src[2])};
-    const IR::U32 original = ir.SharedAtomicCmpSwap(address, value, cmp, is_gds);
-    if (rtn) {
-        SetDst(inst.dst[0], original);
+    const IR::U32 lf_cmp{GetSrc(lf_inst.src[1])};
+    const IR::U32 lf_value{GetSrc(lf_inst.src[2])};
+    const IR::U32 lf_original = ir.SharedAtomicCmpSwap(lf_address, lf_value, lf_cmp, lf_is_gds);
+    if (lf_rtn) {
+        SetDst(lf_inst.dst[0], lf_original);
     }
 }
 
-void Translator::DS_WRITE(int bit_size, bool is_signed, bool is_pair, bool stride64,
-                          const GcnInst& inst) {
-    const bool is_gds = inst.control.ds.gds;
-    const IR::U32 addr{ir.GetVectorReg(IR::VectorReg(inst.src[0].code))};
-    const IR::VectorReg data0{inst.src[1].code};
-    const IR::VectorReg data1{inst.src[2].code};
-    const u32 offset = DsOffset(inst);
+void Translator::DS_WRITE(int lf_bit_size, bool lf_is_signed, bool lf_is_pair, bool lf_stride64,
+                          const GcnInst& lf_inst) {
+    const bool lf_is_gds = lf_inst.control.ds.gds;
+    const IR::U32 lf_addr{ir.GetVectorReg(IR::VectorReg(lf_inst.src[0].code))};
+    const IR::VectorReg lf_data0{lf_inst.src[1].code};
+    const IR::VectorReg lf_data1{lf_inst.src[2].code};
+    const u32 lf_offset = DsOffset(lf_inst);
     if (info.hw_stage == HwStage::Fragment) {
-        ASSERT_MSG(!is_pair && bit_size == 32 && offset % 256 == 0,
-                   "Unexpected shared memory offset alignment: {}", offset);
-        ir.SetVectorReg(GetScratchVgpr(offset), ir.GetVectorReg(data0));
+        ASSERT_MSG(!lf_is_pair && lf_bit_size == 32 && lf_offset % 256 == 0,
+                   "Unexpected shared memory offset alignment: {}", lf_offset);
+        ir.SetVectorReg(GetScratchVgpr(lf_offset), ir.GetVectorReg(lf_data0));
         return;
     }
-    if (!is_pair) {
-        const IR::U32 addr0 = ir.IAdd(addr, ir.Imm32(offset));
-        WriteLds(ir, bit_size, data0, addr0, is_gds);
+    if (!lf_is_pair) {
+        const IR::U32 lf_addr0 = ir.IAdd(lf_addr, ir.Imm32(lf_offset));
+        WriteLds(ir, lf_bit_size, lf_data0, lf_addr0, lf_is_gds);
         return;
     }
     // Two writes, the offsets in elements (of 64 elements with ST64).
-    const u32 scale = (bit_size == 32 ? 4 : 8) * (stride64 ? 64 : 1);
-    const IR::U32 addr0 = ir.IAdd(addr, ir.Imm32(u32(inst.control.ds.offset0 * scale)));
-    WriteLds(ir, bit_size, data0, addr0, is_gds);
-    const IR::U32 addr1 = ir.IAdd(addr, ir.Imm32(u32(inst.control.ds.offset1 * scale)));
-    WriteLds(ir, bit_size, data1, addr1, is_gds);
+    const u32 lf_scale = (lf_bit_size == 32 ? 4 : 8) * (lf_stride64 ? 64 : 1);
+    const IR::U32 lf_addr0 = ir.IAdd(lf_addr, ir.Imm32(u32(lf_inst.control.ds.offset0 * lf_scale)));
+    WriteLds(ir, lf_bit_size, lf_data0, lf_addr0, lf_is_gds);
+    const IR::U32 lf_addr1 = ir.IAdd(lf_addr, ir.Imm32(u32(lf_inst.control.ds.offset1 * lf_scale)));
+    WriteLds(ir, lf_bit_size, lf_data1, lf_addr1, lf_is_gds);
 }
 
-void Translator::DS_READ(int bit_size, bool is_signed, bool is_pair, bool stride64,
-                         const GcnInst& inst) {
-    const bool is_gds = inst.control.ds.gds;
-    const IR::U32 addr{ir.GetVectorReg(IR::VectorReg(inst.src[0].code))};
-    IR::VectorReg dst{inst.dst[0].code};
-    const u32 offset = DsOffset(inst);
+void Translator::DS_READ(int lf_bit_size, bool lf_is_signed, bool lf_is_pair, bool lf_stride64,
+                         const GcnInst& lf_inst) {
+    const bool lf_is_gds = lf_inst.control.ds.gds;
+    const IR::U32 lf_addr{ir.GetVectorReg(IR::VectorReg(lf_inst.src[0].code))};
+    IR::VectorReg lf_dst{lf_inst.dst[0].code};
+    const u32 lf_offset = DsOffset(lf_inst);
     if (info.hw_stage == HwStage::Fragment) {
-        ASSERT_MSG(!is_pair && bit_size == 32 && offset % 256 == 0,
-                   "Unexpected shared memory offset alignment: {}", offset);
-        ir.SetVectorReg(dst, ir.GetVectorReg(GetScratchVgpr(offset)));
+        ASSERT_MSG(!lf_is_pair && lf_bit_size == 32 && lf_offset % 256 == 0,
+                   "Unexpected shared memory offset alignment: {}", lf_offset);
+        ir.SetVectorReg(lf_dst, ir.GetVectorReg(GetScratchVgpr(lf_offset)));
         return;
     }
-    if (!is_pair) {
-        const IR::U32 addr0 = ir.IAdd(addr, ir.Imm32(offset));
-        SetLdsResult(ir, bit_size, ir.LoadShared(bit_size, is_signed, addr0, is_gds), dst);
+    if (!lf_is_pair) {
+        const IR::U32 lf_addr0 = ir.IAdd(lf_addr, ir.Imm32(lf_offset));
+        SetLdsResult(ir, lf_bit_size, ir.LoadShared(lf_bit_size, lf_is_signed, lf_addr0, lf_is_gds), lf_dst);
         return;
     }
-    const u32 scale = (bit_size == 32 ? 4 : 8) * (stride64 ? 64 : 1);
-    const IR::U32 addr0 = ir.IAdd(addr, ir.Imm32(u32(inst.control.ds.offset0 * scale)));
-    SetLdsResult(ir, bit_size, ir.LoadShared(bit_size, is_signed, addr0, is_gds), dst);
-    const IR::U32 addr1 = ir.IAdd(addr, ir.Imm32(u32(inst.control.ds.offset1 * scale)));
-    SetLdsResult(ir, bit_size, ir.LoadShared(bit_size, is_signed, addr1, is_gds), dst);
+    const u32 lf_scale = (lf_bit_size == 32 ? 4 : 8) * (lf_stride64 ? 64 : 1);
+    const IR::U32 lf_addr0 = ir.IAdd(lf_addr, ir.Imm32(u32(lf_inst.control.ds.offset0 * lf_scale)));
+    SetLdsResult(ir, lf_bit_size, ir.LoadShared(lf_bit_size, lf_is_signed, lf_addr0, lf_is_gds), lf_dst);
+    const IR::U32 lf_addr1 = ir.IAdd(lf_addr, ir.Imm32(u32(lf_inst.control.ds.offset1 * lf_scale)));
+    SetLdsResult(ir, lf_bit_size, ir.LoadShared(lf_bit_size, lf_is_signed, lf_addr1, lf_is_gds), lf_dst);
 }
 
 /// Quad permute mode (offset1 bit 7: four 2-bit lane selects in offset0), or bitmask mode
 /// within 32 lanes (and/or/xor masks).
-void Translator::DS_SWIZZLE_B32(const GcnInst& inst) {
-    const u8 offset0 = inst.control.ds.offset0;
-    const u8 offset1 = inst.control.ds.offset1;
-    const IR::U32 src{GetSrc(inst.src[0])};
-    if (offset1 & 0x80) {
-        if (offset0 == 0x0 || offset0 == 0x55 || offset0 == 0xAA || offset0 == 0xFF) {
-            SetDst(inst.dst[0], ir.QuadBroadcast(src, ir.Imm32(offset0 & 3)));
+void Translator::DS_SWIZZLE_B32(const GcnInst& lf_inst) {
+    const u8 lf_offset0 = lf_inst.control.ds.offset0;
+    const u8 lf_offset1 = lf_inst.control.ds.offset1;
+    const IR::U32 lf_src{GetSrc(lf_inst.src[0])};
+    if (lf_offset1 & 0x80) {
+        if (lf_offset0 == 0x0 || lf_offset0 == 0x55 || lf_offset0 == 0xAA || lf_offset0 == 0xFF) {
+            SetDst(lf_inst.dst[0], ir.QuadBroadcast(lf_src, ir.Imm32(lf_offset0 & 3)));
             return;
         }
-        const IR::U32 lane_id = ir.LaneId();
-        const IR::U32 id_in_quad = ir.BitwiseAnd(lane_id, ir.Imm32(3));
-        const IR::U32 base = ir.ShiftLeftLogical(id_in_quad, ir.Imm32(1));
-        const IR::U32 select = ir.BitFieldExtract(ir.Imm32(offset0), base, ir.Imm32(2));
-        const IR::U32 quad_base = ir.BitwiseAnd(lane_id, ir.Imm32(~3u));
-        SetDst(inst.dst[0], ir.Shuffle(src, ir.BitwiseOr(quad_base, select)));
+        const IR::U32 lf_lane_id = ir.LaneId();
+        const IR::U32 lf_id_in_quad = ir.BitwiseAnd(lf_lane_id, ir.Imm32(3));
+        const IR::U32 lf_base = ir.ShiftLeftLogical(lf_id_in_quad, ir.Imm32(1));
+        const IR::U32 lf_select = ir.BitFieldExtract(ir.Imm32(lf_offset0), lf_base, ir.Imm32(2));
+        const IR::U32 lf_quad_base = ir.BitwiseAnd(lf_lane_id, ir.Imm32(~3u));
+        SetDst(lf_inst.dst[0], ir.Shuffle(lf_src, ir.BitwiseOr(lf_quad_base, lf_select)));
         return;
     }
-    const u8 and_mask = (offset0 & 0x1f) | (~u8{0} << 5);
-    const u8 or_mask = (offset0 >> 5) | ((offset1 & 0x3) << 3);
-    const u8 xor_mask = offset1 >> 2;
-    if (or_mask == 0u && and_mask == 255u) {
-        SetDst(inst.dst[0], ir.ShuffleXor(src, ir.Imm32(xor_mask)));
+    const u8 lf_and_mask = (lf_offset0 & 0x1f) | (~u8{0} << 5);
+    const u8 lf_or_mask = (lf_offset0 >> 5) | ((lf_offset1 & 0x3) << 3);
+    const u8 lf_xor_mask = lf_offset1 >> 2;
+    if (lf_or_mask == 0u && lf_and_mask == 255u) {
+        SetDst(lf_inst.dst[0], ir.ShuffleXor(lf_src, ir.Imm32(lf_xor_mask)));
         return;
     }
-    const IR::U32 lane_id = ir.LaneId();
-    const IR::U32 local = ir.BitwiseAnd(lane_id, ir.Imm32(31u));
-    const IR::U32 half = ir.BitwiseAnd(lane_id, ir.Imm32(~31u));
-    const IR::U32 index = ir.BitwiseXor(
-        ir.BitwiseOr(ir.BitwiseAnd(local, ir.Imm32(and_mask)), ir.Imm32(or_mask)),
-        ir.Imm32(xor_mask));
-    SetDst(inst.dst[0], ir.Shuffle(src, ir.BitwiseOr(index, half)));
+    const IR::U32 lf_lane_id = ir.LaneId();
+    const IR::U32 lf_local = ir.BitwiseAnd(lf_lane_id, ir.Imm32(31u));
+    const IR::U32 lf_half = ir.BitwiseAnd(lf_lane_id, ir.Imm32(~31u));
+    const IR::U32 lf_index = ir.BitwiseXor(
+        ir.BitwiseOr(ir.BitwiseAnd(lf_local, ir.Imm32(lf_and_mask)), ir.Imm32(lf_or_mask)),
+        ir.Imm32(lf_xor_mask));
+    SetDst(lf_inst.dst[0], ir.Shuffle(lf_src, ir.BitwiseOr(lf_index, lf_half)));
 }
 
 /// The counter's GDS address: M0[31:16] plus the instruction offset, in dwords.
-static IR::U32 GdsCounterAddress(IR::IREmitter& ir, const GcnInst& inst) {
-    const IR::U32 base = ir.BitFieldExtract(ir.GetM0(), ir.Imm32(16), ir.Imm32(16));
-    const IR::U32 gds_offset = ir.IAdd(base, ir.Imm32(DsOffset(inst)));
-    return ir.ShiftRightLogical(gds_offset, ir.Imm32(2u));
+static IR::U32 GdsCounterAddress(IR::IREmitter& ir, const GcnInst& lf_inst) {
+    const IR::U32 lf_base = ir.BitFieldExtract(ir.GetM0(), ir.Imm32(16), ir.Imm32(16));
+    const IR::U32 lf_gds_offset = ir.IAdd(lf_base, ir.Imm32(DsOffset(lf_inst)));
+    return ir.ShiftRightLogical(lf_gds_offset, ir.Imm32(2u));
 }
 
-void Translator::DS_APPEND(const GcnInst& inst) {
-    SetDst(inst.dst[0], ir.DataAppend(GdsCounterAddress(ir, inst)));
+void Translator::DS_APPEND(const GcnInst& lf_inst) {
+    SetDst(lf_inst.dst[0], ir.DataAppend(GdsCounterAddress(ir, lf_inst)));
 }
 
-void Translator::DS_CONSUME(const GcnInst& inst) {
-    SetDst(inst.dst[0], ir.DataConsume(GdsCounterAddress(ir, inst)));
+void Translator::DS_CONSUME(const GcnInst& lf_inst) {
+    SetDst(lf_inst.dst[0], ir.DataConsume(GdsCounterAddress(ir, lf_inst)));
 }
 
 } // namespace Shader::Gcn
