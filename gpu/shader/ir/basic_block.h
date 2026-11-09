@@ -15,144 +15,108 @@
 
 #include "common/object_pool.h"
 #include "common/types.h"
+#include "gcn/xmacro.h"
 #include "shader/ir/microinstruction.h"
 #include "shader/ir/reg.h"
 #include "shader/ir/ssa.h"
 #include "shader/ir/value.h"
 
 namespace Shader::Gcn {
-struct Block;
+class Block;
 }
 
 namespace Shader::IR {
 
 class Block {
+private:
 public:
     using InstructionList = boost::intrusive::list<Inst>;
     using size_type = InstructionList::size_type;
-    using iterator = InstructionList::iterator;
     using const_iterator = InstructionList::const_iterator;
-    using reverse_iterator = InstructionList::reverse_iterator;
+    using iterator = InstructionList::iterator;
     using const_reverse_iterator = InstructionList::const_reverse_iterator;
+    using reverse_iterator = InstructionList::reverse_iterator;
 
-    explicit Block(Common::ObjectPool<Inst>& inst_pool_);
+    explicit Block(Common::ObjectPool<Inst>& pool);
     ~Block();
 
-    Block(const Block&) = delete;
-    Block& operator=(const Block&) = delete;
     Block(Block&&) = default;
     Block& operator=(Block&&) = default;
+    Block(const Block&) = delete;
+    Block& operator=(const Block&) = delete;
 
-    void AppendNewInst(Opcode op, std::initializer_list<Value> args);
+    void AppendNewInst(Opcode op, std::initializer_list<Value> arguments);
     /// A new instruction before `insertion_point`.
-    iterator PrependNewInst(iterator insertion_point, const Inst& base_inst);
-    iterator PrependNewInst(iterator insertion_point, Opcode op,
-                            std::initializer_list<Value> args = {}, u32 flags = 0);
+    iterator PrependNewInst(iterator point, const Inst& base);
+    iterator PrependNewInst(iterator point, Opcode op,
+                            std::initializer_list<Value> arguments = {}, u32 extra_flags = 0);
 
-    /// An edge to `block`.
-    void AddBranch(Block* block);
+    /// An edge to `target`.
+    void AddBranch(Block* target);
 
-    [[nodiscard]] InstructionList& Instructions() noexcept {
-        return instructions;
-    }
-    [[nodiscard]] const InstructionList& Instructions() const noexcept {
-        return instructions;
-    }
-    [[nodiscard]] std::span<Block* const> ImmPredecessors() const noexcept {
-        return imm_predecessors;
-    }
-    [[nodiscard]] std::span<Block* const> ImmSuccessors() const noexcept {
-        return imm_successors;
-    }
+    /// The instruction list itself.
+#define BB_BLOCK_LIST_REF(Type)                                                                   \
+    [[nodiscard]] Type& Instructions() noexcept { return instructions; }                          \
+    [[nodiscard]] const Type& Instructions() const noexcept { return instructions; }
+    BB_BLOCK_LIST_REF(InstructionList)
+#undef BB_BLOCK_LIST_REF
+
+#define BB_BLOCK_SPAN(Name, member)                                                               \
+    [[nodiscard]] std::span<Block* const> Name() const noexcept { return member; }
+    BB_BLOCK_SPAN(ImmPredecessors, imm_predecessors)
+    BB_BLOCK_SPAN(ImmSuccessors, imm_successors)
+#undef BB_BLOCK_SPAN
 
     template <typename T>
-    void SetDefinition(T def) {
-        definition = std::bit_cast<u32>(def);
+    void SetDefinition(T value) {
+        definition = std::bit_cast<u32>(value);
     }
     template <typename T>
     [[nodiscard]] T Definition() const noexcept {
         return std::bit_cast<T>(definition);
     }
 
-    [[nodiscard]] bool empty() const {
-        return instructions.empty();
-    }
-    [[nodiscard]] size_type size() const {
-        return instructions.size();
-    }
-    [[nodiscard]] Inst& front() {
-        return instructions.front();
-    }
-    [[nodiscard]] const Inst& front() const {
-        return instructions.front();
-    }
-    [[nodiscard]] Inst& back() {
-        return instructions.back();
-    }
-    [[nodiscard]] const Inst& back() const {
-        return instructions.back();
-    }
-    [[nodiscard]] iterator begin() {
-        return instructions.begin();
-    }
-    [[nodiscard]] const_iterator begin() const {
-        return instructions.cbegin();
-    }
-    [[nodiscard]] iterator end() {
-        return instructions.end();
-    }
-    [[nodiscard]] const_iterator end() const {
-        return instructions.cend();
-    }
-    [[nodiscard]] reverse_iterator rbegin() {
-        return instructions.rbegin();
-    }
-    [[nodiscard]] const_reverse_iterator rbegin() const {
-        return instructions.rbegin();
-    }
-    [[nodiscard]] reverse_iterator rend() {
-        return instructions.rend();
-    }
-    [[nodiscard]] const_reverse_iterator rend() const {
-        return instructions.rend();
-    }
-    [[nodiscard]] const_iterator cbegin() const {
-        return instructions.cbegin();
-    }
-    [[nodiscard]] const_iterator cend() const {
-        return instructions.cend();
-    }
-    [[nodiscard]] const_reverse_iterator crbegin() const {
-        return instructions.crbegin();
-    }
-    [[nodiscard]] const_reverse_iterator crend() const {
-        return instructions.crend();
-    }
+    // The interface of the instruction list.
+#define BB_BLOCK_QUERY(Name)                                                                      \
+    [[nodiscard]] decltype(auto) Name() { return instructions.Name(); }                           \
+    [[nodiscard]] decltype(auto) Name() const { return instructions.Name(); }
+    BB_BLOCK_QUERY(empty)
+    BB_BLOCK_QUERY(size)
+    BB_BLOCK_QUERY(front)
+    BB_BLOCK_QUERY(back)
+    BB_BLOCK_QUERY(begin)
+    BB_BLOCK_QUERY(end)
+    BB_BLOCK_QUERY(rbegin)
+    BB_BLOCK_QUERY(rend)
+    BB_BLOCK_QUERY(cbegin)
+    BB_BLOCK_QUERY(cend)
+    BB_BLOCK_QUERY(crbegin)
+    BB_BLOCK_QUERY(crend)
+#undef BB_BLOCK_QUERY
 
-    SsaState ssa_state;
-    const Shader::Gcn::Block* cfg_block{}; ///< the program's block it came from (if any)
-    U1 branch_cond{};
+    BB_X_PLAIN(SsaState, ssa_state)
+    BB_X_MEMBER(const Shader::Gcn::Block*, cfg_block, {}) ///< the program's block it came from
+    BB_X_MEMBER(U1, branch_cond, {})
 
-    Common::ObjectPool<Inst>* inst_pool;
-    InstructionList instructions;
+    BB_X_PLAIN(Common::ObjectPool<Inst>*, inst_pool)
+    BB_X_PLAIN(InstructionList, instructions)
 
-    Block* immediate_dominator{};
-    std::vector<Block*> dominance_frontiers;
-    u32 po_index{}; ///< position in the post order
+    BB_X_MEMBER(Block*, immediate_dominator, {})
+    BB_X_PLAIN(std::vector<Block*>, dominance_frontiers)
+    BB_X_MEMBER(u32, po_index, {}) ///< position in the post order
 
-    std::vector<Block*> imm_predecessors;
-    std::vector<Block*> imm_successors;
+    BB_X_PLAIN(std::vector<Block*>, imm_predecessors)
+    BB_X_PLAIN(std::vector<Block*>, imm_successors)
 
-    u32 definition{}; ///< the backend's label
+    BB_X_MEMBER(u32, definition, {}) ///< the backend's label
 };
 
-using BlockList = std::vector<Block*>;
+using BlockList = std::vector<class Block*>;
 
 /// Text forms of a block for shader dumps.
-[[nodiscard]] std::string DumpBlock(const Block& block);
-[[nodiscard]] std::string DumpBlock(const Block& block,
-                                    const std::map<const Block*, size_t>& block_to_index,
-                                    std::map<const Inst*, size_t>& inst_to_index,
-                                    size_t& inst_index);
+[[nodiscard]] std::string DumpBlock(const Block& blk);
+[[nodiscard]] std::string DumpBlock(const Block& blk,
+                                    const std::map<const Block*, size_t>& block_indices,
+                                    std::map<const Inst*, size_t>& inst_indices, size_t& index);
 
 } // namespace Shader::IR
