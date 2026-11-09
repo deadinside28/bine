@@ -253,8 +253,8 @@ void Translator::EmitPrologue(IR::Block* lf_first_block) {
         break;
     }
     case SwStage::TessellationEval: {
-        const IR::U32 lf_eval_u{ir.GetAttribute(IR::Attribute::TessellationEvaluationPointU)};
-        const IR::U32 lf_eval_v{ir.GetAttribute(IR::Attribute::TessellationEvaluationPointV)};
+        const IR::F32 lf_eval_u{ir.GetAttribute(IR::Attribute::TessellationEvaluationPointU)};
+        const IR::F32 lf_eval_v{ir.GetAttribute(IR::Attribute::TessellationEvaluationPointV)};
         ir.SetVectorReg(IR::VectorReg::V1, lf_eval_v);
         ir.SetVectorReg(IR::VectorReg::V0, lf_eval_u);
         // v2: the patch id within the VGT group, only used in LDS addresses: 0 (see the hull

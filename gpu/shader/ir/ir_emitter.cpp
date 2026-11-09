@@ -372,7 +372,6 @@ BB_STORE_BUFFER_N(StoreBufferF32, StoreBufferF32)
                           BufferInstInfo layout) {                                                \
         return Inst(op, Flags{layout}, resource, addr, val);                                      \
     }
-BB_BUFFER_ATOMIC_RESULT(Opcode::BufferAtomicIAdd32, BufferAtomicIAdd)
 BB_BUFFER_ATOMIC_RESULT(Opcode::BufferAtomicISub32, BufferAtomicISub)
 BB_BUFFER_ATOMIC_RESULT(Opcode::BufferAtomicFMin32, BufferAtomicFMin)
 BB_BUFFER_ATOMIC_RESULT(Opcode::BufferAtomicFMax32, BufferAtomicFMax)
@@ -381,6 +380,18 @@ BB_BUFFER_ATOMIC_RESULT(Opcode::BufferAtomicOr32, BufferAtomicOr)
 BB_BUFFER_ATOMIC_RESULT(Opcode::BufferAtomicXor32, BufferAtomicXor)
 BB_BUFFER_ATOMIC_RESULT(Opcode::BufferAtomicSwap32, BufferAtomicSwap)
 #undef BB_BUFFER_ATOMIC_RESULT
+
+Value IREmitter::BufferAtomicIAdd(const Value& resource, const Value& addr, const Value& val,
+                                  BufferInstInfo layout) {
+    switch (val.Type()) {
+    case Type::U32:
+        return Inst(Opcode::BufferAtomicIAdd32, Flags{layout}, resource, addr, val);
+    case Type::U64:
+        return Inst(Opcode::BufferAtomicIAdd64, Flags{layout}, resource, addr, val);
+    default:
+        UNREACHABLE_MSG("Unreachable type {}", val.Type());
+    }
+}
 
 Value IREmitter::BufferAtomicIMin(const Value& resource, const Value& addr, const Value& val,
                                   bool signed_op, BufferInstInfo layout) {

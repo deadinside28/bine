@@ -111,12 +111,11 @@ void EmitContext::DefineArithmeticTypes() {
     };
     true_value = boolean(U1[1], true);
     false_value = boolean(U1[1], false);
-    const auto integer = [this](Id type, u64 number) { return Constant(type, number); };
-    u8_one_value = integer(U8, 1);
-    u8_zero_value = integer(U8, 0);
-    u16_zero_value = integer(U16, 0);
-    u64_one_value = integer(U64, 1);
-    u64_zero_value = integer(U64, 0);
+    u8_one_value = Constant(U8, 1U);
+    u8_zero_value = Constant(U8, 0U);
+    u16_zero_value = Constant(U16, 0U);
+    u64_one_value = Constant(U64, 1ULL);
+    u64_zero_value = Constant(U64, 0ULL);
     u32_one_value = ConstU32(1U);
     u32_zero_value = ConstU32(0U);
     f32_zero_value = ConstF32(0.0f);
@@ -262,9 +261,10 @@ void EmitContext::DefineAmdPerVertexAttribs() {
             continue;
         }
         auto& param = input_params[slot];
+        const Id attr_id = param.id;
         for (u32 vertex = 0; vertex < 3; ++vertex) {
             param.id_array[vertex] = OpInterpolateAtVertexAMD(
-                F32[param.num_components], param.id, ConstU32(vertex));
+                F32[param.num_components], attr_id, ConstU32(vertex));
         }
         param.is_loaded = true;
     }
