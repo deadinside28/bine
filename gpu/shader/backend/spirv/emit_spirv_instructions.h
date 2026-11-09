@@ -5,492 +5,479 @@
 // immediates; an IR::Inst* second parameter receives the instruction itself.
 #pragma once
 
-#include <sirit/sirit.h>
 #include "common/types.h"
 
+#include <sirit/sirit.h>
+
 namespace Shader::IR {
-enum class Attribute : u64;
-enum class ScalarReg : u32;
-enum class Patch : u64;
-class Inst;
 class Value;
+class Inst;
+enum class Patch : u64;
+enum class ScalarReg : u32;
+enum class Attribute : u64;
 } // namespace Shader::IR
 
 namespace Shader::Backend::SPIRV {
+
+// One line per emitter keeps the return type beside the name; the dispatcher includes this file
+// for the prototypes only.
+#define BB_SPIRV_EMIT(ret, name, ...) ret name(__VA_ARGS__);
 
 using Sirit::Id;
 
 class EmitContext;
 
 // Microinstruction emitters
-Id EmitPhi(EmitContext& ctx, IR::Inst* inst);
-void EmitVoid(EmitContext& ctx);
-Id EmitConditionRef(EmitContext& ctx, const IR::Value& value);
-void EmitGetScc(EmitContext& ctx);
-void EmitGetExec(EmitContext& ctx);
-void EmitGetVcc(EmitContext& ctx);
-void EmitGetVccLo(EmitContext& ctx);
-void EmitGetVccHi(EmitContext& ctx);
-void EmitGetM0(EmitContext& ctx);
-void EmitSetScc(EmitContext& ctx);
-void EmitSetExec(EmitContext& ctx);
-void EmitSetVcc(EmitContext& ctx);
-void EmitSetVccLo(EmitContext& ctx);
-void EmitSetVccHi(EmitContext& ctx);
-void EmitSetM0(EmitContext& ctx);
-void EmitFPCmpClass32(EmitContext& ctx);
-void EmitPrologue(EmitContext& ctx);
-void EmitEpilogue(EmitContext& ctx);
-void EmitDiscard(EmitContext& ctx);
-void EmitDiscardCond(EmitContext& ctx, Id condition);
-void EmitDebugPrint(EmitContext& ctx, IR::Inst* inst, Id arg0, Id arg1, Id arg2, Id arg3, Id arg4);
-Id EmitMemtime(EmitContext& ctx);
-void EmitBarrier(EmitContext& ctx);
-void EmitWorkgroupMemoryBarrier(EmitContext& ctx);
-void EmitDeviceMemoryBarrier(EmitContext& ctx);
-void EmitSubgroupBarrier(EmitContext& ctx);
-Id EmitGetUserData(EmitContext& ctx, IR::ScalarReg reg);
-void EmitGetThreadBitScalarReg(EmitContext& ctx);
-void EmitSetThreadBitScalarReg(EmitContext& ctx);
-void EmitGetScalarRegister(EmitContext& ctx);
-void EmitSetScalarRegister(EmitContext& ctx);
-void EmitGetVectorRegister(EmitContext& ctx);
-void EmitSetVectorRegister(EmitContext& ctx);
-void EmitSetVirtualRegister(EmitContext& ctx);
-void EmitGetVirtualRegister(EmitContext& ctx);
-void EmitSetGotoVariable(EmitContext& ctx);
-void EmitGetGotoVariable(EmitContext& ctx);
-void EmitSetMaskLaneVariable(EmitContext& ctx);
-void EmitGetMaskLaneVariable(EmitContext& ctx);
-void EmitSetScc(EmitContext& ctx);
-Id EmitReadConst(EmitContext& ctx, IR::Inst* inst, Id addr, Id offset);
-Id EmitReadConstBuffer(EmitContext& ctx, u32 handle, Id index);
-Id EmitLoadBufferU8(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address);
-Id EmitLoadBufferU16(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address);
-Id EmitLoadBufferU32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address);
-Id EmitLoadBufferU32x2(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address);
-Id EmitLoadBufferU32x3(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address);
-Id EmitLoadBufferU32x4(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address);
-Id EmitLoadBufferU64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address);
-Id EmitLoadBufferF32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address);
-Id EmitLoadBufferF32x2(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address);
-Id EmitLoadBufferF32x3(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address);
-Id EmitLoadBufferF32x4(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address);
-Id EmitLoadBufferFormatF32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address);
-void EmitStoreBufferU8(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
-void EmitStoreBufferU16(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
-void EmitStoreBufferU32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
-void EmitStoreBufferU32x2(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
-void EmitStoreBufferU32x3(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
-void EmitStoreBufferU32x4(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
-void EmitStoreBufferU64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
-void EmitStoreBufferF32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
-void EmitStoreBufferF32x2(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
-void EmitStoreBufferF32x3(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
-void EmitStoreBufferF32x4(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
-void EmitStoreBufferFormatF32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
-Id EmitBufferAtomicIAdd32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
-Id EmitBufferAtomicIAdd64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
-Id EmitBufferAtomicISub32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
-Id EmitBufferAtomicSMin32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
-Id EmitBufferAtomicSMin64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
-Id EmitBufferAtomicUMin32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
-Id EmitBufferAtomicUMin64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
-Id EmitBufferAtomicFMin32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
-Id EmitBufferAtomicSMax32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
-Id EmitBufferAtomicSMax64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
-Id EmitBufferAtomicUMax32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
-Id EmitBufferAtomicUMax64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
-Id EmitBufferAtomicFMax32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
-Id EmitBufferAtomicInc32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address);
-Id EmitBufferAtomicDec32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address);
-Id EmitBufferAtomicAnd32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
-Id EmitBufferAtomicOr32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
-Id EmitBufferAtomicXor32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
-Id EmitBufferAtomicSwap32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value);
-Id EmitBufferAtomicCmpSwap32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value,
-                             Id cmp_value);
-Id EmitBufferAtomicFCmpSwap32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value,
-                              Id cmp_value);
-Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, u32 comp, u32 index);
-Id EmitGetAttributeU1(EmitContext& ctx, IR::Attribute attr, u32 comp);
-Id EmitGetAttributeU32(EmitContext& ctx, IR::Attribute attr, u32 comp);
-void EmitSetAttribute(EmitContext& ctx, IR::Attribute attr, Id value, u32 comp);
-Id EmitGetTessGenericAttribute(EmitContext& ctx, Id vertex_index, Id attr_index, Id comp_index);
-void EmitSetTcsGenericAttribute(EmitContext& ctx, Id value, Id attr_index, Id comp_index);
-Id EmitReadTcsGenericOuputAttribute(EmitContext& ctx, Id vertex_index, Id attr_index,
-                                    Id comp_index);
-Id EmitGetPcLo(EmitContext& ctx, const IR::Value& value);
-Id EmitGetSpecConstant(EmitContext& ctx, u32 spec_id);
-Id EmitGetOutputAttribute(EmitContext& ctx, IR::Attribute attr, u32 comp);
-Id EmitGetPatch(EmitContext& ctx, IR::Patch patch);
-void EmitSetPatch(EmitContext& ctx, IR::Patch patch, Id value);
-Id EmitWorkgroupId(EmitContext& ctx);
-Id EmitLocalInvocationId(EmitContext& ctx);
-Id EmitInvocationId(EmitContext& ctx);
-Id EmitInvocationInfo(EmitContext& ctx);
-Id EmitUndefU1(EmitContext& ctx);
-Id EmitUndefU8(EmitContext& ctx);
-Id EmitUndefU16(EmitContext& ctx);
-Id EmitUndefU32(EmitContext& ctx);
-Id EmitUndefU32x2(EmitContext& ctx);
-Id EmitUndefU32x3(EmitContext& ctx);
-Id EmitUndefU32x4(EmitContext& ctx);
-Id EmitUndefF32(EmitContext& ctx);
-Id EmitUndefU64(EmitContext& ctx);
-Id EmitLoadSharedU16(EmitContext& ctx, Id offset);
-Id EmitLoadSharedU32(EmitContext& ctx, Id offset);
-Id EmitLoadSharedU64(EmitContext& ctx, Id offset);
-void EmitWriteSharedU16(EmitContext& ctx, Id offset, Id value);
-void EmitWriteSharedU32(EmitContext& ctx, Id offset, Id value);
-void EmitWriteSharedU64(EmitContext& ctx, Id offset, Id value);
-Id EmitSharedAtomicIAdd32(EmitContext& ctx, Id offset, Id value);
-Id EmitSharedAtomicIAdd64(EmitContext& ctx, Id offset, Id value);
-Id EmitSharedAtomicUMax32(EmitContext& ctx, Id offset, Id value);
-Id EmitSharedAtomicUMax64(EmitContext& ctx, Id offset, Id value);
-Id EmitSharedAtomicSMax32(EmitContext& ctx, Id offset, Id value);
-Id EmitSharedAtomicSMax64(EmitContext& ctx, Id offset, Id value);
-Id EmitSharedAtomicUMin32(EmitContext& ctx, Id offset, Id value);
-Id EmitSharedAtomicUMin64(EmitContext& ctx, Id offset, Id value);
-Id EmitSharedAtomicSMin32(EmitContext& ctx, Id offset, Id value);
-Id EmitSharedAtomicSMin64(EmitContext& ctx, Id offset, Id value);
-Id EmitSharedAtomicAnd32(EmitContext& ctx, Id offset, Id value);
-Id EmitSharedAtomicAnd64(EmitContext& ctx, Id offset, Id value);
-Id EmitSharedAtomicOr32(EmitContext& ctx, Id offset, Id value);
-Id EmitSharedAtomicOr64(EmitContext& ctx, Id offset, Id value);
-Id EmitSharedAtomicXor32(EmitContext& ctx, Id offset, Id value);
-Id EmitSharedAtomicXor64(EmitContext& ctx, Id offset, Id value);
-Id EmitSharedAtomicInc32(EmitContext& ctx, Id offset);
-Id EmitSharedAtomicInc64(EmitContext& ctx, Id offset);
-Id EmitSharedAtomicDec32(EmitContext& ctx, Id offset);
-Id EmitSharedAtomicDec64(EmitContext& ctx, Id offset);
-Id EmitSharedAtomicISub32(EmitContext& ctx, Id offset, Id value);
-Id EmitSharedAtomicISub64(EmitContext& ctx, Id offset, Id value);
-Id EmitSharedAtomicCmpSwap32(EmitContext& ctx, Id offset, Id value, Id cmp_value);
-Id EmitSharedAtomicCmpSwap64(EmitContext& ctx, Id offset, Id value, Id cmp_value);
+BB_SPIRV_EMIT(Id, EmitPhi, EmitContext& context, IR::Inst* instruction)
+BB_SPIRV_EMIT(void, EmitVoid, EmitContext& context)
+BB_SPIRV_EMIT(Id, EmitConditionRef, EmitContext& context, const IR::Value& value)
+BB_SPIRV_EMIT(void, EmitGetScc, EmitContext& context)
+BB_SPIRV_EMIT(void, EmitGetExec, EmitContext& context)
+BB_SPIRV_EMIT(void, EmitGetVcc, EmitContext& context)
+BB_SPIRV_EMIT(void, EmitGetVccLo, EmitContext& context)
+BB_SPIRV_EMIT(void, EmitGetVccHi, EmitContext& context)
+BB_SPIRV_EMIT(void, EmitGetM0, EmitContext& context)
+BB_SPIRV_EMIT(void, EmitSetScc, EmitContext& context)
+BB_SPIRV_EMIT(void, EmitSetExec, EmitContext& context)
+BB_SPIRV_EMIT(void, EmitSetVcc, EmitContext& context)
+BB_SPIRV_EMIT(void, EmitSetVccLo, EmitContext& context)
+BB_SPIRV_EMIT(void, EmitSetVccHi, EmitContext& context)
+BB_SPIRV_EMIT(void, EmitSetM0, EmitContext& context)
+BB_SPIRV_EMIT(void, EmitFPCmpClass32, EmitContext& context)
+BB_SPIRV_EMIT(void, EmitPrologue, EmitContext& context)
+BB_SPIRV_EMIT(void, EmitEpilogue, EmitContext& context)
+BB_SPIRV_EMIT(void, EmitDiscard, EmitContext& context)
+BB_SPIRV_EMIT(void, EmitDiscardCond, EmitContext& context, Id cond)
+BB_SPIRV_EMIT(void, EmitDebugPrint, EmitContext& context, IR::Inst* instruction, Id arg0, Id arg1, Id arg2, Id arg3, Id arg4)
+BB_SPIRV_EMIT(Id, EmitMemtime, EmitContext& context)
+BB_SPIRV_EMIT(void, EmitBarrier, EmitContext& context)
+BB_SPIRV_EMIT(void, EmitWorkgroupMemoryBarrier, EmitContext& context)
+BB_SPIRV_EMIT(void, EmitDeviceMemoryBarrier, EmitContext& context)
+BB_SPIRV_EMIT(void, EmitSubgroupBarrier, EmitContext& context)
+BB_SPIRV_EMIT(Id, EmitGetUserData, EmitContext& context, IR::ScalarReg reg)
+BB_SPIRV_EMIT(void, EmitGetThreadBitScalarReg, EmitContext& context)
+BB_SPIRV_EMIT(void, EmitSetThreadBitScalarReg, EmitContext& context)
+BB_SPIRV_EMIT(void, EmitGetScalarRegister, EmitContext& context)
+BB_SPIRV_EMIT(void, EmitSetScalarRegister, EmitContext& context)
+BB_SPIRV_EMIT(void, EmitGetVectorRegister, EmitContext& context)
+BB_SPIRV_EMIT(void, EmitSetVectorRegister, EmitContext& context)
+BB_SPIRV_EMIT(void, EmitSetVirtualRegister, EmitContext& context)
+BB_SPIRV_EMIT(void, EmitGetVirtualRegister, EmitContext& context)
+BB_SPIRV_EMIT(void, EmitSetGotoVariable, EmitContext& context)
+BB_SPIRV_EMIT(void, EmitGetGotoVariable, EmitContext& context)
+BB_SPIRV_EMIT(void, EmitSetMaskLaneVariable, EmitContext& context)
+BB_SPIRV_EMIT(void, EmitGetMaskLaneVariable, EmitContext& context)
+BB_SPIRV_EMIT(void, EmitSetScc, EmitContext& context)
+BB_SPIRV_EMIT(Id, EmitReadConst, EmitContext& context, IR::Inst* instruction, Id addr, Id offset)
+BB_SPIRV_EMIT(Id, EmitReadConstBuffer, EmitContext& context, u32 resource, Id index)
+BB_SPIRV_EMIT(Id, EmitLoadBufferU8, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr)
+BB_SPIRV_EMIT(Id, EmitLoadBufferU16, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr)
+BB_SPIRV_EMIT(Id, EmitLoadBufferU32, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr)
+BB_SPIRV_EMIT(Id, EmitLoadBufferU32x2, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr)
+BB_SPIRV_EMIT(Id, EmitLoadBufferU32x3, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr)
+BB_SPIRV_EMIT(Id, EmitLoadBufferU32x4, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr)
+BB_SPIRV_EMIT(Id, EmitLoadBufferU64, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr)
+BB_SPIRV_EMIT(Id, EmitLoadBufferF32, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr)
+BB_SPIRV_EMIT(Id, EmitLoadBufferF32x2, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr)
+BB_SPIRV_EMIT(Id, EmitLoadBufferF32x3, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr)
+BB_SPIRV_EMIT(Id, EmitLoadBufferF32x4, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr)
+BB_SPIRV_EMIT(Id, EmitLoadBufferFormatF32, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr)
+BB_SPIRV_EMIT(void, EmitStoreBufferU8, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr, Id val)
+BB_SPIRV_EMIT(void, EmitStoreBufferU16, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr, Id val)
+BB_SPIRV_EMIT(void, EmitStoreBufferU32, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr, Id val)
+BB_SPIRV_EMIT(void, EmitStoreBufferU32x2, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr, Id val)
+BB_SPIRV_EMIT(void, EmitStoreBufferU32x3, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr, Id val)
+BB_SPIRV_EMIT(void, EmitStoreBufferU32x4, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr, Id val)
+BB_SPIRV_EMIT(void, EmitStoreBufferU64, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr, Id val)
+BB_SPIRV_EMIT(void, EmitStoreBufferF32, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr, Id val)
+BB_SPIRV_EMIT(void, EmitStoreBufferF32x2, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr, Id val)
+BB_SPIRV_EMIT(void, EmitStoreBufferF32x3, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr, Id val)
+BB_SPIRV_EMIT(void, EmitStoreBufferF32x4, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr, Id val)
+BB_SPIRV_EMIT(void, EmitStoreBufferFormatF32, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr, Id val)
+BB_SPIRV_EMIT(Id, EmitBufferAtomicIAdd32, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr, Id val)
+BB_SPIRV_EMIT(Id, EmitBufferAtomicIAdd64, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr, Id val)
+BB_SPIRV_EMIT(Id, EmitBufferAtomicISub32, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr, Id val)
+BB_SPIRV_EMIT(Id, EmitBufferAtomicSMin32, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr, Id val)
+BB_SPIRV_EMIT(Id, EmitBufferAtomicSMin64, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr, Id val)
+BB_SPIRV_EMIT(Id, EmitBufferAtomicUMin32, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr, Id val)
+BB_SPIRV_EMIT(Id, EmitBufferAtomicUMin64, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr, Id val)
+BB_SPIRV_EMIT(Id, EmitBufferAtomicFMin32, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr, Id val)
+BB_SPIRV_EMIT(Id, EmitBufferAtomicSMax32, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr, Id val)
+BB_SPIRV_EMIT(Id, EmitBufferAtomicSMax64, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr, Id val)
+BB_SPIRV_EMIT(Id, EmitBufferAtomicUMax32, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr, Id val)
+BB_SPIRV_EMIT(Id, EmitBufferAtomicUMax64, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr, Id val)
+BB_SPIRV_EMIT(Id, EmitBufferAtomicFMax32, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr, Id val)
+BB_SPIRV_EMIT(Id, EmitBufferAtomicInc32, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr)
+BB_SPIRV_EMIT(Id, EmitBufferAtomicDec32, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr)
+BB_SPIRV_EMIT(Id, EmitBufferAtomicAnd32, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr, Id val)
+BB_SPIRV_EMIT(Id, EmitBufferAtomicOr32, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr, Id val)
+BB_SPIRV_EMIT(Id, EmitBufferAtomicXor32, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr, Id val)
+BB_SPIRV_EMIT(Id, EmitBufferAtomicSwap32, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr, Id val)
+BB_SPIRV_EMIT(Id, EmitBufferAtomicCmpSwap32, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr, Id val, Id compare)
+BB_SPIRV_EMIT(Id, EmitBufferAtomicFCmpSwap32, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr, Id val, Id compare)
+BB_SPIRV_EMIT(Id, EmitGetAttribute, EmitContext& context, IR::Attribute attribute, u32 component, u32 idx)
+BB_SPIRV_EMIT(Id, EmitGetAttributeU1, EmitContext& context, IR::Attribute attribute, u32 component)
+BB_SPIRV_EMIT(Id, EmitGetAttributeU32, EmitContext& context, IR::Attribute attribute, u32 component)
+BB_SPIRV_EMIT(void, EmitSetAttribute, EmitContext& context, IR::Attribute attribute, Id val, u32 component)
+BB_SPIRV_EMIT(Id, EmitGetTessGenericAttribute, EmitContext& context, Id vertex_index, Id attr_index, Id comp_index)
+BB_SPIRV_EMIT(void, EmitSetTcsGenericAttribute, EmitContext& context, Id val, Id attr_index, Id comp_index)
+BB_SPIRV_EMIT(Id, EmitReadTcsGenericOuputAttribute, EmitContext& context, Id vertex_index, Id attr_index, Id comp_index)
+BB_SPIRV_EMIT(Id, EmitGetPcLo, EmitContext& context, const IR::Value& value)
+BB_SPIRV_EMIT(Id, EmitGetSpecConstant, EmitContext& context, u32 spec_index)
+BB_SPIRV_EMIT(Id, EmitGetOutputAttribute, EmitContext& context, IR::Attribute attribute, u32 component)
+BB_SPIRV_EMIT(Id, EmitGetPatch, EmitContext& context, IR::Patch patch_id)
+BB_SPIRV_EMIT(void, EmitSetPatch, EmitContext& context, IR::Patch patch_id, Id val)
+BB_SPIRV_EMIT(Id, EmitWorkgroupId, EmitContext& context)
+BB_SPIRV_EMIT(Id, EmitLocalInvocationId, EmitContext& context)
+BB_SPIRV_EMIT(Id, EmitInvocationId, EmitContext& context)
+BB_SPIRV_EMIT(Id, EmitInvocationInfo, EmitContext& context)
+BB_SPIRV_EMIT(Id, EmitUndefU1, EmitContext& context)
+BB_SPIRV_EMIT(Id, EmitUndefU8, EmitContext& context)
+BB_SPIRV_EMIT(Id, EmitUndefU16, EmitContext& context)
+BB_SPIRV_EMIT(Id, EmitUndefU32, EmitContext& context)
+BB_SPIRV_EMIT(Id, EmitUndefU32x2, EmitContext& context)
+BB_SPIRV_EMIT(Id, EmitUndefU32x3, EmitContext& context)
+BB_SPIRV_EMIT(Id, EmitUndefU32x4, EmitContext& context)
+BB_SPIRV_EMIT(Id, EmitUndefF32, EmitContext& context)
+BB_SPIRV_EMIT(Id, EmitUndefU64, EmitContext& context)
+BB_SPIRV_EMIT(Id, EmitLoadSharedU16, EmitContext& context, Id offset)
+BB_SPIRV_EMIT(Id, EmitLoadSharedU32, EmitContext& context, Id offset)
+BB_SPIRV_EMIT(Id, EmitLoadSharedU64, EmitContext& context, Id offset)
+BB_SPIRV_EMIT(void, EmitWriteSharedU16, EmitContext& context, Id offset, Id val)
+BB_SPIRV_EMIT(void, EmitWriteSharedU32, EmitContext& context, Id offset, Id val)
+BB_SPIRV_EMIT(void, EmitWriteSharedU64, EmitContext& context, Id offset, Id val)
+BB_SPIRV_EMIT(Id, EmitSharedAtomicIAdd32, EmitContext& context, Id offset, Id val)
+BB_SPIRV_EMIT(Id, EmitSharedAtomicIAdd64, EmitContext& context, Id offset, Id val)
+BB_SPIRV_EMIT(Id, EmitSharedAtomicUMax32, EmitContext& context, Id offset, Id val)
+BB_SPIRV_EMIT(Id, EmitSharedAtomicUMax64, EmitContext& context, Id offset, Id val)
+BB_SPIRV_EMIT(Id, EmitSharedAtomicSMax32, EmitContext& context, Id offset, Id val)
+BB_SPIRV_EMIT(Id, EmitSharedAtomicSMax64, EmitContext& context, Id offset, Id val)
+BB_SPIRV_EMIT(Id, EmitSharedAtomicUMin32, EmitContext& context, Id offset, Id val)
+BB_SPIRV_EMIT(Id, EmitSharedAtomicUMin64, EmitContext& context, Id offset, Id val)
+BB_SPIRV_EMIT(Id, EmitSharedAtomicSMin32, EmitContext& context, Id offset, Id val)
+BB_SPIRV_EMIT(Id, EmitSharedAtomicSMin64, EmitContext& context, Id offset, Id val)
+BB_SPIRV_EMIT(Id, EmitSharedAtomicAnd32, EmitContext& context, Id offset, Id val)
+BB_SPIRV_EMIT(Id, EmitSharedAtomicAnd64, EmitContext& context, Id offset, Id val)
+BB_SPIRV_EMIT(Id, EmitSharedAtomicOr32, EmitContext& context, Id offset, Id val)
+BB_SPIRV_EMIT(Id, EmitSharedAtomicOr64, EmitContext& context, Id offset, Id val)
+BB_SPIRV_EMIT(Id, EmitSharedAtomicXor32, EmitContext& context, Id offset, Id val)
+BB_SPIRV_EMIT(Id, EmitSharedAtomicXor64, EmitContext& context, Id offset, Id val)
+BB_SPIRV_EMIT(Id, EmitSharedAtomicInc32, EmitContext& context, Id offset)
+BB_SPIRV_EMIT(Id, EmitSharedAtomicInc64, EmitContext& context, Id offset)
+BB_SPIRV_EMIT(Id, EmitSharedAtomicDec32, EmitContext& context, Id offset)
+BB_SPIRV_EMIT(Id, EmitSharedAtomicDec64, EmitContext& context, Id offset)
+BB_SPIRV_EMIT(Id, EmitSharedAtomicISub32, EmitContext& context, Id offset, Id val)
+BB_SPIRV_EMIT(Id, EmitSharedAtomicISub64, EmitContext& context, Id offset, Id val)
+BB_SPIRV_EMIT(Id, EmitSharedAtomicCmpSwap32, EmitContext& context, Id offset, Id val, Id compare)
+BB_SPIRV_EMIT(Id, EmitSharedAtomicCmpSwap64, EmitContext& context, Id offset, Id val, Id compare)
 
-Id EmitCompositeConstructU32x2(EmitContext& ctx, IR::Inst* inst, Id e1, Id e2);
-Id EmitCompositeConstructU32x3(EmitContext& ctx, IR::Inst* inst, Id e1, Id e2, Id e3);
-Id EmitCompositeConstructU32x4(EmitContext& ctx, IR::Inst* inst, Id e1, Id e2, Id e3, Id e4);
-Id EmitCompositeConstructU32x2x2(EmitContext& ctx, IR::Inst* inst, Id e1, Id e2);
-Id EmitCompositeExtractU32x2(EmitContext& ctx, Id composite, u32 index);
-Id EmitCompositeExtractU32x3(EmitContext& ctx, Id composite, u32 index);
-Id EmitCompositeExtractU32x4(EmitContext& ctx, Id composite, u32 index);
-Id EmitCompositeInsertU32x2(EmitContext& ctx, Id composite, Id object, u32 index);
-Id EmitCompositeInsertU32x3(EmitContext& ctx, Id composite, Id object, u32 index);
-Id EmitCompositeInsertU32x4(EmitContext& ctx, Id composite, Id object, u32 index);
-Id EmitCompositeShuffleU32x2(EmitContext& ctx, Id composite1, Id composite2, u32 comp0, u32 comp1);
-Id EmitCompositeShuffleU32x3(EmitContext& ctx, Id composite1, Id composite2, u32 comp0, u32 comp1,
-                             u32 comp2);
-Id EmitCompositeShuffleU32x4(EmitContext& ctx, Id composite1, Id composite2, u32 comp0, u32 comp1,
-                             u32 comp2, u32 comp3);
-Id EmitCompositeConstructF32x2(EmitContext& ctx, IR::Inst* inst, Id e1, Id e2);
-Id EmitCompositeConstructF32x3(EmitContext& ctx, IR::Inst* inst, Id e1, Id e2, Id e3);
-Id EmitCompositeConstructF32x4(EmitContext& ctx, IR::Inst* inst, Id e1, Id e2, Id e3, Id e4);
-Id EmitCompositeConstructF32x2x2(EmitContext& ctx, IR::Inst* inst, Id e1, Id e2);
-Id EmitCompositeExtractF32x2(EmitContext& ctx, Id composite, u32 index);
-Id EmitCompositeExtractF32x3(EmitContext& ctx, Id composite, u32 index);
-Id EmitCompositeExtractF32x4(EmitContext& ctx, Id composite, u32 index);
-Id EmitCompositeInsertF32x2(EmitContext& ctx, Id composite, Id object, u32 index);
-Id EmitCompositeInsertF32x3(EmitContext& ctx, Id composite, Id object, u32 index);
-Id EmitCompositeInsertF32x4(EmitContext& ctx, Id composite, Id object, u32 index);
-Id EmitCompositeShuffleF32x2(EmitContext& ctx, Id composite1, Id composite2, u32 comp0, u32 comp1);
-Id EmitCompositeShuffleF32x3(EmitContext& ctx, Id composite1, Id composite2, u32 comp0, u32 comp1,
-                             u32 comp2);
-Id EmitCompositeShuffleF32x4(EmitContext& ctx, Id composite1, Id composite2, u32 comp0, u32 comp1,
-                             u32 comp2, u32 comp3);
-Id EmitSelectU1(EmitContext& ctx, Id cond, Id true_value, Id false_value);
-Id EmitSelectU32(EmitContext& ctx, Id cond, Id true_value, Id false_value);
-Id EmitSelectF32(EmitContext& ctx, Id cond, Id true_value, Id false_value);
-Id EmitSelectU64(EmitContext& ctx, Id cond, Id true_value, Id false_value);
-Id EmitBitCastU16F16(EmitContext& ctx, Id value);
-Id EmitBitCastU32F32(EmitContext& ctx, Id value);
-Id EmitBitCastF16U16(EmitContext& ctx, Id value);
-Id EmitBitCastF32U32(EmitContext& ctx, Id value);
-Id EmitPackUint2x32(EmitContext& ctx, Id value);
-Id EmitUnpackUint2x32(EmitContext& ctx, Id value);
-Id EmitPackDouble2x32(EmitContext& ctx, Id value);
-Id EmitUnpackDouble2x32(EmitContext& ctx, Id value);
-Id EmitPackUnorm2x16(EmitContext& ctx, Id value);
-Id EmitUnpackUnorm2x16(EmitContext& ctx, Id value);
-Id EmitPackSnorm2x16(EmitContext& ctx, Id value);
-Id EmitUnpackSnorm2x16(EmitContext& ctx, Id value);
-Id EmitPackUint2x16(EmitContext& ctx, Id value);
-Id EmitUnpackUint2x16(EmitContext& ctx, Id value);
-Id EmitPackSint2x16(EmitContext& ctx, Id value);
-Id EmitUnpackSint2x16(EmitContext& ctx, Id value);
-Id EmitPackHalf2x16(EmitContext& ctx, Id value);
-Id EmitUnpackHalf2x16(EmitContext& ctx, Id value);
-Id EmitPackUnorm4x8(EmitContext& ctx, Id value);
-Id EmitUnpackUnorm4x8(EmitContext& ctx, Id value);
-Id EmitPackSnorm4x8(EmitContext& ctx, Id value);
-Id EmitUnpackSnorm4x8(EmitContext& ctx, Id value);
-Id EmitPackUint4x8(EmitContext& ctx, Id value);
-Id EmitUnpackUint4x8(EmitContext& ctx, Id value);
-Id EmitPackSint4x8(EmitContext& ctx, Id value);
-Id EmitUnpackSint4x8(EmitContext& ctx, Id value);
-Id EmitPackUfloat10_11_11(EmitContext& ctx, Id value);
-Id EmitUnpackUfloat10_11_11(EmitContext& ctx, Id value);
-Id EmitPackUnorm2_10_10_10(EmitContext& ctx, Id value);
-Id EmitUnpackUnorm2_10_10_10(EmitContext& ctx, Id value);
-Id EmitPackSnorm2_10_10_10(EmitContext& ctx, Id value);
-Id EmitUnpackSnorm2_10_10_10(EmitContext& ctx, Id value);
-Id EmitPackUint2_10_10_10(EmitContext& ctx, Id value);
-Id EmitUnpackUint2_10_10_10(EmitContext& ctx, Id value);
-Id EmitPackSint2_10_10_10(EmitContext& ctx, Id value);
-Id EmitUnpackSint2_10_10_10(EmitContext& ctx, Id value);
-Id EmitFPAbs32(EmitContext& ctx, Id value);
-Id EmitFPAbs64(EmitContext& ctx, Id value);
-Id EmitFPAdd32(EmitContext& ctx, IR::Inst* inst, Id a, Id b);
-Id EmitFPAdd64(EmitContext& ctx, IR::Inst* inst, Id a, Id b);
-Id EmitFPSub32(EmitContext& ctx, IR::Inst* inst, Id a, Id b);
-Id EmitFPFma32(EmitContext& ctx, IR::Inst* inst, Id a, Id b, Id c);
-Id EmitFPFma64(EmitContext& ctx, IR::Inst* inst, Id a, Id b, Id c);
-Id EmitFPMax32(EmitContext& ctx, Id a, Id b);
-Id EmitFPMax64(EmitContext& ctx, Id a, Id b);
-Id EmitFPMin32(EmitContext& ctx, Id a, Id b);
-Id EmitFPMin64(EmitContext& ctx, Id a, Id b);
-Id EmitFPMinTri32(EmitContext& ctx, Id a, Id b, Id c);
-Id EmitFPMaxTri32(EmitContext& ctx, Id a, Id b, Id c);
-Id EmitFPMedTri32(EmitContext& ctx, Id a, Id b, Id c);
-Id EmitFPMul32(EmitContext& ctx, IR::Inst* inst, Id a, Id b);
-Id EmitFPMul64(EmitContext& ctx, IR::Inst* inst, Id a, Id b);
-Id EmitFPDiv32(EmitContext& ctx, IR::Inst* inst, Id a, Id b);
-Id EmitFPDiv64(EmitContext& ctx, IR::Inst* inst, Id a, Id b);
-Id EmitFPNeg32(EmitContext& ctx, Id value);
-Id EmitFPNeg64(EmitContext& ctx, Id value);
-Id EmitFPSin(EmitContext& ctx, Id value);
-Id EmitFPCos(EmitContext& ctx, Id value);
-Id EmitFPExp2(EmitContext& ctx, Id value);
-Id EmitFPPow(EmitContext& ctx, Id x, Id y);
-Id EmitFPLdexp(EmitContext& ctx, Id value, Id exp);
-Id EmitFPLog2(EmitContext& ctx, Id value);
-Id EmitFPRecip32(EmitContext& ctx, Id value);
-Id EmitFPRecip64(EmitContext& ctx, Id value);
-Id EmitFPRecipSqrt32(EmitContext& ctx, Id value);
-Id EmitFPRecipSqrt64(EmitContext& ctx, Id value);
-Id EmitFPSqrt(EmitContext& ctx, Id value);
-Id EmitFPSaturate32(EmitContext& ctx, Id value);
-Id EmitFPSaturate64(EmitContext& ctx, Id value);
-Id EmitFPClamp32(EmitContext& ctx, Id value, Id min_value, Id max_value);
-Id EmitFPClamp64(EmitContext& ctx, Id value, Id min_value, Id max_value);
-Id EmitFPRoundEven32(EmitContext& ctx, Id value);
-Id EmitFPRoundEven64(EmitContext& ctx, Id value);
-Id EmitFPFloor32(EmitContext& ctx, Id value);
-Id EmitFPFloor64(EmitContext& ctx, Id value);
-Id EmitFPCeil32(EmitContext& ctx, Id value);
-Id EmitFPCeil64(EmitContext& ctx, Id value);
-Id EmitFPTrunc32(EmitContext& ctx, Id value);
-Id EmitFPTrunc64(EmitContext& ctx, Id value);
-Id EmitFPFract32(EmitContext& ctx, Id value);
-Id EmitFPFract64(EmitContext& ctx, Id value);
-Id EmitFPFrexpSig32(EmitContext& ctx, Id value);
-Id EmitFPFrexpSig64(EmitContext& ctx, Id value);
-Id EmitFPFrexpExp32(EmitContext& ctx, Id value);
-Id EmitFPFrexpExp64(EmitContext& ctx, Id value);
-Id EmitFPOrdEqual32(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitFPOrdEqual64(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitFPUnordEqual32(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitFPUnordEqual64(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitFPOrdNotEqual32(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitFPOrdNotEqual64(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitFPUnordNotEqual32(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitFPUnordNotEqual64(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitFPOrdLessThan32(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitFPOrdLessThan64(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitFPUnordLessThan32(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitFPUnordLessThan64(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitFPOrdGreaterThan32(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitFPOrdGreaterThan64(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitFPUnordGreaterThan32(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitFPUnordGreaterThan64(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitFPOrdLessThanEqual32(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitFPOrdLessThanEqual64(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitFPUnordLessThanEqual32(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitFPUnordLessThanEqual64(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitFPOrdGreaterThanEqual32(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitFPOrdGreaterThanEqual64(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitFPUnordGreaterThanEqual32(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitFPUnordGreaterThanEqual64(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitFPIsNan32(EmitContext& ctx, Id value);
-Id EmitFPIsNan64(EmitContext& ctx, Id value);
-Id EmitFPIsInf32(EmitContext& ctx, Id value);
-Id EmitFPIsInf64(EmitContext& ctx, Id value);
-Id EmitIAdd32(EmitContext& ctx, IR::Inst* inst, Id a, Id b);
-Id EmitIAdd64(EmitContext& ctx, Id a, Id b);
-Id EmitIAddCarry32(EmitContext& ctx, Id a, Id b);
-Id EmitISub32(EmitContext& ctx, Id a, Id b);
-Id EmitISub64(EmitContext& ctx, Id a, Id b);
-Id EmitSMulHi(EmitContext& ctx, Id a, Id b);
-Id EmitUMulHi(EmitContext& ctx, Id a, Id b);
-Id EmitIMul32(EmitContext& ctx, Id a, Id b);
-Id EmitIMul64(EmitContext& ctx, Id a, Id b);
-Id EmitSDiv32(EmitContext& ctx, Id a, Id b);
-Id EmitUDiv32(EmitContext& ctx, Id a, Id b);
-Id EmitSMod32(EmitContext& ctx, Id a, Id b);
-Id EmitUMod32(EmitContext& ctx, Id a, Id b);
-Id EmitINeg32(EmitContext& ctx, Id value);
-Id EmitINeg64(EmitContext& ctx, Id value);
-Id EmitIAbs32(EmitContext& ctx, Id value);
-Id EmitShiftLeftLogical32(EmitContext& ctx, Id base, Id shift);
-Id EmitShiftLeftLogical64(EmitContext& ctx, Id base, Id shift);
-Id EmitShiftRightLogical32(EmitContext& ctx, Id base, Id shift);
-Id EmitShiftRightLogical64(EmitContext& ctx, Id base, Id shift);
-Id EmitShiftRightArithmetic32(EmitContext& ctx, Id base, Id shift);
-Id EmitShiftRightArithmetic64(EmitContext& ctx, Id base, Id shift);
-Id EmitBitwiseAnd32(EmitContext& ctx, IR::Inst* inst, Id a, Id b);
-Id EmitBitwiseAnd64(EmitContext& ctx, IR::Inst* inst, Id a, Id b);
-Id EmitBitwiseOr32(EmitContext& ctx, IR::Inst* inst, Id a, Id b);
-Id EmitBitwiseOr64(EmitContext& ctx, IR::Inst* inst, Id a, Id b);
-Id EmitBitwiseXor32(EmitContext& ctx, IR::Inst* inst, Id a, Id b);
-Id EmitBitwiseXor64(EmitContext& ctx, IR::Inst* inst, Id a, Id b);
-Id EmitBitFieldInsert32(EmitContext& ctx, Id base, Id insert, Id offset, Id count);
-Id EmitBitFieldInsert64(EmitContext& ctx, Id base, Id insert, Id offset, Id count);
-Id EmitBitFieldSExtract(EmitContext& ctx, IR::Inst* inst, Id base, Id offset, Id count);
-Id EmitBitFieldUExtract(EmitContext& ctx, IR::Inst* inst, Id base, Id offset, Id count);
-Id EmitBitReverse32(EmitContext& ctx, Id value);
-Id EmitBitCount32(EmitContext& ctx, Id value);
-Id EmitBitCount64(EmitContext& ctx, Id value);
-Id EmitBitwiseNot32(EmitContext& ctx, Id value);
-Id EmitBitwiseNot64(EmitContext& ctx, Id value);
-Id EmitMaskedBitCount32(EmitContext& ctx, Id value, Id addend, bool hi);
-Id EmitFindSMsb32(EmitContext& ctx, Id value);
-Id EmitFindUMsb32(EmitContext& ctx, Id value);
-Id EmitFindUMsb64(EmitContext& ctx, Id value);
-Id EmitFindILsb32(EmitContext& ctx, Id value);
-Id EmitFindILsb64(EmitContext& ctx, Id value);
-Id EmitSMin32(EmitContext& ctx, Id a, Id b);
-Id EmitUMin32(EmitContext& ctx, Id a, Id b);
-Id EmitSMax32(EmitContext& ctx, Id a, Id b);
-Id EmitUMax32(EmitContext& ctx, Id a, Id b);
-Id EmitSMinTri32(EmitContext& ctx, Id a, Id b, Id c);
-Id EmitUMinTri32(EmitContext& ctx, Id a, Id b, Id c);
-Id EmitSMaxTri32(EmitContext& ctx, Id a, Id b, Id c);
-Id EmitUMaxTri32(EmitContext& ctx, Id a, Id b, Id c);
-Id EmitSMedTri32(EmitContext& ctx, Id a, Id b, Id c);
-Id EmitUMedTri32(EmitContext& ctx, Id a, Id b, Id c);
-Id EmitSClamp32(EmitContext& ctx, IR::Inst* inst, Id value, Id min, Id max);
-Id EmitUClamp32(EmitContext& ctx, IR::Inst* inst, Id value, Id min, Id max);
-Id EmitSLessThan32(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitSLessThan64(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitULessThan32(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitULessThan64(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitIEqual32(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitIEqual64(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitSLessThanEqual32(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitSLessThanEqual64(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitULessThanEqual32(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitULessThanEqual64(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitSGreaterThan32(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitSGreaterThan64(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitUGreaterThan32(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitUGreaterThan64(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitINotEqual32(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitINotEqual64(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitSGreaterThanEqual32(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitSGreaterThanEqual64(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitUGreaterThanEqual32(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitUGreaterThanEqual64(EmitContext& ctx, Id lhs, Id rhs);
-Id EmitLogicalOr(EmitContext& ctx, Id a, Id b);
-Id EmitLogicalAnd(EmitContext& ctx, Id a, Id b);
-Id EmitLogicalXor(EmitContext& ctx, Id a, Id b);
-Id EmitLogicalNot(EmitContext& ctx, Id value);
-Id EmitConvertS16F32(EmitContext& ctx, Id value);
-Id EmitConvertS16F64(EmitContext& ctx, Id value);
-Id EmitConvertS32F32(EmitContext& ctx, Id value);
-Id EmitConvertS32F64(EmitContext& ctx, Id value);
-Id EmitConvertS64F32(EmitContext& ctx, Id value);
-Id EmitConvertS64F64(EmitContext& ctx, Id value);
-Id EmitConvertU16F32(EmitContext& ctx, Id value);
-Id EmitConvertU16F64(EmitContext& ctx, Id value);
-Id EmitConvertU32F32(EmitContext& ctx, Id value);
-Id EmitConvertU32F64(EmitContext& ctx, Id value);
-Id EmitConvertU64F32(EmitContext& ctx, Id value);
-Id EmitConvertU64F64(EmitContext& ctx, Id value);
-Id EmitConvertU64U32(EmitContext& ctx, Id value);
-Id EmitConvertU32U64(EmitContext& ctx, Id value);
-Id EmitConvertF16F32(EmitContext& ctx, Id value);
-Id EmitConvertF32F16(EmitContext& ctx, Id value);
-Id EmitConvertF32F64(EmitContext& ctx, Id value);
-Id EmitConvertF64F32(EmitContext& ctx, Id value);
-Id EmitConvertF32S8(EmitContext& ctx, Id value);
-Id EmitConvertF32S16(EmitContext& ctx, Id value);
-Id EmitConvertF32S32(EmitContext& ctx, Id value);
-Id EmitConvertF32S64(EmitContext& ctx, Id value);
-Id EmitConvertF32U8(EmitContext& ctx, Id value);
-Id EmitConvertF32U16(EmitContext& ctx, Id value);
-Id EmitConvertF32U32(EmitContext& ctx, Id value);
-Id EmitConvertF32U64(EmitContext& ctx, Id value);
-Id EmitConvertF64S8(EmitContext& ctx, Id value);
-Id EmitConvertF64S16(EmitContext& ctx, Id value);
-Id EmitConvertF64S32(EmitContext& ctx, Id value);
-Id EmitConvertF64S64(EmitContext& ctx, Id value);
-Id EmitConvertF64U8(EmitContext& ctx, Id value);
-Id EmitConvertF64U16(EmitContext& ctx, Id value);
-Id EmitConvertF64U32(EmitContext& ctx, Id value);
-Id EmitConvertF64U64(EmitContext& ctx, Id value);
-Id EmitConvertU16U32(EmitContext& ctx, Id value);
-Id EmitConvertU32U16(EmitContext& ctx, Id value);
-Id EmitConvertU8U32(EmitContext& ctx, Id value);
-Id EmitConvertU32U8(EmitContext& ctx, Id value);
-Id EmitConvertS32S8(EmitContext& ctx, Id value);
-Id EmitConvertS32S16(EmitContext& ctx, Id value);
+BB_SPIRV_EMIT(Id, EmitCompositeConstructU32x2, EmitContext& context, IR::Inst* instruction, Id e1, Id e2)
+BB_SPIRV_EMIT(Id, EmitCompositeConstructU32x3, EmitContext& context, IR::Inst* instruction, Id e1, Id e2, Id e3)
+BB_SPIRV_EMIT(Id, EmitCompositeConstructU32x4, EmitContext& context, IR::Inst* instruction, Id e1, Id e2, Id e3, Id e4)
+BB_SPIRV_EMIT(Id, EmitCompositeConstructU32x2x2, EmitContext& context, IR::Inst* instruction, Id e1, Id e2)
+BB_SPIRV_EMIT(Id, EmitCompositeExtractU32x2, EmitContext& context, Id composite, u32 idx)
+BB_SPIRV_EMIT(Id, EmitCompositeExtractU32x3, EmitContext& context, Id composite, u32 idx)
+BB_SPIRV_EMIT(Id, EmitCompositeExtractU32x4, EmitContext& context, Id composite, u32 idx)
+BB_SPIRV_EMIT(Id, EmitCompositeInsertU32x2, EmitContext& context, Id composite, Id object, u32 idx)
+BB_SPIRV_EMIT(Id, EmitCompositeInsertU32x3, EmitContext& context, Id composite, Id object, u32 idx)
+BB_SPIRV_EMIT(Id, EmitCompositeInsertU32x4, EmitContext& context, Id composite, Id object, u32 idx)
+BB_SPIRV_EMIT(Id, EmitCompositeShuffleU32x2, EmitContext& context, Id composite1, Id composite2, u32 component0, u32 component1)
+BB_SPIRV_EMIT(Id, EmitCompositeShuffleU32x3, EmitContext& context, Id composite1, Id composite2, u32 component0, u32 component1, u32 component2)
+BB_SPIRV_EMIT(Id, EmitCompositeShuffleU32x4, EmitContext& context, Id composite1, Id composite2, u32 component0, u32 component1, u32 component2, u32 component3)
+BB_SPIRV_EMIT(Id, EmitCompositeConstructF32x2, EmitContext& context, IR::Inst* instruction, Id e1, Id e2)
+BB_SPIRV_EMIT(Id, EmitCompositeConstructF32x3, EmitContext& context, IR::Inst* instruction, Id e1, Id e2, Id e3)
+BB_SPIRV_EMIT(Id, EmitCompositeConstructF32x4, EmitContext& context, IR::Inst* instruction, Id e1, Id e2, Id e3, Id e4)
+BB_SPIRV_EMIT(Id, EmitCompositeConstructF32x2x2, EmitContext& context, IR::Inst* instruction, Id e1, Id e2)
+BB_SPIRV_EMIT(Id, EmitCompositeExtractF32x2, EmitContext& context, Id composite, u32 idx)
+BB_SPIRV_EMIT(Id, EmitCompositeExtractF32x3, EmitContext& context, Id composite, u32 idx)
+BB_SPIRV_EMIT(Id, EmitCompositeExtractF32x4, EmitContext& context, Id composite, u32 idx)
+BB_SPIRV_EMIT(Id, EmitCompositeInsertF32x2, EmitContext& context, Id composite, Id object, u32 idx)
+BB_SPIRV_EMIT(Id, EmitCompositeInsertF32x3, EmitContext& context, Id composite, Id object, u32 idx)
+BB_SPIRV_EMIT(Id, EmitCompositeInsertF32x4, EmitContext& context, Id composite, Id object, u32 idx)
+BB_SPIRV_EMIT(Id, EmitCompositeShuffleF32x2, EmitContext& context, Id composite1, Id composite2, u32 component0, u32 component1)
+BB_SPIRV_EMIT(Id, EmitCompositeShuffleF32x3, EmitContext& context, Id composite1, Id composite2, u32 component0, u32 component1, u32 component2)
+BB_SPIRV_EMIT(Id, EmitCompositeShuffleF32x4, EmitContext& context, Id composite1, Id composite2, u32 component0, u32 component1, u32 component2, u32 component3)
+BB_SPIRV_EMIT(Id, EmitSelectU1, EmitContext& context, Id cond, Id true_value, Id false_value)
+BB_SPIRV_EMIT(Id, EmitSelectU32, EmitContext& context, Id cond, Id true_value, Id false_value)
+BB_SPIRV_EMIT(Id, EmitSelectF32, EmitContext& context, Id cond, Id true_value, Id false_value)
+BB_SPIRV_EMIT(Id, EmitSelectU64, EmitContext& context, Id cond, Id true_value, Id false_value)
+BB_SPIRV_EMIT(Id, EmitBitCastU16F16, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitBitCastU32F32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitBitCastF16U16, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitBitCastF32U32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitPackUint2x32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitUnpackUint2x32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitPackDouble2x32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitUnpackDouble2x32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitPackUnorm2x16, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitUnpackUnorm2x16, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitPackSnorm2x16, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitUnpackSnorm2x16, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitPackUint2x16, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitUnpackUint2x16, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitPackSint2x16, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitUnpackSint2x16, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitPackHalf2x16, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitUnpackHalf2x16, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitPackUnorm4x8, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitUnpackUnorm4x8, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitPackSnorm4x8, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitUnpackSnorm4x8, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitPackUint4x8, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitUnpackUint4x8, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitPackSint4x8, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitUnpackSint4x8, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitPackUfloat10_11_11, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitUnpackUfloat10_11_11, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitPackUnorm2_10_10_10, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitUnpackUnorm2_10_10_10, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitPackSnorm2_10_10_10, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitUnpackSnorm2_10_10_10, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitPackUint2_10_10_10, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitUnpackUint2_10_10_10, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitPackSint2_10_10_10, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitUnpackSint2_10_10_10, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitFPAbs32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitFPAbs64, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitFPAdd32, EmitContext& context, IR::Inst* instruction, Id a, Id b)
+BB_SPIRV_EMIT(Id, EmitFPAdd64, EmitContext& context, IR::Inst* instruction, Id a, Id b)
+BB_SPIRV_EMIT(Id, EmitFPSub32, EmitContext& context, IR::Inst* instruction, Id a, Id b)
+BB_SPIRV_EMIT(Id, EmitFPFma32, EmitContext& context, IR::Inst* instruction, Id a, Id b, Id c)
+BB_SPIRV_EMIT(Id, EmitFPFma64, EmitContext& context, IR::Inst* instruction, Id a, Id b, Id c)
+BB_SPIRV_EMIT(Id, EmitFPMax32, EmitContext& context, Id a, Id b)
+BB_SPIRV_EMIT(Id, EmitFPMax64, EmitContext& context, Id a, Id b)
+BB_SPIRV_EMIT(Id, EmitFPMin32, EmitContext& context, Id a, Id b)
+BB_SPIRV_EMIT(Id, EmitFPMin64, EmitContext& context, Id a, Id b)
+BB_SPIRV_EMIT(Id, EmitFPMinTri32, EmitContext& context, Id a, Id b, Id c)
+BB_SPIRV_EMIT(Id, EmitFPMaxTri32, EmitContext& context, Id a, Id b, Id c)
+BB_SPIRV_EMIT(Id, EmitFPMedTri32, EmitContext& context, Id a, Id b, Id c)
+BB_SPIRV_EMIT(Id, EmitFPMul32, EmitContext& context, IR::Inst* instruction, Id a, Id b)
+BB_SPIRV_EMIT(Id, EmitFPMul64, EmitContext& context, IR::Inst* instruction, Id a, Id b)
+BB_SPIRV_EMIT(Id, EmitFPDiv32, EmitContext& context, IR::Inst* instruction, Id a, Id b)
+BB_SPIRV_EMIT(Id, EmitFPDiv64, EmitContext& context, IR::Inst* instruction, Id a, Id b)
+BB_SPIRV_EMIT(Id, EmitFPNeg32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitFPNeg64, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitFPSin, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitFPCos, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitFPExp2, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitFPPow, EmitContext& context, Id x, Id y)
+BB_SPIRV_EMIT(Id, EmitFPLdexp, EmitContext& context, Id val, Id exp)
+BB_SPIRV_EMIT(Id, EmitFPLog2, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitFPRecip32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitFPRecip64, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitFPRecipSqrt32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitFPRecipSqrt64, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitFPSqrt, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitFPSaturate32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitFPSaturate64, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitFPClamp32, EmitContext& context, Id val, Id min_value, Id max_value)
+BB_SPIRV_EMIT(Id, EmitFPClamp64, EmitContext& context, Id val, Id min_value, Id max_value)
+BB_SPIRV_EMIT(Id, EmitFPRoundEven32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitFPRoundEven64, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitFPFloor32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitFPFloor64, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitFPCeil32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitFPCeil64, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitFPTrunc32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitFPTrunc64, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitFPFract32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitFPFract64, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitFPFrexpSig32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitFPFrexpSig64, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitFPFrexpExp32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitFPFrexpExp64, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitFPOrdEqual32, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitFPOrdEqual64, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitFPUnordEqual32, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitFPUnordEqual64, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitFPOrdNotEqual32, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitFPOrdNotEqual64, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitFPUnordNotEqual32, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitFPUnordNotEqual64, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitFPOrdLessThan32, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitFPOrdLessThan64, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitFPUnordLessThan32, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitFPUnordLessThan64, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitFPOrdGreaterThan32, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitFPOrdGreaterThan64, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitFPUnordGreaterThan32, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitFPUnordGreaterThan64, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitFPOrdLessThanEqual32, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitFPOrdLessThanEqual64, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitFPUnordLessThanEqual32, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitFPUnordLessThanEqual64, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitFPOrdGreaterThanEqual32, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitFPOrdGreaterThanEqual64, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitFPUnordGreaterThanEqual32, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitFPUnordGreaterThanEqual64, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitFPIsNan32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitFPIsNan64, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitFPIsInf32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitFPIsInf64, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitIAdd32, EmitContext& context, IR::Inst* instruction, Id a, Id b)
+BB_SPIRV_EMIT(Id, EmitIAdd64, EmitContext& context, Id a, Id b)
+BB_SPIRV_EMIT(Id, EmitIAddCarry32, EmitContext& context, Id a, Id b)
+BB_SPIRV_EMIT(Id, EmitISub32, EmitContext& context, Id a, Id b)
+BB_SPIRV_EMIT(Id, EmitISub64, EmitContext& context, Id a, Id b)
+BB_SPIRV_EMIT(Id, EmitSMulHi, EmitContext& context, Id a, Id b)
+BB_SPIRV_EMIT(Id, EmitUMulHi, EmitContext& context, Id a, Id b)
+BB_SPIRV_EMIT(Id, EmitIMul32, EmitContext& context, Id a, Id b)
+BB_SPIRV_EMIT(Id, EmitIMul64, EmitContext& context, Id a, Id b)
+BB_SPIRV_EMIT(Id, EmitSDiv32, EmitContext& context, Id a, Id b)
+BB_SPIRV_EMIT(Id, EmitUDiv32, EmitContext& context, Id a, Id b)
+BB_SPIRV_EMIT(Id, EmitSMod32, EmitContext& context, Id a, Id b)
+BB_SPIRV_EMIT(Id, EmitUMod32, EmitContext& context, Id a, Id b)
+BB_SPIRV_EMIT(Id, EmitINeg32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitINeg64, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitIAbs32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitShiftLeftLogical32, EmitContext& context, Id base, Id shift)
+BB_SPIRV_EMIT(Id, EmitShiftLeftLogical64, EmitContext& context, Id base, Id shift)
+BB_SPIRV_EMIT(Id, EmitShiftRightLogical32, EmitContext& context, Id base, Id shift)
+BB_SPIRV_EMIT(Id, EmitShiftRightLogical64, EmitContext& context, Id base, Id shift)
+BB_SPIRV_EMIT(Id, EmitShiftRightArithmetic32, EmitContext& context, Id base, Id shift)
+BB_SPIRV_EMIT(Id, EmitShiftRightArithmetic64, EmitContext& context, Id base, Id shift)
+BB_SPIRV_EMIT(Id, EmitBitwiseAnd32, EmitContext& context, IR::Inst* instruction, Id a, Id b)
+BB_SPIRV_EMIT(Id, EmitBitwiseAnd64, EmitContext& context, IR::Inst* instruction, Id a, Id b)
+BB_SPIRV_EMIT(Id, EmitBitwiseOr32, EmitContext& context, IR::Inst* instruction, Id a, Id b)
+BB_SPIRV_EMIT(Id, EmitBitwiseOr64, EmitContext& context, IR::Inst* instruction, Id a, Id b)
+BB_SPIRV_EMIT(Id, EmitBitwiseXor32, EmitContext& context, IR::Inst* instruction, Id a, Id b)
+BB_SPIRV_EMIT(Id, EmitBitwiseXor64, EmitContext& context, IR::Inst* instruction, Id a, Id b)
+BB_SPIRV_EMIT(Id, EmitBitFieldInsert32, EmitContext& context, Id base, Id insert, Id offset, Id count)
+BB_SPIRV_EMIT(Id, EmitBitFieldInsert64, EmitContext& context, Id base, Id insert, Id offset, Id count)
+BB_SPIRV_EMIT(Id, EmitBitFieldSExtract, EmitContext& context, IR::Inst* instruction, Id base, Id offset, Id count)
+BB_SPIRV_EMIT(Id, EmitBitFieldUExtract, EmitContext& context, IR::Inst* instruction, Id base, Id offset, Id count)
+BB_SPIRV_EMIT(Id, EmitBitReverse32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitBitCount32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitBitCount64, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitBitwiseNot32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitBitwiseNot64, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitMaskedBitCount32, EmitContext& context, Id val, Id addend, bool hi)
+BB_SPIRV_EMIT(Id, EmitFindSMsb32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitFindUMsb32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitFindUMsb64, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitFindILsb32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitFindILsb64, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitSMin32, EmitContext& context, Id a, Id b)
+BB_SPIRV_EMIT(Id, EmitUMin32, EmitContext& context, Id a, Id b)
+BB_SPIRV_EMIT(Id, EmitSMax32, EmitContext& context, Id a, Id b)
+BB_SPIRV_EMIT(Id, EmitUMax32, EmitContext& context, Id a, Id b)
+BB_SPIRV_EMIT(Id, EmitSMinTri32, EmitContext& context, Id a, Id b, Id c)
+BB_SPIRV_EMIT(Id, EmitUMinTri32, EmitContext& context, Id a, Id b, Id c)
+BB_SPIRV_EMIT(Id, EmitSMaxTri32, EmitContext& context, Id a, Id b, Id c)
+BB_SPIRV_EMIT(Id, EmitUMaxTri32, EmitContext& context, Id a, Id b, Id c)
+BB_SPIRV_EMIT(Id, EmitSMedTri32, EmitContext& context, Id a, Id b, Id c)
+BB_SPIRV_EMIT(Id, EmitUMedTri32, EmitContext& context, Id a, Id b, Id c)
+BB_SPIRV_EMIT(Id, EmitSClamp32, EmitContext& context, IR::Inst* instruction, Id val, Id min, Id max)
+BB_SPIRV_EMIT(Id, EmitUClamp32, EmitContext& context, IR::Inst* instruction, Id val, Id min, Id max)
+BB_SPIRV_EMIT(Id, EmitSLessThan32, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitSLessThan64, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitULessThan32, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitULessThan64, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitIEqual32, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitIEqual64, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitSLessThanEqual32, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitSLessThanEqual64, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitULessThanEqual32, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitULessThanEqual64, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitSGreaterThan32, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitSGreaterThan64, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitUGreaterThan32, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitUGreaterThan64, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitINotEqual32, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitINotEqual64, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitSGreaterThanEqual32, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitSGreaterThanEqual64, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitUGreaterThanEqual32, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitUGreaterThanEqual64, EmitContext& context, Id lhs, Id rhs)
+BB_SPIRV_EMIT(Id, EmitLogicalOr, EmitContext& context, Id a, Id b)
+BB_SPIRV_EMIT(Id, EmitLogicalAnd, EmitContext& context, Id a, Id b)
+BB_SPIRV_EMIT(Id, EmitLogicalXor, EmitContext& context, Id a, Id b)
+BB_SPIRV_EMIT(Id, EmitLogicalNot, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertS16F32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertS16F64, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertS32F32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertS32F64, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertS64F32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertS64F64, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertU16F32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertU16F64, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertU32F32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertU32F64, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertU64F32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertU64F64, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertU64U32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertU32U64, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertF16F32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertF32F16, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertF32F64, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertF64F32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertF32S8, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertF32S16, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertF32S32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertF32S64, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertF32U8, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertF32U16, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertF32U32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertF32U64, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertF64S8, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertF64S16, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertF64S32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertF64S64, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertF64U8, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertF64U16, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertF64U32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertF64U64, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertU16U32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertU32U16, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertU8U32, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertU32U8, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertS32S8, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitConvertS32S16, EmitContext& context, Id val)
 
-Id EmitImageHandle(EmitContext& ctx, Id, Id);
-Id EmitImageSampleRaw(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address1, Id address2,
-                      Id address3, Id address4);
-Id EmitImageSampleImplicitLod(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id bias,
-                              const IR::Value& offset);
-Id EmitImageSampleExplicitLod(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id lod,
-                              const IR::Value& offset);
-Id EmitImageSampleDrefImplicitLod(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id dref,
-                                  Id bias, const IR::Value& offset);
-Id EmitImageSampleDrefExplicitLod(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id dref,
-                                  Id lod, const IR::Value& offset);
-Id EmitImageGather(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords,
-                   const IR::Value& offset);
-Id EmitImageGatherDref(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords,
-                       const IR::Value& offset, Id dref);
-Id EmitImageQueryDimensions(EmitContext& ctx, IR::Inst* inst, u32 handle, Id lod, bool skip_mips);
-Id EmitImageQueryLod(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords);
-Id EmitImageGradient(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id derivatives_dx,
-                     Id derivatives_dy, const IR::Value& offset, const IR::Value& lod_clamp);
-Id EmitImageRead(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id lod, Id ms);
-void EmitImageWrite(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id lod, Id ms,
-                    Id color);
+BB_SPIRV_EMIT(Id, EmitImageHandle, EmitContext& context, Id, Id)
+BB_SPIRV_EMIT(Id, EmitImageSampleRaw, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr1, Id addr2, Id addr3, Id addr4)
+BB_SPIRV_EMIT(Id, EmitImageSampleImplicitLod, EmitContext& context, IR::Inst* instruction, u32 resource, Id coord, Id level_bias, const IR::Value& disp)
+BB_SPIRV_EMIT(Id, EmitImageSampleExplicitLod, EmitContext& context, IR::Inst* instruction, u32 resource, Id coord, Id level, const IR::Value& disp)
+BB_SPIRV_EMIT(Id, EmitImageSampleDrefImplicitLod, EmitContext& context, IR::Inst* instruction, u32 resource, Id coord, Id depth_ref, Id level_bias, const IR::Value& disp)
+BB_SPIRV_EMIT(Id, EmitImageSampleDrefExplicitLod, EmitContext& context, IR::Inst* instruction, u32 resource, Id coord, Id depth_ref, Id level, const IR::Value& disp)
+BB_SPIRV_EMIT(Id, EmitImageGather, EmitContext& context, IR::Inst* instruction, u32 resource, Id coord, const IR::Value& disp)
+BB_SPIRV_EMIT(Id, EmitImageGatherDref, EmitContext& context, IR::Inst* instruction, u32 resource, Id coord, const IR::Value& disp, Id depth_ref)
+BB_SPIRV_EMIT(Id, EmitImageQueryDimensions, EmitContext& context, IR::Inst* instruction, u32 resource, Id level, bool skip_mips_levels)
+BB_SPIRV_EMIT(Id, EmitImageQueryLod, EmitContext& context, IR::Inst* instruction, u32 resource, Id coord)
+BB_SPIRV_EMIT(Id, EmitImageGradient, EmitContext& context, IR::Inst* instruction, u32 resource, Id coord, Id dx, Id dy, const IR::Value& disp, const IR::Value& clamp)
+BB_SPIRV_EMIT(Id, EmitImageRead, EmitContext& context, IR::Inst* instruction, u32 resource, Id coord, Id level, Id ms)
+BB_SPIRV_EMIT(void, EmitImageWrite, EmitContext& context, IR::Inst* instruction, u32 resource, Id coord, Id level, Id ms, Id color)
 
-Id EmitImageAtomicIAdd32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id value);
-Id EmitImageAtomicSMin32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id value);
-Id EmitImageAtomicUMin32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id value);
-Id EmitImageAtomicSMax32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id value);
-Id EmitImageAtomicUMax32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id value);
-Id EmitImageAtomicFMax32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id value);
-Id EmitImageAtomicFMin32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id value);
-Id EmitImageAtomicInc32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id value);
-Id EmitImageAtomicDec32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id value);
-Id EmitImageAtomicAnd32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id value);
-Id EmitImageAtomicOr32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id value);
-Id EmitImageAtomicXor32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id value);
-Id EmitImageAtomicExchange32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id value);
-Id EmitImageAtomicCmpSwap32(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address, Id value,
-                            Id cmp_value);
-Id EmitCubeFaceIndex(EmitContext& ctx, IR::Inst* inst, Id cube_coords);
-Id EmitLaneId(EmitContext& ctx);
-Id EmitWarpId(EmitContext& ctx);
-Id EmitQuadBroadcast(EmitContext& ctx, Id value, Id index);
-Id EmitShuffle(EmitContext& ctx, Id value, Id index);
-Id EmitShuffleXor(EmitContext& ctx, Id value, Id mask);
-Id EmitReadFirstLane(EmitContext& ctx, Id value);
-Id EmitReadLane(EmitContext& ctx, Id value, Id lane);
-Id EmitWriteLane(EmitContext& ctx, Id value, Id write_value, u32 lane);
-Id EmitBallot(EmitContext& ctx, Id bit);
-Id EmitBallotFindLsb(EmitContext& ctx, Id mask);
-Id EmitInverseBallot(EmitContext& ctx, Id mask);
-Id EmitGroupAny(EmitContext& ctx, Id bit);
-Id EmitDataAppend(EmitContext& ctx, Id gds_dw_offset, Id exec);
-Id EmitDataConsume(EmitContext& ctx, Id gds_dw_offset, Id exec);
+BB_SPIRV_EMIT(Id, EmitImageAtomicIAdd32, EmitContext& context, IR::Inst* instruction, u32 resource, Id coord, Id val)
+BB_SPIRV_EMIT(Id, EmitImageAtomicSMin32, EmitContext& context, IR::Inst* instruction, u32 resource, Id coord, Id val)
+BB_SPIRV_EMIT(Id, EmitImageAtomicUMin32, EmitContext& context, IR::Inst* instruction, u32 resource, Id coord, Id val)
+BB_SPIRV_EMIT(Id, EmitImageAtomicSMax32, EmitContext& context, IR::Inst* instruction, u32 resource, Id coord, Id val)
+BB_SPIRV_EMIT(Id, EmitImageAtomicUMax32, EmitContext& context, IR::Inst* instruction, u32 resource, Id coord, Id val)
+BB_SPIRV_EMIT(Id, EmitImageAtomicFMax32, EmitContext& context, IR::Inst* instruction, u32 resource, Id coord, Id val)
+BB_SPIRV_EMIT(Id, EmitImageAtomicFMin32, EmitContext& context, IR::Inst* instruction, u32 resource, Id coord, Id val)
+BB_SPIRV_EMIT(Id, EmitImageAtomicInc32, EmitContext& context, IR::Inst* instruction, u32 resource, Id coord, Id val)
+BB_SPIRV_EMIT(Id, EmitImageAtomicDec32, EmitContext& context, IR::Inst* instruction, u32 resource, Id coord, Id val)
+BB_SPIRV_EMIT(Id, EmitImageAtomicAnd32, EmitContext& context, IR::Inst* instruction, u32 resource, Id coord, Id val)
+BB_SPIRV_EMIT(Id, EmitImageAtomicOr32, EmitContext& context, IR::Inst* instruction, u32 resource, Id coord, Id val)
+BB_SPIRV_EMIT(Id, EmitImageAtomicXor32, EmitContext& context, IR::Inst* instruction, u32 resource, Id coord, Id val)
+BB_SPIRV_EMIT(Id, EmitImageAtomicExchange32, EmitContext& context, IR::Inst* instruction, u32 resource, Id coord, Id val)
+BB_SPIRV_EMIT(Id, EmitImageAtomicCmpSwap32, EmitContext& context, IR::Inst* instruction, u32 resource, Id addr, Id val, Id compare)
+BB_SPIRV_EMIT(Id, EmitCubeFaceIndex, EmitContext& context, IR::Inst* instruction, Id cube_coords)
+BB_SPIRV_EMIT(Id, EmitLaneId, EmitContext& context)
+BB_SPIRV_EMIT(Id, EmitWarpId, EmitContext& context)
+BB_SPIRV_EMIT(Id, EmitQuadBroadcast, EmitContext& context, Id val, Id index)
+BB_SPIRV_EMIT(Id, EmitShuffle, EmitContext& context, Id val, Id index)
+BB_SPIRV_EMIT(Id, EmitShuffleXor, EmitContext& context, Id val, Id mask)
+BB_SPIRV_EMIT(Id, EmitReadFirstLane, EmitContext& context, Id val)
+BB_SPIRV_EMIT(Id, EmitReadLane, EmitContext& context, Id val, Id lane)
+BB_SPIRV_EMIT(Id, EmitWriteLane, EmitContext& context, Id val, Id write_value, u32 lane_index)
+BB_SPIRV_EMIT(Id, EmitBallot, EmitContext& context, Id bit)
+BB_SPIRV_EMIT(Id, EmitBallotFindLsb, EmitContext& context, Id mask)
+BB_SPIRV_EMIT(Id, EmitInverseBallot, EmitContext& context, Id mask)
+BB_SPIRV_EMIT(Id, EmitGroupAny, EmitContext& context, Id bit)
+BB_SPIRV_EMIT(Id, EmitDataAppend, EmitContext& context, Id gds_dw_offset, Id exec)
+BB_SPIRV_EMIT(Id, EmitDataConsume, EmitContext& context, Id gds_dw_offset, Id exec)
 
-void EmitEmitVertex(EmitContext& ctx);
-void EmitEmitPrimitive(EmitContext& ctx);
-
+BB_SPIRV_EMIT(void, EmitEmitVertex, EmitContext& context)
+BB_SPIRV_EMIT(void, EmitEmitPrimitive, EmitContext& context)
 } // namespace Shader::Backend::SPIRV
