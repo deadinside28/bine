@@ -4,6 +4,7 @@
 // if/loop/break constructs around them), as the SPIR-V backend emits it.
 #pragma once
 
+#include <cstddef>
 #include <map>
 #include <string>
 #include <vector>
@@ -16,49 +17,49 @@ class Block;
 
 struct AbstractSyntaxNode {
     enum class Type {
-        Block,
-        If,
-        EndIf,
-        Loop,
-        Repeat,
-        Break,
-        Return,
-        Unreachable,
+        Unreachable = 7,
+        Return = 6,
+        Break = 5,
+        Repeat = 4,
+        Loop = 3,
+        EndIf = 2,
+        If = 1,
+        Block = 0,
     };
     union Data {
-        Block* block;
         struct {
             U1 cond;
-            Block* body;
             Block* merge;
-        } if_node;
-        struct {
-            Block* merge;
-        } end_if;
-        struct {
-            Block* body;
-            Block* continue_block;
-            Block* merge;
-        } loop;
+            Block* skip;
+        } break_node;
         struct {
             U1 cond;
             Block* loop_header;
             Block* merge;
         } repeat;
         struct {
-            U1 cond;
+            Block* body;
+            Block* continue_block;
             Block* merge;
-            Block* skip;
-        } break_node;
+        } loop;
+        struct {
+            Block* merge;
+        } end_if;
+        struct {
+            U1 cond;
+            Block* body;
+            Block* merge;
+        } if_node;
+        Block* block;
     };
-    Data data{};
-    Type type{};
+    Data data = {};
+    Type type = {};
 };
 using AbstractSyntaxList = std::vector<AbstractSyntaxNode>;
 
 /// A node's text for shader dumps.
-std::string DumpASLNode(const AbstractSyntaxNode& node,
-                        const std::map<const Block*, size_t>& block_to_index,
-                        const std::map<const Inst*, size_t>& inst_to_index);
+std::string DumpASLNode(const AbstractSyntaxNode& bine_node,
+                        const std::map<const Block*, size_t>& bine_blockToIndex,
+                        const std::map<const Inst*, size_t>& bine_instToIndex);
 
 } // namespace Shader::IR

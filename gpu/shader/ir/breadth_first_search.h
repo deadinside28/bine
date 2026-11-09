@@ -18,29 +18,29 @@ namespace Shader::IR {
 
 /// `Instruction` is Inst or const Inst. `pred` returns an optional.
 template <typename Instruction, typename Pred>
-auto BreadthFirstSearch(Instruction* start, Pred&& pred)
+auto BreadthFirstSearch(Instruction* bine_start, Pred&& bine_pred)
     -> std::invoke_result_t<Pred, Instruction*> {
-    if (auto result = pred(start)) {
-        return result; // the common case
+    if (auto bine_result = bine_pred(bine_start)) {
+        return bine_result; // the common case
     }
-    boost::container::small_vector<Instruction*, 2> visited;
-    std::queue<Instruction*> queue;
-    queue.push(start);
-    while (!queue.empty()) {
-        Instruction* const inst = queue.front();
-        queue.pop();
-        if (auto result = pred(inst)) {
-            return result;
+    boost::container::small_vector<Instruction*, 2> bine_visited;
+    std::queue<Instruction*> bine_queue;
+    bine_queue.push(bine_start);
+    while (!bine_queue.empty()) {
+        Instruction* const bine_inst = bine_queue.front();
+        bine_queue.pop();
+        if (auto bine_result = bine_pred(bine_inst)) {
+            return bine_result;
         }
-        for (size_t arg = inst->NumArgs(); arg-- > 0;) {
-            const Value value = inst->Arg(arg);
-            if (value.IsImmediate()) {
+        for (size_t bine_arg = bine_inst->NumArgs(); bine_arg-- > 0;) {
+            const Value bine_value = bine_inst->Arg(bine_arg);
+            if (bine_value.IsImmediate()) {
                 continue;
             }
-            Instruction* const source = value.Inst();
-            if (!std::ranges::contains(visited, source)) {
-                visited.push_back(source);
-                queue.push(source);
+            Instruction* const bine_source = bine_value.Inst();
+            if (!std::ranges::contains(bine_visited, bine_source)) {
+                bine_visited.push_back(bine_source);
+                bine_queue.push(bine_source);
             }
         }
     }
@@ -48,20 +48,20 @@ auto BreadthFirstSearch(Instruction* start, Pred&& pred)
 }
 
 template <typename Pred>
-auto BreadthFirstSearch(const Value& value, Pred&& pred)
+auto BreadthFirstSearch(const Value& bine_value, Pred&& bine_pred)
     -> std::invoke_result_t<Pred, const Inst*> {
-    if (value.IsImmediate()) {
+    if (bine_value.IsImmediate()) {
         return std::nullopt;
     }
-    return BreadthFirstSearch(value.Inst(), pred);
+    return BreadthFirstSearch(bine_value.Inst(), bine_pred);
 }
 
 template <typename Pred>
-auto BreadthFirstSearch(Value value, Pred&& pred) -> std::invoke_result_t<Pred, Inst*> {
-    if (value.IsImmediate()) {
+auto BreadthFirstSearch(Value bine_value, Pred&& bine_pred) -> std::invoke_result_t<Pred, Inst*> {
+    if (bine_value.IsImmediate()) {
         return std::nullopt;
     }
-    return BreadthFirstSearch(value.Inst(), pred);
+    return BreadthFirstSearch(bine_value.Inst(), bine_pred);
 }
 
 } // namespace Shader::IR

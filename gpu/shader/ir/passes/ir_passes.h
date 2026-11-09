@@ -10,40 +10,40 @@
 namespace Shader {
 struct Profile;
 /// NVIDIA's clip distance interpolation is broken: fragment shaders discard instead.
-void InjectClipDistanceAttributes(IR::Program& program, RuntimeInfo& runtime_info);
+void InjectClipDistanceAttributes(IR::Program& bine_program, RuntimeInfo& bine_runtimeInfo);
 } // namespace Shader
 
 namespace Shader::Optimization {
 
-void SsaRewritePass(IR::Program& program);
-void SsaRepairPass(IR::Program& program);
-void PhiSimplificationPass(IR::Program& program);
-void InverseBallotEliminationPass(IR::Program& program);
-void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info,
-                           const Profile& profile);
-void LowerHardwareIntrinsics(IR::Program& program);
-void LowerPhisToRegsPass(IR::Program& program);
-void DeadCodeEliminationPass(IR::Program& program);
+void SsaRewritePass(IR::Program& bine_program);
+void SsaRepairPass(IR::Program& bine_program);
+void PhiSimplificationPass(IR::Program& bine_program);
+void InverseBallotEliminationPass(IR::Program& bine_program);
+void LowerWave64BallotPass(IR::Program& bine_program, const RuntimeInfo& bine_runtimeInfo,
+                           const Profile& bine_profile);
+void LowerHardwareIntrinsics(IR::Program& bine_program);
+void LowerPhisToRegsPass(IR::Program& bine_program);
+void DeadCodeEliminationPass(IR::Program& bine_program);
 /// Exact integers from interpolated float varyings on GPUs without manual interpolation.
-void InterpolatedIntegerPass(IR::Program& program);
-void ConstantPropagationPass(IR::BlockList& program);
-void FlattenExtendedUserdataPass(IR::Program& program);
-void ReadLaneEliminationPass(IR::Program& program);
-ResourceDiscoveryList ResourceDiscoverPass(IR::Program& program, const Profile& profile);
-void ResourcePatchingPass(Shader::Info& info, const ResourceDiscoveryList& sharp_usages,
-                          const Profile& profile);
-void CollectShaderInfoPass(IR::Program& program, const Profile& profile);
-void LowerBufferFormatToRaw(IR::Program& program);
-void LowerUserClipPlanes(IR::Program& program, const RuntimeInfo& runtime_info);
-void LowerFp64ToFp32(IR::Program& program);
-void RingAccessElimination(const IR::Program& program, const RuntimeInfo& runtime_info);
-void TessellationPreprocess(IR::Program& program, RuntimeInfo& runtime_info);
-void HullShaderTransform(IR::Program& program, const RuntimeInfo& runtime_info);
-void DomainShaderTransform(const IR::Program& program, const RuntimeInfo& runtime_info);
-void SharedMemoryBarrierPass(IR::Program& program, const RuntimeInfo& runtime_info,
-                             const Profile& profile);
-void SharedMemorySimplifyPass(IR::Program& program, const Profile& profile);
-void SharedMemoryToStoragePass(IR::Program& program, const RuntimeInfo& runtime_info,
-                               const Profile& profile);
+void InterpolatedIntegerPass(IR::Program& bine_program);
+void ConstantPropagationPass(IR::BlockList& bine_program);
+void FlattenExtendedUserdataPass(IR::Program& bine_program);
+void ReadLaneEliminationPass(IR::Program& bine_program);
+ResourceDiscoveryList ResourceDiscoverPass(IR::Program& bine_program, const Profile& bine_profile);
+void ResourcePatchingPass(Shader::Info& bine_info, const ResourceDiscoveryList& bine_sharpUsages,
+                          const Profile& bine_profile);
+void CollectShaderInfoPass(IR::Program& bine_program, const Profile& bine_profile);
+void LowerBufferFormatToRaw(IR::Program& bine_program);
+void LowerUserClipPlanes(IR::Program& bine_program, const RuntimeInfo& bine_runtimeInfo);
+void LowerFp64ToFp32(IR::Program& bine_program);
+void RingAccessElimination(const IR::Program& bine_program, const RuntimeInfo& bine_runtimeInfo);
+void TessellationPreprocess(IR::Program& bine_program, RuntimeInfo& bine_runtimeInfo);
+void HullShaderTransform(IR::Program& bine_program, const RuntimeInfo& bine_runtimeInfo);
+void DomainShaderTransform(const IR::Program& bine_program, const RuntimeInfo& bine_runtimeInfo);
+void SharedMemoryBarrierPass(IR::Program& bine_program, const RuntimeInfo& bine_runtimeInfo,
+                             const Profile& bine_profile);
+void SharedMemorySimplifyPass(IR::Program& bine_program, const Profile& bine_profile);
+void SharedMemoryToStoragePass(IR::Program& bine_program, const RuntimeInfo& bine_runtimeInfo,
+                               const Profile& bine_profile);
 
 } // namespace Shader::Optimization

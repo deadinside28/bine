@@ -27,27 +27,29 @@ struct Use {
     u32 operand;
 
     Use() = default;
-    Use(Inst* user_, u32 operand_) : user(user_), operand(operand_) {}
-    bool operator==(const Use&) const noexcept = default;
+    Use(Inst* bine_user, u32 bine_operand) : user(bine_user), operand(bine_operand) {}
+    bool operator==(const Use& bine_o) const noexcept {
+        return user == bine_o.user && operand == bine_o.operand;
+    }
 };
 
-class Inst : public boost::intrusive::list_base_hook<> {
+class Inst final : public boost::intrusive::list_base_hook<> {
 public:
-    explicit Inst(IR::Opcode op_, u32 flags_) noexcept;
+    explicit Inst(IR::Opcode bine_op, u32 bine_flags) noexcept;
     /// A copy of `base` (not of a phi) with the same arguments.
-    explicit Inst(const Inst& base);
+    explicit Inst(const Inst& bine_base);
     ~Inst();
 
-    Inst& operator=(const Inst&) = delete;
-    Inst& operator=(Inst&&) = delete;
     Inst(Inst&&) = delete;
+    Inst& operator=(Inst&&) = delete;
+    Inst& operator=(const Inst&) = delete;
 
-    IR::Block* GetParent() const {
+    [[nodiscard]] IR::Block* GetParent() const {
         ASSERT(parent);
         return parent;
     }
-    void SetParent(IR::Block* block) {
-        parent = block;
+    void SetParent(IR::Block* bine_block) {
+        parent = bine_block;
     }
 
     int UseCount() const noexcept {
@@ -62,64 +64,67 @@ public:
     }
 
     IR::Opcode GetOpcode() const noexcept {
-        return op;
+        return this->op;
     }
     size_t NumArgs() const {
-        return op == IR::Opcode::Phi ? phi_args.size() : NumArgsOf(op);
+        if (op == IR::Opcode::Phi) {
+            return phi_args.size();
+        }
+        return NumArgsOf(op);
     }
-    Value Arg(size_t index) const noexcept {
-        return op == IR::Opcode::Phi ? phi_args[index].second : args[index];
+    Value Arg(size_t bine_index) const noexcept {
+        return op == IR::Opcode::Phi ? phi_args[bine_index].second : args[bine_index];
     }
-    void SetArg(size_t index, Value value);
+    void SetArg(size_t bine_index, Value bine_value);
 
     /// Every use of the result takes `replacement`; this instruction becomes a Void.
-    void ReplaceUsesWith(Value replacement) {
-        ReplaceUses(replacement);
+    void ReplaceUsesWith(Value bine_replacement) {
+        ReplaceUses(bine_replacement);
     }
-    void ReplaceUsesWithAndRemove(Value replacement) {
-        ReplaceUses(replacement);
+    void ReplaceUsesWithAndRemove(Value bine_replacement) {
+        this->ReplaceUses(bine_replacement);
     }
 
-    template <typename FlagsType>
-        requires(sizeof(FlagsType) <= sizeof(u64) && std::is_trivially_copyable_v<FlagsType>)
-    [[nodiscard]] FlagsType Flags() const noexcept {
-        FlagsType value;
-        std::memcpy(&value, &flags, sizeof(value));
-        return value;
+    template <typename T>
+        requires(sizeof(T) <= sizeof(u64) && std::is_trivially_copyable_v<T>)
+    [[nodiscard]] T Flags() const noexcept {
+        T bine_value;
+        std::memcpy(&bine_value, &flags, sizeof(bine_value));
+        return bine_value;
     }
-    template <typename FlagsType>
-        requires(sizeof(FlagsType) <= sizeof(u64) && std::is_trivially_copyable_v<FlagsType>)
-    void SetFlags(FlagsType value) noexcept {
-        std::memcpy(&flags, &value, sizeof(value));
+    template <typename T>
+        requires(sizeof(T) <= sizeof(u64) && std::is_trivially_copyable_v<T>)
+    void SetFlags(T bine_value) noexcept {
+        std::memcpy(&flags, &bine_value, sizeof(bine_value));
     }
 
     /// A 32-bit value a backend attaches (the SPIR-V id of the result).
     template <typename DefinitionType>
-    void SetDefinition(DefinitionType def) {
-        definition = std::bit_cast<u32>(def);
+    void SetDefinition(DefinitionType bine_def) {
+        definition = std::bit_cast<u32>(bine_def);
     }
-    template <typename DefinitionType>
-    [[nodiscard]] DefinitionType Definition() const noexcept {
-        return std::bit_cast<DefinitionType>(definition);
+    template <typename T>
+    [[nodiscard]] T Definition() const noexcept {
+        return std::bit_cast<T>(definition);
     }
 
-    void SetRegTag(RegTag new_tag) {
-        reg_tag = new_tag;
+    void SetRegTag(RegTag bine_newTag) {
+        reg_tag = bine_newTag;
     }
     RegTag GetRegTag() const {
-        return reg_tag;
+        return RegTag{reg_tag};
     }
 
     /// Writes memory, outputs or control state: never removed as unused.
-    bool MayHaveSideEffects() const noexcept;
-    bool AreAllArgsImmediates() const;
+    [[nodiscard]] bool MayHaveSideEffects() const noexcept;
+    [[nodiscard]] bool AreAllArgsImmediates() const;
 
-    IR::Type Type() const;
+    [[nodiscard]] IR::Type Type() const;
     /// Changes the operation (not into a phi), keeping the arguments.
-    void ReplaceOpcode(IR::Opcode opcode);
+    void ReplaceOpcode(IR::Opcode bine_newOpcode);
 
-    Block* PhiBlock(size_t index) const;
-    void AddPhiOperand(Block* predecessor, const Value& value);
+    Block* PhiBlock(size_t bine_index) const;
+    void AddPhiOperand(Block* bine_predecessor, const Value& bine_value);
 
     /// Clears the arguments and becomes a Void.
     void Invalidate();
@@ -132,26 +137,26 @@ private:
         NonTriviallyDummy() noexcept {}
     };
 
-    void AddUse(Inst* used, u32 operand);
-    void RemoveUse(Inst* used, u32 operand);
-    void ReplaceUses(Value replacement);
+    void AddUse(Inst* bine_used, u32 bine_operand);
+    void RemoveUse(Inst* bine_used, u32 bine_operand);
+    void ReplaceUses(Value bine_replacement);
 
     IR::Opcode op{};
-    u32 definition{};
-    u64 flags{};
-    IR::Block* parent{};
-    RegTag reg_tag{};
+    u32 definition{0U};
+    u64 flags{0ULL};
+    IR::Block* parent{nullptr};
+    RegTag reg_tag;
     union {
-        NonTriviallyDummy dummy{};
-        boost::container::small_vector<std::pair<Block*, Value>, 2> phi_args;
         std::array<Value, MaxArgs> args;
+        boost::container::small_vector<std::pair<Block*, Value>, 2> phi_args;
+        NonTriviallyDummy dummy{};
     };
-    boost::container::list<IR::Use> uses;
+    boost::container::list<Use> uses;
 };
 static_assert(sizeof(Inst) <= 184, "Inst grew");
 
-[[nodiscard]] inline bool IsPhi(const Inst& inst) {
-    return inst.GetOpcode() == Opcode::Phi;
+[[nodiscard]] inline bool IsPhi(const Inst& bine_inst) {
+    return bine_inst.GetOpcode() == Opcode::Phi;
 }
 
 } // namespace Shader::IR

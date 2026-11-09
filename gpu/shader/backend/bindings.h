@@ -21,18 +21,18 @@ struct Bindings {
 inline constexpr u32 CountDown = 0x80000000u;
 
 /// The `i`-th slot after `counter` (in its direction).
-[[nodiscard]] inline u32 SlotAt(u32 counter, u32 i) {
-    return (counter & CountDown) ? (counter & ~CountDown) - i : counter + i;
+[[nodiscard]] inline u32 SlotAt(u32 bine_counter, u32 bine_i) {
+    return (bine_counter & CountDown) ? (bine_counter & ~CountDown) - bine_i : bine_counter + bine_i;
 }
 /// Hands out the next slot of `counter`.
-inline u32 TakeSlot(u32& counter) {
-    const u32 slot = SlotAt(counter, 0);
-    counter = (counter & CountDown) ? CountDown | (slot - 1) : counter + 1;
-    return slot;
+inline u32 TakeSlot(u32& bine_counter) {
+    const u32 bine_slot = SlotAt(bine_counter, 0);
+    bine_counter = (bine_counter & CountDown) ? CountDown | (bine_slot - 1) : bine_counter + 1;
+    return bine_slot;
 }
 /// Skips `n` slots of `counter`.
-inline void SkipSlots(u32& counter, u32 n) {
-    counter = (counter & CountDown) ? CountDown | ((counter & ~CountDown) - n) : counter + n;
+inline void SkipSlots(u32& bine_counter, u32 bine_n) {
+    bine_counter = (bine_counter & CountDown) ? CountDown | ((bine_counter & ~CountDown) - bine_n) : bine_counter + bine_n;
 }
 
 /// bbport: a vertex stage starts at the same places whatever the stages before it bound (the
@@ -47,8 +47,8 @@ inline constexpr u32 VertexUnifiedBase = 192;
 }
 
 /// Where a stage's bindings start: the vertex stage at VertexStart(), the others after `next`.
-[[nodiscard]] inline Bindings StageStart(bool vertex, const Bindings& next) {
-    return vertex ? VertexStart() : next;
+[[nodiscard]] inline Bindings StageStart(bool bine_vertex, const Bindings& bine_next) {
+    return bine_vertex ? VertexStart() : bine_next;
 }
 
 } // namespace Shader::Backend

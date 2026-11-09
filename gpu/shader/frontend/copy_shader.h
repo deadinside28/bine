@@ -22,6 +22,6 @@ struct CopyShaderData {
     u32 num_comps{0};       ///< components read
 };
 
-CopyShaderData ParseCopyShader(std::span<const u32> code);
+CopyShaderData ParseCopyShader(std::span<const u32> bine_code);
 
 } // namespace Shader

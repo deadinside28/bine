@@ -21,20 +21,20 @@ class Inst;
 class Value {
 public:
     Value() noexcept = default;
-    explicit Value(IR::Inst* value) noexcept : type{Type::Opaque}, inst{value} {}
-    explicit Value(IR::ScalarReg reg) noexcept : type{Type::ScalarReg}, sreg{reg} {}
-    explicit Value(IR::VectorReg reg) noexcept : type{Type::VectorReg}, vreg{reg} {}
-    explicit Value(IR::VirtualReg reg_) noexcept : type{Type::VirtualReg}, reg{reg_} {}
-    explicit Value(IR::Attribute value) noexcept : type{Type::Attribute}, attribute{value} {}
-    explicit Value(IR::Patch value) noexcept : type{Type::Patch}, patch{value} {}
-    explicit Value(bool value) noexcept : type{Type::U1}, imm_u1{value} {}
-    explicit Value(u8 value) noexcept : type{Type::U8}, imm_u8{value} {}
-    explicit Value(u16 value) noexcept : type{Type::U16}, imm_u16{value} {}
-    explicit Value(u32 value) noexcept : type{Type::U32}, imm_u32{value} {}
-    explicit Value(f32 value) noexcept : type{Type::F32}, imm_f32{value} {}
-    explicit Value(u64 value) noexcept : type{Type::U64}, imm_u64{value} {}
-    explicit Value(f64 value) noexcept : type{Type::F64}, imm_f64{value} {}
-    explicit Value(const char* value) noexcept : type{Type::StringLiteral}, string_literal{value} {}
+    explicit Value(IR::Inst* bine_value) noexcept : type{Type::Opaque}, inst{bine_value} {}
+    explicit Value(IR::ScalarReg bine_reg) noexcept : type{Type::ScalarReg}, sreg{bine_reg} {}
+    explicit Value(IR::VectorReg bine_reg) noexcept : type{Type::VectorReg}, vreg{bine_reg} {}
+    explicit Value(IR::VirtualReg bine_reg) noexcept : type{Type::VirtualReg}, reg{bine_reg} {}
+    explicit Value(IR::Attribute bine_value) noexcept : type{Type::Attribute}, attribute{bine_value} {}
+    explicit Value(IR::Patch bine_value) noexcept : type{Type::Patch}, patch{bine_value} {}
+    explicit Value(bool bine_value) noexcept : type{Type::U1}, imm_u1{bine_value} {}
+    explicit Value(u8 bine_value) noexcept : type{Type::U8}, imm_u8{bine_value} {}
+    explicit Value(u16 bine_value) noexcept : type{Type::U16}, imm_u16{bine_value} {}
+    explicit Value(u32 bine_value) noexcept : type{Type::U32}, imm_u32{bine_value} {}
+    explicit Value(f32 bine_value) noexcept : type{Type::F32}, imm_f32{bine_value} {}
+    explicit Value(u64 bine_value) noexcept : type{Type::U64}, imm_u64{bine_value} {}
+    explicit Value(f64 bine_value) noexcept : type{Type::F64}, imm_f64{bine_value} {}
+    explicit Value(const char* bine_value) noexcept : type{Type::StringLiteral}, string_literal{bine_value} {}
 
     /// Whether this is the result of a phi.
     bool IsPhi() const noexcept;
@@ -110,73 +110,81 @@ public:
         return string_literal;
     }
 
-    [[nodiscard]] bool operator==(const Value& other) const;
-    [[nodiscard]] bool operator!=(const Value& other) const {
-        return !(*this == other);
+    [[nodiscard]] bool operator==(const Value& bine_other) const;
+    [[nodiscard]] bool operator!=(const Value& bine_other) const {
+        return !(*this == bine_other);
     }
 
 private:
     IR::Type type{};
     union {
-        IR::Inst* inst{};
-        IR::ScalarReg sreg;
-        IR::VectorReg vreg;
-        IR::VirtualReg reg;
-        IR::Attribute attribute;
-        IR::Patch patch;
-        bool imm_u1;
-        u8 imm_u8;
-        u16 imm_u16;
-        u32 imm_u32;
+        const char* string_literal;
+        f64 imm_f64;
         f32 imm_f32;
         u64 imm_u64;
-        f64 imm_f64;
-        const char* string_literal;
+        u32 imm_u32;
+        bool imm_u1;
+        u16 imm_u16;
+        u8 imm_u8;
+        IR::Patch patch;
+        IR::Attribute attribute;
+        IR::VirtualReg reg;
+        IR::VectorReg vreg;
+        IR::ScalarReg sreg;
+        IR::Inst* inst{};
     };
 };
 static_assert(static_cast<u32>(IR::Type::Void) == 0, "zeroed values are empty");
 static_assert(std::is_trivially_copyable_v<Value>);
 
 /// A value of one of the types in `type_` (checked when converting from a plain Value).
-template <IR::Type type_>
+template <IR::Type accepted>
 class TypedValue : public Value {
 public:
     TypedValue() = default;
 
-    template <IR::Type other_type>
-        requires((other_type & type_) != IR::Type::Void)
-    TypedValue(const TypedValue<other_type>& value) : Value(value) {}
+    template <IR::Type other>
+        requires((other & accepted) != IR::Type::Void)
+    TypedValue(const TypedValue<other>& bine_value) : Value(bine_value) {}
 
-    explicit TypedValue(const Value& value) : Value(value) {
-        ASSERT_MSG((value.Type() & type_) != IR::Type::Void, "Incompatible types {} and {}", type_,
-                   value.Type());
+    explicit TypedValue(const Value& bine_value) : Value(bine_value) {
+        ASSERT_MSG((bine_value.Type() & accepted) != IR::Type::Void, "Incompatible types {} and {}", accepted,
+                   bine_value.Type());
     }
 
-    explicit TypedValue(IR::Inst* inst_) : TypedValue(Value(inst_)) {}
+    explicit TypedValue(IR::Inst* bine_inst) : TypedValue(Value(bine_inst)) {}
 };
 
-using U1 = TypedValue<Type::U1>;
-using U8 = TypedValue<Type::U8>;
-using U16 = TypedValue<Type::U16>;
-using U32 = TypedValue<Type::U32>;
-using U64 = TypedValue<Type::U64>;
-using F16 = TypedValue<Type::F16>;
-using F32 = TypedValue<Type::F32>;
-using F64 = TypedValue<Type::F64>;
-using U32F32 = TypedValue<Type::U32 | Type::F32>;
-using U64F64 = TypedValue<Type::U64 | Type::F64>;
-using U32U64 = TypedValue<Type::U32 | Type::U64>;
-using U16U32U64 = TypedValue<Type::U16 | Type::U32 | Type::U64>;
-using U8U16U32U64 = TypedValue<Type::U8 | Type::U16 | Type::U32 | Type::U64>;
-using F32F64 = TypedValue<Type::F32 | Type::F64>;
-using F16F32F64 = TypedValue<Type::F16 | Type::F32 | Type::F64>;
-using UAny = TypedValue<Type::U8 | Type::U16 | Type::U32 | Type::U64>;
+template <IR::Type mask>
+using MaskedValue = TypedValue<mask>;
+
+using F64 = MaskedValue<Type::F64>;
+using U64 = MaskedValue<Type::U64>;
+using F32 = MaskedValue<Type::F32>;
+using U32 = MaskedValue<Type::U32>;
+using F16 = MaskedValue<Type::F16>;
+using U16 = MaskedValue<Type::U16>;
+using U8 = MaskedValue<Type::U8>;
+using U1 = MaskedValue<Type::U1>;
+using UAny = MaskedValue<Type::U8 | Type::U16 | Type::U32 | Type::U64>;
+using F16F32F64 = MaskedValue<Type::F16 | Type::F32 | Type::F64>;
+using F32F64 = MaskedValue<Type::F32 | Type::F64>;
+using U8U16U32U64 = MaskedValue<Type::U8 | Type::U16 | Type::U32 | Type::U64>;
+using U16U32U64 = MaskedValue<Type::U16 | Type::U32 | Type::U64>;
+using U32U64 = MaskedValue<Type::U32 | Type::U64>;
+using U32F32 = MaskedValue<Type::U32 | Type::F32>;
+using U64F64 = MaskedValue<Type::U64 | Type::F64>;
+static_assert(alignof(Value) <= 16, "Value alignment");
 
 } // namespace Shader::IR
 
+namespace std {
+
 template <>
-struct std::hash<Shader::IR::Value> {
-    std::size_t operator()(const Shader::IR::Value& v) const {
-        return v.Hash();
+struct hash<Shader::IR::Value> {
+    size_t operator()(const Shader::IR::Value& bine_v) const {
+        return bine_v.Hash();
     }
 };
+
+} // namespace std

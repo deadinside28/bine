@@ -5,6 +5,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 
 #include <boost/container/small_vector.hpp>
 
@@ -12,35 +13,38 @@
 #include "shader/ir/value.h"
 
 namespace Shader {
-enum class SharpFetchPostOp : u8;
+enum class SharpFetchPostOp : unsigned char;
 }
 
 namespace Shader::Optimization {
 
 /// The operand of a sharp's post operation: the dword-1 mask or the LOD producer.
 union PostOpData {
-    u32 dw1_mask;
     IR::Value lod_prod{};
+    u32 dw1_mask;
 };
 
 /// The dwords one sharp was read from.
 struct SharpReference {
-    std::array<IR::Value, 8> dwords{};
-    u32 num_dwords{};
-    SharpFetchPostOp post_op{};
     PostOpData post_op_data;
+    SharpFetchPostOp post_op{};
+    u32 num_dwords{};
+    std::array<IR::Value, 8> dwords{};
 };
 
 /// An instruction using resources, with its sharps (image and sampler, or one buffer).
 struct ResourceDiscovery {
     IR::Inst* user{};
     std::array<SharpReference, 2> sharps;
+
+    ResourceDiscovery() = default;
+    explicit ResourceDiscovery(IR::Inst* bine_user) : user{bine_user} {}
 };
 using ResourceDiscoveryList = boost::container::small_vector<ResourceDiscovery, 32>;
 
-inline bool IsBufferAtomic(const IR::Inst& inst) {
+inline bool IsBufferAtomic(const IR::Inst& bine_inst) {
     using enum IR::Opcode;
-    switch (inst.GetOpcode()) {
+    switch (bine_inst.GetOpcode()) {
     case BufferAtomicIAdd32:
     case BufferAtomicIAdd64:
     case BufferAtomicISub32:
@@ -69,9 +73,9 @@ inline bool IsBufferAtomic(const IR::Inst& inst) {
 }
 
 /// Writes the buffer (stores and atomics).
-inline bool IsBufferStore(const IR::Inst& inst) {
+inline bool IsBufferStore(const IR::Inst& bine_inst) {
     using enum IR::Opcode;
-    switch (inst.GetOpcode()) {
+    switch (bine_inst.GetOpcode()) {
     case StoreBufferU8:
     case StoreBufferU16:
     case StoreBufferU32:
@@ -86,14 +90,14 @@ inline bool IsBufferStore(const IR::Inst& inst) {
     case StoreBufferFormatF32:
         return true;
     default:
-        return IsBufferAtomic(inst);
+        return IsBufferAtomic(bine_inst);
     }
 }
 
 /// GDS accesses (append/consume counters and LDS operations flagged GDS).
-inline bool IsDataRingInstruction(const IR::Inst& inst) {
+inline bool IsDataRingInstruction(const IR::Inst& bine_inst) {
     using enum IR::Opcode;
-    switch (inst.GetOpcode()) {
+    switch (bine_inst.GetOpcode()) {
     case DataAppend:
     case DataConsume:
         return true;
@@ -127,15 +131,15 @@ inline bool IsDataRingInstruction(const IR::Inst& inst) {
     case SharedAtomicDec64:
     case SharedAtomicCmpSwap32:
     case SharedAtomicCmpSwap64:
-        return inst.Flags<bool>(); // GDS
+        return bine_inst.Flags<bool>(); // GDS
     default:
         return false;
     }
 }
 
-inline bool IsBufferInstruction(const IR::Inst& inst) {
+inline bool IsBufferInstruction(const IR::Inst& bine_inst) {
     using enum IR::Opcode;
-    switch (inst.GetOpcode()) {
+    switch (bine_inst.GetOpcode()) {
     case LoadBufferU8:
     case LoadBufferU16:
     case LoadBufferU32:
@@ -151,13 +155,13 @@ inline bool IsBufferInstruction(const IR::Inst& inst) {
     case ReadConstBuffer:
         return true;
     default:
-        return IsBufferStore(inst);
+        return IsBufferStore(bine_inst);
     }
 }
 
-inline bool IsImageAtomicInstruction(const IR::Inst& inst) {
+inline bool IsImageAtomicInstruction(const IR::Inst& bine_inst) {
     using enum IR::Opcode;
-    switch (inst.GetOpcode()) {
+    switch (bine_inst.GetOpcode()) {
     case ImageAtomicIAdd32:
     case ImageAtomicSMin32:
     case ImageAtomicUMin32:
@@ -178,9 +182,9 @@ inline bool IsImageAtomicInstruction(const IR::Inst& inst) {
     }
 }
 
-inline bool IsImageInstruction(const IR::Inst& inst) {
+inline bool IsImageInstruction(const IR::Inst& bine_inst) {
     using enum IR::Opcode;
-    switch (inst.GetOpcode()) {
+    switch (bine_inst.GetOpcode()) {
     case ImageRead:
     case ImageWrite:
     case ImageQueryDimensions:
@@ -188,7 +192,7 @@ inline bool IsImageInstruction(const IR::Inst& inst) {
     case ImageSampleRaw:
         return true;
     default:
-        return IsImageAtomicInstruction(inst);
+        return IsImageAtomicInstruction(bine_inst);
     }
 }
 

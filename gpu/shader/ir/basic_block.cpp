@@ -8,86 +8,86 @@
 
 namespace Shader::IR {
 
-Block::Block(Common::ObjectPool<Inst>& inst_pool_) : inst_pool{&inst_pool_} {}
+Block::Block(Common::ObjectPool<Inst>& bine_instPool) : inst_pool{&bine_instPool} {}
 
 Block::~Block() = default;
 
-void Block::AppendNewInst(Opcode op, std::initializer_list<Value> args) {
-    PrependNewInst(end(), op, args);
+void Block::AppendNewInst(Opcode bine_op, std::initializer_list<Value> bine_args) {
+    PrependNewInst(end(), bine_op, bine_args);
 }
 
-Block::iterator Block::PrependNewInst(iterator insertion_point, const Inst& base_inst) {
-    Inst* const inst = inst_pool->Create(base_inst);
-    inst->SetParent(this);
-    return instructions.insert(insertion_point, *inst);
+Block::iterator Block::PrependNewInst(iterator bine_insertionPoint, const Inst& bine_baseInst) {
+    Inst* const bine_inst = inst_pool->Create(bine_baseInst);
+    bine_inst->SetParent(this);
+    return instructions.insert(bine_insertionPoint, *bine_inst);
 }
 
-Block::iterator Block::PrependNewInst(iterator insertion_point, Opcode op,
-                                      std::initializer_list<Value> args, u32 flags) {
-    Inst* const inst = inst_pool->Create(op, flags);
-    inst->SetParent(this);
-    const auto it = instructions.insert(insertion_point, *inst);
-    ASSERT_MSG(inst->NumArgs() == args.size(), "{} arguments for {}", args.size(), op);
-    size_t index = 0;
-    for (const Value& arg : args) {
-        inst->SetArg(index++, arg);
+Block::iterator Block::PrependNewInst(iterator bine_insertionPoint, Opcode bine_op,
+                                      std::initializer_list<Value> bine_args, u32 bine_flags) {
+    Inst* const bine_inst = inst_pool->Create(bine_op, bine_flags);
+    bine_inst->SetParent(this);
+    const auto bine_it = instructions.insert(bine_insertionPoint, *bine_inst);
+    ASSERT_MSG(bine_inst->NumArgs() == bine_args.size(), "{} arguments for {}", bine_args.size(), bine_op);
+    size_t bine_index = 0;
+    for (const Value& bine_arg : bine_args) {
+        bine_inst->SetArg(bine_index++, bine_arg);
     }
-    return it;
+    return bine_it;
 }
 
-void Block::AddBranch(Block* block) {
-    ASSERT_MSG(!std::ranges::contains(imm_successors, block), "successor added twice");
-    ASSERT_MSG(!std::ranges::contains(block->imm_predecessors, this), "predecessor added twice");
-    imm_successors.push_back(block);
-    block->imm_predecessors.push_back(this);
+void Block::AddBranch(Block* bine_block) {
+    ASSERT_MSG(!std::ranges::contains(imm_successors, bine_block), "successor added twice");
+    ASSERT_MSG(!std::ranges::contains(bine_block->imm_predecessors, this), "predecessor added twice");
+    imm_successors.push_back(bine_block);
+    bine_block->imm_predecessors.push_back(this);
 }
 
 namespace {
 
-std::string BlockName(const std::map<const Block*, size_t>& block_to_index, const Block* block) {
-    const auto it = block_to_index.find(block);
-    return it != block_to_index.end() ? fmt::format("${}", it->second)
-                                      : fmt::format("$?{:x}", reinterpret_cast<uintptr_t>(block));
+std::string BlockName(const std::map<const Block*, size_t>& bine_blockToIndex, const Block* bine_block) {
+    const auto bine_it = bine_blockToIndex.find(bine_block);
+    return bine_it != bine_blockToIndex.end() ? fmt::format("${}", bine_it->second)
+                                      : fmt::format("$?{:x}", reinterpret_cast<uintptr_t>(bine_block));
 }
 
-size_t InstNumber(std::map<const Inst*, size_t>& inst_to_index, size_t& inst_index,
-                  const Inst* inst) {
-    const auto [it, inserted] = inst_to_index.emplace(inst, inst_index + 1);
-    inst_index += inserted;
+size_t InstNumber(std::map<const Inst*, size_t>& bine_instToIndex, size_t& bine_instIndex,
+                  const Inst* bine_inst) {
+    const auto [it, inserted] = bine_instToIndex.emplace(bine_inst, bine_instIndex + 1);
+    bine_instIndex += inserted;
     return it->second;
 }
 
-std::string ArgText(std::map<const Inst*, size_t>& inst_to_index, size_t& inst_index,
-                    const Value& arg) {
-    if (arg.IsEmpty()) {
+std::string ArgText(std::map<const Inst*, size_t>& bine_instToIndex, size_t& bine_instIndex,
+                    const Value& bine_arg) {
+    if (bine_arg.IsEmpty()) {
         return "<null>";
     }
-    if (!arg.IsImmediate()) {
-        return fmt::format("%{}", InstNumber(inst_to_index, inst_index, arg.Inst()));
+    if (!bine_arg.IsImmediate()) {
+        return fmt::format("%{}", InstNumber(bine_instToIndex, bine_instIndex, bine_arg.Inst()));
     }
-    switch (arg.Type()) {
+    switch (bine_arg.Type()) {
     case Type::U1:
-        return arg.U1() ? "#true" : "#false";
+        return bine_arg.U1() ? "#true" : "#false";
     case Type::U8:
-        return fmt::format("#{}", arg.U8());
+        return fmt::format("#{}", bine_arg.U8());
     case Type::U16:
-        return fmt::format("#{}", arg.U16());
+        return fmt::format("#{}", bine_arg.U16());
     case Type::U32:
-        return fmt::format("#{}", arg.U32());
+        return fmt::format("#{}", bine_arg.U32());
     case Type::U64:
-        return fmt::format("#{}", arg.U64());
+        return fmt::format("#{}", bine_arg.U64());
     case Type::F32:
-        return fmt::format("#{}", arg.F32());
+        return fmt::format("#{}", bine_arg.F32());
     case Type::ScalarReg:
-        return fmt::format("{}", arg.ScalarReg());
+        return fmt::format("{}", bine_arg.ScalarReg());
     case Type::VectorReg:
-        return fmt::format("{}", arg.VectorReg());
+        return fmt::format("{}", bine_arg.VectorReg());
     case Type::VirtualReg:
-        return fmt::format("{}", arg.VirtualReg());
+        return fmt::format("{}", bine_arg.VirtualReg());
     case Type::Attribute:
-        return fmt::format("{}", arg.Attribute());
+        return fmt::format("{}", bine_arg.Attribute());
     case Type::Patch:
-        return fmt::format("{}", arg.Patch());
+        return fmt::format("{}", bine_arg.Patch());
     default:
         return "<immediate>";
     }
@@ -95,41 +95,41 @@ std::string ArgText(std::map<const Inst*, size_t>& inst_to_index, size_t& inst_i
 
 } // namespace
 
-std::string DumpBlock(const Block& block) {
-    size_t inst_index = 0;
-    std::map<const Inst*, size_t> inst_to_index;
-    return DumpBlock(block, {}, inst_to_index, inst_index);
+std::string DumpBlock(const Block& bine_block) {
+    size_t bine_instIndex = 0;
+    std::map<const Inst*, size_t> bine_instToIndex;
+    return DumpBlock(bine_block, {}, bine_instToIndex, bine_instIndex);
 }
 
-std::string DumpBlock(const Block& block, const std::map<const Block*, size_t>& block_to_index,
-                      std::map<const Inst*, size_t>& inst_to_index, size_t& inst_index) {
-    std::string text = "Block " + BlockName(block_to_index, &block) + " predecessors [";
-    for (size_t i = 0; i < block.ImmPredecessors().size(); ++i) {
-        text += (i ? ", " : "") + BlockName(block_to_index, block.ImmPredecessors()[i]);
+std::string DumpBlock(const Block& bine_block, const std::map<const Block*, size_t>& bine_blockToIndex,
+                      std::map<const Inst*, size_t>& bine_instToIndex, size_t& bine_instIndex) {
+    std::string bine_text = "Block " + BlockName(bine_blockToIndex, &bine_block) + " predecessors [";
+    for (size_t bine_i = 0; bine_i < bine_block.ImmPredecessors().size(); ++bine_i) {
+        bine_text += (bine_i ? ", " : "") + BlockName(bine_blockToIndex, bine_block.ImmPredecessors()[bine_i]);
     }
-    text += "]\n";
-    for (const Inst& inst : block) {
-        const Opcode op = inst.GetOpcode();
-        if (TypeOf(op) != Type::Void) {
-            text += fmt::format("%{:<5} = {}", InstNumber(inst_to_index, inst_index, &inst), op);
+    bine_text += "]\n";
+    for (const Inst& bine_inst : bine_block) {
+        const Opcode bine_op = bine_inst.GetOpcode();
+        if (TypeOf(bine_op) != Type::Void) {
+            bine_text += fmt::format("%{:<5} = {}", InstNumber(bine_instToIndex, bine_instIndex, &bine_inst), bine_op);
         } else {
-            text += fmt::format("         {}", op);
+            bine_text += fmt::format("         {}", bine_op);
         }
-        for (size_t i = 0; i < inst.NumArgs(); ++i) {
-            const Value arg = inst.Arg(i);
-            text += (i ? ", " : " ") + ArgText(inst_to_index, inst_index, arg);
-            if (op == Opcode::Phi) {
-                text += " from " + BlockName(block_to_index, inst.PhiBlock(i));
-            } else if (!AreTypesCompatible(arg.Type(), ArgTypeOf(op, i))) {
-                text += fmt::format(" <type error: {} != {}>", arg.Type(), ArgTypeOf(op, i));
+        for (size_t bine_i = 0; bine_i < bine_inst.NumArgs(); ++bine_i) {
+            const Value bine_arg = bine_inst.Arg(bine_i);
+            bine_text += (bine_i ? ", " : " ") + ArgText(bine_instToIndex, bine_instIndex, bine_arg);
+            if (bine_op == Opcode::Phi) {
+                bine_text += " from " + BlockName(bine_blockToIndex, bine_inst.PhiBlock(bine_i));
+            } else if (!AreTypesCompatible(bine_arg.Type(), ArgTypeOf(bine_op, bine_i))) {
+                bine_text += fmt::format(" <type error: {} != {}>", bine_arg.Type(), ArgTypeOf(bine_op, bine_i));
             }
         }
-        if (TypeOf(op) != Type::Void) {
-            text += fmt::format(" (uses: {})", inst.UseCount());
+        if (TypeOf(bine_op) != Type::Void) {
+            bine_text += fmt::format(" (uses: {})", bine_inst.UseCount());
         }
-        text += '\n';
+        bine_text += '\n';
     }
-    return text;
+    return bine_text;
 }
 
 } // namespace Shader::IR
