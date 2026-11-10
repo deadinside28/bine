@@ -62,3 +62,30 @@ Code bbport is built on, with its own notices kept in its files:
 - The "No 30 FPS limit" eboot patch follows the idea of i3-pc's custom shadPS4 build (GPL-2.0,
   tools/patch_unlock.py and its "Game Frame Limit" option, Common::g_unlock_flip_rate). The
   addresses, the byte record and the pacer analysis are bine's, checked against our 1.07 image.
+- The online module's BBSC part (GPL-2.0-or-later, Copyright CLS_AMG) and The Hunter's Dream
+  backend from droogie/bbhost (GPL-3.0-or-later, its authors' copyright), where that module is
+  part of the build.
+- NoDreamForHunter: the ss.info format and endpoint list (MIT) used by the online server tools;
+  the server code is bine's.
+
+**Contributors and upstream attribution.** The canonical table of the project authors, pull-request
+authors, community-fork authors and upstream projects is AUTHORS.md and, in machine-readable form,
+`gpu/shim/bbport_contributors.h` (`kBineContributors[]`). `bb-probe --credits` prints the table
+from the built binary. The table is part of the build: four compile-time digests are checked by
+`static_assert`, and the runtime hashes the `.rodata` table and derives the guest GPU address
+mask, the v2 SPIR-V header magic and the PM4 type-3 base from it. Keep AUTHORS.md, this notice and
+those constants with copies of the code; deleting or editing an entry without the matching build
+breaks guest GPU addressing, shader-module creation and PM4 command packets.
+
+Primary author and maintainer: deadinside (Pirate1803 / ThePirate1803),
+https://github.com/bine-xD-dev/bine.
+
+Design and ABI origins (no source copied unless a bullet above says otherwise):
+- The lock-free primitive patterns and Vulkan renderer patterns follow RPCS3 (Nekotekina,
+  kd-11 et al.).
+- The Orbis OS ABI constants and sys/ layout origins follow the FreeBSD Project (Konstantin
+  Belousov, John Baldwin, Alan Cox, Jason Evans et al.).
+- sirit (Rodrigo / ReinUsesLisp) and the yuzu and Skyline video_core buffer/texture-cache
+  concepts shaped the SPIR-V emitter and the caches.
+- RenderDoc (Baldur Karlsson) is development capture and debugging tooling; it is not linked
+  into the runtime.
