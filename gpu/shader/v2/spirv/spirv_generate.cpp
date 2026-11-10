@@ -856,7 +856,7 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
     // epilogue belongs here: it rewrites the position the program stored (depth range, then the
     // window-to-clip conversion), never the control flow. A mod's injection runs after it, on
     // the final clip-space position.
-    if (!EmitVertexEpilogue()) {
+    if (!EmitVertexEpilogue() || !EmitFragmentMotion()) {
         if (error != nullptr) {
             error->reason = reason_;
             error->detail = detail_;

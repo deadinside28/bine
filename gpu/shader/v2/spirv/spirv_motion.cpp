@@ -146,4 +146,71 @@ bool Builder::EmitVertexMotion() {
     return true;
 }
 
+bool Builder::EmitFragmentMotion() {
+    if (stage_ != Stage::Fragment || fragment_ == nullptr || !fragment_->motion_vectors ||
+        mrt_outputs_.contains(::Shader::MotionVectors::Output)) {
+        return true;
+    }
+    const Sirit::Id f32_type = T(Basic::F32);
+    const Sirit::Id u32_type = T(Basic::U32);
+    const Sirit::Id bool_type = T(Basic::Bool);
+    const Sirit::Id vec4 = Vec(f32_type, 4);
+    const Sirit::Id vec2 = Vec(f32_type, 2);
+    const Sirit::Id uvec2 = Vec(u32_type, 2);
+
+    const Sirit::Id in_ptr = Ptr(spv::StorageClass::Input, vec4);
+    const Sirit::Id cur_var = module_.AddGlobalVariable(in_ptr, spv::StorageClass::Input);
+    module_.Name(cur_var, "mv_in_cur");
+    module_.Decorate(cur_var, spv::Decoration::Location, ::Shader::MotionVectors::CurrentLocation);
+    AddInterface(cur_var);
+
+    const Sirit::Id prev_var = module_.AddGlobalVariable(in_ptr, spv::StorageClass::Input);
+    module_.Name(prev_var, "mv_in_prev");
+    module_.Decorate(prev_var, spv::Decoration::Location,
+                     ::Shader::MotionVectors::PreviousLocation);
+    AddInterface(prev_var);
+
+    const Sirit::Id out_ptr = Ptr(spv::StorageClass::Output, uvec2);
+    const Sirit::Id out_var = module_.AddGlobalVariable(out_ptr, spv::StorageClass::Output);
+    module_.Name(out_var, "motion_vector");
+    module_.Decorate(out_var, spv::Decoration::Location, ::Shader::MotionVectors::Output);
+    AddInterface(out_var);
+
+    const Sirit::Id current = module_.OpLoad(vec4, cur_var);
+    const Sirit::Id previous = module_.OpLoad(vec4, prev_var);
+    const Sirit::Id xscale = ViewportPushValue(2);
+    const Sirit::Id yscale = ViewportPushValue(3);
+    const auto ndc = [&](Sirit::Id clip, u32 component) {
+        return module_.OpFDiv(f32_type, module_.OpCompositeExtract(f32_type, clip, component),
+                              module_.OpCompositeExtract(f32_type, clip, 3u));
+    };
+    const Sirit::Id dx = module_.OpFMul(
+        f32_type, module_.OpFSub(f32_type, ndc(previous, 0u), ndc(current, 0u)), xscale);
+    const Sirit::Id dy = module_.OpFMul(
+        f32_type, module_.OpFSub(f32_type, ndc(previous, 1u), ndc(current, 1u)), yscale);
+    const Sirit::Id zero = ConstF32(0.0f);
+    const Sirit::Id epsilon = ConstF32(1e-5f);
+    const Sirit::Id previous_w = module_.OpCompositeExtract(f32_type, previous, 3u);
+    const Sirit::Id current_w = module_.OpCompositeExtract(f32_type, current, 3u);
+    const Sirit::Id front = module_.OpLogicalAnd(
+        bool_type, module_.OpFOrdGreaterThan(bool_type, previous_w, epsilon),
+        module_.OpFOrdGreaterThan(bool_type, current_w, epsilon));
+    const Sirit::Id valid = module_.OpSelect(
+        f32_type, front, module_.OpCompositeExtract(f32_type, previous, 2u), zero);
+    const Sirit::Id depth = FragCoordComponent(2u);
+    const Sirit::Id vector = module_.OpCompositeConstruct(
+        vec2, module_.OpSelect(f32_type, front, dx, zero),
+        module_.OpSelect(f32_type, front, dy, zero));
+    const Sirit::Id written =
+        module_.OpFOrdGreaterThan(bool_type, valid, ConstF32(0.99f));
+    const Sirit::Id depth_masked = module_.OpBitwiseAnd(
+        u32_type, module_.OpBitcast(u32_type, depth), ConstU32(0x7fffffffu));
+    const Sirit::Id written_bits =
+        module_.OpSelect(u32_type, written, ConstU32(0x80000000u), ConstU32(0u));
+    const Sirit::Id depth_bits = module_.OpBitwiseOr(u32_type, depth_masked, written_bits);
+    module_.OpStore(out_var, module_.OpCompositeConstruct(
+                                 uvec2, module_.OpPackHalf2x16(u32_type, vector), depth_bits));
+    return true;
+}
+
 } // namespace GcnV2::Spirv

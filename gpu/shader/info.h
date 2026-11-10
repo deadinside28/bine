@@ -226,20 +226,20 @@ struct Info : InfoPersistent {
         return found;
     }
     std::span<const u32> UserData() const noexcept {
-        if (const auto* s = Snapshot(); s != nullptr) [[unlikely]] {
+        if (const auto* s = Snapshot(); s != nullptr) {
             return {s->user_data, s->user_data_size};
         }
         return user_data;
     }
     std::span<const u32> FlatUserData() const noexcept {
-        if (const auto* s = Snapshot(); s != nullptr) [[unlikely]] {
+        if (const auto* s = Snapshot(); s != nullptr) {
             return {s->flat, s->flat_size};
         }
         return flattened_ud_buf;
     }
 
     VAddr ProgramBase() const noexcept {
-        if (const auto* s = Snapshot(); s != nullptr) [[unlikely]] {
+        if (const auto* s = Snapshot(); s != nullptr) {
             return s->pgm_base;
         }
         return pgm_base;
