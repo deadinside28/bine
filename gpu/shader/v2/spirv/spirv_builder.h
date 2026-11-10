@@ -280,8 +280,10 @@ private:
     /// The dense index of a plan buffer slot among the plan's buffers (the row's entry order).
     [[nodiscard]] u32 TableBufferIndex(u32 slot) const;
     Sirit::Id ImageCoordinate(const Ir::Inst& inst, const Ir::MemInfo& mem, bool arrayed,
-                              bool integer, u32 base);
-    Sirit::Id LodValue(const Ir::Inst& inst, const Ir::MemInfo& mem, bool arrayed);
+                              const ImageSpecialization* spec, bool integer, u32 base,
+                              bool cube_sample);
+    Sirit::Id LodValue(const Ir::Inst& inst, const Ir::MemInfo& mem, bool arrayed,
+                       const ImageSpecialization* spec);
     Sirit::Id LdsVar();
     Sirit::Id UnpackHalf(Sirit::Id bits, bool high);
     /// One 16-bit component of a compressed EXP pair, unpacked by the color target's export
@@ -321,6 +323,14 @@ private:
     Sirit::Id BindlessSamplerArray(Sirit::Id element);
     Sirit::Id BindlessIndex(bool image, u32 ordinal);
     Sirit::Id ImageType(const Plan::Resource& resource);
+    [[nodiscard]] const ImageSpecialization* ImageSpec(u32 slot) const noexcept {
+        return slot < image_specs_.size() ? image_specs_[slot] : nullptr;
+    }
+    /// The sampled type of one image operation: float, uint or int texels.
+    Sirit::Id ImageSampledType(const ImageSpecialization* spec);
+    /// The VGPR bits of a sampled/fetched component: an integer texel is bitcast, as the old
+    /// backend reads integer images into the float VGPRs.
+    Sirit::Id ImageResultBits(Sirit::Id value, const ImageSpecialization* spec);
     Sirit::Id VertexInputVar(u32 vgpr);
     /// The entry value of a vertex-class VGPR: an attribute the fetch shader loads, or the old
     /// prologue's vertex/instance id (v0..v3).
@@ -415,6 +425,8 @@ private:
     const TessellationInfo* tess_ = nullptr;
     const VertexStageInfo* vertex_ = nullptr;
     const FragmentStageInfo* fragment_ = nullptr;
+    /// Per plan slot: the stage's image specialization, or null for the default 2-D form.
+    std::vector<const ImageSpecialization*> image_specs_;
     const Inject::Program* injection_ = nullptr;
     const BindlessInfo* bindless_ = nullptr;
     /// BB_V2_TABLE: PushData, the V# addresses and their sizes come from the row named by the

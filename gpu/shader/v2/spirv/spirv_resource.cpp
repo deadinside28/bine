@@ -251,15 +251,60 @@ Sirit::Id Builder::BufferForMemElements(const Ir::Inst& inst, const Ir::MemInfo&
     return var;
 }
 
+Sirit::Id Builder::ImageSampledType(const ImageSpecialization* spec) {
+    if (spec == nullptr) {
+        return T(Basic::F32);
+    }
+    switch (spec->sample) {
+    case ImageSampleClass::UInt:
+        return T(Basic::U32);
+    case ImageSampleClass::SInt:
+        return T(Basic::I32);
+    case ImageSampleClass::Float:
+        break;
+    }
+    return T(Basic::F32);
+}
+
+Sirit::Id Builder::ImageResultBits(Sirit::Id value, const ImageSpecialization* spec) {
+    if (spec == nullptr || spec->sample == ImageSampleClass::Float ||
+        spec->sample == ImageSampleClass::UInt) {
+        // Float texels are already the VGPR float bits; a U32 texel's bits are the same word.
+        return spec != nullptr && spec->sample == ImageSampleClass::UInt
+                   ? value
+                   : module_.OpBitcast(T(Basic::U32), value);
+    }
+    return module_.OpBitcast(T(Basic::U32), value);
+}
+
 Sirit::Id Builder::ImageType(const Plan::Resource& resource) {
+    const ImageSpecialization* spec = ImageSpec(resource.slot);
     const bool storage = (resource.usage & Plan::UsageStore) != 0 &&
                          (resource.usage & (Plan::UsageSample | Plan::UsageGather |
                                             Plan::UsageLoad)) == 0;
-    const bool arrayed = (resource.usage & Plan::UsageArray) != 0;
+    // A cube T# is a 2-D array view whether or not the instruction carries DA: the hardware
+    // turns (ma, sc, tc) into (s, t, face).
+    const bool arrayed = spec != nullptr
+                             ? spec->arrayed
+                             : (resource.usage & Plan::UsageArray) != 0;
+    spv::Dim dim = spv::Dim::Dim2D;
+    if (spec != nullptr) {
+        dim = spec->dim == ImageDim::Dim1D   ? spv::Dim::Dim1D
+              : spec->dim == ImageDim::Dim3D ? spv::Dim::Dim3D
+                                             : spv::Dim::Dim2D;
+    }
     // A compare (PCF) sample uses OpImage*Dref*, which requires a depth image. Depth = 1 also
     // permits ordinary sampling of the same image, so one descriptor still serves both uses.
-    const u32 depth = !storage && (resource.usage & Plan::UsageCompare) != 0 ? 1u : 0u;
-    return module_.TypeImage(T(Basic::F32), spv::Dim::Dim2D, depth, arrayed, false,
+    const u32 depth = !storage && dim == spv::Dim::Dim2D &&
+                              (resource.usage & Plan::UsageCompare) != 0
+                          ? 1u
+                          : 0u;
+    // SPIR-V keeps the 1-D dimension outside the core Shader capability: a sampled 1-D view
+    // needs Sampled1D, a storage one Image1D. The other dimensions this emitter uses are core.
+    if (dim == spv::Dim::Dim1D) {
+        module_.AddCapability(storage ? spv::Capability::Image1D : spv::Capability::Sampled1D);
+    }
+    return module_.TypeImage(ImageSampledType(spec), dim, depth, arrayed, false,
                              storage ? 2 : 1,
                              // A storage image is declared format-less: the guest T# format is
                              // per dispatch and the binder's view carries it (as the old
@@ -376,12 +421,15 @@ Sirit::Id Builder::BindlessIndex(bool image, u32 ordinal) {
 }
 
 Sirit::Id Builder::LoadImage(u32 slot, Sirit::Id image_type) {
-    if (bindless_ != nullptr) {
+    const Plan::Resource& resource = plan_.resources[slot];
+    // A 1-D/3-D/cube/integer image keeps its set-0 descriptor; the stage's plain 2-D images stay
+    // in the set-1 arrays (the dense ordinal still counts every plan image, as the binder does).
+    if (bindless_ != nullptr &&
+        ImageBindlessEligible(resource, ImageSpec(slot))) {
         const u32 ordinal = BindlessOrdinal(slot, Plan::ResourceKind::Image);
         if (ordinal >= bindless_->image_count) {
             return {};
         }
-        const Plan::Resource& resource = plan_.resources[slot];
         const auto kind = ::Shader::AbiV2::BindlessKind(
             (resource.usage & Plan::UsageArray) != 0, (resource.usage & Plan::UsageCompare) != 0);
         const Sirit::Id array = BindlessImageArray(kind, image_type);
@@ -425,10 +473,11 @@ bool Builder::DeclareResources() {
         std::array<Sirit::Id, ::Shader::AbiV2::BindlessImageKindCount> first_image_type{};
         for (const auto& resource : plan_.resources) {
             if (resource.kind == Plan::ResourceKind::Image) {
-                const bool storage = (resource.usage & Plan::UsageStore) != 0;
-                if (storage || (resource.usage & (Plan::UsageSample | Plan::UsageGather |
-                                                  Plan::UsageLoad)) == 0) {
-                    return Fail("bindless_type", "an image is not a sampled image");
+                // The dense ordinal counts every plan image (the binder increments it for the
+                // set-0 ones too), but only the plain 2-D float images live in the arrays.
+                ++images;
+                if (!ImageBindlessEligible(resource, ImageSpec(resource.slot))) {
+                    continue;
                 }
                 const auto kind = ::Shader::AbiV2::BindlessKind(
                     (resource.usage & Plan::UsageArray) != 0,
@@ -440,7 +489,6 @@ bool Builder::DeclareResources() {
                 } else if (type.value != first.value) {
                     return Fail("bindless_type", "image types differ within one array");
                 }
-                ++images;
             } else if (resource.kind == Plan::ResourceKind::Sampler) {
                 ++samplers;
             }
@@ -452,11 +500,13 @@ bool Builder::DeclareResources() {
     return true;
 }
 
-bool BindlessCompatible(const Plan::Plan& plan, Stage stage) {
+bool BindlessCompatible(const Plan::Plan& plan, Stage stage,
+                        const std::vector<ImageSpecialization>* images_specs) {
     if (stage != Stage::Fragment) {
         return false;
     }
     u32 images = 0;
+    u32 eligible_images = 0;
     u32 samplers = 0;
     for (const auto& resource : plan.resources) {
         if (resource.kind == Plan::ResourceKind::Image) {
@@ -466,14 +516,18 @@ bool BindlessCompatible(const Plan::Plan& plan, Stage stage) {
                 return false;
             }
             ++images;
+            if (ImageBindlessEligible(
+                    resource, FindImageSpecialization(images_specs, resource.slot))) {
+                ++eligible_images;
+            }
         } else if (resource.kind == Plan::ResourceKind::Sampler) {
             ++samplers;
         }
     }
-    // The images may mix plain 2D, 2D array (cubes) and depth compare: set 1 has one array per
-    // element type, and the module picks the array from the plan's usage flags. An image-less
-    // program gains nothing from the arrays.
-    return images != 0 && images <= ::Shader::AbiV2::BindlessMaxStageImages &&
+    // The images may mix plain 2D, 2D array, depth compare and the extended forms: set 1 has one
+    // array per plain element type, and a 1-D/3-D/cube/integer image stays on set 0 while the
+    // rest of the stage keeps the arrays. An image-less program gains nothing from them.
+    return eligible_images != 0 && images <= ::Shader::AbiV2::BindlessMaxStageImages &&
            samplers <= ::Shader::AbiV2::BindlessMaxStageSamplers;
 }
 
