@@ -1,15 +1,20 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-// bine-replay: an offline reader for the compact `.binecap` capture (gpu/capture/binecap.h).
-// It translates the captured GCN programs with the v2 compiler and prints the resource/motion/
-// upscale plan. No game, no guest image, no Vulkan device.
+// bine-replay: an offline reader for the compact captures (gpu/capture/binecap.h and
+// gpu/capture/btrace.h). It translates the captured GCN programs with the v2 compiler and prints
+// the resource/motion/upscale plan; a `.btrace` also gets its environment/frame summary and the
+// pixel compare. No game, no guest image, no Vulkan device.
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -18,6 +23,8 @@
 #include <xxhash.h>
 
 #include "capture/binecap.h"
+#include "capture/btrace.h"
+#include "capture/image_diff.h"
 #include "gcn/sharps.h"
 #include "shader/v2/pipeline.h"
 
@@ -28,6 +35,7 @@
 namespace {
 
 namespace Cap = BineCap;
+namespace Trace = BineTrace;
 using GcnV2::Plan::CameraLayout;
 using GcnV2::Plan::MotionPlan;
 using GcnV2::Plan::UpscaleHints;
@@ -37,6 +45,88 @@ int failures = 0;
 void Fail(const std::string& message) {
     std::fprintf(stderr, "bine-replay: %s\n", message.c_str());
     ++failures;
+}
+
+bool ReadBytes(const std::string& path, u64 limit, std::vector<u8>& out, std::string& error) {
+    std::ifstream stream(path, std::ios::binary | std::ios::ate);
+    if (!stream) {
+        error = "cannot open " + path;
+        return false;
+    }
+    const std::streamoff size = stream.tellg();
+    if (size <= 0 || u64(size) > limit) {
+        error = path + ": file size is out of range";
+        return false;
+    }
+    out.resize(size_t(size));
+    stream.seekg(0);
+    stream.read(reinterpret_cast<char*>(out.data()), std::streamsize(out.size()));
+    if (!stream) {
+        error = path + ": failed to read";
+        return false;
+    }
+    return true;
+}
+
+enum class Container { BineCap, BineTrace };
+
+/// Read the container magic, not the extension: a trace may be named either way in a pipeline.
+bool Sniff(const std::string& path, Container& out, std::string& error) {
+    std::ifstream stream(path, std::ios::binary);
+    if (!stream) {
+        error = "cannot open " + path;
+        return false;
+    }
+    std::array<u8, 8> magic{};
+    stream.read(reinterpret_cast<char*>(magic.data()), std::streamsize(magic.size()));
+    if (stream.gcount() != std::streamsize(magic.size())) {
+        error = path + ": file is shorter than its magic";
+        return false;
+    }
+    if (std::equal(Cap::Magic.begin(), Cap::Magic.end(), magic.begin())) {
+        out = Container::BineCap;
+        return true;
+    }
+    if (std::equal(Trace::Magic.begin(), Trace::Magic.end(), magic.begin())) {
+        out = Container::BineTrace;
+        return true;
+    }
+    error = path + ": unknown container magic (expected BINECAP or BTRACE)";
+    return false;
+}
+
+void PrintEnvironment(const Trace::Environment& environment) {
+    std::printf("  environment: gpu=\"%s\" vendor=0x%04x device=0x%04x driver=0x%08x "
+                "bine=%s git=%s switches=%zu\n",
+                environment.gpu_name.c_str(), environment.vendor_id, environment.device_id,
+                environment.driver_version, environment.bine_version.c_str(),
+                environment.git_hash.c_str(), environment.switches.size());
+    for (const Trace::Switch& entry : environment.switches) {
+        std::printf("    switch %s=%s\n", entry.name.c_str(), entry.value.c_str());
+    }
+}
+
+void PrintFrame(const Trace::Frame& frame) {
+    std::printf("  frame: number=%llu fps_x100=%llu draws=%llu v2_draws=%llu "
+                "stage_a_us_x100=%llu stage_b_us_x100=%llu vram_used_mb=%llu "
+                "ring_submits=%llu ring_waits=%llu gpu_waits=%llu\n",
+                (unsigned long long)frame.frame_number, (unsigned long long)frame.fps_x100,
+                (unsigned long long)frame.draws, (unsigned long long)frame.v2_draws,
+                (unsigned long long)frame.stage_a_us_x100,
+                (unsigned long long)frame.stage_b_us_x100,
+                (unsigned long long)frame.vram_used_mb,
+                (unsigned long long)frame.ring_submits,
+                (unsigned long long)frame.ring_waits, (unsigned long long)frame.gpu_waits);
+}
+
+void PrintImages(const std::vector<Trace::ReferenceImage>& images) {
+    std::printf("  references: %zu\n", images.size());
+    for (size_t i = 0; i < images.size(); ++i) {
+        const Trace::ReferenceImage& image = images[i];
+        std::printf("    [%zu] name=\"%s\" %ux%u format=RGBA8 pixels=%zu hash=%016llx\n", i,
+                    image.name.c_str(), image.width, image.height, image.pixels.size(),
+                    (unsigned long long)image.pixel_hash);
+    }
 }
 
 GcnV2::Spirv::Stage V2Stage(Cap::Stage stage) {
@@ -268,50 +358,114 @@ void PrintPlan(const Compiled& compiled) {
                 MaskBits(plan.upscale.sampler_surface_mask));
 }
 
+void CompileAndPrint(const Cap::Record& record, size_t index) {
+    const Compiled compiled = Compile(record);
+    PrintRecord(record, index);
+    if (!compiled.translation.ok) {
+        std::printf("     compile: refused reason=%s detail=%s\n",
+                    compiled.translation.reason.c_str(), compiled.translation.detail.c_str());
+        ++failures;
+        return;
+    }
+    std::printf("     compile: ok time_us=%.1f spirv=%zu words (%zu B) %s\n", compiled.micros,
+                compiled.translation.spirv.size(),
+                compiled.translation.spirv.size() * sizeof(u32), compiled.validation.c_str());
+    if (!compiled.valid) {
+        ++failures;
+    }
+    PrintPlan(compiled);
+}
+
+int CompileAll(const Cap::File& file) {
+    for (size_t i = 0; i < file.records.size(); ++i) {
+        CompileAndPrint(file.records[i], i);
+    }
+    return failures == 0 ? 0 : 1;
+}
+
 int Inspect(const std::string& path) {
-    Cap::File file;
+    Container container;
     std::string error;
-    if (!Cap::Load(path, file, &error)) {
+    if (!Sniff(path, container, error)) {
         Fail(error);
         return 1;
     }
-    std::printf("binecap %s: records=%zu integrity=xxh3-ok\n", path.c_str(),
-                file.records.size());
-    for (size_t i = 0; i < file.records.size(); ++i) {
-        PrintRecord(file.records[i], i);
+    if (container == Container::BineCap) {
+        Cap::File file;
+        if (!Cap::Load(path, file, &error)) {
+            Fail(error);
+            return 1;
+        }
+        std::printf("binecap %s: records=%zu integrity=xxh3-ok\n", path.c_str(),
+                    file.records.size());
+        for (size_t i = 0; i < file.records.size(); ++i) {
+            PrintRecord(file.records[i], i);
+        }
+        return 0;
     }
-    return 0;
+    std::vector<u8> data;
+    if (!ReadBytes(path, Trace::MaxFileBytes, data, error)) {
+        Fail(error);
+        return 1;
+    }
+    Trace::Header header;
+    if (!Trace::ReadHeader(data, header, &error)) {
+        Fail(path + ": " + error);
+        return 1;
+    }
+    Trace::File trace;
+    if (!Trace::Deserialize(data, trace, &error)) {
+        Fail(path + ": " + error);
+        return 1;
+    }
+    std::printf("btrace %s: version=%u sections=%u integrity=xxh3-ok\n", path.c_str(),
+                header.version, header.section_count);
+    if (trace.environment.has_value()) {
+        PrintEnvironment(*trace.environment);
+    } else {
+        std::printf("  environment: absent\n");
+    }
+    if (trace.frame.has_value()) {
+        PrintFrame(*trace.frame);
+    } else {
+        std::printf("  frame: absent\n");
+    }
+    PrintImages(trace.images);
+    std::printf("  shaders: records=%zu\n", trace.shaders.records.size());
+    return CompileAll(trace.shaders);
 }
 
 int CompileFile(const std::string& path) {
-    Cap::File file;
+    Container container;
     std::string error;
-    if (!Cap::Load(path, file, &error)) {
+    if (!Sniff(path, container, error)) {
         Fail(error);
         return 1;
     }
-    std::printf("binecap %s: records=%zu\n", path.c_str(), file.records.size());
-    for (size_t i = 0; i < file.records.size(); ++i) {
-        const Cap::Record& record = file.records[i];
-        const Compiled compiled = Compile(record);
-        PrintRecord(record, i);
-        if (!compiled.translation.ok) {
-            std::printf("     compile: refused reason=%s detail=%s\n",
-                        compiled.translation.reason.c_str(),
-                        compiled.translation.detail.c_str());
-            ++failures;
-        } else {
-            std::printf("     compile: ok time_us=%.1f spirv=%zu words (%zu B) %s\n",
-                        compiled.micros, compiled.translation.spirv.size(),
-                        compiled.translation.spirv.size() * sizeof(u32),
-                        compiled.validation.c_str());
-            if (!compiled.valid) {
-                ++failures;
-            }
-            PrintPlan(compiled);
+    if (container == Container::BineCap) {
+        Cap::File file;
+        if (!Cap::Load(path, file, &error)) {
+            Fail(error);
+            return 1;
         }
+        std::printf("binecap %s: records=%zu\n", path.c_str(), file.records.size());
+        return CompileAll(file);
     }
-    return failures == 0 ? 0 : 1;
+    Trace::File trace;
+    if (!Trace::Load(path, trace, &error)) {
+        Fail(error);
+        return 1;
+    }
+    std::printf("btrace %s: integrity=xxh3-ok\n", path.c_str());
+    if (trace.environment.has_value()) {
+        PrintEnvironment(*trace.environment);
+    }
+    if (trace.frame.has_value()) {
+        PrintFrame(*trace.frame);
+    }
+    PrintImages(trace.images);
+    std::printf("  shaders: records=%zu\n", trace.shaders.records.size());
+    return CompileAll(trace.shaders);
 }
 
 bool SameRecord(const Cap::Record& a, const Cap::Record& b, std::string& what) {
@@ -340,17 +494,7 @@ bool SameRecord(const Cap::Record& a, const Cap::Record& b, std::string& what) {
     return false;
 }
 
-int Diff(const std::string& path_a, const std::string& path_b) {
-    Cap::File a, b;
-    std::string error;
-    if (!Cap::Load(path_a, a, &error)) {
-        Fail(path_a + ": " + error);
-        return 1;
-    }
-    if (!Cap::Load(path_b, b, &error)) {
-        Fail(path_b + ": " + error);
-        return 1;
-    }
+int DiffShaders(const Cap::File& a, const Cap::File& b) {
     if (a.records.size() != b.records.size()) {
         std::printf("diff: record count %zu != %zu\n", a.records.size(), b.records.size());
         return 1;
@@ -396,6 +540,61 @@ int Diff(const std::string& path_a, const std::string& path_b) {
     return failures == 0 ? 0 : 1;
 }
 
+int DiffTraces(const Trace::File& a, const Trace::File& b) {
+    std::printf("environment: %s\n", a.environment == b.environment ? "identical" : "differs");
+    std::printf("frame: %s\n", a.frame == b.frame ? "identical" : "differs");
+    if (a.environment != b.environment || a.frame != b.frame) {
+        ++failures;
+    }
+    if (a.images.size() != b.images.size()) {
+        std::printf("references: count %zu != %zu\n", a.images.size(), b.images.size());
+        ++failures;
+    } else {
+        for (size_t i = 0; i < a.images.size(); ++i) {
+            if (!(a.images[i] == b.images[i])) {
+                std::printf("references[%zu]: differs\n", i);
+                ++failures;
+            }
+        }
+    }
+    return DiffShaders(a.shaders, b.shaders);
+}
+
+int Diff(const std::string& path_a, const std::string& path_b) {
+    Container container_a = Container::BineCap, container_b = Container::BineCap;
+    std::string error;
+    if (!Sniff(path_a, container_a, error) || !Sniff(path_b, container_b, error)) {
+        Fail(error);
+        return 1;
+    }
+    if (container_a != container_b) {
+        Fail("cannot diff a .binecap against a .btrace");
+        return 1;
+    }
+    if (container_a == Container::BineCap) {
+        Cap::File a, b;
+        if (!Cap::Load(path_a, a, &error)) {
+            Fail(path_a + ": " + error);
+            return 1;
+        }
+        if (!Cap::Load(path_b, b, &error)) {
+            Fail(path_b + ": " + error);
+            return 1;
+        }
+        return DiffShaders(a, b);
+    }
+    Trace::File a, b;
+    if (!Trace::Load(path_a, a, &error)) {
+        Fail(path_a + ": " + error);
+        return 1;
+    }
+    if (!Trace::Load(path_b, b, &error)) {
+        Fail(path_b + ": " + error);
+        return 1;
+    }
+    return DiffTraces(a, b);
+}
+
 int PackRaw(const std::string& stage_text, const std::string& input, const std::string& output) {
     Cap::Stage stage{};
     if (!Cap::ParseStage(stage_text, stage)) {
@@ -437,11 +636,106 @@ int PackRaw(const std::string& stage_text, const std::string& input, const std::
     return 0;
 }
 
+bool ParseDouble(const char* text, double& out) {
+    char* end = nullptr;
+    const double value = std::strtod(text, &end);
+    if (end == text || *end != '\0' || !std::isfinite(value)) {
+        return false;
+    }
+    out = value;
+    return true;
+}
+
+int CompareImage(int argc, char** argv) {
+    if (argc < 4) {
+        Fail("--compare-image needs <candidate.ppm> and <reference.ppm>");
+        return 2;
+    }
+    const std::string candidate_path = argv[2];
+    const std::string reference_path = argv[3];
+    double min_ssim = 0.995;
+    double max_flip = 0.02;
+    std::optional<std::string> diff_out;
+    for (int i = 4; i < argc; ++i) {
+        const std::string_view flag = argv[i];
+        if (flag != "--min-ssim" && flag != "--max-flip" && flag != "--diff-out") {
+            Fail("unknown --compare-image option '" + std::string(flag) + "'");
+            return 2;
+        }
+        if (i + 1 >= argc) {
+            Fail("option '" + std::string(flag) + "' needs a value");
+            return 2;
+        }
+        if (flag == "--diff-out") {
+            diff_out = argv[++i];
+            continue;
+        }
+        double value = 0.0;
+        if (!ParseDouble(argv[++i], value)) {
+            Fail("option '" + std::string(flag) + "' needs a finite number");
+            return 2;
+        }
+        if (flag == "--min-ssim") {
+            min_ssim = value;
+        } else {
+            max_flip = value;
+        }
+    }
+
+    ImageDiff::Image candidate, reference;
+    std::string error;
+    if (!ImageDiff::Load(candidate_path, candidate, &error)) {
+        Fail(candidate_path + ": " + error);
+        return 1;
+    }
+    if (!ImageDiff::Load(reference_path, reference, &error)) {
+        Fail(reference_path + ": " + error);
+        return 1;
+    }
+    ImageDiff::Metrics metrics;
+    if (!ImageDiff::Compare(candidate, reference, metrics, &error)) {
+        Fail(error);
+        return 1;
+    }
+    char psnr[32] = {};
+    if (std::isinf(metrics.psnr)) {
+        std::snprintf(psnr, sizeof(psnr), "inf");
+    } else {
+        std::snprintf(psnr, sizeof(psnr), "%.4f", metrics.psnr);
+    }
+    std::printf("compare-image: size=%ux%u max_abs_diff=%u mean_abs_error=%.4f "
+                "differing_pixels=%llu (%.4f%%) psnr=%s ssim=%.6f delta_e=%.6f\n",
+                candidate.width, candidate.height, metrics.max_abs_diff,
+                metrics.mean_abs_error, (unsigned long long)metrics.differing_pixels,
+                metrics.differing_fraction * 100.0, psnr, metrics.ssim, metrics.delta_e);
+    if (diff_out.has_value()) {
+        const ImageDiff::Image map = ImageDiff::DiffMap(candidate, reference);
+        if (!ImageDiff::SavePpm(*diff_out, map, &error)) {
+            Fail(error);
+            return 1;
+        }
+        std::printf("diff map: %s\n", diff_out->c_str());
+    }
+    const bool ssim_ok = metrics.ssim >= min_ssim;
+    const bool flip_ok = metrics.delta_e <= max_flip;
+    std::printf("thresholds: ssim>=%.6f (%s) delta_e<=%.6f (%s)\n", min_ssim,
+                ssim_ok ? "ok" : "FAIL", max_flip, flip_ok ? "ok" : "FAIL");
+    if (!ssim_ok || !flip_ok) {
+        std::printf("result=FAIL\n");
+        return 1;
+    }
+    std::printf("result=PASS\n");
+    return 0;
+}
+
 void Usage() {
     std::fprintf(stderr,
-                 "usage: bine-replay --inspect <file.binecap>\n"
-                 "       bine-replay --compile <file.binecap>\n"
+                 "usage: bine-replay --inspect <file.binecap|file.btrace>\n"
+                 "       bine-replay --compile <file.binecap|file.btrace>\n"
                  "       bine-replay --diff <a.binecap> <b.binecap>\n"
+                 "       bine-replay --diff <a.btrace> <b.btrace>\n"
+                 "       bine-replay --compare-image <candidate.ppm> <reference.ppm> "
+                 "[--min-ssim 0.995] [--max-flip 0.02] [--diff-out <diff.ppm>]\n"
                  "       bine-replay --pack-raw <vs|ps|cs|gs|hs|ds> <shader.bin> -o "
                  "<out.binecap>\n");
 }
@@ -449,7 +743,7 @@ void Usage() {
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 3) {
+    if (argc < 2) {
         Usage();
         return 2;
     }
@@ -462,6 +756,9 @@ int main(int argc, char** argv) {
     }
     if (command == "--diff" && argc == 4) {
         return Diff(argv[2], argv[3]);
+    }
+    if (command == "--compare-image") {
+        return CompareImage(argc, argv);
     }
     if (command == "--pack-raw" && argc == 6 && std::string_view(argv[4]) == "-o") {
         return PackRaw(argv[2], argv[3], argv[5]);
