@@ -98,6 +98,17 @@ Builder::Builder(const Ir::Program& program, const Cfg::Program& cfg,
     value_ready_.assign(program.values.size(), 0);
     block_labels_.resize(program.blocks.size());
     cfg_labels_.assign(cfg.blocks.size(), {});
+    image_specs_.assign(plan.resources.size(), nullptr);
+    const std::vector<ImageSpecialization>* images =
+        vertex_ != nullptr ? &vertex_->images
+                           : fragment_ != nullptr ? &fragment_->images : nullptr;
+    if (images != nullptr) {
+        for (const auto& spec : *images) {
+            if (spec.slot < image_specs_.size()) {
+                image_specs_[spec.slot] = &spec;
+            }
+        }
+    }
 }
 
 bool Builder::Fail(std::string reason, std::string detail) {
@@ -222,15 +233,39 @@ bool Builder::MemorySupported(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         if (mem.kind == Ir::MemKind::ImageGather && std::popcount(mem.dmask) != 1) {
             return Fail("image_dmask", "gather needs exactly one channel");
         }
-        const bool arrayed = (mem.flags & Ir::MemDa) != 0 ||
-                             (!fallback && (resource->usage & Plan::UsageArray) != 0);
+        const ImageSpecialization* spec =
+            fallback ? nullptr : ImageSpec(resource->slot);
+        const bool arrayed = spec != nullptr
+                                 ? spec->arrayed
+                                 : (mem.flags & Ir::MemDa) != 0 ||
+                                       (!fallback && (resource->usage & Plan::UsageArray) != 0);
         if (fallback && arrayed) {
             // The temporary fallback image is a non-arrayed 2D image; a vec3 coordinate
             // would not match its declared type.
             return Fail("dynamic_resource", "arrayed image without a descriptor");
         }
-        const u32 coordinates = arrayed ? 3 : 2;
-        const u32 modifier_words = ImageModifierWords(mem.image_mods);
+        // OpImageGather's image operand is 2-D (arrayed 2-D for cubes); a 1-D or 3-D image
+        // has no gather form in SPIR-V.
+        if (mem.kind == Ir::MemKind::ImageGather && spec != nullptr &&
+            spec->dim != ImageDim::Dim2D) {
+            return Fail("image_dim", "gather on a non-2D image");
+        }
+        // A compare sample needs a depth image: Vulkan's depth forms are 1-D/2-D (cubes are a
+        // 2-D array view), and an integer T# has no compare op at all.
+        const bool has_compare =
+            (mem.image_mods & MimgBit(GcnV2::MimgModifier::Pcf)) != 0 &&
+            (mem.kind == Ir::MemKind::ImageSample || mem.kind == Ir::MemKind::ImageGather);
+        if (has_compare && spec != nullptr) {
+            if (spec->sample != ImageSampleClass::Float) {
+                return Fail("image_format", "compare on an integer image");
+            }
+            if (spec->dim != ImageDim::Dim2D) {
+                return Fail("image_dim", "compare on a non-2D image");
+            }
+        }
+        const u32 coordinates =
+            spec != nullptr ? ImageCoordinateCount(spec) : (arrayed ? 3u : 2u);
+        const u32 modifier_words = ImageModifierWords(mem.image_mods, spec);
         if (mem.address_words < modifier_words + coordinates) {
             return Fail("image_coordinate", "not enough address words");
         }
@@ -359,8 +394,12 @@ bool Builder::MemorySupported(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         }
         const bool fallback = slot == Plan::NoSlot || slot >= plan_.resources.size();
         const Plan::Resource* resource = fallback ? nullptr : &plan_.resources[slot];
-        const bool arrayed = (mem.flags & Ir::MemDa) != 0 ||
-                             (!fallback && (resource->usage & Plan::UsageArray) != 0);
+        const ImageSpecialization* spec =
+            fallback ? nullptr : ImageSpec(resource->slot);
+        const bool arrayed = spec != nullptr
+                                 ? spec->arrayed
+                                 : (mem.flags & Ir::MemDa) != 0 ||
+                                       (!fallback && (resource->usage & Plan::UsageArray) != 0);
         if (fallback && arrayed) {
             // The temporary fallback image is non-arrayed; the query result arity would differ.
             return Fail("dynamic_resource", "arrayed image without a descriptor");
@@ -387,7 +426,10 @@ bool Builder::MemorySupported(const Ir::Inst& inst, const Ir::MemInfo& mem) {
                 return Fail("dynamic_resource", std::string("sampler:") +
                                                    Plan::DynamicReasonName(reason));
             }
-            if (mem.address_words < ((mem.flags & Ir::MemDa) != 0 ? 3u : 2u)) {
+            const u32 coordinates =
+                spec != nullptr ? ImageCoordinateCount(spec)
+                                : ((mem.flags & Ir::MemDa) != 0 ? 3u : 2u);
+            if (mem.address_words < coordinates) {
                 return Fail("image_coordinate", "not enough address words");
             }
         } else if (mem.address_words < 1) {
