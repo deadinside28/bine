@@ -362,6 +362,7 @@ private:
     /// write both varyings the fragment stage turns into the motion attachment (the old
     /// backend's EmitVertexMotion).
     [[nodiscard]] bool EmitVertexMotion();
+    [[nodiscard]] bool EmitFragmentMotion();
     /// The mod's statements in a new block exiting the program: reads gl_Position, runs the
     /// DSL's expressions, writes gl_Position back. The push block is declared here (its layout
     /// is Shader::AbiV2::ModPushData).

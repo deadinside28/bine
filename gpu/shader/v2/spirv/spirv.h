@@ -313,6 +313,7 @@ struct FragmentStageInfo {
     u32 num_inputs = 0;               ///< SPI_PS_IN_CONTROL.NUM_INTERP
     std::array<FragmentInput, 32> inputs{};
     bool supports_amd = false; ///< SPV_AMD_shader_explicit_vertex_parameter for the barycentrics
+    bool motion_vectors = false; ///< object motion vectors (Shader::MotionVectors::Output)
 
     bool operator==(const FragmentStageInfo&) const noexcept = default;
 };

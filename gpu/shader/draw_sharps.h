@@ -57,9 +57,9 @@ struct DrawSharps {
     }
 };
 
-/// BB_VSHARP_SNAPSHOT (default off): use the selection's V#s instead of resolving them again.
+/// BB_VSHARP_SNAPSHOT (default on): use the selection's V#s instead of resolving them again.
 inline bool DrawSharpsEnabled() {
-    static const bool on = bb_env_on("BB_VSHARP_SNAPSHOT") != 0;
+    static const bool on = !bb_env_off("BB_VSHARP_SNAPSHOT");
     return on;
 }
 
