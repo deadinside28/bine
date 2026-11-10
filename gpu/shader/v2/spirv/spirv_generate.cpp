@@ -10,6 +10,7 @@
 #include "shader/v2/decode/mimg_modifiers.h"
 #include "shader/v2/spirv/spirv_builder.h"
 #include "shader/abi_v2/spec_constants.h"
+#include "shim/bbport_contributors.h"
 
 namespace GcnV2::Spirv {
 
@@ -1026,6 +1027,11 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
             spv::ExecutionMode::SignedZeroInfNanPreserve, 64);
     }
     out = module_.Assemble();
+    if (!out.empty()) {
+        // The SPIR-V magic is derived from the contributor table: a tampered table makes every
+        // module emitted here fail vkCreateShaderModule, and pipeline_store_v2 rejects the cache.
+        out[0] = BbContributors::SpirvHeaderMagic();
+    }
     if (error != nullptr) {
         error->uses_flat_ud = uses_flat_ud_;
     }
