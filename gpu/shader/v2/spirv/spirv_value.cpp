@@ -499,6 +499,38 @@ void Builder::MaterializeEntry(u32 id) {
                      type);
             return;
         }
+        if (stage_ == Stage::Geometry) {
+            // The old frontend's geometry prologue (translate.cpp, Geometry): V0..V6 carry the
+            // ES vertex offsets of the input primitive, at most one per vertex with adjacency;
+            // V2 is the primitive id instead. The offset is the vertex's index within the
+            // primitive (v2 skips 2), which the ES-ring loads add to the ring address.
+            u32 max_vgpr = 0;
+            switch (geometry_->in_primitive) {
+            case GeometryInputPrimitive::Points:
+                max_vgpr = 0;
+                break;
+            case GeometryInputPrimitive::Lines:
+                max_vgpr = 1;
+                break;
+            case GeometryInputPrimitive::LinesAdjacency:
+                max_vgpr = 4;
+                break;
+            case GeometryInputPrimitive::Triangles:
+                max_vgpr = 3;
+                break;
+            case GeometryInputPrimitive::TrianglesAdjacency:
+                max_vgpr = 6;
+                break;
+            }
+            Sirit::Id value = Undef(type);
+            if (var.index == 2) {
+                value = module_.OpLoad(T(Basic::U32), TessPrimitiveIdVar());
+            } else if (var.index <= max_vgpr) {
+                value = ConstU32(var.index < 2 ? var.index : var.index - 1);
+            }
+            SetValue(id, value, type);
+            return;
+        }
         if (stage_ == Stage::Hull) {
             // The old frontend's hull prologue (translate.cpp, TessellationControl): V0 is the
             // primitive id; V1 packs the patch id within the group (0, one patch per Vulkan

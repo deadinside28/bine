@@ -88,6 +88,7 @@ struct Translation {
                                     const Spirv::FloatModes* float_modes = nullptr,
                                     const Inject::Program* injection = nullptr,
                                     bool bindless = false, bool table = false,
-                                    bool table_draw_id = false);
+                                    bool table_draw_id = false,
+                                    const Spirv::TessellationInfo* tess = nullptr);
 
 } // namespace GcnV2

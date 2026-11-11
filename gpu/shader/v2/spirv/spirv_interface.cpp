@@ -1046,7 +1046,7 @@ Sirit::Id Builder::BufferOffset(u32 slot) {
     // could not express (the binder binds aligned down, the old backend adds the rest here too).
     // The member is ten dwords; four byte offsets share one, so take the dword and shift. A
     // vertex stage uses its own half of the array, like the old backend's vertex slots.
-    const u32 index = ::Shader::AbiV2::BufferOffsetIndex(stage_ == Stage::Vertex, slot);
+    const u32 index = ::Shader::AbiV2::BufferOffsetIndexForSlot(binding_slot_, slot);
     Sirit::Id loaded{};
     if (table_) {
         // The row carries the same 40 bytes; only the first ten dwords were ever written.

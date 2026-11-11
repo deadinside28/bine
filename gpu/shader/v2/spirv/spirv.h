@@ -17,6 +17,7 @@
 
 #include "common/types.h"
 #include "gcn/regs_geometry.h"
+#include "shader/abi_v2/bindings.h"
 #include "shader/frontend/tessellation.h"
 #include "shader/v2/cfg/dominators.h"
 #include "shader/v2/cfg/structure.h"
@@ -76,6 +77,28 @@ enum class Stage : u8 {
 /// TessellationEval output block is the same `DefineVertexBlock`).
 [[nodiscard]] constexpr bool IsVertexOutput(Stage stage) noexcept {
     return IsVertexClass(stage) || stage == Stage::Domain;
+}
+
+/// The Shader::AbiV2 stage slot of a module: the layout order StageSlot* in
+/// shader/abi_v2/bindings.h. Every stage of a multi-stage pipeline gets its own resource,
+/// constant-table and buffer-offset ranges; the plain VS+PS pair keeps the numbers it had.
+[[nodiscard]] constexpr u32 BindingSlot(Stage stage) noexcept {
+    switch (stage) {
+    case Stage::Hull:
+        return ::Shader::AbiV2::StageSlotTessellationControl;
+    case Stage::Domain:
+        return ::Shader::AbiV2::StageSlotTessellationEval;
+    case Stage::Geometry:
+        return ::Shader::AbiV2::StageSlotGeometry;
+    case Stage::Vertex:
+    case Stage::Export:
+    case Stage::Local:
+        return ::Shader::AbiV2::StageSlotVertex;
+    case Stage::Compute:
+        return ::Shader::AbiV2::StageSlotCompute;
+    default:
+        return ::Shader::AbiV2::StageSlotFragment;
+    }
 }
 
 /// The FP execution modes an old-backend module declares (SPV_KHR_float_controls): the mode
