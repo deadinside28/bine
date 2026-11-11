@@ -196,16 +196,114 @@ struct TessellationInfo {
     return 1u << u32(modifier);
 }
 
+/// The view dimension of one plan image as the draw's T# names it. Cubes are a 2-D array view
+/// (VkImageViewType::e2DArray): `cube` only says that the sample coordinates need the GCN
+/// (ma, sc, tc) -> (x, y, face) conversion.
+enum class ImageDim : u8 {
+    Dim1D,
+    Dim2D,
+    Dim3D,
+};
+
+/// The sampled type of one plan image: the T# number format's class. Integer texels are read as
+/// their bits into the float VGPRs (the old backend's `is_integer` bitcast).
+enum class ImageSampleClass : u8 {
+    Float,
+    UInt,
+    SInt,
+};
+
+/// One plan Image slot's runtime specialization. The default (no entry) is a non-arrayed 2-D
+/// float sampled image, the only form the ABI declared before this field existed. Every entry
+/// is module content and belongs to the stage hash.
+struct ImageSpecialization {
+    u32 slot = 0;                          ///< Plan::Resource::slot
+    ImageDim dim = ImageDim::Dim2D;
+    bool arrayed = false;                  ///< the VkImageViewType has an array layer
+    bool cube = false;                     ///< GCN cube T#: sample coordinates need the face fix
+    ImageSampleClass sample = ImageSampleClass::Float;
+
+    bool operator==(const ImageSpecialization&) const noexcept = default;
+};
+
+/// Coordinate components a sampled image of `spec` takes (null: the module's default 2-D).
+[[nodiscard]] constexpr u32 ImageCoordinateCount(const ImageSpecialization* spec) noexcept {
+    if (spec == nullptr) {
+        return 2;
+    }
+    switch (spec->dim) {
+    case ImageDim::Dim1D:
+        return spec->arrayed ? 2u : 1u;
+    case ImageDim::Dim2D:
+        return spec->arrayed ? 3u : 2u;
+    case ImageDim::Dim3D:
+        return 3u;
+    }
+    return 2;
+}
+
+/// Components of a Grad or offset operand: the coordinate count without the array index.
+[[nodiscard]] constexpr u32 ImageSpatialDimensions(const ImageSpecialization* spec) noexcept {
+    if (spec == nullptr) {
+        return 2;
+    }
+    switch (spec->dim) {
+    case ImageDim::Dim1D:
+        return 1;
+    case ImageDim::Dim2D:
+        return 2;
+    case ImageDim::Dim3D:
+        return 3;
+    }
+    return 2;
+}
+
 /// VGPRs before the coordinates in an IMAGE_SAMPLE VADDR, per the GCN ISA "VGPR usage":
 /// [offsets] [bias] [compare] [derivatives] coordinates [lod | clamp]. The derivative block is
-/// four dwords: dx.xy then dy.xy for the 2-D images this ABI declares.
-[[nodiscard]] constexpr u32 ImageModifierWords(u32 mods) noexcept {
+/// four dwords (dx.xy, dy.xy) for 1-D/2-D views and six (dx.xyz, dy.xyz) for a 3-D view.
+[[nodiscard]] constexpr u32 ImageModifierWords(u32 mods,
+                                               const ImageSpecialization* spec) noexcept {
     u32 words = 0;
     words += (mods & MimgBit(GcnV2::MimgModifier::Offset)) != 0 ? 1u : 0u;
     words += (mods & MimgBit(GcnV2::MimgModifier::LodBias)) != 0 ? 1u : 0u;
     words += (mods & MimgBit(GcnV2::MimgModifier::Pcf)) != 0 ? 1u : 0u;
-    words += (mods & MimgBit(GcnV2::MimgModifier::Derivative)) != 0 ? 4u : 0u;
+    if ((mods & MimgBit(GcnV2::MimgModifier::Derivative)) != 0) {
+        words += 2u * ImageSpatialDimensions(spec);
+    }
     return words;
+}
+
+/// The 2-D default of the pre-specialization ABI: image slots without an ImageSpecialization
+/// keep this form.
+[[nodiscard]] constexpr u32 ImageModifierWords(u32 mods) noexcept {
+    return ImageModifierWords(mods, nullptr);
+}
+
+/// Whether one plan image can live in the set-1 Bindless array: the arrays hold plain 2-D float
+/// sampled images (arrayed and depth variants have their own array). A 1-D/3-D/cube/integer
+/// image keeps its own set-0 descriptor while the stage's other images stay bindless.
+[[nodiscard]] inline bool ImageBindlessEligible(
+    const Plan::Resource& resource, const ImageSpecialization* spec) noexcept {
+    if (spec != nullptr &&
+        (spec->dim != ImageDim::Dim2D || spec->cube ||
+         spec->sample != ImageSampleClass::Float)) {
+        return false;
+    }
+    return (resource.usage & Plan::UsageStore) == 0 &&
+           (resource.usage & (Plan::UsageSample | Plan::UsageGather | Plan::UsageLoad)) != 0;
+}
+
+[[nodiscard]] inline const ImageSpecialization* FindImageSpecialization(
+    const std::vector<ImageSpecialization>* specs, u32 slot) noexcept {
+    if (specs == nullptr) {
+        return nullptr;
+    }
+    for (const auto& spec : *specs) {
+        if (spec.slot == slot) {
+            return &spec;
+        }
+    }
+    return nullptr;
 }
 
 [[nodiscard]] const char* StageName(Stage stage) noexcept;
@@ -314,6 +412,9 @@ struct FragmentStageInfo {
     std::array<FragmentInput, 32> inputs{};
     bool supports_amd = false; ///< SPV_AMD_shader_explicit_vertex_parameter for the barycentrics
     bool motion_vectors = false; ///< object motion vectors (Shader::MotionVectors::Output)
+    /// The plan's Image slots whose T# is not the default non-arrayed 2-D float form. Empty for
+    /// the usual program: the generator then declares every image exactly as before.
+    std::vector<ImageSpecialization> images;
 
     bool operator==(const FragmentStageInfo&) const noexcept = default;
 };
@@ -367,6 +468,8 @@ struct VertexStageInfo {
     bool motion_vectors = false;
     u64 motion_params_address = 0;
     u64 motion_positions_address = 0;
+    /// See FragmentStageInfo::images.
+    std::vector<ImageSpecialization> images;
 
     bool operator==(const VertexStageInfo&) const noexcept = default;
 };
@@ -452,9 +555,11 @@ struct BindlessInfo {
 };
 
 /// Whether the plan's images and samplers can live in the set-1 arrays: a fragment stage whose
-/// images are all plain 2D sampled ones (no storage write, array, compare or format variants)
-/// and whose counts fit the ABI push block.
-[[nodiscard]] bool BindlessCompatible(const Plan::Plan& plan, Stage stage);
+/// sampled images fit the ABI push block. `images` (the stage's specializations, may be null)
+/// decides which images keep their set-0 descriptor: a 1-D/3-D/cube/integer image is bound
+/// directly while the stage's other images stay in the arrays.
+[[nodiscard]] bool BindlessCompatible(const Plan::Plan& plan, Stage stage,
+                                      const std::vector<ImageSpecialization>* images = nullptr);
 [[nodiscard]] BindlessInfo BindlessInfoFor(const Plan::Plan& plan);
 
 /// BB_V2_TABLE: the plan can read every V# buffer from the per-draw row: no buffer is written,
