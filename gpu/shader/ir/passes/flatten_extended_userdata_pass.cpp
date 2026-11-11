@@ -10,8 +10,6 @@
 // Reads that compute the same value (global value numbering over the pointer and offset
 // arithmetic) share a slot. A walker load from unmapped memory (a stale pointer) faults; the
 // fault handler supplies 0 for that invocation and resumes without changing shared code.
-#include <atomic>
-#include <mutex>
 #include <optional>
 #include <queue>
 #include <unordered_map>
@@ -29,9 +27,7 @@
 #include "common/io_file.h"
 #include "common/logging/log.h"
 #include "common/path_util.h"
-#include "common/signal_context.h"
 #include "core/emulator_settings.h"
-#include "core/signals.h"
 #include "shader/ir/ir_emitter.h"
 #include "shader/ir/passes/ir_passes.h"
 #include "shader/ir/passes/srt.h"
@@ -43,73 +39,6 @@
 namespace Shader {
 
 namespace {
-
-using namespace Xbyak::util;
-
-/// All walkers live in one executable buffer. Published instructions are immutable.
-struct WalkerCode {
-    std::mutex mutex;
-    Xbyak::CodeGenerator code{32_MB};
-    const u8* start{};
-    std::atomic<size_t> published_size{0};
-};
-
-WalkerCode& Walkers() {
-    static WalkerCode bine_walkers;
-    return bine_walkers;
-}
-
-/// Supply zero for this failed load only. Patching the shared MOV raced with other threads'
-/// fault handlers and permanently discarded valid data on later draws using the same walker.
-bool HandleFaultingWalkerLoad(void* bine_context, void* bine_faultAddress) {
-    WalkerCode& bine_walkers = Walkers();
-    const u8* const bine_code = static_cast<const u8*>(Common::GetRip(bine_context));
-    const size_t bine_publishedSize = bine_walkers.published_size.load(std::memory_order_acquire);
-    if (!bine_publishedSize || bine_code < bine_walkers.start || bine_code >= bine_walkers.start + bine_publishedSize) {
-        return false;
-    }
-    ZydisDecodedInstruction bine_instruction;
-    ZydisDecodedOperand bine_operands[ZYDIS_MAX_OPERAND_COUNT];
-    const ZyanStatus bine_status = Common::Decoder::Instance()->decodeInstruction(
-        bine_instruction, bine_operands, const_cast<u8*>(bine_code), 15);
-    if (!ZYAN_SUCCESS(bine_status) || bine_instruction.mnemonic != ZYDIS_MNEMONIC_MOV ||
-        bine_operands[0].type != ZYDIS_OPERAND_TYPE_REGISTER ||
-        bine_operands[1].type != ZYDIS_OPERAND_TYPE_MEMORY) {
-        return false;
-    }
-    auto& bine_registers = static_cast<ucontext_t*>(bine_context)->uc_mcontext.gregs;
-    switch (bine_operands[0].reg.value) {
-    case ZYDIS_REGISTER_RDI:
-        bine_registers[REG_RDI] = 0;
-        break;
-    case ZYDIS_REGISTER_R10D:
-        bine_registers[REG_R10] = 0; // a 32-bit MOV also clears the upper half
-        break;
-    default:
-        return false;
-    }
-    bine_registers[REG_RIP] += bine_instruction.length;
-    static std::atomic<u64> bine_faults{0};
-    const u64 bine_count = bine_faults.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (bine_count <= 5 || (bine_count & (bine_count - 1)) == 0) {
-        LOG_WARNING(Render_Recompiler, "SRT walker read unavailable memory at {} (instruction {}, "
-                    "{} reads so far); supplied zero for this draw", bine_faultAddress,
-                    static_cast<const void*>(bine_code), bine_count);
-    }
-    return true;
-}
-
-/// The walker buffer, with the fault handler registered on first use (lock held).
-Xbyak::CodeGenerator& WalkerBuffer(WalkerCode& bine_walkers) {
-    if (!bine_walkers.start) {
-        bine_walkers.start = bine_walkers.code.getCurr();
-        // After the memory tracking handler.
-        constexpr u32 bine_priority = 2;
-        Core::Signals::Instance()->RegisterAccessViolationHandler(HandleFaultingWalkerLoad,
-                                                                  bine_priority);
-    }
-    return bine_walkers.code;
-}
 
 void DumpWalker(const Info& bine_info, const u8* bine_code, size_t bine_size) {
     using namespace Common::FS;
@@ -130,17 +59,6 @@ void DumpWalker(const Info& bine_info, const u8* bine_code, size_t bine_size) {
 }
 
 } // namespace
-
-PFN_SrtWalker RegisterWalkerCode(const u8* bine_ptr, size_t bine_size) {
-    WalkerCode& bine_walkers = Walkers();
-    std::scoped_lock bine_lock{bine_walkers.mutex};
-    Xbyak::CodeGenerator& bine_c = WalkerBuffer(bine_walkers);
-    const auto bine_func = bine_c.getCurr<PFN_SrtWalker>();
-    bine_c.db(bine_ptr, bine_size);
-    bine_c.ready();
-    bine_walkers.published_size.store(bine_c.getSize(), std::memory_order_release);
-    return bine_func;
-}
 
 } // namespace Shader
 
@@ -708,9 +626,8 @@ InstVector CollectReads(IR::Program& bine_program) {
 } // namespace
 
 void FlattenExtendedUserdataPass(IR::Program& bine_program) {
-    WalkerCode& bine_walkers = Walkers();
-    std::scoped_lock bine_lock{bine_walkers.mutex};
-    WalkerBuilder bine_builder{bine_walkers.code};
+    SrtWalkerArena bine_arena;
+    WalkerBuilder bine_builder{bine_arena.Code()};
 
     const InstVector bine_reads = CollectReads(bine_program);
     for (IR::Inst* const bine_read : bine_reads) {
@@ -735,7 +652,7 @@ void FlattenExtendedUserdataPass(IR::Program& bine_program) {
 
     Info& bine_info = bine_program.info;
     if (!bine_builder.roots.empty()) {
-        Xbyak::CodeGenerator& bine_c = WalkerBuffer(bine_walkers);
+        Xbyak::CodeGenerator& bine_c = bine_arena.Code();
         bine_info.srt_info.walker_func = bine_c.getCurr<PFN_SrtWalker>();
         bine_builder.next_slot = NUM_USER_DATA_REGS;
         ASSERT(bine_builder.next_slot == bine_info.srt_info.flattened_bufsize_dw);
@@ -743,8 +660,7 @@ void FlattenExtendedUserdataPass(IR::Program& bine_program) {
             bine_builder.Visit(IR::Value(static_cast<u32>(sgpr)), root);
         }
         bine_c.ret();
-        bine_c.ready();
-        bine_walkers.published_size.store(bine_c.getSize(), std::memory_order_release);
+        bine_arena.Publish();
         const auto* const bine_code = reinterpret_cast<const u8*>(bine_info.srt_info.walker_func);
         bine_info.srt_info.walker_func_size = bine_c.getCurr() - bine_code;
         if (EmulatorSettings.IsDumpShaders()) {
@@ -766,10 +682,6 @@ void FlattenExtendedUserdataPass(IR::Program& bine_program) {
 #else
 
 namespace Shader {
-
-PFN_SrtWalker RegisterWalkerCode(const u8* ptr, size_t size) {
-    UNREACHABLE_MSG("RegisterWalkerCode unimplemented for target architecture.");
-}
 
 void Optimization::FlattenExtendedUserdataPass(IR::Program& program) {
     UNREACHABLE_MSG("FlattenExtendedUserdataPass unimplemented for target architecture.");
