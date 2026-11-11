@@ -91,7 +91,7 @@ Sirit::Id Builder::BufferElementVar(u32 slot, u32 bytes) {
     module_.Name(var, "resource_" + std::to_string(slot) + (bytes == 1 ? "_u8" : "_u16"));
     module_.Decorate(var, spv::Decoration::DescriptorSet, 0u);
     module_.Decorate(var, spv::Decoration::Binding,
-                     ::Shader::AbiV2::ResourceBinding(stage_ == Stage::Vertex, slot));
+                     ::Shader::AbiV2::ResourceBindingForSlot(binding_slot_, slot));
     vars[slot] = var;
     return var;
 }
@@ -107,7 +107,7 @@ Sirit::Id Builder::ConstantVar(u32 root) {
     module_.Name(var, "constant_table_" + std::to_string(key));
     module_.Decorate(var, spv::Decoration::DescriptorSet, 0u);
     module_.Decorate(var, spv::Decoration::Binding,
-                     ::Shader::AbiV2::ConstantTableBinding(stage_ == Stage::Vertex, key));
+                     ::Shader::AbiV2::ConstantTableBindingForSlot(binding_slot_, key));
     constant_vars_.emplace(key, var);
     return var;
 }
@@ -216,7 +216,7 @@ Sirit::Id Builder::BufferVar(u32 slot) {
     module_.Name(var, "resource_" + std::to_string(slot));
     module_.Decorate(var, spv::Decoration::DescriptorSet, 0u);
     module_.Decorate(var, spv::Decoration::Binding,
-                     ::Shader::AbiV2::ResourceBinding(stage_ == Stage::Vertex, slot));
+                     ::Shader::AbiV2::ResourceBindingForSlot(binding_slot_, slot));
     buffer_vars_[slot] = var;
     return var;
 }
@@ -360,7 +360,7 @@ Sirit::Id Builder::ImageVar(u32 slot) {
     module_.Name(var, "image_" + std::to_string(slot));
     module_.Decorate(var, spv::Decoration::DescriptorSet, 0u);
     module_.Decorate(var, spv::Decoration::Binding,
-                     ::Shader::AbiV2::ResourceBinding(stage_ == Stage::Vertex, slot));
+                     ::Shader::AbiV2::ResourceBindingForSlot(binding_slot_, slot));
     image_vars_[slot] = var;
     image_storage_[slot] = IsStorageImageUsage(resource) ? 1 : 0;
     return var;
@@ -379,7 +379,7 @@ Sirit::Id Builder::SamplerVar(u32 slot) {
     module_.Name(var, "sampler_" + std::to_string(slot));
     module_.Decorate(var, spv::Decoration::DescriptorSet, 0u);
     module_.Decorate(var, spv::Decoration::Binding,
-                     ::Shader::AbiV2::ResourceBinding(stage_ == Stage::Vertex, slot));
+                     ::Shader::AbiV2::ResourceBindingForSlot(binding_slot_, slot));
     sampler_vars_[slot] = var;
     return var;
 }

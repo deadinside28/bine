@@ -16,7 +16,20 @@ bool ContiguousMask(u32 mask) {
 
 bool ProgramCompatible(const Ir::Program& program, const Plan::Plan& plan, Spirv::Stage stage,
                        std::string& reason) {
-    if (stage != Spirv::Stage::Vertex && stage != Spirv::Stage::Fragment) {
+    // The multi-stage configurations translate the copy/export and local programs as
+    // Stage::Export/Stage::Local, the hull and domain stages as Stage::Hull/Stage::Domain, and
+    // the geometry stage as Stage::Geometry; the slice gate below reads their memory kinds too.
+    switch (stage) {
+    case Spirv::Stage::Vertex:
+    case Spirv::Stage::Fragment:
+    case Spirv::Stage::Compute:
+    case Spirv::Stage::Export:
+    case Spirv::Stage::Local:
+    case Spirv::Stage::Geometry:
+    case Spirv::Stage::Hull:
+    case Spirv::Stage::Domain:
+        break;
+    default:
         reason = "stage";
         return false;
     }
