@@ -267,6 +267,16 @@ Sirit::Id Builder::ImageSampledType(const ImageSpecialization* spec) {
 }
 
 Sirit::Id Builder::ImageResultBits(Sirit::Id value, const ImageSpecialization* spec) {
+    if (spec != nullptr && spec->num_conversion != Gcn::NumberConversion::None) {
+        // The old frontend's ApplyReadNumberConversionVec4 runs on the fetched texel; the old
+        // frontend's regex applies the sRGB curve for SrgbToNorm (ApplyGammaToLinear). The
+        // converted value is float, so the VGPR word is its bitcast, not the raw texel bits.
+        const Sirit::Id converted =
+            spec->num_conversion == Gcn::NumberConversion::SrgbToNorm
+                ? DegammaChannel(AsF32(value))
+                : ReadComponentConversion(value, spec->num_conversion);
+        return module_.OpBitcast(T(Basic::U32), converted);
+    }
     if (spec == nullptr || spec->sample == ImageSampleClass::Float ||
         spec->sample == ImageSampleClass::UInt) {
         // Float texels are already the VGPR float bits; a U32 texel's bits are the same word.

@@ -344,7 +344,8 @@ private:
     /// The sampled type of one image operation: float, uint or int texels.
     Sirit::Id ImageSampledType(const ImageSpecialization* spec);
     /// The VGPR bits of a sampled/fetched component: an integer texel is bitcast, as the old
-    /// backend reads integer images into the float VGPRs.
+    /// backend reads integer images into the float VGPRs, and a T# number conversion is applied
+    /// first as the old frontend's ApplyReadNumberConversionVec4 does.
     Sirit::Id ImageResultBits(Sirit::Id value, const ImageSpecialization* spec);
     Sirit::Id VertexInputVar(u32 vgpr);
     /// The entry value of a vertex-class VGPR: an attribute the fetch shader loads, or the old
