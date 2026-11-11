@@ -144,6 +144,8 @@ private:
     void EnsureSplitMerge(u32 header);
     u32 MergeOf(u32 header) const;
     Sirit::Id MergeLabel(u32 header);
+    /// The merge of a split loop header's own If (distinct from the loop merge).
+    Sirit::Id SelectionMergeLabel(u32 header);
     Sirit::Id RealLabel(u32 from_cfg, u32 to_cfg);
     u32 SplitRedirectHeader(u32 from_cfg, u32 to_cfg);
     u32 EnclosingSplit(u32 header) const;
@@ -226,6 +228,9 @@ private:
     [[nodiscard]] bool EmitDataShareCounter(const Ir::Inst& inst, const Ir::MemInfo& mem,
                                             bool append);
     [[nodiscard]] bool EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem);
+    /// IR::MemKind::ImageAtomic: OpImageTexelPointer on a storage image with a concrete
+    /// format, then the OpAtomic* the GCN mnemonic names.
+    [[nodiscard]] bool EmitImageAtomic(const Ir::Inst& inst, const Ir::MemInfo& mem);
     [[nodiscard]] bool EmitShared(const Ir::Inst& inst, const Ir::MemInfo& mem);
     [[nodiscard]] bool EmitSwizzle(const Ir::Inst& inst, const Ir::MemInfo& mem);
     [[nodiscard]] bool EmitBarrier();
@@ -275,6 +280,27 @@ private:
     Sirit::Id NodeBufferOffset(const Ir::Inst& inst);
     static constexpr u32 BufferOffsetDwords = 10; ///< PushData::buf_offsets is 40 bytes
     Sirit::Id LoadWord(const Ir::Inst& inst, const Ir::MemInfo& mem, Sirit::Id byte_address);
+    /// BB_LAYER_MEMORY: whether a plan Buffer slot is paged on this dispatch (the compute
+    /// module reads the slot's 7-dword record and follows the BDA page table).
+    [[nodiscard]] bool PagedSlot(u32 slot) const noexcept {
+        return slot < paged_slots_.size() && paged_slots_[slot] != 0;
+    }
+    /// The slot of the buffer a memory node addresses, or Plan::NoSlot.
+    [[nodiscard]] u32 MemSlot(const Ir::Inst& inst) const noexcept {
+        return inst.imm < plan_.node_slots.size() ? plan_.node_slots[inst.imm]
+                                                  : Plan::NoSlot;
+    }
+    /// The paged read of one dword: the page table entry of the guest address the record's
+    /// base and the access offset name, zero when the access is out of range or unmapped.
+    Sirit::Id PagedLoadWord(const Ir::Inst& inst, u32 slot, Sirit::Id byte_address);
+    /// The paged store of one dword, to the guest mirror as well when the dispatch runs the
+    /// buffer copy shader. Out-of-range and unmapped stores go to the record's trash address.
+    void PagedStoreWord(u32 slot, Sirit::Id byte_address, Sirit::Id value,
+                        bool guest_write);
+    /// The page table as the module reads it: a storage buffer of dword pairs (u64 entries).
+    Sirit::Id BdaPageTableVar();
+    /// The seven dwords of a paged slot's record (base, size, write, trash, table_start).
+    Sirit::Id PagedRecordWord(u32 slot, u32 word);
     /// BB_V2_TABLE: a plan buffer read through the row's {u64 address; u32 size; u32 pad} entry,
     /// with the element's byte offset bounds-checked against the size (out of range reads zero).
     Sirit::Id LoadTableWord(u32 slot, Sirit::Id byte_address);
@@ -331,8 +357,9 @@ private:
     /// folds into the program (unnormalized coordinates, software degamma).
     [[nodiscard]] const SamplerSpecialization* SamplerSpec(u32 slot) const noexcept {
         const std::vector<SamplerSpecialization>* specs =
-            vertex_ != nullptr   ? &vertex_->samplers
+            vertex_ != nullptr     ? &vertex_->samplers
             : fragment_ != nullptr ? &fragment_->samplers
+            : compute_ != nullptr  ? &compute_->samplers
                                    : nullptr;
         return FindSamplerSpecialization(specs, slot);
     }
@@ -447,6 +474,10 @@ private:
     const FragmentStageInfo* fragment_ = nullptr;
     /// Per plan slot: the stage's image specialization, or null for the default 2-D form.
     std::vector<const ImageSpecialization*> image_specs_;
+    /// Per plan slot: the plan Buffer slot is paged on this dispatch (ComputeInfo).
+    std::vector<u8> paged_slots_;
+    /// BB_LAYER_MEMORY: the BDA page table storage buffer, declared on the first paged access.
+    Sirit::Id bda_pagetable_var_ = {};
     const Inject::Program* injection_ = nullptr;
     const BindlessInfo* bindless_ = nullptr;
     /// BB_V2_TABLE: PushData, the V# addresses and their sizes come from the row named by the
@@ -522,6 +553,10 @@ private:
     struct BlockControl {
         u32 selection_merge = Cfg::NoBlock;
         u32 loop_header = Cfg::NoBlock;
+        /// The block is a loop header whose own If declares another selection merge: SPIR-V has
+        /// one merge instruction per block, so the header ends with OpLoopMerge + a branch to
+        /// this label and the block's instructions and selection live inside the loop.
+        Sirit::Id loop_body_label = {};
     };
     std::vector<BlockControl> controls_; ///< per CFG block
     std::vector<u32> merge_owner_;       ///< per CFG block: header whose merge it is

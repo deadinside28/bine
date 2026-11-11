@@ -258,6 +258,10 @@ Sirit::Id Builder::LoadWord(const Ir::Inst& inst, const Ir::MemInfo& mem,
     const u32 slot = plan_.node_slots[inst.imm];
     Sirit::Id buffer{};
     if (slot != Plan::NoSlot) {
+        if (PagedSlot(slot)) {
+            // BB_LAYER_MEMORY: the binding is the slot's record, not a V# range.
+            return PagedLoadWord(inst, slot, byte_address);
+        }
         if (table_ && slot < plan_.resources.size() &&
             plan_.resources[slot].kind == Plan::ResourceKind::Buffer) {
             return LoadTableWord(slot, byte_address);
@@ -319,6 +323,19 @@ bool Builder::EmitScalarLoad(const Ir::Inst& inst, const Ir::MemInfo& mem) {
 }
 
 bool Builder::EmitBufferLoad(const Ir::Inst& inst, const Ir::MemInfo& mem) {
+    // BB_LAYER_MEMORY: the paged path reads one dword at a time through the page table. A
+    // formatted or sub-dword access has no lowering there (the old backend's typed paged reads
+    // are a different path); refuse so the dispatch stays on the old pipeline.
+    if (const u32 slot = MemSlot(inst); slot != Plan::NoSlot && PagedSlot(slot)) {
+        if ((mem.flags & (Ir::MemTyped | Ir::MemFormatted)) != 0) {
+            return Fail("paged_format", std::string(mem.kind == Ir::MemKind::ScalarLoad
+                                                        ? "scalar load"
+                                                        : "buffer load"));
+        }
+        if (mem.size == 1 || mem.size == 2) {
+            return Fail("paged_subdword", std::to_string(mem.size));
+        }
+    }
     // A formatted access is still a typed read of the buffer the V# names; the ES/GS ring
     // lowerings match the untyped BufferLoad/Store the old frontend's RingAccessElimination
     // also matches, so the format wins when both flags are present.
@@ -374,6 +391,18 @@ bool Builder::EmitBufferStore(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         TessFactorBuffer(inst.args[mem.soffset_arg])) {
         return EmitHullFactorStore(inst, mem);
     }
+    // BB_LAYER_MEMORY: a paged store writes one dword through the page table (and the guest
+    // mirror for the buffer copy shader); formatted and sub-dword stores have no lowering.
+    const u32 paged_slot = MemSlot(inst);
+    const bool paged = paged_slot != Plan::NoSlot && PagedSlot(paged_slot);
+    if (paged) {
+        if ((mem.flags & (Ir::MemTyped | Ir::MemFormatted)) != 0) {
+            return Fail("paged_format", "buffer store");
+        }
+        if (mem.size == 1 || mem.size == 2) {
+            return Fail("paged_subdword", std::to_string(mem.size));
+        }
+    }
     if ((mem.flags & (Ir::MemTyped | Ir::MemFormatted)) != 0) {
         Plan::BufferFormat format;
         std::string detail;
@@ -406,8 +435,14 @@ bool Builder::EmitBufferStore(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     if (!BeginExecGuard(inst, mem, merge)) {
         return false;
     }
+    const bool guest_write = compute_ != nullptr && compute_->is_buffer_copy_shader;
     for (u32 word = 0; word < mem.data_words; ++word) {
         const Sirit::Id offset = word == 0 ? address : AddU32(address, ConstU32(word * 4));
+        if (paged) {
+            PagedStoreWord(paged_slot, offset, Value(inst.args[mem.data_arg + word]),
+                           guest_write);
+            continue;
+        }
         u32 address_bits = 0;
         const Sirit::Id index = WordConstant(offset, address_bits) && address_bits % 4 == 0
                                     ? ConstU32(address_bits / 4)
@@ -1256,6 +1291,13 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         return true;
     }
     if (mem.kind == Ir::MemKind::ImageLoad) {
+        if (resource != nullptr && IsStorageImageUsage(*resource)) {
+            // A storage image (Sampled=2) has no sampled type to fetch through: OpImageRead
+            // takes no LOD and reads the declared 32-bit format the T# names.
+            result = module_.OpImageRead(Vec(sampled_type, 4), image, coordinate);
+            extract_dmask(result);
+            return true;
+        }
         const bool explicit_load =
             (mods & MimgBit(GcnV2::MimgModifier::Lod)) != 0 ||
             (mods & MimgBit(GcnV2::MimgModifier::Level0)) != 0;
@@ -1294,6 +1336,150 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         return true;
     }
     return Fail("image_kind", "unsupported image operation");
+}
+
+bool Builder::EmitImageAtomic(const Ir::Inst& inst, const Ir::MemInfo& mem) {
+    const std::string_view name =
+        mem.name < program_.mem_names.size() ? std::string_view(program_.mem_names[mem.name])
+                                             : std::string_view("?");
+    // Image atomics are compute-only in this slice: the texel pointer needs a concrete storage
+    // image format, which only the compute gate supplies from the dispatch's T#.
+    if (stage_ != Stage::Compute) {
+        return Fail("image_atomic", std::string(name));
+    }
+    const u32 slot = MemSlot(inst);
+    if (slot == Plan::NoSlot || slot >= plan_.resources.size() ||
+        plan_.resources[slot].kind != Plan::ResourceKind::Image) {
+        return Fail("dynamic_resource", std::string(name));
+    }
+    const Plan::Resource& resource = plan_.resources[slot];
+    if (!IsStorageImageUsage(resource)) {
+        return Fail("image_atomic", std::string(name) + " needs a storage image");
+    }
+    const ImageSpecialization* spec = ImageSpec(resource.slot);
+    Sirit::Id scalar_type{};
+    if (spec != nullptr && spec->format == ImageFormatClass::R32Uint) {
+        scalar_type = T(Basic::U32);
+    } else if (spec != nullptr && spec->format == ImageFormatClass::R32Sint) {
+        scalar_type = T(Basic::I32);
+    } else {
+        // No concrete 32-bit format: SPIR-V has no texel pointer the atomic could take, and the
+        // device does not request shaderImageReadWithoutFormat against one.
+        return Fail("image_atomic_format", std::string(name));
+    }
+    constexpr std::string_view prefix = "IMAGE_ATOMIC_";
+    if (!name.starts_with(prefix)) {
+        return Fail("image_atomic", std::string(name));
+    }
+    const std::string_view token = name.substr(prefix.size());
+    enum class Op : u8 { Swap, CmpSwap, Add, Sub, SMin, UMin, SMax, UMax, And, Or, Xor, Inc, Dec };
+    Op op{};
+    if (token == "SWAP") {
+        op = Op::Swap;
+    } else if (token == "CMPSWAP") {
+        op = Op::CmpSwap;
+    } else if (token == "ADD") {
+        op = Op::Add;
+    } else if (token == "SUB") {
+        op = Op::Sub;
+    } else if (token == "SMIN") {
+        op = Op::SMin;
+    } else if (token == "UMIN") {
+        op = Op::UMin;
+    } else if (token == "SMAX") {
+        op = Op::SMax;
+    } else if (token == "UMAX") {
+        op = Op::UMax;
+    } else if (token == "AND") {
+        op = Op::And;
+    } else if (token == "OR") {
+        op = Op::Or;
+    } else if (token == "XOR") {
+        op = Op::Xor;
+    } else if (token == "INC") {
+        op = Op::Inc;
+    } else if (token == "DEC") {
+        op = Op::Dec;
+    } else {
+        // IMAGE_ATOMIC_FADD/FMIN/FMAX/FCMPSWAP need float atomics the device does not request.
+        return Fail("image_atomic", std::string(name));
+    }
+    const bool implicit = op == Op::Inc || op == Op::Dec;
+    const u32 data_words = op == Op::CmpSwap ? 2u : implicit ? 0u : 1u;
+    if (data_words != 0 &&
+        (mem.data_arg == Ir::NoArg || mem.data_arg + data_words > inst.args.size())) {
+        return Fail("memory_payload", std::string(name));
+    }
+    const bool arrayed = (resource.usage & Plan::UsageArray) != 0;
+    const ImageSpecialization* image_spec = spec;
+    const Sirit::Id coordinate =
+        ImageCoordinate(inst, mem, arrayed, image_spec, true, 0u, false);
+    // OpImageTexelPointer takes the image variable, not a loaded image object: its Image
+    // operand is an OpTypePointer of Storage Class Image.
+    const Sirit::Id image = ImageVar(slot);
+    if (image.value == 0) {
+        return Fail("dynamic_resource", std::string(name));
+    }
+    const Sirit::Id pointer = module_.OpImageTexelPointer(
+        Ptr(spv::StorageClass::Image, scalar_type), image, coordinate, ConstU32(0u));
+    // GCN atomics have no ordering beyond the instruction: relaxed, device scope.
+    const Sirit::Id scope = ConstU32(u32(spv::Scope::Device));
+    const Sirit::Id semantics = ConstU32(0u);
+    const bool sint = spec->format == ImageFormatClass::R32Sint;
+    const auto value = [&](u32 arg) {
+        const Sirit::Id raw = Value(inst.args[mem.data_arg + arg]);
+        return sint ? AsI32(raw) : AsU32(raw);
+    };
+    Sirit::Id old{};
+    switch (op) {
+    case Op::Swap:
+        old = module_.OpAtomicExchange(scalar_type, pointer, scope, semantics, value(0));
+        break;
+    case Op::CmpSwap:
+        // GCN CMPSWAP: VGPR0 is the new value, VGPR1 the comparator; SPIR-V takes them in
+        // that order and the comparator last (the old backend's EmitImageAtomicCmpSwap32).
+        old = module_.OpAtomicCompareExchange(scalar_type, pointer, scope, semantics, semantics,
+                                              value(0), value(1));
+        break;
+    case Op::Add:
+        old = module_.OpAtomicIAdd(scalar_type, pointer, scope, semantics, value(0));
+        break;
+    case Op::Sub:
+        old = module_.OpAtomicISub(scalar_type, pointer, scope, semantics, value(0));
+        break;
+    case Op::SMin:
+        old = module_.OpAtomicSMin(scalar_type, pointer, scope, semantics, value(0));
+        break;
+    case Op::UMin:
+        old = module_.OpAtomicUMin(scalar_type, pointer, scope, semantics, value(0));
+        break;
+    case Op::SMax:
+        old = module_.OpAtomicSMax(scalar_type, pointer, scope, semantics, value(0));
+        break;
+    case Op::UMax:
+        old = module_.OpAtomicUMax(scalar_type, pointer, scope, semantics, value(0));
+        break;
+    case Op::And:
+        old = module_.OpAtomicAnd(scalar_type, pointer, scope, semantics, value(0));
+        break;
+    case Op::Or:
+        old = module_.OpAtomicOr(scalar_type, pointer, scope, semantics, value(0));
+        break;
+    case Op::Xor:
+        old = module_.OpAtomicXor(scalar_type, pointer, scope, semantics, value(0));
+        break;
+    case Op::Inc:
+        old = module_.OpAtomicIIncrement(scalar_type, pointer, scope, semantics);
+        break;
+    case Op::Dec:
+        old = module_.OpAtomicIDecrement(scalar_type, pointer, scope, semantics);
+        break;
+    }
+    const std::vector<u32> results = MemResults(inst.imm);
+    if (!results.empty() && results[0] != Ir::NoValue) {
+        SetValue(results[0], ImageResultBits(old, spec), T(Basic::U32));
+    }
+    return true;
 }
 
 Sirit::Id Builder::LdsVar() {
@@ -1844,6 +2030,8 @@ bool Builder::EmitMemory(const Ir::Block& block, const Ir::Inst& inst, const Ir:
             return EmitLocalStore(inst, mem);
         }
         return EmitShared(inst, mem);
+    case Ir::MemKind::ImageAtomic:
+        return EmitImageAtomic(inst, mem);
     case Ir::MemKind::BufferAtomic:
         return EmitBufferAtomic(inst, mem);
     case Ir::MemKind::SharedAtomic:
