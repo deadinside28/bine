@@ -20,7 +20,7 @@
 #include "shader/backend/bindings.h"
 #include "shader/frontend/tessellation.h"
 #include "shader/ir/attribute.h"
-#include "shader/ir/passes/srt.h"
+#include "shader/srt_walker.h"
 #include "shader/ir/reg.h"
 #include "shader/ir/type.h"
 #include "shader/params.h"
