@@ -8,6 +8,7 @@
 // gl_FragDepth or numbered color/parameter outputs.
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <utility>
 
 #include "shader/abi_v2/bindings.h"
@@ -568,7 +569,14 @@ Sirit::Id Builder::MrtOutput(u32 target) {
     const Sirit::Id pointer = Ptr(spv::StorageClass::Output, type);
     const Sirit::Id var = module_.AddGlobalVariable(pointer, spv::StorageClass::Output);
     module_.Name(var, "mrt_" + std::to_string(target));
-    module_.Decorate(var, spv::Decoration::Location, target);
+    if (fragment_ != nullptr && fragment_->dual_source_blending && target < 2) {
+        // Both sources of a dual-source draw are output 0's two indices (the old backend's
+        // DefineOutputs: Location 0 and Decoration::Index target).
+        module_.Decorate(var, spv::Decoration::Location, 0u);
+        module_.Decorate(var, spv::Decoration::Index, target);
+    } else {
+        module_.Decorate(var, spv::Decoration::Location, target);
+    }
     mrt_outputs_.emplace(target, var);
     AddInterface(var);
     return var;
@@ -1050,6 +1058,41 @@ bool Builder::EmitVertexEpilogue() {
     }
     const Sirit::Id f32 = T(Basic::F32);
     const Sirit::Id vec4 = Vec(f32, 4);
+    // The old frontend's LowerUserClipPlanes writes dot(position, plane) from the last position
+    // export, before the epilogue rewrites it, and only when no EXP carries the shader's own
+    // distances (both share the eight slots). The map the EXP writes are decoded with is the
+    // draw's (`exports_`); the stage info's copy is the same map in production.
+    if (vertex_->user_clip_plane_mask != 0) {
+        const VertexExportMap& map = exports_ != nullptr ? *exports_ : vertex_->exports;
+        bool exports_distances = false;
+        for (const auto& position : map.position) {
+            for (const auto& slot : position) {
+                exports_distances |= slot.output == ExportOutput::ClipDistance;
+            }
+        }
+        if (!exports_distances) {
+            const Sirit::Id position = module_.OpLoad(vec4, PositionOutput());
+            const Sirit::Id clip = DistanceOutput(false);
+            const Sirit::Id pointer_type = Ptr(spv::StorageClass::Output, f32);
+            for (u32 plane = 0; plane < vertex_->user_clip_planes.size(); ++plane) {
+                if (((vertex_->user_clip_plane_mask >> plane) & 1u) == 0) {
+                    continue;
+                }
+                Sirit::Id distance{};
+                for (u32 component = 0; component < 4; ++component) {
+                    const Sirit::Id value = module_.OpCompositeExtract(f32, position, component);
+                    const Sirit::Id coefficient = ConstF32(
+                        std::bit_cast<float>(vertex_->user_clip_planes[plane][component]));
+                    // The old frontend's first term is a multiply, the rest are FMAs.
+                    distance = component == 0
+                                   ? module_.OpFMul(f32, value, coefficient)
+                                   : module_.OpFma(f32, value, coefficient, distance);
+                }
+                module_.OpStore(module_.OpAccessChain(pointer_type, clip, ConstU32(plane)),
+                                distance);
+            }
+        }
+    }
     // Depth first, then the window-to-clip conversion, as the old backend's EmitEpilogue
     // (emit_spirv_special.cpp): the second pass rewrites x and y only, so the order of the two
     // transforms does not change z, but keeping it identical rules out a difference.

@@ -670,6 +670,32 @@ Sirit::Id Builder::UnpackColor16(Sirit::Id bits, bool high, u32 mrt) {
     return result;
 }
 
+Sirit::Id Builder::DegammaChannel(Sirit::Id value) {
+    // The old frontend's ApplyGammaToLinear (ir/reinterpret.h): a value above 0.04045 follows
+    // the sRGB curve; below it is a straight divide by 12.92. The divide is a multiply by the
+    // reciprocal, exactly as the v1 IR emits it.
+    const Sirit::Id curve = module_.OpPow(
+        T(Basic::F32),
+        module_.OpFMul(T(Basic::F32),
+                       module_.OpFAdd(T(Basic::F32), value, ConstF32(0.055f)),
+                       ConstF32(1.0f / 1.055f)),
+        ConstF32(2.4f));
+    const Sirit::Id linear = module_.OpFMul(T(Basic::F32), value, ConstF32(1.0f / 12.92f));
+    return module_.OpSelect(
+        T(Basic::F32),
+        module_.OpFOrdGreaterThan(T(Basic::Bool), value, ConstF32(0.04045f)), curve, linear);
+}
+
+Sirit::Id Builder::ForceDegamma(Sirit::Id vector) {
+    // Alpha is linear in both spaces and stays as the sample returned it.
+    const std::array<Sirit::Id, 4> channels{
+        DegammaChannel(module_.OpCompositeExtract(T(Basic::F32), vector, 0u)),
+        DegammaChannel(module_.OpCompositeExtract(T(Basic::F32), vector, 1u)),
+        DegammaChannel(module_.OpCompositeExtract(T(Basic::F32), vector, 2u)),
+        module_.OpCompositeExtract(T(Basic::F32), vector, 3u)};
+    return module_.OpCompositeConstruct(Vec(T(Basic::F32), 4), channels);
+}
+
 bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     const u32 slot = plan_.node_slots[inst.imm];
     const bool fallback = slot == Plan::NoSlot || slot >= plan_.resources.size();
@@ -876,6 +902,49 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
             // the one bound: using FallbackSampler here would silently change sampler state.
             sampler = LoadSampler(sampler_slot);
         }
+        const SamplerSpecialization* smp_spec =
+            sampler_slot == Plan::NoSlot ? nullptr : SamplerSpec(sampler_slot);
+        // The old frontend folds an S# FORCE_UNNORMALIZED into the coordinate path: each
+        // spatial coordinate is divided by the level-0 extent before the sample
+        // (resource_patching_pass.cpp, sample_coord). The host sampler ignores the bit (the v1
+        // sampler is created with unnormalizedCoordinates=false), so the module scales.
+        const Sirit::Id sample_coordinate = [&]() -> Sirit::Id {
+            if (smp_spec == nullptr || !smp_spec->force_unnormalized) {
+                return coordinate;
+            }
+            module_.AddCapability(spv::Capability::ImageQuery);
+            const u32 spatial = spec != nullptr ? ImageSpatialDimensions(spec) : 2u;
+            const u32 count =
+                spec != nullptr ? ImageCoordinateCount(spec) : (arrayed ? 3u : 2u);
+            const Sirit::Id size = module_.OpImageQuerySizeLod(
+                spatial == 1 ? T(Basic::U32) : Vec(T(Basic::U32), spatial), image, ConstU32(0));
+            const auto extent = [&](u32 dimension) {
+                return module_.OpConvertUToF(
+                    T(Basic::F32),
+                    spatial == 1 ? size
+                                 : module_.OpCompositeExtract(T(Basic::U32), size, dimension));
+            };
+            if (count == 1) {
+                return module_.OpFDiv(T(Basic::F32), coordinate, extent(0));
+            }
+            // The array layer/cube face is an index, not a spatial coordinate: it keeps the
+            // value the emitter already converted.
+            std::vector<Sirit::Id> components;
+            components.reserve(count);
+            for (u32 i = 0; i < count; ++i) {
+                Sirit::Id value = module_.OpCompositeExtract(T(Basic::F32), coordinate, i);
+                if (i < spatial) {
+                    value = module_.OpFDiv(T(Basic::F32), value, extent(i));
+                }
+                components.push_back(value);
+            }
+            return module_.OpCompositeConstruct(Vec(T(Basic::F32), count), components);
+        }();
+        // The old frontend's PatchImageSample decodes the RGB of a FORCE_DEGAMMA S# unless the
+        // T# is sRGB itself (resource_patching_pass.cpp:806); integer texels carry no gamma.
+        const bool force_degamma = smp_spec != nullptr && smp_spec->force_degamma &&
+                                   !(spec != nullptr && spec->is_srgb);
+        const bool float_samples = spec == nullptr || spec->sample == ImageSampleClass::Float;
         const Sirit::Id sampled = module_.OpSampledImage(
             module_.TypeSampledImage(image_type), image, sampler);
         // The operand order is the bit order of the ImageOperands mask: Bias, Lod, Grad,
@@ -926,8 +995,8 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
                     T(Basic::F32), module_.OpCompositeExtract(T(Basic::U32), size, 0));
                 const Sirit::Id height = module_.OpConvertUToF(
                     T(Basic::F32), module_.OpCompositeExtract(T(Basic::U32), size, 1));
-                Sirit::Id t_x = module_.OpCompositeExtract(T(Basic::F32), coordinate, 0);
-                Sirit::Id t_y = module_.OpCompositeExtract(T(Basic::F32), coordinate, 1);
+                Sirit::Id t_x = module_.OpCompositeExtract(T(Basic::F32), sample_coordinate, 0);
+                Sirit::Id t_y = module_.OpCompositeExtract(T(Basic::F32), sample_coordinate, 1);
                 if ((mem.flags & Ir::MemUnrm) == 0) {
                     // Normalized coordinates: the texel index is u * size. UNRM coordinates
                     // are already in texels; either way the sample coordinates emitted below
@@ -982,6 +1051,11 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
                             spv::ImageOperandsMask::Lod, ConstF32(0.0f));
                         value = module_.OpCompositeExtract(sampled_type, texels, channel);
                     }
+                    // Four texels of one channel: a vec4-wide ForceDegamma would read the
+                    // fourth texel as alpha, so each sampled texel is decoded on its own.
+                    if (force_degamma && float_samples && !has_pcf) {
+                        value = DegammaChannel(value);
+                    }
                     if (texel < results.size() && results[texel] != Ir::NoValue) {
                         SetValue(results[texel], ImageResultBits(value, spec), T(Basic::U32));
                     }
@@ -1001,15 +1075,16 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
                 const Sirit::Id dref = AsF32(argument(compare_index));
                 result = has_offset
                              ? module_.OpImageDrefGather(Vec(T(Basic::F32), 4), sampled,
-                                                         coordinate, dref, mask, operands)
+                                                         sample_coordinate, dref, mask, operands)
                              : module_.OpImageDrefGather(Vec(T(Basic::F32), 4), sampled,
-                                                         coordinate, dref);
+                                                         sample_coordinate, dref);
             } else {
                 result = has_offset
-                             ? module_.OpImageGather(Vec(sampled_type, 4), sampled, coordinate,
-                                                     ConstU32(channel), mask, operands)
-                             : module_.OpImageGather(Vec(sampled_type, 4), sampled, coordinate,
-                                                     ConstU32(channel));
+                             ? module_.OpImageGather(Vec(sampled_type, 4), sampled,
+                                                     sample_coordinate, ConstU32(channel), mask,
+                                                     operands)
+                             : module_.OpImageGather(Vec(sampled_type, 4), sampled,
+                                                     sample_coordinate, ConstU32(channel));
             }
             // A gather returns four texels, not four channels: dmask (one bit) selects the
             // channel and the four result words are the four texels in order.
@@ -1020,7 +1095,9 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
                 }
                 const Sirit::Id scalar = module_.OpCompositeExtract(
                     has_pcf ? T(Basic::F32) : sampled_type, result, texel);
-                SetValue(results[texel], ImageResultBits(scalar, spec), T(Basic::U32));
+                const Sirit::Id converted =
+                    force_degamma && float_samples && !has_pcf ? DegammaChannel(scalar) : scalar;
+                SetValue(results[texel], ImageResultBits(converted, spec), T(Basic::U32));
             }
             return true;
         }
@@ -1073,13 +1150,14 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
                                   static_cast<u32>(spv::ImageOperandsMask::Lod)) != 0;
             if (has_lod || derivatives) {
                 result = module_.OpImageSampleDrefExplicitLod(
-                    T(Basic::F32), sampled, coordinate, compare, mask, operands);
+                    T(Basic::F32), sampled, sample_coordinate, compare, mask, operands);
             } else {
                 result = operands.empty()
                              ? module_.OpImageSampleDrefImplicitLod(T(Basic::F32), sampled,
-                                                                    coordinate, compare)
+                                                                    sample_coordinate, compare)
                              : module_.OpImageSampleDrefImplicitLod(
-                                   T(Basic::F32), sampled, coordinate, compare, mask, operands);
+                                   T(Basic::F32), sampled, sample_coordinate, compare, mask,
+                                   operands);
             }
             // The compare result is returned in R, G and B; alpha is one (the old frontend's
             // IMAGE_SAMPLE_C write-back).
@@ -1092,14 +1170,19 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
             // unchanged (ImageResultBits bitcasts an SInt texel).
             if (explicit_lod || derivatives) {
                 result = module_.OpImageSampleExplicitLod(Vec(sampled_type, 4), sampled,
-                                                          coordinate, mask, operands);
+                                                          sample_coordinate, mask, operands);
             } else {
                 result = operands.empty()
                              ? module_.OpImageSampleImplicitLod(Vec(sampled_type, 4), sampled,
-                                                                coordinate)
+                                                                sample_coordinate)
                              : module_.OpImageSampleImplicitLod(Vec(sampled_type, 4), sampled,
-                                                                coordinate, mask, operands);
+                                                                sample_coordinate, mask, operands);
             }
+        }
+        if (force_degamma && float_samples) {
+            // Applied after the sample, as the old frontend's PatchImageSample does; alpha is
+            // linear in both spaces and keeps the sampled value.
+            result = ForceDegamma(result);
         }
         extract_dmask(result);
         return true;
