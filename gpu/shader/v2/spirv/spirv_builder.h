@@ -71,7 +71,8 @@ public:
             bool user_data_vertex, bool buffer_offsets, const VertexStageInfo* vertex,
             const FragmentStageInfo* fragment, const FloatModes* float_modes,
             const Inject::Program* injection = nullptr,
-            const BindlessInfo* bindless = nullptr, bool table = false);
+            const BindlessInfo* bindless = nullptr, bool table = false,
+            bool table_draw_id = false);
 
     [[nodiscard]] bool Run(std::vector<u32>& out, Error* error);
 
@@ -360,6 +361,10 @@ private:
     /// carries {address, size} of the stage's flattened record, bounds-checked like a V# entry.
     Sirit::Id FlatWord(u32 index);
     Sirit::Id TableRowIndex();
+    /// BB_V2_TABLE_DRAW_ID: the row the vertex stage computes (pushed base + gl_DrawID) and the
+    /// flat varying that hands it to the fragment stage (builtins are vertex-stage only).
+    Sirit::Id TableRowOutput();
+    Sirit::Id TableRowInput();
     Sirit::Id TableWord(u32 word);
     Sirit::Id TableLoadU64(u32 word);
     Sirit::Id ViewportPushValue(u32 index);
@@ -432,8 +437,13 @@ private:
     /// BB_V2_TABLE: PushData, the V# addresses and their sizes come from the row named by the
     /// push constant; the module declares the set-2 table instead of the buffer descriptors.
     bool table_ = false;
+    /// BB_V2_TABLE_DRAW_ID: the row is the pushed base row plus gl_DrawID (vertex) or the flat
+    /// varying the vertex stage wrote (fragment).
+    bool table_draw_id_ = false;
     Sirit::Id table_var_ = {};
     Sirit::Id table_push_ = {};
+    Sirit::Id table_row_ = {};
+    Sirit::Id table_row_io_ = {};
 
     Sirit::Module module_;
 

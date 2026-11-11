@@ -45,6 +45,9 @@ struct Profile {
     BINE_PROFILE_WORDS_TAIL(BINE_PROFILE_WORD)
     BINE_PROFILE_FLAGS(BINE_PROFILE_FLAG)
     u64 buffer_copy_shader_hash{};
+    /// shaderDrawParameters (Vulkan 1.1): a v2 table module may read gl_DrawID. Appended after
+    /// the macro lists so the earlier fields keep their offsets (the cache stores the struct).
+    bool supports_shader_draw_parameters{};
 
     bool operator==(const Profile&) const = default;
 };

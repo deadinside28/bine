@@ -45,6 +45,9 @@ struct Translation {
     /// BB_V2_TABLE: the module reads PushData and its V# buffers from the per-draw row (set 2);
     /// the push constant is only the row index.
     bool table = false;
+    /// BB_V2_TABLE_DRAW_ID: the pushed word is the first row of a series and the vertex module
+    /// adds gl_DrawID; the fragment module reads the row from a flat varying.
+    bool table_draw_id = false;
     /// The module reads a user-data word outside its packed SGPR slots (Spirv::Error); only then
     /// does a draw bind a flat user-data record for the stage.
     bool uses_flat_ud = false;
@@ -84,6 +87,7 @@ struct Translation {
                                     bool buffer_offsets = true,
                                     const Spirv::FloatModes* float_modes = nullptr,
                                     const Inject::Program* injection = nullptr,
-                                    bool bindless = false, bool table = false);
+                                    bool bindless = false, bool table = false,
+                                    bool table_draw_id = false);
 
 } // namespace GcnV2

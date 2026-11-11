@@ -35,6 +35,11 @@ inline constexpr u32 ConstantTableBindingStride = 32;
 /// `{u64 address; u32 size; u32 pad}`, so one row is a fixed stride and the shader indexes it
 /// with the pushed row number. The addresses are buffer device addresses: the binder bounds
 /// checks each load against the entry's size.
+/// BB_V2_TABLE_DRAW_ID: the pushed word is the first row of a multi-draw series, and the vertex
+/// module adds gl_DrawID; the fragment module gets the row through a flat varying at this
+/// location (a builtin is only available to the vertex stage). A table pair whose game shaders
+/// already use the location is refused, so the two declarations never meet.
+inline constexpr u32 TableRowLocation = 29u;
 /// GraphicsPipelineKey::v2_stages bit: the v2 stages read the table (BB_V2_TABLE). The stage
 /// bits are the low ones; the mod push uses the top bit.
 inline constexpr u32 TableStageBit = 1u << 30;

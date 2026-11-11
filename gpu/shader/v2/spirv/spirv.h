@@ -584,6 +584,7 @@ struct BindlessInfo {
                             u32 user_data_mask = 0, bool user_data_vertex = false,
                             bool buffer_offsets = true, const FloatModes* float_modes = nullptr,
                             const Inject::Program* injection = nullptr,
-                            const BindlessInfo* bindless = nullptr, bool table = false);
+                            const BindlessInfo* bindless = nullptr, bool table = false,
+                            bool table_draw_id = false);
 
 } // namespace GcnV2::Spirv
