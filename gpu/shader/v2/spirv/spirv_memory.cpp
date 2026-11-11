@@ -1295,7 +1295,7 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
             // A storage image (Sampled=2) has no sampled type to fetch through: OpImageRead
             // takes no LOD and reads the declared 32-bit format the T# names.
             result = module_.OpImageRead(Vec(sampled_type, 4), image, coordinate);
-            extract_dmask(result);
+            extract_dmask(result, spec);
             return true;
         }
         const bool explicit_load =
