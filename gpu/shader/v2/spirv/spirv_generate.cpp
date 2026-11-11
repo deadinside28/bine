@@ -75,11 +75,13 @@ Builder::Builder(const Ir::Program& program, const Cfg::Program& cfg,
                  const TessellationInfo* tess, u32 user_data_binding, u32 user_data_mask,
                  bool user_data_vertex, bool buffer_offsets, const VertexStageInfo* vertex,
                  const FragmentStageInfo* fragment, const FloatModes* float_modes,
-                 const Inject::Program* injection, const BindlessInfo* bindless, bool table)
+                 const Inject::Program* injection, const BindlessInfo* bindless, bool table,
+                 bool table_draw_id)
     : program_{program}, cfg_{cfg}, dominators_{dominators}, tree_{tree}, plan_{plan},
       stage_{stage}, exports_{exports}, subgroup_size_{subgroup_size}, compute_{compute},
       float_modes_{float_modes}, geometry_{geometry}, tess_{tess}, vertex_{vertex},
       fragment_{fragment}, injection_{injection}, bindless_{bindless}, table_{table},
+      table_draw_id_{table_draw_id && table},
       user_data_binding_{user_data_binding}, user_data_mask_{user_data_mask},
       user_data_vertex_{user_data_vertex}, buffer_offsets_{buffer_offsets},
       module_{0x00010300u},
@@ -828,6 +830,11 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
             MaterializeEntry(id);
         }
     }
+    if (stage_ == Stage::Vertex && table_draw_id_) {
+        // BB_V2_TABLE_DRAW_ID: written once in the entry block, before any branch, so every
+        // vertex of the draw (and the fragment stage reading the flat varying) sees the row.
+        module_.OpStore(TableRowOutput(), TableRowIndex());
+    }
     if (!EmitHullCopy()) {
         if (error != nullptr) {
             error->reason = reason_;
@@ -1100,11 +1107,12 @@ bool Generate(const Ir::Program& program, const Cfg::Program& cfg,
               u32 user_data_binding, const VertexStageInfo* vertex,
               const FragmentStageInfo* fragment, u32 user_data_mask, bool user_data_vertex,
               bool buffer_offsets, const FloatModes* float_modes,
-              const Inject::Program* injection, const BindlessInfo* bindless, bool table) {
+              const Inject::Program* injection, const BindlessInfo* bindless, bool table,
+              bool table_draw_id) {
     Builder builder{program, cfg, dominators, tree, plan, stage, exports, subgroup_size,
                     compute, geometry, tess, user_data_binding, user_data_mask,
                     user_data_vertex, buffer_offsets, vertex, fragment, float_modes, injection,
-                    bindless, table};
+                    bindless, table, table_draw_id};
     return builder.Run(out, error);
 }
 
