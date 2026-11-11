@@ -260,14 +260,17 @@ struct ImageSpecialization {
 
 /// VGPRs before the coordinates in an IMAGE_SAMPLE VADDR, per the GCN ISA "VGPR usage":
 /// [offsets] [bias] [compare] [derivatives] coordinates [lod | clamp]. The derivative block is
-/// four dwords (dx.xy, dy.xy) for 1-D/2-D views and six (dx.xyz, dy.xyz) for a 3-D view.
+/// four dwords (dx.xy, dy.xy) for 1-D/2-D views and six (dx.xyz, dy.xyz) for a 3-D view; a
+/// coarse derivative (_CD) takes the same block. The lod/clamp word follows the coordinates and
+/// is not part of this count.
 [[nodiscard]] constexpr u32 ImageModifierWords(u32 mods,
                                                const ImageSpecialization* spec) noexcept {
     u32 words = 0;
     words += (mods & MimgBit(GcnV2::MimgModifier::Offset)) != 0 ? 1u : 0u;
     words += (mods & MimgBit(GcnV2::MimgModifier::LodBias)) != 0 ? 1u : 0u;
     words += (mods & MimgBit(GcnV2::MimgModifier::Pcf)) != 0 ? 1u : 0u;
-    if ((mods & MimgBit(GcnV2::MimgModifier::Derivative)) != 0) {
+    if ((mods & (MimgBit(GcnV2::MimgModifier::Derivative) |
+                 MimgBit(GcnV2::MimgModifier::CoarseDerivative))) != 0) {
         words += 2u * ImageSpatialDimensions(spec);
     }
     return words;

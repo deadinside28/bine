@@ -78,7 +78,11 @@ void Emitter::EmitImageMemory(const GcnV2::Inst& inst) {
         address_words += ((mods & (1u << u32(GcnV2::MimgModifier::Offset))) != 0 ? 1u : 0u) +
                          ((mods & (1u << u32(GcnV2::MimgModifier::LodBias))) != 0 ? 1u : 0u) +
                          ((mods & (1u << u32(GcnV2::MimgModifier::Pcf))) != 0 ? 1u : 0u) +
-                         ((mods & (1u << u32(GcnV2::MimgModifier::Derivative))) != 0 ? 6u : 0u);
+                         ((mods & (1u << u32(GcnV2::MimgModifier::Derivative))) != 0 ? 6u : 0u) +
+                         ((mods & (1u << u32(GcnV2::MimgModifier::CoarseDerivative))) != 0 ? 6u : 0u) +
+                         // The clamp word follows the coordinates (ImageModifierWords excludes
+                         // it from the prefix). The module consumes it without a MinLod operand.
+                         ((mods & (1u << u32(GcnV2::MimgModifier::LodClamp))) != 0 ? 1u : 0u);
     } else if (info.kind == MemKind::ImageQuery &&
                name.starts_with("IMAGE_GET_RESINFO")) {
         address_words = 1;

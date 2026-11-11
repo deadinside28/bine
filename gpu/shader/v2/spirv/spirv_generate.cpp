@@ -10,6 +10,7 @@
 #include "shader/v2/decode/mimg_modifiers.h"
 #include "shader/v2/spirv/spirv_builder.h"
 #include "shader/abi_v2/spec_constants.h"
+#include "shim/bb_env.h"
 #include "shim/bbport_contributors.h"
 
 namespace GcnV2::Spirv {
@@ -206,12 +207,17 @@ bool Builder::MemorySupported(const Ir::Inst& inst, const Ir::MemInfo& mem) {
             return Fail("dynamic_resource", std::string("sampler:") +
                                                Plan::DynamicReasonName(reason));
         }
-        // Coarse derivatives have no SPIR-V equivalent (`Grad` is exact); the GCN LOD clamp is
-        // a maximum level, while SPIR-V MinLod is a minimum, so neither is lowered by
-        // approximation. Everything else (bias, derivatives, offsets, compare) is.
+        // Coarse derivatives take the same Grad operands as exact derivatives (SPIR-V cannot
+        // express the coarse rate; the v1 frontend lowers _CD through EmitImageGradient too).
+        // The GCN LOD clamp `cl` is a *minimum* level (the level may not be finer than cl), so
+        // SPIR-V MinLod would express it, but Shader::Profile carries no shaderResourceMinLod
+        // and the v1 frontend consumes the VGPR without reading it; lower _CL identically.
+        // BB_V2_IMAGE_MODS=0 restores the old refusal of both.
+        static const bool image_mods = !bb_env_off("BB_V2_IMAGE_MODS");
         const u32 forbidden =
-            MimgBit(GcnV2::MimgModifier::CoarseDerivative) |
-            MimgBit(GcnV2::MimgModifier::LodClamp);
+            image_mods ? 0u
+                       : (MimgBit(GcnV2::MimgModifier::CoarseDerivative) |
+                          MimgBit(GcnV2::MimgModifier::LodClamp));
         if ((mem.image_mods & forbidden) != 0) {
             return Fail("image_modifier", std::to_string(mem.image_mods) + " " +
                                              ModifierNames(mem.image_mods & forbidden));
