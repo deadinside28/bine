@@ -10,6 +10,28 @@
 
 namespace GcnV2::Spirv {
 
+namespace {
+
+[[nodiscard]] spv::ImageFormat DeclaredImageFormat(const ImageSpecialization* spec) noexcept {
+    if (spec == nullptr) {
+        return spv::ImageFormat::Unknown;
+    }
+    switch (spec->format) {
+    case ImageFormatClass::R32Uint:
+        return spv::ImageFormat::R32ui;
+    case ImageFormatClass::R32Sint:
+        return spv::ImageFormat::R32i;
+    case ImageFormatClass::R32Float:
+        return spv::ImageFormat::R32f;
+    case ImageFormatClass::Unknown:
+        break;
+    }
+    return spv::ImageFormat::Unknown;
+}
+
+} // namespace
+
+
 Sirit::Id Builder::DwordRuntimeArray() {
     if (dword_array_.value != 0) {
         return dword_array_;
@@ -279,9 +301,8 @@ Sirit::Id Builder::ImageResultBits(Sirit::Id value, const ImageSpecialization* s
 
 Sirit::Id Builder::ImageType(const Plan::Resource& resource) {
     const ImageSpecialization* spec = ImageSpec(resource.slot);
-    const bool storage = (resource.usage & Plan::UsageStore) != 0 &&
-                         (resource.usage & (Plan::UsageSample | Plan::UsageGather |
-                                            Plan::UsageLoad)) == 0;
+    const bool storage = IsStorageImageUsage(resource);
+    const bool read = storage && (resource.usage & Plan::UsageLoad) != 0;
     // A cube T# is a 2-D array view whether or not the instruction carries DA: the hardware
     // turns (ma, sc, tc) into (s, t, face).
     const bool arrayed = spec != nullptr
@@ -306,10 +327,13 @@ Sirit::Id Builder::ImageType(const Plan::Resource& resource) {
     }
     return module_.TypeImage(ImageSampledType(spec), dim, depth, arrayed, false,
                              storage ? 2 : 1,
-                             // A storage image is declared format-less: the guest T# format is
-                             // per dispatch and the binder's view carries it (as the old
-                             // backend's ImageFormat::Unknown for non-atomic storage images).
-                             spv::ImageFormat::Unknown);
+                             // A write-only storage image is declared format-less: the guest T#
+                             // format is per dispatch and the binder's view carries it (as the
+                             // old backend's ImageFormat::Unknown for non-atomic storage
+                             // images). A read or atomic one needs the concrete format (SPIR-V
+                             // has no format for a texel pointer, and the device does not
+                             // request shaderStorageImageReadWithoutFormat against it).
+                             DeclaredImageFormat(spec));
 }
 
 Sirit::Id Builder::ImageVar(u32 slot) {
@@ -328,11 +352,7 @@ Sirit::Id Builder::ImageVar(u32 slot) {
     module_.Decorate(var, spv::Decoration::Binding,
                      ::Shader::AbiV2::ResourceBinding(stage_ == Stage::Vertex, slot));
     image_vars_[slot] = var;
-    image_storage_[slot] =
-        (resource.usage & Plan::UsageStore) != 0 &&
-                (resource.usage & (Plan::UsageSample | Plan::UsageGather | Plan::UsageLoad)) == 0
-            ? 1
-            : 0;
+    image_storage_[slot] = IsStorageImageUsage(resource) ? 1 : 0;
     return var;
 }
 

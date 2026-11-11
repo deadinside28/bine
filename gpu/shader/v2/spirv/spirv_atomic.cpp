@@ -102,6 +102,12 @@ bool Builder::EmitBufferAtomic(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     const std::string_view name =
         mem.name < program_.mem_names.size() ? std::string_view(program_.mem_names[mem.name])
                                              : std::string_view("?");
+    // BB_LAYER_MEMORY: a paged slot's binding is its record, not the V# range; the atomic
+    // addressing has no page-table lowering here.
+    if (const u32 paged_slot = MemSlot(inst);
+        paged_slot != Plan::NoSlot && PagedSlot(paged_slot)) {
+        return Fail("paged_atomic", std::string(name));
+    }
     AtomicOp op{};
     if (mem.size != 4 || !ParseBufferAtomic(name, op)) {
         return Fail("buffer_atomic", std::string(name));

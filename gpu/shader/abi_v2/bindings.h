@@ -25,6 +25,15 @@ inline constexpr u32 VertexResourceBindingBase = 512;
 inline constexpr u32 ConstantTableBindingBase = 16384;
 inline constexpr u32 ConstantTableBindingStride = 32;
 
+/// BB_LAYER_MEMORY: the compute module's BDA page table, a storage buffer of u64 entries
+/// (BufferCache::GetBdaPageTableBuffer). Above every per-resource slot and below the constant
+/// tables: a compute module declares it only when a plan buffer is paged.
+inline constexpr u32 BdaPageTableBinding = 16000;
+static_assert(BdaPageTableBinding >= 512,
+              "the page table must not alias the resource bindings");
+static_assert(BdaPageTableBinding < ConstantTableBindingBase,
+              "the page table must stay below the constant-table range");
+
 [[nodiscard]] constexpr u32 ConstantTableBinding(bool vertex, u32 root) {
     return ConstantTableBindingBase + (vertex ? ConstantTableBindingStride : 0u) + root;
 }
