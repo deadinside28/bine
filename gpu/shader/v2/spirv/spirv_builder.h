@@ -368,6 +368,11 @@ private:
     /// decoded value (the old frontend's `force_degamma && fmt != Srgb`).
     Sirit::Id ForceDegamma(Sirit::Id vector);
     Sirit::Id DegammaChannel(Sirit::Id value);
+    /// The four components `mapping` selects from `texel` (a Zero/One select is the constant of
+    /// the image's component type): a storage image's T# swizzle applied in the module.
+    std::array<Sirit::Id, 4> SelectStorageComponents(const std::array<Sirit::Id, 4>& texel,
+                                                     const Gcn::CompMapping& mapping,
+                                                     Sirit::Id component_type, bool integer);
     /// The sampled type of one image operation: float, uint or int texels.
     Sirit::Id ImageSampledType(const ImageSpecialization* spec);
     /// The VGPR bits of a sampled/fetched component: an integer texel is bitcast, as the old

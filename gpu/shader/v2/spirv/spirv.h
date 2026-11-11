@@ -283,9 +283,34 @@ struct ImageSpecialization {
     /// view already returns the remapped format's raw texel (a Uint/SInt view for uscaled,
     /// sscaled and snorm-nyz), so the module applies the conversion after the fetch.
     Gcn::NumberConversion num_conversion = Gcn::NumberConversion::None;
+    /// A storage image's T# destination selects, packed by PackStorageSwizzle (0: identity). A
+    /// storage view cannot swizzle in Vulkan, so the module applies them itself: reads through
+    /// the selects, writes through their inverse (the old frontend's ApplySwizzle on is_storage).
+    u16 storage_swizzle = 0;
 
     bool operator==(const ImageSpecialization&) const noexcept = default;
 };
+
+/// The four CompSwizzle values of a T#'s destination selects, 3 bits each (r in the low bits);
+/// zero for the identity mapping, so a stage without a swizzled storage image keeps its key.
+[[nodiscard]] inline u16 PackStorageSwizzle(const Gcn::CompMapping& mapping) noexcept {
+    u16 packed = 0;
+    bool identity = true;
+    for (u32 i = 0; i < 4; ++i) {
+        const u32 select = u32(mapping.array[i]);
+        identity = identity && select == u32(Gcn::CompSwizzle::Red) + i;
+        packed |= u16((select & 7u) << (3 * i));
+    }
+    return identity ? 0 : packed;
+}
+
+[[nodiscard]] inline Gcn::CompMapping UnpackStorageSwizzle(u16 packed) noexcept {
+    Gcn::CompMapping mapping{};
+    for (u32 i = 0; i < 4; ++i) {
+        mapping.array[i] = Gcn::CompSwizzle((packed >> (3 * i)) & 7u);
+    }
+    return mapping;
+}
 
 /// One plan Sampler slot's runtime specialization. The default (no entry) is the plain S# the
 /// binder binds: the old frontend reads two S# bits at translation time and changes the sample,

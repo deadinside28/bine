@@ -683,6 +683,22 @@ Sirit::Id Builder::UnpackHalf(Sirit::Id bits, bool high) {
     return module_.OpFConvert(T(Basic::F32), module_.OpBitcast(T(Basic::F16), low));
 }
 
+std::array<Sirit::Id, 4> Builder::SelectStorageComponents(const std::array<Sirit::Id, 4>& texel,
+                                                          const Gcn::CompMapping& mapping,
+                                                          Sirit::Id component_type,
+                                                          bool integer) {
+    const Sirit::Id zero = integer ? ConstInt(component_type, 0) : ConstF32(0.0f);
+    const Sirit::Id one = integer ? ConstInt(component_type, 1) : ConstF32(1.0f);
+    std::array<Sirit::Id, 4> out{};
+    for (u32 i = 0; i < 4; ++i) {
+        const u32 select = u32(mapping.array[i]);
+        out[i] = select >= u32(Gcn::CompSwizzle::Red)
+                     ? texel[select - u32(Gcn::CompSwizzle::Red)]
+                     : (select == u32(Gcn::CompSwizzle::One) ? one : zero);
+    }
+    return out;
+}
+
 Sirit::Id Builder::UnpackColor16(Sirit::Id bits, bool high, u32 mrt) {
     // A compressed EXP writes two 16-bit components per source VGPR; how they decode is the
     // color target's export format, which the draw supplies as a specialization constant (the
@@ -1295,6 +1311,16 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
             // A storage image (Sampled=2) has no sampled type to fetch through: OpImageRead
             // takes no LOD and reads the declared 32-bit format the T# names.
             result = module_.OpImageRead(Vec(sampled_type, 4), image, coordinate);
+            if (spec != nullptr && spec->storage_swizzle != 0) {
+                std::array<Sirit::Id, 4> texel{};
+                for (u32 i = 0; i < 4; ++i) {
+                    texel[i] = module_.OpCompositeExtract(sampled_type, result, i);
+                }
+                const auto selected = SelectStorageComponents(
+                    texel, UnpackStorageSwizzle(spec->storage_swizzle), sampled_type,
+                    spec->sample != ImageSampleClass::Float);
+                result = module_.OpCompositeConstruct(Vec(sampled_type, 4), selected);
+            }
             extract_dmask(result, spec);
             return true;
         }
@@ -1330,6 +1356,16 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
             } else {
                 components.push_back(zero);
             }
+        }
+        if (spec != nullptr && spec->storage_swizzle != 0) {
+            // The texel the T#'s selects would read back as these components: the stored
+            // vector goes through the inverse selects.
+            const std::array<Sirit::Id, 4> written{components[0], components[1], components[2],
+                                                   components[3]};
+            const auto stored = SelectStorageComponents(
+                written, UnpackStorageSwizzle(spec->storage_swizzle).Inverse(), sampled_type,
+                integer_store);
+            components.assign(stored.begin(), stored.end());
         }
         module_.OpImageWrite(image, coordinate,
                              module_.OpCompositeConstruct(Vec(sampled_type, 4), components));
