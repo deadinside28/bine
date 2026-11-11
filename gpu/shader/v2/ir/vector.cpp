@@ -373,7 +373,9 @@ void Emitter::TranslateVector(const GcnV2::Inst& inst) {
     // Lane and wave operations -------------------------------------------------------------
     if (name == "V_READFIRSTLANE_B32") {
         const u32 value = ReadSrc(inst, 0, Type::B32);
-        write_raw(Emit(Op::ReadFirstLane, Type::B32, true, {value}));
+        // The lane is the lowest one EXEC holds (lane 0 when none): the module needs EXEC, the
+        // invocations it runs stay active however the wave masked them.
+        write_raw(Emit(Op::ReadFirstLane, Type::B32, true, {value, Exec()}));
         return;
     }
     if (name == "V_READLANE_B32") {
