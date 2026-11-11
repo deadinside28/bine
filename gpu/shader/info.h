@@ -48,6 +48,12 @@ inline thread_local void (*guest_read_hook)(const void* address, std::size_t siz
 /// used instead of running the walker (it reads guest memory the record does not hold).
 inline thread_local const std::vector<u32>* flat_buf_replay = nullptr;
 
+struct Info;
+/// BB_GAME_ASYNC: the flattened user data the game's own GX thread produced when it built this
+/// draw (gnm_lib/bbport_game_async.h). True: `flat` holds the copy and the walker is skipped.
+using FlatBufProvider = bool (*)(const Info&, std::vector<u32>& flat);
+inline thread_local FlatBufProvider flat_buf_provider = nullptr;
+
 struct InfoPersistent {
     BB_X_PLAIN(BufferResourceList, buffers)
     BB_X_PLAIN(ImageResourceList, images)
@@ -309,6 +315,9 @@ struct Info : InfoPersistent {
     void RefreshFlatBuf() {
         if (flat_buf_replay != nullptr) {
             flattened_ud_buf.assign(flat_buf_replay->begin(), flat_buf_replay->end());
+            return;
+        }
+        if (flat_buf_provider != nullptr && flat_buf_provider(*this, flattened_ud_buf)) {
             return;
         }
         flattened_ud_buf.resize(srt_info.flattened_bufsize_dw);
