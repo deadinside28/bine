@@ -226,6 +226,10 @@ struct ImageSpecialization {
     /// the host view decodes sRGB already, so that use must not decode twice (the old
     /// frontend's `img.GetNumberFmt() != Srgb` test, resource_patching_pass.cpp).
     bool is_srgb = false;
+    /// The T#'s number conversion (the old frontend's ApplyReadNumberConversionVec4). The host
+    /// view already returns the remapped format's raw texel (a Uint/SInt view for uscaled,
+    /// sscaled and snorm-nyz), so the module applies the conversion after the fetch.
+    Gcn::NumberConversion num_conversion = Gcn::NumberConversion::None;
 
     bool operator==(const ImageSpecialization&) const noexcept = default;
 };
@@ -304,7 +308,10 @@ struct SamplerSpecialization {
 
 /// Whether one plan image can live in the set-1 Bindless array: the arrays hold plain 2-D float
 /// sampled images (arrayed and depth variants have their own array). A 1-D/3-D/cube/integer
-/// image keeps its own set-0 descriptor while the stage's other images stay bindless.
+/// image keeps its own set-0 descriptor while the stage's other images stay bindless. A number
+/// conversion does not change this: the sampled type is the remapped format's class, so a
+/// converted Float view (`UnormToUbnorm`, `SrgbToNorm`) still samples from the arrays and the
+/// integer classes are rejected by the sample test below.
 [[nodiscard]] inline bool ImageBindlessEligible(
     const Plan::Resource& resource, const ImageSpecialization* spec) noexcept {
     if (spec != nullptr &&
