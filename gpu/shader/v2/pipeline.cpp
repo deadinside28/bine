@@ -17,7 +17,68 @@ std::string Trim(std::string message, size_t limit = 120) {
     }
     return message;
 }
+
+/// Decode, CFG, IR and the plan: everything Translate needs before the draw's stage info can
+/// name the module's image types. Both Translate and BuildProgramPlan run this one sequence, so
+/// the plan the stage adapter resolved its T#s from is the plan the module is generated from.
+bool BuildFrontEnd(std::span<const u32> code, Translation& out) {
+    const auto bytes =
+        std::span<const u8>{reinterpret_cast<const u8*>(code.data()), code.size() * sizeof(u32)};
+    std::vector<Inst> insts;
+    DecodeError decode_error;
+    if (!DecodeProgram(bytes, insts, &decode_error)) {
+        out.reason = "decode";
+        out.detail = Trim(decode_error.message);
+        return false;
+    }
+    Cfg::BuildError cfg_error;
+    if (!Cfg::Build(insts, out.cfg, &cfg_error)) {
+        out.reason = "cfg";
+        out.detail = Trim(cfg_error.message);
+        return false;
+    }
+    Cfg::AnalyzeExec(insts, out.cfg);
+    Cfg::DomError dom_error;
+    if (!Cfg::ComputeDominators(out.cfg, out.dominators, &dom_error)) {
+        out.reason = "dominators";
+        out.detail = Trim(dom_error.message);
+        return false;
+    }
+    Cfg::LoopInfo loops;
+    Cfg::LoopError loop_error;
+    if (!Cfg::FindLoops(out.cfg, out.dominators, loops, &loop_error)) {
+        out.reason = "loops";
+        out.detail = Trim(loop_error.message);
+        return false;
+    }
+    Cfg::StructureError structure_error;
+    if (!Cfg::Structure(out.cfg, out.dominators, loops, out.tree, &structure_error)) {
+        out.reason = "structure";
+        out.detail = Trim(structure_error.message);
+        return false;
+    }
+    Ir::BuildError ir_error;
+    if (!Ir::BuildIr(insts, out.cfg, out.dominators, out.tree, out.ir, &ir_error)) {
+        out.reason = "ir";
+        out.detail = Trim(ir_error.message);
+        return false;
+    }
+    out.plan = Plan::BuildPlan(out.ir);
+    return true;
+}
 } // namespace
+
+bool BuildProgramPlan(std::span<const u32> code, Plan::Plan& plan, std::string& reason,
+                      std::string& detail) {
+    Translation out;
+    if (!BuildFrontEnd(code, out)) {
+        reason = std::move(out.reason);
+        detail = std::move(out.detail);
+        return false;
+    }
+    plan = std::move(out.plan);
+    return true;
+}
 
 Translation Translate(std::span<const u32> code, Spirv::Stage stage,
                       const Spirv::VertexExportMap* exports, u32 subgroup_size,
@@ -30,48 +91,9 @@ Translation Translate(std::span<const u32> code, Spirv::Stage stage,
                       const Spirv::FloatModes* float_modes, const Inject::Program* injection,
                       bool bindless, bool table) {
     Translation out;
-    const auto bytes =
-        std::span<const u8>{reinterpret_cast<const u8*>(code.data()), code.size() * sizeof(u32)};
-    std::vector<Inst> insts;
-    DecodeError decode_error;
-    if (!DecodeProgram(bytes, insts, &decode_error)) {
-        out.reason = "decode";
-        out.detail = Trim(decode_error.message);
+    if (!BuildFrontEnd(code, out)) {
         return out;
     }
-    Cfg::BuildError cfg_error;
-    if (!Cfg::Build(insts, out.cfg, &cfg_error)) {
-        out.reason = "cfg";
-        out.detail = Trim(cfg_error.message);
-        return out;
-    }
-    Cfg::AnalyzeExec(insts, out.cfg);
-    Cfg::DomError dom_error;
-    if (!Cfg::ComputeDominators(out.cfg, out.dominators, &dom_error)) {
-        out.reason = "dominators";
-        out.detail = Trim(dom_error.message);
-        return out;
-    }
-    Cfg::LoopInfo loops;
-    Cfg::LoopError loop_error;
-    if (!Cfg::FindLoops(out.cfg, out.dominators, loops, &loop_error)) {
-        out.reason = "loops";
-        out.detail = Trim(loop_error.message);
-        return out;
-    }
-    Cfg::StructureError structure_error;
-    if (!Cfg::Structure(out.cfg, out.dominators, loops, out.tree, &structure_error)) {
-        out.reason = "structure";
-        out.detail = Trim(structure_error.message);
-        return out;
-    }
-    Ir::BuildError ir_error;
-    if (!Ir::BuildIr(insts, out.cfg, out.dominators, out.tree, out.ir, &ir_error)) {
-        out.reason = "ir";
-        out.detail = Trim(ir_error.message);
-        return out;
-    }
-    out.plan = Plan::BuildPlan(out.ir);
     out.motion = Plan::AnalyzeMotionPlan(out.ir, out.plan);
     out.upscale = Plan::AnalyzeUpscale(out.ir, out.plan, stage, vertex, fragment);
     if (formats != nullptr) {
@@ -84,7 +106,10 @@ Translation Translate(std::span<const u32> code, Spirv::Stage stage,
     }
     // BB_V2_BINDLESS: the set-1 arrays replace the per-slot descriptors of a fragment program
     // whose images are all plain 2D samples. The plan decides; the caller only asks for the mode.
-    out.bindless = bindless && Spirv::BindlessCompatible(out.plan, stage);
+    // The stage's specializations say which images keep their set-0 descriptor.
+    out.bindless =
+        bindless && Spirv::BindlessCompatible(out.plan, stage,
+                                              fragment != nullptr ? &fragment->images : nullptr);
     // BB_V2_TABLE: the row replaces the push block and the V# descriptors. A mod injection owns
     // push offset 128 and is refused earlier; a compute module keeps its descriptors.
     out.table = table && injection == nullptr && (stage == Spirv::Stage::Vertex ||

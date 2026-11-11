@@ -53,6 +53,14 @@ struct Translation {
     Plan::UpscaleHints upscale;
 };
 
+/// The plan-producing half of Translate: decode, CFG, IR and BuildPlan, without SPIR-V. The
+/// stage adapter runs it first because the plan names the program's image slots: each slot's T#
+/// (the draw's user data) decides the image type the module must declare, and that type is stage
+/// info the caller has to supply to Translate itself. Returns false with `reason`/`detail` on the
+/// same refusals Translate would report.
+[[nodiscard]] bool BuildProgramPlan(std::span<const u32> code, Plan::Plan& plan,
+                                    std::string& reason, std::string& detail);
+
 /// Runs the v2 chain on one guest program. `exports` is the draw's POS1..3 map (nullptr keeps the
 /// explicit export_target refusal); `compute` is required for Stage::Compute; `geometry` is the
 /// geometry stage's draw state (topology, output count, copy shader map) and is required for

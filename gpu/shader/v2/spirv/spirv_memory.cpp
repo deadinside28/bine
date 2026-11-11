@@ -580,8 +580,14 @@ bool Builder::EmitLocalStore(const Ir::Inst& inst, const Ir::MemInfo& mem) {
 }
 
 Sirit::Id Builder::ImageCoordinate(const Ir::Inst& inst, const Ir::MemInfo& mem, bool arrayed,
-                                   bool integer, u32 base) {
-    const u32 count = arrayed ? 3 : 2;
+                                   const ImageSpecialization* spec, bool integer, u32 base,
+                                   bool cube_sample) {
+    // The coordinate arity follows the T#: 1-D (w), 1-D array (w, slice), 2-D (u, v),
+    // 2-D array/cube (u, v, slice/face), 3-D (u, v, w). Without a specialization the module
+    // keeps the ABI's original 2-D/2-D-array form.
+    const u32 count = spec != nullptr ? ImageCoordinateCount(spec) : (arrayed ? 3u : 2u);
+    const u32 layer_index = spec != nullptr && spec->dim == ImageDim::Dim1D ? 1u : 2u;
+    const bool has_layer = arrayed && (spec == nullptr || spec->dim != ImageDim::Dim3D);
     std::vector<Sirit::Id> components;
     components.reserve(count);
     for (u32 i = 0; i < count; ++i) {
@@ -590,24 +596,46 @@ Sirit::Id Builder::ImageCoordinate(const Ir::Inst& inst, const Ir::MemInfo& mem,
             // OpImageFetch/OpImageWrite take integer coordinates. The vaddr already holds
             // integers; do not reinterpret or convert those bits to float.
             components.push_back(AsI32(raw));
-        } else if (arrayed && i == 2) {
-            // A 2D array slice is an integer in GCN, but the sample coordinate vector is float.
+        } else if (has_layer && i == layer_index && !cube_sample) {
+            // An array slice is an integer in GCN, but the sample coordinate vector is float.
+            // A cube's face component is the float `tc` the hardware produced, not a layer.
             components.push_back(module_.OpConvertSToF(T(Basic::F32), AsI32(raw)));
         } else {
             components.push_back(AsF32(raw));
         }
     }
+    if (cube_sample && !integer && components.size() == 3) {
+        // The old frontend's CubeCoords (resource_patching_pass.cpp): sc/tc are in [1, 2] and
+        // the face carries the cube-array index * 8. To [0, 1] and face + 6 * array index.
+        const Sirit::Id fixed_x = module_.OpFSub(T(Basic::F32), components[0], ConstF32(1.0f));
+        const Sirit::Id fixed_y = module_.OpFSub(T(Basic::F32), components[1], ConstF32(1.0f));
+        const Sirit::Id scaled =
+            module_.OpFDiv(T(Basic::F32), components[2], ConstF32(8.0f));
+        const Sirit::Id fixed_face = module_.OpFSub(
+            T(Basic::F32), components[2],
+            module_.OpFMul(T(Basic::F32), module_.OpFloor(T(Basic::F32), scaled),
+                           ConstF32(2.0f)));
+        components[0] = fixed_x;
+        components[1] = fixed_y;
+        components[2] = fixed_face;
+    }
+    if (count == 1) {
+        // A 1-D image's coordinate is a scalar, not a one-component vector.
+        return components[0];
+    }
     return module_.OpCompositeConstruct(Vec(integer ? T(Basic::I32) : T(Basic::F32), count),
                                         components);
 }
 
-Sirit::Id Builder::LodValue(const Ir::Inst& inst, const Ir::MemInfo& mem, bool arrayed) {
+Sirit::Id Builder::LodValue(const Ir::Inst& inst, const Ir::MemInfo& mem, bool arrayed,
+                            const ImageSpecialization* spec) {
     if ((mem.image_mods & MimgBit(GcnV2::MimgModifier::Level0)) != 0) {
         // IMAGE_SAMPLE_LZ has no LOD operand: sample level zero.
         return ConstF32(0.0f);
     }
-    const u32 index = mem.address_arg + ImageModifierWords(mem.image_mods) +
-                      (arrayed ? 3 : 2);
+    const u32 coordinates = spec != nullptr ? ImageCoordinateCount(spec) : (arrayed ? 3u : 2u);
+    const u32 index =
+        mem.address_arg + ImageModifierWords(mem.image_mods, spec) + coordinates;
     return AsF32(Value(inst.args[index]));
 }
 
@@ -649,10 +677,11 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         return Fail("dynamic_resource", "storage image");
     }
     const Plan::Resource* resource = fallback ? nullptr : &plan_.resources[slot];
+    const ImageSpecialization* spec = fallback ? nullptr : ImageSpec(resource->slot);
     const bool arrayed = fallback ? (mem.flags & Ir::MemDa) != 0
                                   : (resource->usage & Plan::UsageArray) != 0;
     const u32 mods = mem.image_mods;
-    const u32 modifier_words = ImageModifierWords(mods);
+    const u32 modifier_words = ImageModifierWords(mods, spec);
     const bool has_offset = (mods & MimgBit(GcnV2::MimgModifier::Offset)) != 0;
     const bool has_bias = (mods & MimgBit(GcnV2::MimgModifier::LodBias)) != 0;
     const bool has_pcf = (mods & MimgBit(GcnV2::MimgModifier::Pcf)) != 0;
@@ -662,10 +691,16 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     const bool fragment = stage_ == Stage::Fragment;
     const bool integer_coordinate =
         mem.kind == Ir::MemKind::ImageLoad || mem.kind == Ir::MemKind::ImageStore;
+    // Only a sampled cube T# needs the GCN (ma, sc, tc) face conversion; a fetch/store of the
+    // same 2-D array view takes (u, v, face) integers as they are.
+    const bool sampled = mem.kind == Ir::MemKind::ImageSample ||
+                         mem.kind == Ir::MemKind::ImageGather;
+    const bool cube_sample = spec != nullptr && spec->cube && sampled;
     // Loads and stores have no modifier block; samples and gathers put it before the coordinates.
     const u32 coordinate_base = integer_coordinate ? 0 : modifier_words;
-    const Sirit::Id coordinate =
-        ImageCoordinate(inst, mem, arrayed, integer_coordinate, coordinate_base);
+    const Sirit::Id coordinate = ImageCoordinate(inst, mem, arrayed, spec, integer_coordinate,
+                                                 coordinate_base, cube_sample);
+    const Sirit::Id sampled_type = ImageSampledType(spec);
     const Sirit::Id image_type =
         fallback ? module_.TypeImage(T(Basic::F32), spv::Dim::Dim2D, 1, false, false, 1,
                                      spv::ImageFormat::Unknown)
@@ -685,9 +720,9 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
             if ((mem.dmask & (1u << component)) == 0) {
                 continue;
             }
-            const Sirit::Id scalar = module_.OpCompositeExtract(T(Basic::F32), vec, component);
+            const Sirit::Id scalar = module_.OpCompositeExtract(sampled_type, vec, component);
             if (word < results.size() && results[word] != Ir::NoValue) {
-                SetValue(results[word], module_.OpBitcast(T(Basic::U32), scalar), T(Basic::U32));
+                SetValue(results[word], ImageResultBits(scalar, spec), T(Basic::U32));
             }
             ++word;
         }
@@ -700,16 +735,20 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         }
         const u32 word = inst.args[mem.address_arg + offset_index];
         u32 bits = 0;
+        // The offset has the spatial dimensions only: a 2-D array sample takes vec3
+        // coordinates but a 2-component offset; a 1-D image takes a scalar.
+        const u32 offset_components =
+            spec != nullptr ? ImageSpatialDimensions(spec) : 2u;
         if (ConstantBits(program_, word, bits)) {
-            // The offset has the spatial dimensions only: a 2-D array sample takes vec3
-            // coordinates but a 2-component offset.
-            constexpr u32 offset_components = 2;
             std::vector<Sirit::Id> fields;
             fields.reserve(offset_components);
             for (u32 i = 0; i < offset_components; ++i) {
                 const s32 field = s32((bits >> (i * 8)) & 0x3Fu);
                 const s32 sign_extended = field >= 32 ? field - 64 : field;
                 fields.push_back(ConstInt(T(Basic::I32), u32(sign_extended)));
+            }
+            if (offset_components == 1) {
+                return fields[0];
             }
             // ConstOffset must be a constant object: OpCompositeConstruct of constants is
             // not constant, so use OpConstantComposite for the packed-field vector.
@@ -728,11 +767,13 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
             value = module_.OpShiftLeftLogical(T(Basic::U32), value, ConstU32(26));
             return module_.OpShiftRightArithmetic(T(Basic::I32), AsI32(value), ConstU32(26));
         };
-        constexpr u32 offset_components = 2;
         std::vector<Sirit::Id> fields;
         fields.reserve(offset_components);
         for (u32 i = 0; i < offset_components; ++i) {
             fields.push_back(field(i * 8));
+        }
+        if (offset_components == 1) {
+            return fields[0];
         }
         return module_.OpCompositeConstruct(Vec(T(Basic::I32), offset_components), fields);
     };
@@ -752,14 +793,23 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         };
         if (name.starts_with("IMAGE_GET_RESINFO")) {
             const Sirit::Id lod = AsU32(argument(0));
-            const Sirit::Id size = module_.OpImageQuerySizeLod(
-                Vec(T(Basic::U32), arrayed ? 3 : 2), image, lod);
+            // OpImageQuerySizeLod returns one component per dimension plus the array layer
+            // (a 1-D image's result is a scalar). The RESINFO words stay (width, height,
+            // depth/layers, mips), as the old backend's EmitImageQueryDimensions writes them.
+            const u32 dimensions = spec != nullptr ? ImageCoordinateCount(spec)
+                                                   : (arrayed ? 3u : 2u);
+            const Sirit::Id size =
+                module_.OpImageQuerySizeLod(dimensions == 1 ? T(Basic::U32)
+                                                            : Vec(T(Basic::U32), dimensions),
+                                            image, lod);
+            const auto component = [&](u32 index) {
+                return module_.OpCompositeExtract(T(Basic::U32), size, index);
+            };
+            const Sirit::Id width = dimensions == 1 ? size : component(0);
+            const Sirit::Id height = dimensions >= 2 ? component(1) : ConstU32(0);
+            const Sirit::Id depth = dimensions >= 3 ? component(2) : ConstU32(0);
             const Sirit::Id levels = module_.OpImageQueryLevels(T(Basic::U32), image);
-            const std::array<Sirit::Id, 4> components{
-                module_.OpCompositeExtract(T(Basic::U32), size, 0),
-                module_.OpCompositeExtract(T(Basic::U32), size, 1),
-                arrayed ? module_.OpCompositeExtract(T(Basic::U32), size, 2) : ConstU32(0),
-                levels};
+            const std::array<Sirit::Id, 4> components{width, height, depth, levels};
             // DMASK bits for RESINFO name the components: width, height, depth, mip count.
             // The result words are written densely in that bit order.
             u32 word = 0;
@@ -783,8 +833,15 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         }
         const Sirit::Id sampled = module_.OpSampledImage(
             module_.TypeSampledImage(image_type), image, sampler);
-        const Sirit::Id coordinate = ImageCoordinate(inst, mem, arrayed, false, 0);
-        const Sirit::Id lod = module_.OpImageQueryLod(Vec(T(Basic::F32), 2), sampled, coordinate);
+        const Sirit::Id coordinate =
+            ImageCoordinate(inst, mem, arrayed, spec, false, 0, false);
+        // OpImageQueryLod's coordinate has the image's dimensionality: a scalar for 1-D, a vec2
+        // for 2-D and a vec3 for 2-D array/3-D/cube. Its result is the vec2 (lod, grad).
+        const u32 lod_coordinates = spec != nullptr ? ImageCoordinateCount(spec)
+                                                    : (arrayed ? 3u : 2u);
+        const Sirit::Id lod = module_.OpImageQueryLod(
+            lod_coordinates == 1 ? T(Basic::F32) : Vec(T(Basic::F32), lod_coordinates), sampled,
+            coordinate);
         u32 word = 0;
         for (u32 bit = 0; bit < 2; ++bit) {
             if ((mem.dmask & (1u << bit)) == 0) {
@@ -851,7 +908,10 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
                     return Fail("image_modifier", "gather LZ with an LOD operand");
                 }
                 module_.AddCapability(spv::Capability::ImageQuery);
-                const u32 dimensions = arrayed ? 3 : 2;
+                // A cube T# is a 2-D array view, so its size and texel coordinates carry the
+                // face as the third component exactly like an arrayed 2-D image.
+                const bool layered = arrayed || (spec != nullptr && spec->cube);
+                const u32 dimensions = layered ? 3 : 2;
                 const Sirit::Id size = module_.OpImageQuerySizeLod(
                     Vec(T(Basic::U32), dimensions), image, ConstU32(0));
                 const Sirit::Id width = module_.OpConvertUToF(
@@ -882,7 +942,7 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
                 const Sirit::Id base_x = module_.OpFloor(T(Basic::F32), t_x);
                 const Sirit::Id base_y = module_.OpFloor(T(Basic::F32), t_y);
                 const Sirit::Id layer =
-                    arrayed ? module_.OpCompositeExtract(T(Basic::F32), coordinate, 2)
+                    layered ? module_.OpCompositeExtract(T(Basic::F32), coordinate, 2)
                             : Sirit::Id{};
                 const Sirit::Id dref = has_pcf ? AsF32(argument(compare_index))
                                                : Sirit::Id{};
@@ -898,7 +958,7 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
                     const u32 dy = texel >> 1;
                     std::vector<Sirit::Id> components{centre(base_x, width, dx),
                                                       centre(base_y, height, dy)};
-                    if (arrayed) {
+                    if (layered) {
                         components.push_back(layer);
                     }
                     const Sirit::Id at = module_.OpCompositeConstruct(
@@ -910,13 +970,12 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
                             spv::ImageOperandsMask::Lod, ConstF32(0.0f));
                     } else {
                         const Sirit::Id texels = module_.OpImageSampleExplicitLod(
-                            Vec(T(Basic::F32), 4), sampled, at,
+                            Vec(sampled_type, 4), sampled, at,
                             spv::ImageOperandsMask::Lod, ConstF32(0.0f));
-                        value = module_.OpCompositeExtract(T(Basic::F32), texels, channel);
+                        value = module_.OpCompositeExtract(sampled_type, texels, channel);
                     }
                     if (texel < results.size() && results[texel] != Ir::NoValue) {
-                        SetValue(results[texel],
-                                 module_.OpBitcast(T(Basic::U32), value), T(Basic::U32));
+                        SetValue(results[texel], ImageResultBits(value, spec), T(Basic::U32));
                     }
                 }
                 return true;
@@ -939,9 +998,9 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
                                                          coordinate, dref);
             } else {
                 result = has_offset
-                             ? module_.OpImageGather(Vec(T(Basic::F32), 4), sampled, coordinate,
+                             ? module_.OpImageGather(Vec(sampled_type, 4), sampled, coordinate,
                                                      ConstU32(channel), mask, operands)
-                             : module_.OpImageGather(Vec(T(Basic::F32), 4), sampled, coordinate,
+                             : module_.OpImageGather(Vec(sampled_type, 4), sampled, coordinate,
                                                      ConstU32(channel));
             }
             // A gather returns four texels, not four channels: dmask (one bit) selects the
@@ -951,10 +1010,9 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
                 if (texel >= results.size() || results[texel] == Ir::NoValue) {
                     continue;
                 }
-                const Sirit::Id scalar =
-                    module_.OpCompositeExtract(T(Basic::F32), result, texel);
-                SetValue(results[texel], module_.OpBitcast(T(Basic::U32), scalar),
-                         T(Basic::U32));
+                const Sirit::Id scalar = module_.OpCompositeExtract(
+                    has_pcf ? T(Basic::F32) : sampled_type, result, texel);
+                SetValue(results[texel], ImageResultBits(scalar, spec), T(Basic::U32));
             }
             return true;
         }
@@ -967,19 +1025,29 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
             add(spv::ImageOperandsMask::Bias, AsF32(argument(bias_index)));
         }
         if (lod_operand) {
-            add(spv::ImageOperandsMask::Lod, LodValue(inst, mem, arrayed));
+            add(spv::ImageOperandsMask::Lod, LodValue(inst, mem, arrayed, spec));
         } else if (!derivatives && (level0 || !fragment)) {
             // _LZ and an implicit vertex sample both read level zero.
             add(spv::ImageOperandsMask::Lod, ConstF32(0.0f));
         }
         if (derivatives) {
-            // Derivative VGPRs are B32 in the IR; the Grad operand is a float vector.
-            const Sirit::Id dx = module_.OpCompositeConstruct(
-                Vec(T(Basic::F32), 2), AsF32(argument(derivative_index)),
-                AsF32(argument(derivative_index + 1)));
-            const Sirit::Id dy = module_.OpCompositeConstruct(
-                Vec(T(Basic::F32), 2), AsF32(argument(derivative_index + 2)),
-                AsF32(argument(derivative_index + 3)));
+            // Derivative VGPRs are B32 in the IR; the Grad operand is float and has the
+            // image's spatial dimensions (3 components, six VGPRs, for a 3-D image; a 1-D
+            // image's two derivatives are scalars).
+            const u32 spatial = spec != nullptr ? ImageSpatialDimensions(spec) : 2u;
+            const auto derivative = [&](u32 first) -> Sirit::Id {
+                if (spatial == 1) {
+                    return AsF32(argument(derivative_index + first));
+                }
+                std::vector<Sirit::Id> components;
+                components.reserve(spatial);
+                for (u32 i = 0; i < spatial; ++i) {
+                    components.push_back(AsF32(argument(derivative_index + first + i)));
+                }
+                return module_.OpCompositeConstruct(Vec(T(Basic::F32), spatial), components);
+            };
+            const Sirit::Id dx = derivative(0);
+            const Sirit::Id dy = derivative(spatial);
             // Grad carries two ids under one mask bit; the second does not set a bit again.
             add(spv::ImageOperandsMask::Grad, dx);
             operands.push_back(dy);
@@ -1010,14 +1078,16 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         } else {
             const bool explicit_lod = (static_cast<u32>(mask) &
                                        static_cast<u32>(spv::ImageOperandsMask::Lod)) != 0;
+            // An integer T# samples as uvec4/ivec4; the fetched words go to the result VGPRs
+            // unchanged (ImageResultBits bitcasts an SInt texel).
             if (explicit_lod || derivatives) {
-                result = module_.OpImageSampleExplicitLod(Vec(T(Basic::F32), 4), sampled,
+                result = module_.OpImageSampleExplicitLod(Vec(sampled_type, 4), sampled,
                                                           coordinate, mask, operands);
             } else {
                 result = operands.empty()
-                             ? module_.OpImageSampleImplicitLod(Vec(T(Basic::F32), 4), sampled,
+                             ? module_.OpImageSampleImplicitLod(Vec(sampled_type, 4), sampled,
                                                                 coordinate)
-                             : module_.OpImageSampleImplicitLod(Vec(T(Basic::F32), 4), sampled,
+                             : module_.OpImageSampleImplicitLod(Vec(sampled_type, 4), sampled,
                                                                 coordinate, mask, operands);
             }
         }
@@ -1030,27 +1100,36 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
             (mods & MimgBit(GcnV2::MimgModifier::Level0)) != 0;
         const Sirit::Id lod = explicit_load
                                   ? module_.OpConvertFToU(T(Basic::U32),
-                                                          LodValue(inst, mem, arrayed))
+                                                          LodValue(inst, mem, arrayed, spec))
                                   : ConstU32(0);
-        result = module_.OpImageFetch(Vec(T(Basic::F32), 4), image, coordinate,
+        result = module_.OpImageFetch(Vec(sampled_type, 4), image, coordinate,
                                       spv::ImageOperandsMask::Lod, lod);
         extract_dmask(result);
         return true;
     }
     if (mem.kind == Ir::MemKind::ImageStore) {
+        // The stored texel keeps the T#'s class: a float VGPR word is the same bits as the
+        // integer the image declares, so an integer image stores AsU32/AsI32 of the word.
+        const bool integer_store = spec != nullptr && spec->sample != ImageSampleClass::Float;
+        const auto store_component = [&](Sirit::Id value) {
+            return integer_store ? (spec->sample == ImageSampleClass::SInt ? AsI32(value)
+                                                                          : AsU32(value))
+                                 : AsF32(value);
+        };
+        const Sirit::Id zero = integer_store ? ConstInt(sampled_type, 0) : ConstF32(0.0f);
         std::vector<Sirit::Id> components;
         components.reserve(4);
         u32 word = 0;
         for (u32 component = 0; component < 4; ++component) {
             if ((mem.dmask & (1u << component)) != 0 && word < mem.data_words) {
-                components.push_back(AsF32(Value(inst.args[mem.data_arg + word])));
+                components.push_back(store_component(Value(inst.args[mem.data_arg + word])));
                 ++word;
             } else {
-                components.push_back(ConstF32(0.0f));
+                components.push_back(zero);
             }
         }
         module_.OpImageWrite(image, coordinate,
-                             module_.OpCompositeConstruct(Vec(T(Basic::F32), 4), components));
+                             module_.OpCompositeConstruct(Vec(sampled_type, 4), components));
         return true;
     }
     return Fail("image_kind", "unsupported image operation");
