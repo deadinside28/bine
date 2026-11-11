@@ -222,8 +222,28 @@ struct ImageSpecialization {
     bool arrayed = false;                  ///< the VkImageViewType has an array layer
     bool cube = false;                     ///< GCN cube T#: sample coordinates need the face fix
     ImageSampleClass sample = ImageSampleClass::Float;
+    /// The T# is an sRGB number format and some sampler of the stage forces a software degamma:
+    /// the host view decodes sRGB already, so that use must not decode twice (the old
+    /// frontend's `img.GetNumberFmt() != Srgb` test, resource_patching_pass.cpp).
+    bool is_srgb = false;
 
     bool operator==(const ImageSpecialization&) const noexcept = default;
+};
+
+/// One plan Sampler slot's runtime specialization. The default (no entry) is the plain S# the
+/// binder binds: the old frontend reads two S# bits at translation time and changes the sample,
+/// so a stage with either bit is module content. Only flagged slots have an entry, so a stage
+/// without one keeps its old module hash.
+struct SamplerSpecialization {
+    u32 slot = 0;                      ///< Plan::Resource::slot
+    /// S# FORCE_UNNORMALIZED: the VADDR holds texels, so the module divides each spatial
+    /// coordinate by the level-0 extent (the old frontend's sample_coord).
+    bool force_unnormalized = false;
+    /// S# FORCE_DEGAMMA: the module decodes the fetched RGB from sRGB to linear in software
+    /// unless the T# itself is sRGB (the old frontend's ApplyForceDegamma).
+    bool force_degamma = false;
+
+    bool operator==(const SamplerSpecialization&) const noexcept = default;
 };
 
 /// Coordinate components a sampled image of `spec` takes (null: the module's default 2-D).
@@ -298,6 +318,19 @@ struct ImageSpecialization {
 
 [[nodiscard]] inline const ImageSpecialization* FindImageSpecialization(
     const std::vector<ImageSpecialization>* specs, u32 slot) noexcept {
+    if (specs == nullptr) {
+        return nullptr;
+    }
+    for (const auto& spec : *specs) {
+        if (spec.slot == slot) {
+            return &spec;
+        }
+    }
+    return nullptr;
+}
+
+[[nodiscard]] inline const SamplerSpecialization* FindSamplerSpecialization(
+    const std::vector<SamplerSpecialization>* specs, u32 slot) noexcept {
     if (specs == nullptr) {
         return nullptr;
     }
@@ -395,6 +428,10 @@ struct FragmentStageInfo {
     bool linear_center = false;
     bool linear_centroid = false;
     bool line_stipple = false;   ///< occupies a VGPR; the old prologue writes nothing there
+    /// Dual source blending: the draw's blend factors read a second colour source, so the two
+    /// MRT exports are the two sources of render target 0 (SPIR-V Location 0, Index 0/1), as the
+    /// old backend's DefineOutputs does.
+    bool dual_source_blending = false;
     bool pos_x = false;
     bool pos_y = false;
     bool pos_z = false;
@@ -418,6 +455,9 @@ struct FragmentStageInfo {
     /// The plan's Image slots whose T# is not the default non-arrayed 2-D float form. Empty for
     /// the usual program: the generator then declares every image exactly as before.
     std::vector<ImageSpecialization> images;
+    /// The plan's Sampler slots whose S# forces unnormalized coordinates or a software degamma.
+    /// Empty for the usual program (the module samples with the bound S# unchanged).
+    std::vector<SamplerSpecialization> samplers;
 
     bool operator==(const FragmentStageInfo&) const noexcept = default;
 };
@@ -471,8 +511,15 @@ struct VertexStageInfo {
     bool motion_vectors = false;
     u64 motion_params_address = 0;
     u64 motion_positions_address = 0;
+    /// PA_CL_CLIP_CNTL.UCP_ENA: the user clip planes the draw enables (bits 0..5). The module
+    /// writes dot(position, plane) into gl_ClipDistance[p], as the old frontend's
+    /// LowerUserClipPlanes does (the plane's four raw float dwords are module content).
+    u8 user_clip_plane_mask = 0;
+    std::array<std::array<u32, 4>, 6> user_clip_planes{};
     /// See FragmentStageInfo::images.
     std::vector<ImageSpecialization> images;
+    /// See FragmentStageInfo::samplers.
+    std::vector<SamplerSpecialization> samplers;
 
     bool operator==(const VertexStageInfo&) const noexcept = default;
 };
