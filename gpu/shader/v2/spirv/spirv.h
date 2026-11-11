@@ -96,6 +96,9 @@ struct FloatModes {
     bool signed_zero_inf_nan64 = false;
 };
 
+struct ImageSpecialization;
+struct SamplerSpecialization;
+
 /// The COMPUTE_* register state a dispatch runs a compute program with. The SPIR-V module
 /// depends on it: LocalSize comes from COMPUTE_NUM_THREAD_X/Y/Z, the TGID SGPRs after the user
 /// data from COMPUTE_PGM_RSRC2.TGID_*_ENA and the LDS window from COMPUTE_PGM_RSRC2.LDS_SIZE.
@@ -107,6 +110,21 @@ struct ComputeInfo {
     u32 user_data_dwords = 0;               ///< COMPUTE_PGM_RSRC2.NUM_USER_REGS: s0..sN-1
     u32 lds_size = 0;                       ///< COMPUTE_PGM_RSRC2.LDS_SIZE in bytes
     FloatModes float_modes;                 ///< COMPUTE_PGM_RSRC1/2's FP modes
+    /// The plan's Image slots whose T# is not the default 2-D float form (an integer texel
+    /// type, a storage image's concrete format). See FragmentStageInfo::images.
+    std::vector<ImageSpecialization> images;
+    /// The plan's Sampler slots whose S# needs the two bits the old frontend folds in.
+    std::vector<SamplerSpecialization> samplers;
+    /// BB_LAYER_MEMORY: bit `i` is the `i`-th plan Buffer (in plan order) whose V# spans paged
+    /// guest memory: the module reads the slot's record and follows the BDA page table.
+    u64 paged_buffer_mask = 0;
+    /// The page size shift of that table (the profile's sparse_page_shift).
+    u32 sparse_page_shift = 0;
+    /// The descriptor binding of the page table (Shader::AbiV2::BdaPageTableBinding).
+    u32 bda_pagetable_binding = 0;
+    /// The dispatch runs the game's buffer copy shader: its stores also write the guest mirror
+    /// half of the page table (so the CPU sees what the GPU wrote).
+    bool is_buffer_copy_shader = false;
 };
 
 /// The primitive topology a geometry program's input array holds (Vulkan's input modes).
@@ -216,12 +234,24 @@ enum class ImageSampleClass : u8 {
 /// One plan Image slot's runtime specialization. The default (no entry) is a non-arrayed 2-D
 /// float sampled image, the only form the ABI declared before this field existed. Every entry
 /// is module content and belongs to the stage hash.
+/// A storage image's declared format. SPIR-V requires a concrete format for image atomics (the
+/// texel pointer has no format to take from the bound view), and Vulkan's
+/// shaderStorageImageReadWithoutFormat is not requested by the device, so a read storage image
+/// carries the T#'s 32-bit format class instead of the format-less default.
+enum class ImageFormatClass : u8 {
+    Unknown, ///< format-less (write-only storage, the old default)
+    R32Uint,
+    R32Sint,
+    R32Float,
+};
+
 struct ImageSpecialization {
     u32 slot = 0;                          ///< Plan::Resource::slot
     ImageDim dim = ImageDim::Dim2D;
     bool arrayed = false;                  ///< the VkImageViewType has an array layer
     bool cube = false;                     ///< GCN cube T#: sample coordinates need the face fix
     ImageSampleClass sample = ImageSampleClass::Float;
+    ImageFormatClass format = ImageFormatClass::Unknown;
     /// The T# is an sRGB number format and some sampler of the stage forces a software degamma:
     /// the host view decodes sRGB already, so that use must not decode twice (the old
     /// frontend's `img.GetNumberFmt() != Srgb` test, resource_patching_pass.cpp).
@@ -300,6 +330,12 @@ struct SamplerSpecialization {
 /// keep this form.
 [[nodiscard]] constexpr u32 ImageModifierWords(u32 mods) noexcept {
     return ImageModifierWords(mods, nullptr);
+}
+
+/// A storage image (Sampled=2): written, or atomically updated (which never uses the sampled
+/// path). A read-write image keeps this and reads through OpImageRead.
+[[nodiscard]] inline bool IsStorageImageUsage(const Plan::Resource& resource) noexcept {
+    return (resource.usage & (Plan::UsageStore | Plan::UsageAtomic)) != 0;
 }
 
 /// Whether one plan image can live in the set-1 Bindless array: the arrays hold plain 2-D float
