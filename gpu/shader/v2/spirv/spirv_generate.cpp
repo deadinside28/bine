@@ -103,13 +103,31 @@ Builder::Builder(const Ir::Program& program, const Cfg::Program& cfg,
     cfg_labels_.assign(cfg.blocks.size(), {});
     image_specs_.assign(plan.resources.size(), nullptr);
     const std::vector<ImageSpecialization>* images =
-        vertex_ != nullptr ? &vertex_->images
-                           : fragment_ != nullptr ? &fragment_->images : nullptr;
+        vertex_ != nullptr     ? &vertex_->images
+        : fragment_ != nullptr ? &fragment_->images
+        : compute_ != nullptr  ? &compute_->images
+                               : nullptr;
     if (images != nullptr) {
         for (const auto& spec : *images) {
             if (spec.slot < image_specs_.size()) {
                 image_specs_[spec.slot] = &spec;
             }
+        }
+    }
+    paged_slots_.assign(plan.resources.size(), 0);
+    if (compute_ != nullptr && compute_->paged_buffer_mask != 0) {
+        // The mask counts the plan's buffers in plan order (the same order the compute binder
+        // resolves them in); the translator needs it per plan slot.
+        u32 ordinal = 0;
+        for (const Plan::Resource& resource : plan.resources) {
+            if (resource.kind != Plan::ResourceKind::Buffer &&
+                resource.kind != Plan::ResourceKind::Gds) {
+                continue;
+            }
+            if ((compute_->paged_buffer_mask & (u64{1} << ordinal)) != 0) {
+                paged_slots_[resource.slot] = 1;
+            }
+            ++ordinal;
         }
     }
 }
@@ -366,7 +384,12 @@ bool Builder::MemorySupported(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         return true;
     }
     case Ir::MemKind::ImageAtomic: {
-        return Fail("shared_or_atomic", MemName(program_, mem));
+        // Image atomics are compute-only in this slice: the texel pointer needs a concrete
+        // storage-image format, which the dispatch's T# supplies for compute Plan images.
+        if (stage_ != Stage::Compute) {
+            return Fail("shared_or_atomic", MemName(program_, mem));
+        }
+        return true;
     }
     case Ir::MemKind::DataAppend:
     case Ir::MemKind::DataConsume: {
@@ -692,6 +715,17 @@ bool Builder::EmitBlock(const Ir::Block& block) {
     } else {
         EmitPhis(block);
     }
+    if (!state_machine_ && block.cfg_block < controls_.size() &&
+        controls_[block.cfg_block].loop_body_label.value != 0) {
+        // A loop header whose own If declares another selection merge: SPIR-V allows one merge
+        // instruction per block, so the header ends after its phis and the instructions move
+        // into a label inside the loop. Every edge that named this block now leaves from there.
+        module_.OpLoopMerge(MergeLabel(block.cfg_block), ContinueLabel(block.cfg_block),
+                            spv::LoopControlMask::MaskNone);
+        module_.OpBranch(controls_[block.cfg_block].loop_body_label);
+        module_.AddLabel(controls_[block.cfg_block].loop_body_label);
+        block_exit_labels_[block.order] = controls_[block.cfg_block].loop_body_label;
+    }
     for (const Ir::Inst& inst : block.insts) {
         if (!EmitInst(block, inst)) {
             current_block_ = Ir::NoBlock;
@@ -709,16 +743,19 @@ bool Builder::EmitBlock(const Ir::Block& block) {
 
 bool Builder::Run(std::vector<u32>& out, Error* error) {
     module_.AddCapability(spv::Capability::Shader);
-    // A store-only storage image is declared format-less (the binder's view carries the guest
-    // T# format); writing through it needs this capability, as the old backend's storage images
-    // (ImageFormat::Unknown) did.
+    // A storage image is written or atomically updated; without a concrete format the module
+    // needs the without-format capabilities, as the old backend's storage images did.
     for (const auto& resource : plan_.resources) {
-        if (resource.kind == Plan::ResourceKind::Image &&
-            (resource.usage & Plan::UsageStore) != 0 &&
-            (resource.usage & (Plan::UsageAtomic | Plan::UsageSample | Plan::UsageGather |
-                               Plan::UsageLoad)) == 0) {
+        if (resource.kind != Plan::ResourceKind::Image || !IsStorageImageUsage(resource)) {
+            continue;
+        }
+        const ImageSpecialization* spec = ImageSpec(resource.slot);
+        const bool formatless = spec == nullptr || spec->format == ImageFormatClass::Unknown;
+        if (formatless) {
             module_.AddCapability(spv::Capability::StorageImageWriteWithoutFormat);
-            break;
+            if ((resource.usage & Plan::UsageLoad) != 0) {
+                module_.AddCapability(spv::Capability::StorageImageReadWithoutFormat);
+            }
         }
     }
     // A vertex module with object motion vectors addresses the session's positions/params
@@ -729,7 +766,9 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
         stage_ == Stage::Vertex && vertex_ != nullptr && vertex_->motion_vectors;
     // BB_V2_TABLE: a table read converts the row's device address, which needs the physical
     // addressing model for the whole module.
-    const bool physical = vertex_motion || table_;
+    const bool paged_compute = stage_ == Stage::Compute && compute_ != nullptr &&
+                               compute_->paged_buffer_mask != 0;
+    const bool physical = vertex_motion || table_ || paged_compute;
     module_.SetMemoryModel(physical ? spv::AddressingModel::PhysicalStorageBuffer64
                                     : spv::AddressingModel::Logical,
                            spv::MemoryModel::GLSL450);
