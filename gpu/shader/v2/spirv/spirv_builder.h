@@ -327,6 +327,20 @@ private:
     [[nodiscard]] const ImageSpecialization* ImageSpec(u32 slot) const noexcept {
         return slot < image_specs_.size() ? image_specs_[slot] : nullptr;
     }
+    /// The sampler specialization of one plan Sampler slot: the two S# bits the old frontend
+    /// folds into the program (unnormalized coordinates, software degamma).
+    [[nodiscard]] const SamplerSpecialization* SamplerSpec(u32 slot) const noexcept {
+        const std::vector<SamplerSpecialization>* specs =
+            vertex_ != nullptr   ? &vertex_->samplers
+            : fragment_ != nullptr ? &fragment_->samplers
+                                   : nullptr;
+        return FindSamplerSpecialization(specs, slot);
+    }
+    /// The old frontend's ApplyForceDegamma (ir/reinterpret.h): RGB decoded from sRGB, alpha
+    /// linear. The host returned the texel linear (a non-sRGB view), the program wants the
+    /// decoded value (the old frontend's `force_degamma && fmt != Srgb`).
+    Sirit::Id ForceDegamma(Sirit::Id vector);
+    Sirit::Id DegammaChannel(Sirit::Id value);
     /// The sampled type of one image operation: float, uint or int texels.
     Sirit::Id ImageSampledType(const ImageSpecialization* spec);
     /// The VGPR bits of a sampled/fetched component: an integer texel is bitcast, as the old
