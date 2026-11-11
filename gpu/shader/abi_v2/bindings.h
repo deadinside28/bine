@@ -20,6 +20,38 @@ inline constexpr u32 VertexResourceBindingBase = 512;
     return vertex ? VertexResourceBindingBase + slot : slot;
 }
 
+/// A multi-stage graphics pipeline (LsHs, EsGs) has up to four software stages in one Set 0, so
+/// each stage needs its own resource range. The slot numbers are the layout order, not
+/// Shader::SwStage's enum order: the two stages of a plain VS+PS pair keep the numbers they had
+/// (Fragment 0, Vertex 512 + slot). A range holds NUM_BUFFERS + NUM_IMAGES + NUM_SAMPLERS
+/// entries (120), so the 256-wide slots keep neighbouring stages apart.
+inline constexpr u32 StageSlotFragment = 0;
+inline constexpr u32 StageSlotTessellationControl = 1;
+inline constexpr u32 StageSlotTessellationEval = 2;
+inline constexpr u32 StageSlotGeometry = 3;
+inline constexpr u32 StageSlotVertex = 4;
+inline constexpr u32 StageSlotCompute = 5;
+inline constexpr u32 NumStageSlots = 6;
+
+[[nodiscard]] constexpr u32 ResourceBindingBase(u32 stage_slot) {
+    switch (stage_slot) {
+    case StageSlotTessellationControl:
+        return 768;
+    case StageSlotTessellationEval:
+        return 1024;
+    case StageSlotGeometry:
+        return 1280;
+    case StageSlotVertex:
+        return VertexResourceBindingBase;
+    default:
+        return 0; // Fragment, Compute: the plan slot, as before
+    }
+}
+
+[[nodiscard]] constexpr u32 ResourceBindingForSlot(u32 stage_slot, u32 slot) {
+    return ResourceBindingBase(stage_slot) + slot;
+}
+
 /// Table bindings are one per user-data SGPR (a V# in a guest table read at run time). The two
 /// stages read different user-data records, so the same SGPR number must not share a binding.
 inline constexpr u32 ConstantTableBindingBase = 16384;
@@ -36,6 +68,29 @@ static_assert(BdaPageTableBinding < ConstantTableBindingBase,
 
 [[nodiscard]] constexpr u32 ConstantTableBinding(bool vertex, u32 root) {
     return ConstantTableBindingBase + (vertex ? ConstantTableBindingStride : 0u) + root;
+}
+
+/// The constant-table range of a software stage: Fragment keeps +0 and Vertex +32 (the two
+/// stages of a VS+PS pair keep their bindings); the tessellation and geometry stages take the
+/// slots after them. Compute shares the fragment slot: a dispatch has no other stage.
+[[nodiscard]] constexpr u32 ConstantTableStageSlot(u32 stage_slot) {
+    switch (stage_slot) {
+    case StageSlotVertex:
+        return 1;
+    case StageSlotTessellationControl:
+        return 2;
+    case StageSlotTessellationEval:
+        return 3;
+    case StageSlotGeometry:
+        return 4;
+    default:
+        return 0;
+    }
+}
+
+[[nodiscard]] constexpr u32 ConstantTableBindingForSlot(u32 stage_slot, u32 root) {
+    return ConstantTableBindingBase +
+           ConstantTableStageSlot(stage_slot) * ConstantTableBindingStride + root;
 }
 
 /// BB_V2_TABLE: one storage buffer (set 2) holds the per-draw rows; the push constant is the
@@ -99,6 +154,35 @@ static_assert(TableRowBytes % 16u == 0, "rows keep the stream ring's alignment")
 /// mixed or full v2 pair's sub-alignment bytes apart for up to half the array each.
 [[nodiscard]] constexpr u32 BufferOffsetIndex(bool vertex, u32 slot) {
     return vertex ? NUM_BUFFERS - 1 - slot : slot;
+}
+
+/// The same table for a multi-stage pipeline: each software stage gets an eight-entry slice, so
+/// the tessellation and geometry modules cannot overwrite the vertex or fragment stage's bytes.
+/// The fragment stage keeps its 0 + slot split, the vertex stage its NUM_BUFFERS-1-slot split.
+/// A stage with more than eight buffers is refused by the multi-stage gate (the slices collide).
+inline constexpr u32 MultistageBufferOffsetSlice = 8;
+
+[[nodiscard]] constexpr u32 BufferOffsetIndexForSlot(u32 stage_slot, u32 slot) {
+    switch (stage_slot) {
+    case StageSlotVertex:
+        return NUM_BUFFERS - 1 - slot;
+    case StageSlotTessellationControl:
+        return 1 * MultistageBufferOffsetSlice + slot;
+    case StageSlotTessellationEval:
+        return 2 * MultistageBufferOffsetSlice + slot;
+    case StageSlotGeometry:
+        return 3 * MultistageBufferOffsetSlice + slot;
+    default:
+        return slot; // Fragment, Compute: the plan slot, as before
+    }
+}
+
+/// Whether every buffer of a multi-stage module fits its stage's BufferOffsetIndex slice. The
+/// fragment stage is capped too: its 0 + slot slice ends where the tessellation control stage's
+/// begins. A plain VS+PS pair keeps the old split and is not checked here.
+[[nodiscard]] constexpr bool MultistageBufferOffsetsFit(u32 stage_slot, u32 num_buffers) {
+    return stage_slot == StageSlotVertex || stage_slot == StageSlotCompute ||
+           num_buffers <= MultistageBufferOffsetSlice;
 }
 
 static_assert(VertexResourceBindingBase >= 192 + NUM_BUFFERS + NUM_IMAGES + NUM_SAMPLERS,
