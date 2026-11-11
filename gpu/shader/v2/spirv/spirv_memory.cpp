@@ -685,9 +685,17 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     const bool has_offset = (mods & MimgBit(GcnV2::MimgModifier::Offset)) != 0;
     const bool has_bias = (mods & MimgBit(GcnV2::MimgModifier::LodBias)) != 0;
     const bool has_pcf = (mods & MimgBit(GcnV2::MimgModifier::Pcf)) != 0;
-    const bool has_deriv = (mods & MimgBit(GcnV2::MimgModifier::Derivative)) != 0;
+    const bool has_deriv =
+        (mods & (MimgBit(GcnV2::MimgModifier::Derivative) |
+                 MimgBit(GcnV2::MimgModifier::CoarseDerivative))) != 0;
     const bool level0 = (mods & MimgBit(GcnV2::MimgModifier::Level0)) != 0;
     const bool lod_operand = (mods & MimgBit(GcnV2::MimgModifier::Lod)) != 0;
+    // _CL's clamp word is the VADDR dword after the coordinates. GCN cl is a *minimum* LOD
+    // (`cl` may not be finer than the computed level); SPIR-V MinLod is the same bound, but the
+    // translator has no shaderResourceMinLod flag and the v1 frontend's PatchImageArgs consumes
+    // the operand without reading it, so this module keeps the v1 result and never loads it.
+    const bool lod_clamp = (mods & MimgBit(GcnV2::MimgModifier::LodClamp)) != 0;
+    (void)lod_clamp;
     const bool fragment = stage_ == Stage::Fragment;
     const bool integer_coordinate =
         mem.kind == Ir::MemKind::ImageLoad || mem.kind == Ir::MemKind::ImageStore;
@@ -1033,7 +1041,9 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         if (derivatives) {
             // Derivative VGPRs are B32 in the IR; the Grad operand is float and has the
             // image's spatial dimensions (3 components, six VGPRs, for a 3-D image; a 1-D
-            // image's two derivatives are scalars).
+            // image's two derivatives are scalars). _CD (coarse derivatives) takes the same
+            // operands: SPIR-V Grad is the same (dPdx, dPdy) block, and the coarse rate is
+            // not expressible, exactly as the v1 frontend's EmitImageGradient ignores it.
             const u32 spatial = spec != nullptr ? ImageSpatialDimensions(spec) : 2u;
             const auto derivative = [&](u32 first) -> Sirit::Id {
                 if (spatial == 1) {
