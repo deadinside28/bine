@@ -475,6 +475,9 @@ private:
     Sirit::Id scope_subgroup_ = {};
     Sirit::Id subgroup_lane_var_ = {};
     u32 user_data_binding_ = 65535;
+    /// The Shader::AbiV2 stage slot of this module (set from `stage_`): its resource,
+    /// constant-table and buffer-offset bindings must not alias another stage's in Set 0.
+    u32 binding_slot_ = ::Shader::AbiV2::StageSlotFragment;
     /// The user-data SGPRs the stage reads, packed into Shader::PushData::ud_regs in the same
     /// order the old backend's PushUd does (a vertex stage counts down from the top). A register
     /// outside the mask keeps the flattened record, so the module never reads a slot the binder
