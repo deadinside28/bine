@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <span>
 #include <unordered_map>
 #include <vector>
@@ -15,6 +16,7 @@
 #include "bbport_toggles.h"
 #include "common/assert.h"
 #include "gcn/decoder.h"
+#include "memory/chunk_epoch.h"
 #include "shader/frontend/fetch_shader.h"
 #include "shader/frontend/instruction.h"
 
@@ -118,6 +120,203 @@ std::optional<FetchShaderData> Parse(std::span<const u32> code) {
 
 } // namespace
 
+// bbport BB_FAST_FETCH_CACHE: the pipeline lookup parses the fetch shader on every draw of a
+// vertex program. The parse is remembered per thread in a flat 2-way table in the heap (8 bytes
+// of thread-local storage), keyed by the code's address and validated by the range's ChunkEpoch
+// stamp (its pages write-trapped, its chunks unchanged) instead of comparing the whole code; where
+// no stamp can vouch for the range the remembered words are compared, as ParseFetchShader did.
+namespace {
+
+constexpr u32 FastFetchSets = 512;
+constexpr u32 FastFetchWays = 2;
+
+struct FastFetchEntry {
+    const u32* code = nullptr;
+    u32 bytes = 0;
+    u64 stamp = 0;
+    u64 used = 0;
+    std::vector<u32> words;
+    FetchShaderData data;
+};
+
+struct FastFetchTable {
+    std::array<FastFetchEntry, FastFetchSets * FastFetchWays> entries;
+    u64 clock = 0;
+};
+
+/// PITFALLS: libbbgpu's static TLS is cut out of the guest's stacks; the table stays in the heap.
+thread_local std::unique_ptr<FastFetchTable> fast_fetch_table;
+
+bool FastFetchOn() {
+    static const bool enabled = !bb_env_off("BB_FAST_FETCH_CACHE");
+    return enabled && !BbToggle::Disabled(BbToggle::FetchShaderCache);
+}
+
+size_t FastFetchBase(const u32* code) {
+    // Fetch shaders are 64..256-byte aligned: the low address bits would put all of them in a
+    // handful of the 512 sets. Fibonacci hashing spreads the aligned addresses over the sets.
+    return size_t((reinterpret_cast<std::uintptr_t>(code) * 0x9E3779B97F4A7C15ULL) >> (64 - 9)) *
+           FastFetchWays;
+}
+
+FastFetchTable& FastFetch() {
+    if (!fast_fetch_table) {
+        fast_fetch_table = std::make_unique<FastFetchTable>();
+    }
+    return *fast_fetch_table;
+}
+
+FastFetchEntry* FastFetchFind(const u32* code) {
+    FastFetchTable& table = FastFetch();
+    const size_t base = FastFetchBase(code);
+    for (u32 way = 0; way < FastFetchWays; ++way) {
+        if (table.entries[base + way].code == code) {
+            return &table.entries[base + way];
+        }
+    }
+    return nullptr;
+}
+
+const FetchShaderData* FastFetchLookup(const u32* code) {
+    FastFetchEntry* const entry = FastFetchFind(code);
+    if (entry == nullptr || entry->bytes == 0) {
+        return nullptr;
+    }
+    const VAddr address = reinterpret_cast<VAddr>(code);
+    // Only a chunk digest vouches for the words: a global-epoch stamp (an untrapped range, or
+    // BB_CHUNK_COHERENCE off/shadow) does not see a direct store and must compare the words.
+    const bool chunkStamped =
+        BbMem::ChunkEpoch::GetMode() == BbMem::ChunkEpoch::Mode::On &&
+        (entry->stamp & BbMem::ChunkEpoch::GlobalFlag) == 0;
+    if (chunkStamped && BbMem::ChunkEpoch::StampHolds(entry->stamp, address, entry->bytes)) {
+        return &entry->data;
+    }
+    // The words are still the parse's: the stamp only lagged (a trap lifted, another chunk
+    // moved). Take the snapshot before the compare and bless the words only if the range did
+    // not change while they were compared: a write landing between the compare and a stamp
+    // taken after it would leave the parse of the old words covered by a fresh stamp.
+    const auto bine_before = BbMem::ChunkEpoch::CaptureStamp(address, entry->bytes);
+    if (std::memcmp(code, entry->words.data(), entry->bytes) != 0) {
+        return nullptr;
+    }
+    const u64 bine_stamp = bine_before.Finalize(address, entry->bytes);
+    if (BbMem::ChunkEpoch::StampNow(address, entry->bytes) != bine_stamp) {
+        return nullptr;
+    }
+    entry->stamp = bine_stamp;
+    return &entry->data;
+}
+
+void FastFetchStore(const u32* code, u64 stamp, std::vector<u32> words, FetchShaderData data) {
+    FastFetchTable& table = FastFetch();
+    const size_t base = FastFetchBase(code);
+    FastFetchEntry* entry = FastFetchFind(code);
+    if (entry == nullptr) {
+        // An empty way, else the least recently used one of the set.
+        entry = &table.entries[base];
+        for (u32 way = 0; way < FastFetchWays; ++way) {
+            FastFetchEntry& candidate = table.entries[base + way];
+            if (candidate.code == nullptr) {
+                entry = &candidate;
+                break;
+            }
+            if (way != 0 && candidate.used < entry->used) {
+                entry = &candidate;
+            }
+        }
+    }
+    entry->code = code;
+    entry->bytes = u32(words.size() * sizeof(u32));
+    entry->stamp = stamp;
+    entry->used = ++table.clock;
+    entry->words = std::move(words);
+    entry->data = std::move(data);
+}
+
+} // namespace
+
+bool VerifyFetchShaderCached(const u32* code) {
+    if (code == nullptr || !FastFetchOn()) {
+        return false;
+    }
+    return FastFetchLookup(code) != nullptr;
+}
+
+const FetchShaderData* ParseFetchShaderRef(const Shader::Info& info) {
+    if (!info.has_fetch_shader) {
+        return nullptr;
+    }
+    const u32* const code = GetFetchShaderCode(info, info.fetch_shader_sgpr_base);
+
+    if (FastFetchOn()) {
+        if (const FetchShaderData* const cached = FastFetchLookup(code)) {
+            return cached;
+        }
+        // The decode runs on a private copy (guarded); the stamp must cover exactly the words
+        // this parse copies. A stamp over the largest fetch shader would reach neighbouring
+        // chunks that change every draw, stop being Trapped(), and never hold.
+        const u32 dwords = FetchShaderDwords(code);
+        if (dwords != 0) {
+            const u32 bytes = dwords * sizeof(u32);
+            // Taken before the copy: a write between the two leaves the stamp stale, never fresh.
+            const auto stamp =
+                BbMem::ChunkEpoch::CaptureStamp(reinterpret_cast<VAddr>(code), bytes);
+            std::vector<u32> words(code, code + dwords);
+            // The game may rewrite the last word between the scan and the copy, making the
+            // decoder take a literal past the program: zero guard dwords keep that inside the
+            // allocation.
+            std::vector<u32> guarded = words;
+            guarded.resize(size_t(dwords) + 4, 0);
+            if (auto data = Parse(std::span<const u32>(guarded.data(), dwords))) {
+                FastFetchStore(code, stamp.Finalize(reinterpret_cast<VAddr>(code), bytes),
+                               std::move(words), std::move(*data));
+                return FastFetchLookup(code);
+            }
+        }
+    } else {
+        // The parse cache before BB_FAST_FETCH_CACHE: per thread by address, checked against a
+        // copy of the code (cheaper than decoding).
+        struct CachedParse {
+            std::vector<u32> code;
+            FetchShaderData data;
+        };
+        thread_local std::unordered_map<const u32*, CachedParse> cache;
+        if (const auto it = cache.find(code);
+            !BbToggle::Disabled(BbToggle::FetchShaderCache) && it != cache.end() &&
+            std::memcmp(code, it->second.code.data(), it->second.code.size() * sizeof(u32)) == 0) {
+            return &it->second.data;
+        }
+        // The pointer and the code behind it are the game's: on the first draw of a program the
+        // GPU may still be copying the fetch shader into place. Not decoding means no vertex
+        // inputs for this draw (the caller skips it); the parse is retried when the program is
+        // looked up again. Parsing a copy keeps a write during the parse from reaching Decode's
+        // checks.
+        const u32 dwords = FetchShaderDwords(code);
+        if (dwords != 0) {
+            std::vector<u32> words(code, code + dwords);
+            std::vector<u32> guarded = words;
+            guarded.resize(size_t(dwords) + 4, 0);
+            if (auto data = Parse(std::span<const u32>(guarded.data(), dwords))) {
+                if (cache.size() >= 4096) {
+                    cache.clear();
+                }
+                auto& entry = cache[code];
+                entry = CachedParse{std::move(words), std::move(*data)};
+                return &entry.data;
+            }
+        }
+    }
+    static std::atomic<u32> reported{0};
+    if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
+        const u64 address = reinterpret_cast<std::uintptr_t>(code);
+        LOG_WARNING(Render_Vulkan,
+                    "fetch shader at {:#x} does not decode ({} dwords through s_setpc_b64): the "
+                    "draw is skipped",
+                    address, FetchShaderDwords(code));
+    }
+    return nullptr;
+}
+
 u32 FetchShaderDwords(const u32* code) {
     if (code == nullptr) {
         return 0;
@@ -142,56 +341,6 @@ u32 FetchShaderDwords(const u32* code) {
         }
     }
     return 0;
-}
-
-const FetchShaderData* ParseFetchShaderRef(const Shader::Info& info) {
-    if (!info.has_fetch_shader) {
-        return nullptr;
-    }
-    const u32* const code = GetFetchShaderCode(info, info.fetch_shader_sgpr_base);
-
-    // bbport: the pipeline lookup parses the fetch shader on every draw; parses are cached per
-    // thread by address and checked against a copy of the code (cheaper than decoding).
-    struct CachedParse {
-        std::vector<u32> code;
-        FetchShaderData data;
-    };
-    thread_local std::unordered_map<const u32*, CachedParse> cache;
-    if (const auto it = cache.find(code);
-        !BbToggle::Disabled(BbToggle::FetchShaderCache) && it != cache.end() &&
-        std::memcmp(code, it->second.code.data(), it->second.code.size() * sizeof(u32)) == 0) {
-        return &it->second.data;
-    }
-
-    // The pointer and the code behind it are the game's: on the first draw of a program the GPU
-    // may still be copying the fetch shader into place. Not decoding means no vertex inputs for
-    // this draw (the caller skips it); the parse is retried when the program is looked up again.
-    // Parsing a copy keeps a write during the parse from reaching Decode's checks.
-    const u32 dwords = FetchShaderDwords(code);
-    if (dwords != 0) {
-        std::vector<u32> words(code, code + dwords);
-        // The game may rewrite the last word between the scan and the copy, making the decoder
-        // take a literal past the program: zero guard dwords keep that inside the allocation.
-        std::vector<u32> guarded = words;
-        guarded.resize(size_t(dwords) + 4, 0);
-        if (auto data = Parse(std::span<const u32>(guarded.data(), dwords))) {
-            if (cache.size() >= 4096) {
-                cache.clear();
-            }
-            auto& entry = cache[code];
-            entry = CachedParse{std::move(words), std::move(*data)};
-            return &entry.data;
-        }
-    }
-    static std::atomic<u32> reported{0};
-    if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
-        const u64 address = reinterpret_cast<std::uintptr_t>(code);
-        LOG_WARNING(Render_Vulkan,
-                    "fetch shader at {:#x} does not decode ({} dwords through s_setpc_b64): the "
-                    "draw is skipped",
-                    address, dwords);
-    }
-    return nullptr;
 }
 
 std::optional<FetchShaderData> ParseFetchShader(const Shader::Info& info) {

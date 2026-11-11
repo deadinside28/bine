@@ -87,6 +87,11 @@ u32 FetchShaderDwords(const u32* bine_code);
 
 std::optional<FetchShaderData> ParseFetchShader(const Shader::Info& bine_info);
 
+/// bbport BB_FAST_FETCH_CACHE (default on): whether a parse of this fetch shader that still holds
+/// (its range's ChunkEpoch stamp, else the remembered words) is cached on this thread; no decode.
+/// False: the caller runs its own check, as before.
+bool VerifyFetchShaderCached(const u32* bine_code);
+
 /// bbport: ParseFetchShader without the copy: the calling thread's cached parse, valid until its
 /// next parse; null without a fetch shader.
 const FetchShaderData* ParseFetchShaderRef(const Shader::Info& bine_info);
