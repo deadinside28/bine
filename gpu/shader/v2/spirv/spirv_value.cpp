@@ -439,8 +439,22 @@ void Builder::MaterializeEntry(u32 id) {
     }
     const Ir::VarRef var = Ir::VariableOf(value.var);
     switch (var.kind) {
-    case Ir::VarKind::Vcc:
     case Ir::VarKind::Exec:
+        // A wave starts with EXEC = the lanes it was launched with, not all 64: a vertex wave
+        // holds as many vertices as the hardware packed, a compute wave as many threads as the
+        // group has. An all-ones entry keeps the bits of absent lanes, which no ballot ever
+        // clears, so a loop that ends when EXEC is empty runs to its counted bound instead
+        // (inFAMOUS skinning: 5824 iterations per vertex instead of a few). The fragment stage
+        // keeps all ones: GCN counts its helper lanes in EXEC, and whether a helper invocation
+        // takes part in a Vulkan ballot is not guaranteed. Emitted in the entry block, where
+        // every invocation is active.
+        if (stage_ != Stage::Fragment && value.type == Ir::Type::B64) {
+            SetValue(id, BallotMask(ConstBool(true)), type);
+            return;
+        }
+        SetValue(id, ConstInt(type, value.entry_bits), type);
+        return;
+    case Ir::VarKind::Vcc:
     case Ir::VarKind::Scc:
     case Ir::VarKind::M0:
         SetValue(id, ConstInt(type, value.entry_bits), type);
