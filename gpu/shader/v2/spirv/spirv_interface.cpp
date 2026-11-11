@@ -44,6 +44,12 @@ Sirit::Id Builder::InterpInputVar(u32 location, InterpPrimary primary, InterpAux
         }
         return it->second;
     }
+    if (table_draw_id_ && location == ::Shader::AbiV2::TableRowLocation) {
+        // The table row travels in this location; a game input here would collide with it (and
+        // the pair is refused instead of guessing which one the validator would reject).
+        Fail("table_row_location", std::to_string(location));
+        return Sirit::Id{};
+    }
     const Sirit::Id type = Vec(T(Basic::F32), 4);
     const Sirit::Id pointer = Ptr(spv::StorageClass::Input, type);
     const Sirit::Id var = module_.AddGlobalVariable(pointer, spv::StorageClass::Input);
@@ -550,6 +556,11 @@ Sirit::Id Builder::VertexOutput(u32 location) {
     if (const auto it = vertex_outputs_.find(location); it != vertex_outputs_.end()) {
         return it->second;
     }
+    if (table_draw_id_ && location == ::Shader::AbiV2::TableRowLocation) {
+        // A game export at the row location: the same refusal as the fragment input's.
+        Fail("table_row_location", std::to_string(location));
+        return Sirit::Id{};
+    }
     const Sirit::Id type = Vec(T(Basic::F32), 4);
     const Sirit::Id pointer = Ptr(spv::StorageClass::Output, type);
     const Sirit::Id var = module_.AddGlobalVariable(pointer, spv::StorageClass::Output);
@@ -768,12 +779,16 @@ Sirit::Id Builder::VertexBuiltin(spv::BuiltIn builtin) {
     const u32 key = u32(builtin);
     Sirit::Id& var = vertex_builtin_vars_[key];
     if (var.value == 0) {
-        if (builtin == spv::BuiltIn::BaseVertex || builtin == spv::BuiltIn::BaseInstance) {
+        if (builtin == spv::BuiltIn::BaseVertex || builtin == spv::BuiltIn::BaseInstance ||
+            builtin == spv::BuiltIn::DrawIndex) {
             // Only a module that reads a draw parameter declares the capability: a device
             // without shaderDrawParameters (the feature is requested, not required) could not
             // create the pipeline of any vertex module otherwise, and a program that does not
             // use the builtin does not need it. The old backend declares it per load too.
-            module_.AddExtension("SPV_KHR_shader_draw_parameters");
+            // DrawIndex is core in SPIR-V 1.3 (this module's version); the other two are not.
+            if (builtin != spv::BuiltIn::DrawIndex) {
+                module_.AddExtension("SPV_KHR_shader_draw_parameters");
+            }
             module_.AddCapability(spv::Capability::DrawParameters);
         }
         var = module_.AddGlobalVariable(Ptr(spv::StorageClass::Input, T(Basic::U32)),
@@ -784,6 +799,8 @@ Sirit::Id Builder::VertexBuiltin(spv::BuiltIn builtin) {
             module_.Name(var, "gl_InstanceIndex");
         } else if (builtin == spv::BuiltIn::BaseVertex) {
             module_.Name(var, "gl_BaseVertex");
+        } else if (builtin == spv::BuiltIn::DrawIndex) {
+            module_.Name(var, "gl_DrawID");
         } else {
             module_.Name(var, "gl_BaseInstance");
         }
@@ -915,6 +932,25 @@ Sirit::Id Builder::TableVar() {
 }
 
 Sirit::Id Builder::TableRowIndex() {
+    if (table_draw_id_) {
+        if (table_row_.value != 0) {
+            return table_row_;
+        }
+        if (stage_ == Stage::Vertex) {
+            // The push constant is the first row of the multi-draw series; gl_DrawID is the
+            // draw's position in it (0 for a single draw, so the value is the pushed one).
+            const Sirit::Id pointer = module_.OpAccessChain(
+                Ptr(spv::StorageClass::PushConstant, T(Basic::U32)), PushData(), ConstU32(0u));
+            const Sirit::Id base = module_.OpLoad(T(Basic::U32), pointer);
+            table_row_ = module_.OpIAdd(T(Basic::U32), base,
+                                        VertexBuiltin(spv::BuiltIn::DrawIndex));
+        } else {
+            // No DrawIndex in the fragment stage: the vertex module wrote the row to a flat
+            // varying (TableRowOutput), and this module's pair is the one that generated it.
+            table_row_ = TableRowInput();
+        }
+        return table_row_;
+    }
     if (table_push_.value != 0) {
         return table_push_;
     }
@@ -923,6 +959,40 @@ Sirit::Id Builder::TableRowIndex() {
                                                     PushData(), ConstU32(0u));
     table_push_ = module_.OpLoad(T(Basic::U32), pointer);
     return table_push_;
+}
+
+Sirit::Id Builder::TableRowOutput() {
+    if (table_row_io_.value != 0) {
+        return table_row_io_;
+    }
+    const Sirit::Id type = T(Basic::U32);
+    const Sirit::Id var =
+        module_.AddGlobalVariable(Ptr(spv::StorageClass::Output, type), spv::StorageClass::Output);
+    module_.Name(var, "table_row_out");
+    module_.Decorate(var, spv::Decoration::Location, ::Shader::AbiV2::TableRowLocation);
+    // Same value for every vertex of the draw; the fragment input is flat, and the interface
+    // decorations match it.
+    module_.Decorate(var, spv::Decoration::Flat);
+    table_row_io_ = var;
+    AddInterface(var);
+    return var;
+}
+
+Sirit::Id Builder::TableRowInput() {
+    if (table_row_io_.value != 0) {
+        return table_row_io_;
+    }
+    const Sirit::Id type = T(Basic::U32);
+    const Sirit::Id var =
+        module_.AddGlobalVariable(Ptr(spv::StorageClass::Input, type), spv::StorageClass::Input);
+    module_.Name(var, "table_row_in");
+    module_.Decorate(var, spv::Decoration::Location, ::Shader::AbiV2::TableRowLocation);
+    // An integer fragment input must be flat; the vertex stage writes the same value for all
+    // vertices of a draw (a builtin).
+    module_.Decorate(var, spv::Decoration::Flat);
+    table_row_io_ = var;
+    AddInterface(var);
+    return module_.OpLoad(type, var);
 }
 
 Sirit::Id Builder::TableWord(u32 word) {
