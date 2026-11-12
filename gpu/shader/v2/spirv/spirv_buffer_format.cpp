@@ -200,6 +200,13 @@ void Builder::StoreBufferDword(const Ir::Inst& inst, const Ir::MemInfo& mem,
     if (!BeginExecGuard(inst, mem, merge)) {
         return;
     }
+    if (const u32 slot = MemSlot(inst); slot != Plan::NoSlot && PagedSlot(slot)) {
+        // BB_LAYER_MEMORY: the slot is a page-table record, not a bound range.
+        PagedStoreWord(slot, byte_address, AsU32(value),
+                       compute_ != nullptr && compute_->is_buffer_copy_shader);
+        EndExecGuard(merge);
+        return;
+    }
     const Sirit::Id buffer = BufferForMem(inst, mem);
     const Sirit::Id index =
         module_.OpShiftRightLogical(T(Basic::U32), byte_address, ConstU32(2));

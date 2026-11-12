@@ -327,13 +327,11 @@ bool Builder::EmitBufferLoad(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     // BB_LAYER_MEMORY: the paged path reads one dword at a time through the page table. A
     // formatted or sub-dword access has no lowering there (the old backend's typed paged reads
     // are a different path); refuse so the dispatch stays on the old pipeline.
+    // A formatted read loads its words through LoadWord, which reads a paged slot through the
+    // page table, and converts them like any other formatted read.
     if (const u32 slot = MemSlot(inst); slot != Plan::NoSlot && PagedSlot(slot)) {
-        if ((mem.flags & (Ir::MemTyped | Ir::MemFormatted)) != 0) {
-            return Fail("paged_format", std::string(mem.kind == Ir::MemKind::ScalarLoad
-                                                        ? "scalar load"
-                                                        : "buffer load"));
-        }
-        if (mem.size == 1 || mem.size == 2) {
+        if ((mem.flags & (Ir::MemTyped | Ir::MemFormatted)) == 0 &&
+            (mem.size == 1 || mem.size == 2)) {
             return Fail("paged_subdword", std::to_string(mem.size));
         }
     }
@@ -392,15 +390,28 @@ bool Builder::EmitBufferStore(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         TessFactorBuffer(inst.args[mem.soffset_arg])) {
         return EmitHullFactorStore(inst, mem);
     }
+    if (stage_ == Stage::Hull) {
+        // The binder lets a hull program's store-only V# through as its factor buffer only
+        // (BindablePlan): a store to guest memory would bypass the write tracking.
+        return Fail("hull_buffer_store", "store outside the tess factor buffer");
+    }
     // BB_LAYER_MEMORY: a paged store writes one dword through the page table (and the guest
     // mirror for the buffer copy shader); formatted and sub-dword stores have no lowering.
     const u32 paged_slot = MemSlot(inst);
     const bool paged = paged_slot != Plan::NoSlot && PagedSlot(paged_slot);
     if (paged) {
         if ((mem.flags & (Ir::MemTyped | Ir::MemFormatted)) != 0) {
-            return Fail("paged_format", "buffer store");
-        }
-        if (mem.size == 1 || mem.size == 2) {
+            // Whole-dword formats store through PagedStoreWord (StoreBufferDword); a byte or
+            // halfword element would need a read-modify-write of the page's dword.
+            Plan::BufferFormat format;
+            std::string detail;
+            if (FormatOfMem(inst, mem, format, detail) &&
+                (format.data_format == Gcn::DataFormat::Format8 ||
+                 format.data_format == Gcn::DataFormat::Format8_8 ||
+                 format.data_format == Gcn::DataFormat::Format16)) {
+                return Fail("paged_format", "sub-dword buffer store");
+            }
+        } else if (mem.size == 1 || mem.size == 2) {
             return Fail("paged_subdword", std::to_string(mem.size));
         }
     }
