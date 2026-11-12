@@ -145,7 +145,8 @@ Sirit::Id Builder::BufferStride(u32 slot) {
         Fail("buffer_stride", "resource " + std::to_string(slot) + " has a dynamic V# stride");
         return ConstU32(0);
     }
-    return module_.OpShiftRightLogical(T(Basic::U32), dword, ConstU32(16));
+    // V# word 1 holds the stride in bits 16-29; bits 30-31 are the cache and swizzle enables.
+    return module_.OpBitFieldUExtract(T(Basic::U32), dword, ConstU32(16), ConstU32(14));
 }
 
 Sirit::Id Builder::BufferAddress(const Ir::Inst& inst, const Ir::MemInfo& mem) {
