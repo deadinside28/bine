@@ -292,6 +292,13 @@ struct Info : InfoPersistent {
         return result;
     }
 
+    /// Whether a v2 module of this stage reads its user data from PushData::ud_regs: the
+    /// vertex-slot program (vertex, local or export) and the fragment program. The hull, domain
+    /// and geometry modules read their flat record through Set 0 instead.
+    bool V2PacksUserData() const noexcept {
+        return sw_stage == SwStage::Vertex || sw_stage == SwStage::Fragment;
+    }
+
     /// Copies the user data registers the shader reads into the push data.
     void PushUd(Backend::Bindings& bnd, PushData& push) const {
         const auto ud = UserData();
