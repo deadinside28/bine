@@ -133,15 +133,14 @@ void Emitter::TranslateVopc(const GcnV2::Inst& inst) {
         return;
     }
 
-    u32 mask;
+    // A compare writes zero for the lanes EXEC leaves out: a loop or branch mask built from the
+    // result (S_AND/S_OR with EXEC, S_CBRANCH_VCCZ) must not see the inactive lanes' compare.
+    const u32 exec = Exec();
+    const u32 active = Emit(Op::LaneMask, Type::U1, false, {exec});
+    const u32 masked = Emit(Op::And, Type::U1, false, {condition, active});
+    const u32 mask = Emit(Op::Ballot, Type::B64, true, {masked});
     if (cmpx) {
-        const u32 exec = Exec();
-        const u32 active = Emit(Op::LaneMask, Type::U1, false, {exec});
-        const u32 masked = Emit(Op::And, Type::U1, false, {condition, active});
-        mask = Emit(Op::Ballot, Type::B64, true, {masked});
         SetExec(Emit(Op::And, Type::B64, true, {exec, mask}));
-    } else {
-        mask = Emit(Op::Ballot, Type::B64, true, {condition});
     }
     const GcnV2::InstOperand* dest = CompareDestination(inst);
     if (dest == nullptr) {

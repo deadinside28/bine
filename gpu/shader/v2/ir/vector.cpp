@@ -37,7 +37,10 @@ void Emitter::TranslateVector(const GcnV2::Inst& inst) {
     const auto write_raw = [&](u32 value) { WriteDst(inst, value); };
     const auto write_carry = [&](u32 condition) {
         if (inst.dst[1].field != GcnV2::OperandField::Undefined) {
-            const u32 mask = Emit(Op::Ballot, Type::B64, true, {condition});
+            // Like a compare, the carry-out mask holds zero for the lanes EXEC leaves out.
+            const u32 active = Emit(Op::LaneMask, Type::U1, false, {Exec()});
+            const u32 masked = Emit(Op::And, Type::U1, false, {condition, active});
+            const u32 mask = Emit(Op::Ballot, Type::B64, true, {masked});
             WriteDstOperand(inst.dst[1], mask);
         }
     };
