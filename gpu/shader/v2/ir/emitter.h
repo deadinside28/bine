@@ -115,6 +115,13 @@ private:
     std::vector<std::pair<u32, u32>> changes; ///< variable -> stack size before a push
     Block* block = nullptr;
     u32 block_index = 0;
+    /// BB_V2_DEFER_LANE_SELECT: in a divergent block with no EXEC write and no cross-lane read, a
+    /// VGPR write keeps the new value for every lane and one LaneSelect per written register
+    /// restores the inactive lanes at the end of the block (instead of one select per write).
+    bool defer_lane_select = false;
+    u32 deferred_exec = NoValue;
+    std::vector<std::pair<u32, u32>> deferred_vars; ///< (variable, its value at block entry)
+    [[nodiscard]] bool DeferLaneSelect(u32 var, u32 entry_value);
     u32 current_pc = 0;
 };
 

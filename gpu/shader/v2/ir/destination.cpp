@@ -103,6 +103,10 @@ void Emitter::WriteDstOperand(const GcnV2::InstOperand& operand, u32 value) {
         const bool masked = block != nullptr && block->divergent;
         const u32 exec = masked ? Exec() : NoValue;
         const auto define_word = [&](u32 word_var, u32 word) {
+            if (masked && DeferLaneSelect(word_var, ValueOfVar(word_var))) {
+                DefineVar(word_var, word); // the block's end restores the inactive lanes
+                return;
+            }
             if (masked) {
                 word = Emit(Op::LaneSelect, program.Value(word).type, false,
                             {exec, word, ValueOfVar(word_var)});
