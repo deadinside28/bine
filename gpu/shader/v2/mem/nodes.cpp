@@ -61,10 +61,15 @@ void Emitter::DefineMemoryWords(const GcnV2::Inst& inst, const GcnV2::InstOperan
         // EXEC masks a vector load's writeback like an ALU result: a lane outside the mask
         // keeps the register's previous value (a light colour loaded in a branch must not
         // reach the lanes that skipped it and kept the zero written before the branch).
-        DefineVar(var, !scalar && block != nullptr && block->divergent
-                           ? Emit(Op::LaneSelect, Type::B32, false,
-                                  {Exec(), value, ValueOfVar(var)})
-                           : value);
+        // With BB_V2_DEFER_LANE_SELECT the stretch's end restores them, as for an ALU write.
+        const bool masked = !scalar && block != nullptr && block->divergent;
+        if (masked && DeferLaneSelect(var, ValueOfVar(var))) {
+            DefineVar(var, value);
+            continue;
+        }
+        DefineVar(var, masked ? Emit(Op::LaneSelect, Type::B32, false,
+                                     {Exec(), value, ValueOfVar(var)})
+                              : value);
     }
     // All result words name the first node so the planner and the SPIR-V emitter can find the
     // siblings of a multi-word load. Without this, a DWORDX16 produces fifteen nodes whose SSA

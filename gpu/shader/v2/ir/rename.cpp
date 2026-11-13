@@ -50,6 +50,10 @@ void Emitter::DefineVar(u32 var, u32 value) {
         return;
     }
     program.Value(value).var = var;
+    if (lane_region_open &&
+        std::ranges::none_of(deferred_vars, [var](const auto& entry) { return entry.first == var; })) {
+        deferred_vars.emplace_back(var, ValueOfVar(var));
+    }
     auto& stack = stacks[var];
     changes.emplace_back(var, u32(stack.size()));
     stack.push_back(value);
@@ -82,6 +86,49 @@ bool WritesExec(const GcnV2::Inst& inst) {
         }
     }
     return false;
+}
+
+/// BB_V2_LANE_REGIONS (with BB_V2_DEFER_LANE_SELECT): a stretch's safe instructions run inside a
+/// structured if on the lane's EXEC bit instead of selecting every written register.
+bool LaneRegionsEnabled() {
+    static const bool on = bb_env_on("BB_V2_LANE_REGIONS") != 0;
+    return on;
+}
+
+/// Whether `inst` may run inside a lane region: it writes vector registers only (a uniform value
+/// written there would be missing in the other lanes), reads no other lane, needs no implicit
+/// derivatives (sampling in non-uniform control flow) and exports nothing. Scalar instructions
+/// without destinations (waits, nops) do not end a region.
+bool SafeInRegion(const GcnV2::Inst& inst) {
+    const std::string_view name = inst.name ? inst.name : "";
+    if (name.starts_with("S_")) {
+        return inst.dst_count == 0 &&
+               (name.starts_with("S_WAITCNT") || name.starts_with("S_NOP") ||
+                name.starts_with("S_SETPRIO") || name.starts_with("S_SLEEP"));
+    }
+    for (u32 d = 0; d < inst.dst_count; ++d) {
+        if (inst.dst[d].field != OperandField::VectorGPR) {
+            return false;
+        }
+    }
+    if (name.find("LANE") != std::string_view::npos || name.find("SWIZZLE") != std::string_view::npos ||
+        name.find("PERMUTE") != std::string_view::npos || name.starts_with("EXP") ||
+        name.starts_with("V_CMP") || name.starts_with("IMAGE_GET_LOD")) {
+        return false;
+    }
+    if (name.starts_with("IMAGE_SAMPLE") || name.starts_with("IMAGE_GATHER")) {
+        // Explicit LOD (_L, _LZ) or derivatives (_D) only.
+        for (size_t at = 0; at < name.size();) {
+            const size_t end = std::min(name.find('_', at), name.size());
+            const std::string_view token = name.substr(at, end - at);
+            if (token == "L" || token == "LZ" || token == "D") {
+                return true;
+            }
+            at = end + 1;
+        }
+        return false;
+    }
+    return true;
 }
 
 /// 0: deferrable (an EXEC write only ends a stretch, see RenameBlock); 1: writes EXEC (counted
@@ -170,20 +217,42 @@ void Emitter::RenameBlock(u32 cfg_block) {
     deferred_vars.clear();
     // The inactive lanes get their values from the stretch's start back: one select per written
     // register, at the block's end and before each EXEC write (the next stretch has its own mask).
+    // With BB_V2_LANE_REGIONS the selects right after a region's end are its merges (OpPhi).
+    lane_region_open = false;
+    bool& region_open = lane_region_open;
     const auto flush_deferred = [&] {
+        const bool merge = region_open;
+        if (region_open) {
+            program.AddVoid(*block, Op::LaneRegionEnd, {}, 0, 0, current_pc);
+            region_open = false;
+        }
         for (const auto& [var, entry_value] : deferred_vars) {
             const u32 value = ValueOfVar(var);
             DefineVar(var, Emit(Op::LaneSelect, program.Value(value).type, false,
-                                {deferred_exec, value, entry_value}));
+                                {deferred_exec, value, entry_value}, 0,
+                                merge ? u32(FlagRegionMerge) : 0u));
         }
         deferred_vars.clear();
         deferred_exec = NoValue;
     };
+    const bool regions = defer_lane_select && LaneRegionsEnabled();
     for (u32 i = machine_block.begin_index; i <= machine_block.end_index && i < insts.size();
          ++i) {
         current_pc = i < cfg.index_to_pc.size() ? cfg.index_to_pc[i] : 0;
         if (defer_lane_select && WritesExec(insts[i])) {
             flush_deferred();
+        } else if (regions) {
+            const bool safe = SafeInRegion(insts[i]);
+            if (region_open && !safe) {
+                flush_deferred(); // the region ends before an instruction that must see every lane
+            } else if (!region_open && safe && insts[i].name != nullptr &&
+                       !std::string_view(insts[i].name).starts_with("S_")) {
+                if (deferred_exec == NoValue) {
+                    deferred_exec = Exec();
+                }
+                program.AddVoid(*block, Op::LaneRegionBegin, {deferred_exec}, 0, 0, current_pc);
+                region_open = true;
+            }
         }
         TranslateInstruction(insts[i]);
     }
