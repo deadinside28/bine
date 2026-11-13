@@ -88,6 +88,11 @@ enum class Op : u16 {
     Select,      ///< args U1 condition, true value, false value
     LaneSelect,  ///< args B64 mask, true value, false value (bit `lane` of the mask)
     LaneMask,    ///< B64 -> U1 for the current lane
+    /// BB_V2_LANE_REGIONS: arg B64 mask; the instructions up to LaneRegionEnd run only in the lanes
+    /// whose bit is set (a structured if on the lane's bit). LaneSelects flagged
+    /// FlagRegionMerge right after LaneRegionEnd are its merges: (value in the region, value before).
+    LaneRegionBegin,
+    LaneRegionEnd,
     Ballot,      ///< U1 per lane -> B64
     QuadMask,    ///< B64 -> B64, every group of four lanes made uniform
     Mbcnt,       ///< args add, mask; flags: FlagHigh for V_MBCNT_HI
@@ -177,6 +182,7 @@ enum OpFlags : u32 {
     FlagHigh = 1u << 1,
     FlagRoundZero = 1u << 2,
     FlagDivergent = 1u << 3,
+    FlagRegionMerge = 1u << 4, ///< LaneSelect: a merge of the LaneRegion just ended (OpPhi)
 };
 
 /// The spelling used by the IR dump and the corpus report.

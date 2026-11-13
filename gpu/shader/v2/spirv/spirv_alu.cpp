@@ -605,6 +605,12 @@ bool Builder::EmitAlu(const Ir::Block& block, const Ir::Inst& inst) {
     case Ir::Op::LaneSelect:
     case Ir::Op::LaneMask: {
         if (!need(inst.op == Ir::Op::LaneSelect ? 3 : 1)) return false;
+        if (inst.op == Ir::Op::LaneSelect && (inst.flags & Ir::FlagRegionMerge) != 0 &&
+            LaneRegionsEmitted()) {
+            // A lane region's merge: the active lanes' value from the region, the others' from
+            // before it (spirv_lane_region.cpp).
+            return set(module_.OpPhi(type, arg(1), region_tail_, arg(2), region_header_));
+        }
         const Sirit::Id mask = AsU64(arg(0));
         const Sirit::Id lane = module_.OpUConvert(T(Basic::U64), SubgroupLane());
         const Sirit::Id shifted = module_.OpShiftRightLogical(T(Basic::U64), mask, lane);

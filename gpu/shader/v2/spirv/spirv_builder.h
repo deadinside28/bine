@@ -545,6 +545,20 @@ private:
     std::vector<Sirit::Id> cfg_labels_;   ///< per CFG block
     std::vector<Sirit::Id> block_exit_labels_; ///< per IR block: its last EXEC guard merge
     u32 current_block_ = Ir::NoBlock; ///< IR block being emitted (the state machine compares it)
+    /// BB_V2_LANE_REGIONS: the open lane region's header and merge labels, and after its end the
+    /// two predecessors its merges (FlagRegionMerge LaneSelects) take their values from.
+    Sirit::Id region_header_{};
+    Sirit::Id region_merge_{};
+    Sirit::Id region_tail_{};
+    /// The label instructions are emitted into now (an EXEC guard's merge, else the block's).
+    [[nodiscard]] Sirit::Id CurrentLabel() const;
+    bool EmitLaneRegion(const Ir::Inst& inst);
+    /// Whether lane regions become branches: not in the state machine (every block is a case)
+    /// and not in hull/domain modules, whose addresses are rebuilt from cached terms at each
+    /// access (spirv_tess.cpp), so a term cached in one region would be reused in the next.
+    [[nodiscard]] bool LaneRegionsEmitted() const {
+        return !state_machine_ && stage_ != Stage::Hull && stage_ != Stage::Domain;
+    }
     std::vector<u32> ir_of_cfg_;
     std::vector<u32> cfg_of_ir_;
 

@@ -122,6 +122,10 @@ private:
     u32 deferred_exec = NoValue;
     std::vector<std::pair<u32, u32>> deferred_vars; ///< (variable, its value at block entry)
     [[nodiscard]] bool DeferLaneSelect(u32 var, u32 entry_value);
+    /// BB_V2_LANE_REGIONS: inside a lane region every variable write (also one that selects the
+    /// lanes itself, a memory result for one) joins deferred_vars, so the region's end merges
+    /// it: a value defined in the region does not dominate the code after it.
+    bool lane_region_open = false;
     u32 current_pc = 0;
 };
 

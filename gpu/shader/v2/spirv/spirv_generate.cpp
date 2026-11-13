@@ -642,6 +642,9 @@ bool Builder::CheckSupported() {
             if (inst.op == Ir::Op::Nop) {
                 continue;
             }
+            if (inst.op == Ir::Op::LaneRegionBegin || inst.op == Ir::Op::LaneRegionEnd) {
+                continue; // spirv_lane_region.cpp
+            }
             if (inst.op == Ir::Op::EmitVertex || inst.op == Ir::Op::EndPrimitive) {
                 // EmitVertex/EndPrimitive exist only in a geometry program; anywhere else the
                 // message is not a GS message and dropping it would lose work.
@@ -690,6 +693,9 @@ bool Builder::EmitInst(const Ir::Block& block, const Ir::Inst& inst) {
     if (inst.op == Ir::Op::EndPrimitive) {
         module_.OpEndPrimitive();
         return true;
+    }
+    if (inst.op == Ir::Op::LaneRegionBegin || inst.op == Ir::Op::LaneRegionEnd) {
+        return EmitLaneRegion(inst);
     }
     if (inst.op == Ir::Op::Opaque) {
         return Fail("opaque_alu", "unreachable after the supported check");

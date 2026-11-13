@@ -279,6 +279,8 @@ bool Interpreter::RunBlock(u32 ir_block, MachineState& state, std::string* error
         case Op::Undef:
         case Op::Opaque:
         case Op::Nop:
+        case Op::LaneRegionBegin: // the interpreter runs every lane; the merges select
+        case Op::LaneRegionEnd:
             result.lanes.fill(0);
             break;
         case Op::Const:
