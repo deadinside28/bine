@@ -6,6 +6,16 @@
 #include "shader/v2/ir/emitter.h"
 
 #include <algorithm>
+#include <atomic>
+#include <map>
+#include <mutex>
+#include <span>
+#include <string>
+
+#include <fmt/format.h>
+#include <string_view>
+
+#include "shim/bb_env.h"
 
 namespace GcnV2::Ir {
 
@@ -45,6 +55,71 @@ void Emitter::DefineVar(u32 var, u32 value) {
     stack.push_back(value);
 }
 
+namespace {
+
+/// BB_V2_DEFER_LANE_SELECT (default off): see Emitter::defer_lane_select.
+bool DeferLaneSelectEnabled() {
+    static const bool on = bb_env_on("BB_V2_DEFER_LANE_SELECT") != 0;
+    return on;
+}
+
+/// A divergent block whose inactive lanes never show their VGPRs to another lane and whose EXEC
+/// stays: no instruction writes EXEC, none reads another lane's register (readlane, writelane,
+/// swizzle, permute; GCN 1.1 has no DPP).
+bool WritesExec(const GcnV2::Inst& inst) {
+    // Implicit EXEC writers: V_CMPX/V_CMPSX (EXEC &= compare), the *_SAVEEXEC forms and the
+    // GCN fork/join branches; their EXEC is not among the decoded destinations.
+    const std::string_view name = inst.name ? inst.name : "";
+    if (name.starts_with("V_CMPX") || name.starts_with("V_CMPSX") ||
+        name.find("SAVEEXEC") != std::string_view::npos || name.starts_with("S_CBRANCH_JOIN") ||
+        name.find("_FORK") != std::string_view::npos) {
+        return true;
+    }
+    for (u32 d = 0; d < inst.dst_count; ++d) {
+        const auto field = inst.dst[d].field;
+        if (field == OperandField::ExecLo || field == OperandField::ExecHi) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// 0: deferrable (an EXEC write only ends a stretch, see RenameBlock); 1: writes EXEC (counted
+/// for the statistics only); 2: reads another lane. `name` gets the mnemonic.
+u32 DeferrableBlock(std::span<const GcnV2::Inst> insts, u32 begin, u32 end, const char*& name_out) {
+    u32 result = 0;
+    for (u32 i = begin; i <= end && i < insts.size(); ++i) {
+        const GcnV2::Inst& inst = insts[i];
+        if (WritesExec(inst) && result == 0) {
+            name_out = inst.name;
+            result = 1;
+        }
+        const std::string_view name = inst.name ? inst.name : "";
+        if (name.find("lane") != std::string_view::npos ||
+            name.find("swizzle") != std::string_view::npos ||
+            name.find("permute") != std::string_view::npos) {
+            name_out = inst.name;
+            return 2;
+        }
+    }
+    return result;
+}
+
+} // namespace
+
+bool Emitter::DeferLaneSelect(u32 var, u32 entry_value) {
+    if (!defer_lane_select) {
+        return false;
+    }
+    if (deferred_exec == NoValue) {
+        deferred_exec = Exec();
+    }
+    if (std::ranges::none_of(deferred_vars, [var](const auto& entry) { return entry.first == var; })) {
+        deferred_vars.emplace_back(var, entry_value);
+    }
+    return true;
+}
+
 void Emitter::RenameBlock(u32 cfg_block) {
     if (cfg_block >= program.block_of_cfg.size()) {
         return;
@@ -63,10 +138,58 @@ void Emitter::RenameBlock(u32 cfg_block) {
     }
 
     const Cfg::Block& machine_block = cfg.blocks[cfg_block];
+    const char* refuser = nullptr;
+    const u32 refusal = ir_block.divergent ? DeferrableBlock(insts, machine_block.begin_index,
+                                                             machine_block.end_index, refuser)
+                                           : 0;
+    defer_lane_select = DeferLaneSelectEnabled() && ir_block.divergent && refusal != 2;
+    // BB_V2_DEFER_STATS=1 (diagnostics): divergent blocks and why they were not deferrable.
+    static const bool defer_stats = bb_env_on("BB_V2_DEFER_STATS") != 0;
+    if (defer_stats && ir_block.divergent) {
+        static std::atomic<u64> counts[3]{};
+        static std::atomic<u64> total{0};
+        counts[refusal].fetch_add(1, std::memory_order_relaxed);
+        static std::mutex names_mutex;
+        static std::map<std::string, u64> names;
+        if (refuser != nullptr) {
+            std::scoped_lock lock{names_mutex};
+            ++names[refuser];
+        }
+        if (total.fetch_add(1) % 2000 == 1999) {
+            std::scoped_lock lock{names_mutex};
+            std::string top;
+            for (const auto& [n, c] : names) {
+                top += fmt::format(" {}:{}", n, c);
+            }
+            std::printf("V2 defer: divergent blocks %llu deferrable, %llu write EXEC, %llu cross-lane;%s\n",
+                        (unsigned long long)counts[0].load(), (unsigned long long)counts[1].load(),
+                        (unsigned long long)counts[2].load(), top.c_str());
+        }
+    }
+    deferred_exec = NoValue;
+    deferred_vars.clear();
+    // The inactive lanes get their values from the stretch's start back: one select per written
+    // register, at the block's end and before each EXEC write (the next stretch has its own mask).
+    const auto flush_deferred = [&] {
+        for (const auto& [var, entry_value] : deferred_vars) {
+            const u32 value = ValueOfVar(var);
+            DefineVar(var, Emit(Op::LaneSelect, program.Value(value).type, false,
+                                {deferred_exec, value, entry_value}));
+        }
+        deferred_vars.clear();
+        deferred_exec = NoValue;
+    };
     for (u32 i = machine_block.begin_index; i <= machine_block.end_index && i < insts.size();
          ++i) {
         current_pc = i < cfg.index_to_pc.size() ? cfg.index_to_pc[i] : 0;
+        if (defer_lane_select && WritesExec(insts[i])) {
+            flush_deferred();
+        }
         TranslateInstruction(insts[i]);
+    }
+    if (defer_lane_select) {
+        flush_deferred();
+        defer_lane_select = false;
     }
 
     // The phi of a successor takes this block's current value for the variable.
