@@ -15,6 +15,7 @@
 #include <fmt/format.h>
 #include <string_view>
 
+#include "games/game_profile.h"
 #include "shim/bb_env.h"
 
 namespace GcnV2::Ir {
@@ -61,10 +62,10 @@ void Emitter::DefineVar(u32 var, u32 value) {
 
 namespace {
 
-/// BB_V2_DEFER_LANE_SELECT (default off): see Emitter::defer_lane_select.
+/// BB_V2_DEFER_LANE_SELECT, else the game profile (Game::V2DeferLaneSelect): see
+/// Emitter::defer_lane_select.
 bool DeferLaneSelectEnabled() {
-    static const bool on = bb_env_on("BB_V2_DEFER_LANE_SELECT") != 0;
-    return on;
+    return Game::V2DeferLaneSelect();
 }
 
 /// A divergent block whose inactive lanes never show their VGPRs to another lane and whose EXEC
@@ -91,8 +92,7 @@ bool WritesExec(const GcnV2::Inst& inst) {
 /// BB_V2_LANE_REGIONS (with BB_V2_DEFER_LANE_SELECT): a stretch's safe instructions run inside a
 /// structured if on the lane's EXEC bit instead of selecting every written register.
 bool LaneRegionsEnabled() {
-    static const bool on = bb_env_on("BB_V2_LANE_REGIONS") != 0;
-    return on;
+    return Game::V2LaneRegions(); // the variable, else the game profile
 }
 
 /// Whether `inst` may run inside a lane region: it writes vector registers only (a uniform value
