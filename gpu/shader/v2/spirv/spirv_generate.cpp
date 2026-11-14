@@ -106,14 +106,14 @@ Builder::Builder(const Ir::Program& program, const Cfg::Program& cfg,
                  bool buffer_offsets, const VertexStageInfo* vertex,
                  const FragmentStageInfo* fragment, const FloatModes* float_modes,
                  const Inject::Program* injection, const BindlessInfo* bindless, bool table,
-                 bool table_draw_id)
+                 bool table_draw_id, const ReadyInfo* ready)
     : program_{program}, cfg_{cfg}, dominators_{dominators}, tree_{tree}, plan_{plan},
       stage_{stage}, program_hash_{program_hash}, exports_{exports},
       subgroup_size_{subgroup_size}, compute_{compute}, float_modes_{float_modes},
       geometry_{geometry}, tess_{tess}, vertex_{vertex}, fragment_{fragment},
       injection_{injection}, bindless_{bindless},
       bindless_all_{fragment != nullptr && fragment->bindless_all}, table_{table},
-      table_draw_id_{table_draw_id && table}, user_data_binding_{user_data_binding},
+      ready_{ready}, table_draw_id_{table_draw_id && table}, user_data_binding_{user_data_binding},
       binding_slot_{BindingSlot(stage)}, user_data_mask_{user_data_mask},
       user_data_vertex_{user_data_vertex}, buffer_offsets_{buffer_offsets},
       module_{0x00010300u}, ir_of_cfg_(cfg.blocks.size(), Ir::NoBlock),
@@ -815,7 +815,14 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
     // addressing model for the whole module.
     const bool paged_compute = stage_ == Stage::Compute && compute_ != nullptr &&
                                compute_->paged_buffer_mask != 0;
-    const bool physical = vertex_motion || table_ || paged_compute;
+    if (ready_ != nullptr && !CheckReady()) {
+        if (error != nullptr) {
+            error->reason = reason_;
+            error->detail = detail_;
+        }
+        return false;
+    }
+    const bool physical = vertex_motion || table_ || paged_compute || ready_ != nullptr;
     module_.SetMemoryModel(physical ? spv::AddressingModel::PhysicalStorageBuffer64
                                     : spv::AddressingModel::Logical,
                            spv::MemoryModel::GLSL450);
@@ -905,6 +912,9 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
 
     const Sirit::Id void_type = module_.TypeVoid();
     fn_type_ = module_.TypeFunction(void_type);
+    if (ready_ != nullptr) {
+        DeclareReadyReader();
+    }
     main_fn_ = module_.OpFunction(void_type, spv::FunctionControlMask::MaskNone, fn_type_);
     module_.Name(main_fn_, "main");
     AddLabel(entry_label_);
@@ -1205,11 +1215,11 @@ bool Generate(const Ir::Program& program, const Cfg::Program& cfg,
               const FragmentStageInfo* fragment, u32 user_data_mask, bool user_data_vertex,
               bool buffer_offsets, const FloatModes* float_modes,
               const Inject::Program* injection, const BindlessInfo* bindless, bool table,
-              bool table_draw_id, u64 program_hash) {
+              bool table_draw_id, u64 program_hash, const ReadyInfo* ready) {
     Builder builder{program, cfg, dominators, tree, plan, stage, program_hash, exports,
                     subgroup_size, compute, geometry, tess, user_data_binding, user_data_mask,
                     user_data_vertex, buffer_offsets, vertex, fragment, float_modes, injection,
-                    bindless, table, table_draw_id};
+                    bindless, table, table_draw_id, ready};
     return builder.Run(out, error);
 }
 

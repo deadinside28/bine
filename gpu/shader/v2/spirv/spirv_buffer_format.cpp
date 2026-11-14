@@ -115,6 +115,9 @@ bool Builder::FormatOfMem(const Ir::Inst& inst, const Ir::MemInfo& mem,
 
 Sirit::Id Builder::LoadSubDword(const Ir::Inst& inst, const Ir::MemInfo& mem,
                                 Sirit::Id byte_address, u32 bytes) {
+    if (ready_ != nullptr) {
+        return ReadyLoad(inst, mem, byte_address, bytes);
+    }
     if (bytes >= 4) {
         return LoadWord(inst, mem, byte_address);
     }

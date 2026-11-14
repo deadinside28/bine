@@ -827,6 +827,9 @@ Sirit::Id Builder::VertexBuiltin(spv::BuiltIn builtin) {
 }
 
 Sirit::Id Builder::PushData() {
+    if (ready_ != nullptr) {
+        return ReadyPush();
+    }
     if (push_data_var_.value == 0) {
         const Sirit::Id f32_type = T(Basic::F32);
         const Sirit::Id u32_type = T(Basic::U32);
@@ -1030,6 +1033,9 @@ Sirit::Id Builder::TableLoadU64(u32 word) {
 }
 
 Sirit::Id Builder::ViewportPushValue(u32 index) {
+    if (ready_ != nullptr) {
+        return module_.OpBitcast(T(Basic::F32), ReadyPushWord(2u + index));
+    }
     if (table_) {
         return module_.OpBitcast(T(Basic::F32), TableWord(index));
     }
@@ -1040,6 +1046,9 @@ Sirit::Id Builder::ViewportPushValue(u32 index) {
 }
 
 Sirit::Id Builder::MotionParam() {
+    if (ready_ != nullptr) {
+        return ReadyPushWord(6u);
+    }
     if (table_) {
         return TableWord(30u);
     }

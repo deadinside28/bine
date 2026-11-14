@@ -164,7 +164,10 @@ Sirit::Id Builder::BufferAddress(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     if ((mem.flags & Ir::MemIdxen) != 0 && mem.index_arg != Ir::NoArg) {
         const Sirit::Id index = AsU32(Value(inst.args[mem.index_arg]));
         const u32 slot = plan_.node_slots[inst.imm];
-        const Sirit::Id stride = BufferStride(slot);
+        const Sirit::Id stride = ready_ != nullptr
+            ? module_.OpBitFieldUExtract(T(Basic::U32),
+                AsU32(Value(inst.args[mem.resource_arg + 1])), ConstU32(16), ConstU32(14))
+            : BufferStride(slot);
         add(MulU32(index, stride));
     }
     if (mem.offset_arg != Ir::NoArg) {
@@ -249,13 +252,16 @@ Sirit::Id Builder::NodeBufferOffset(const Ir::Inst& inst) {
         plan_.resources[slot].kind == Plan::ResourceKind::Buffer) {
         // The table entry carries the exact (unaligned) start address, so the sub-alignment
         // offset is already in it.
-        return table_ ? Sirit::Id{} : BufferOffset(slot);
+        return table_ || ready_ != nullptr ? Sirit::Id{} : BufferOffset(slot);
     }
     return {};
 }
 
 Sirit::Id Builder::LoadWord(const Ir::Inst& inst, const Ir::MemInfo& mem,
                             Sirit::Id byte_address) {
+    if (ready_ != nullptr) {
+        return ReadyLoad(inst, mem, byte_address);
+    }
     const u32 slot = plan_.node_slots[inst.imm];
     Sirit::Id buffer{};
     if (slot != Plan::NoSlot) {
@@ -357,8 +363,9 @@ bool Builder::EmitBufferLoad(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         // addressed byte/halfword, then zero- or sign-extend it to the GCN result dword.
         const Sirit::Id word_address =
             module_.OpBitwiseAnd(T(Basic::U32), address, ConstU32(~3u));
-        const Sirit::Id raw = LoadWord(inst, mem, word_address);
-        const Sirit::Id shift = module_.OpIMul(
+        const Sirit::Id raw = ready_ != nullptr ? ReadyLoad(inst, mem, address, mem.size)
+                                               : LoadWord(inst, mem, word_address);
+        const Sirit::Id shift = ready_ != nullptr ? ConstU32(0) : module_.OpIMul(
             T(Basic::U32),
             module_.OpBitwiseAnd(T(Basic::U32), address, ConstU32(3u)), ConstU32(8));
         const u32 bits = u32(mem.size) * 8;

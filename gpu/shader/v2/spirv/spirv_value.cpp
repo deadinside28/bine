@@ -210,6 +210,15 @@ bool Builder::UserDataSlot(u32 index, u32& slot) const {
 }
 
 Sirit::Id Builder::UserDataWord(u32 index) {
+    if (ready_ != nullptr) {
+        if (index >= 16) {
+            Fail("ready_ud", "user-data register outside the Ready push block");
+            return ConstU32(0);
+        }
+        return module_.OpLoad(T(Basic::U32), module_.OpAccessChain(
+            Ptr(spv::StorageClass::PushConstant, T(Basic::U32)), PushData(),
+            ConstU32(stage_ == Stage::Vertex ? 0u : 1u), ConstU32(index)));
+    }
     u32 slot = 0;
     if (UserDataSlot(index, slot)) {
         if (table_) {

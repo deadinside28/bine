@@ -72,7 +72,7 @@ public:
             const FragmentStageInfo* fragment, const FloatModes* float_modes,
             const Inject::Program* injection = nullptr,
             const BindlessInfo* bindless = nullptr, bool table = false,
-            bool table_draw_id = false);
+            bool table_draw_id = false, const ReadyInfo* ready = nullptr);
 
     [[nodiscard]] bool Run(std::vector<u32>& out, Error* error);
 
@@ -105,6 +105,14 @@ private:
     bool UserDataSlot(u32 index, u32& slot) const;
     /// A user-data dword: the push constant when the slot exists, the flattened record otherwise.
     Sirit::Id UserDataWord(u32 index);
+    bool CheckReady();
+    void DeclareReadyReader();
+    Sirit::Id ReadyPush();
+    Sirit::Id ReadyPushWord(u32 member);
+    Sirit::Id ReadyRead(Sirit::Id address, u32 bytes = 4);
+    Sirit::Id ReadyLoad(const Ir::Inst& inst, const Ir::MemInfo& mem,
+                        Sirit::Id offset, u32 bytes = 4);
+    Sirit::Id ReadyPointer(Sirit::Id low, Sirit::Id high);
     Sirit::Id As(Sirit::Id value, Sirit::Id type);
     Sirit::Id NoteType(Sirit::Id value, Sirit::Id type);
     Sirit::Id SpvTypeOf(Sirit::Id value) const;
@@ -501,6 +509,8 @@ private:
     /// BB_V2_TABLE: PushData, the V# addresses and their sizes come from the row named by the
     /// push constant; the module declares the set-2 table instead of the buffer descriptors.
     bool table_ = false;
+    const ReadyInfo* ready_ = nullptr;
+    Sirit::Id ready_read_fn_{};
     /// BB_V2_TABLE_DRAW_ID: the row is the pushed base row plus gl_DrawID (vertex) or the flat
     /// varying the vertex stage wrote (fragment).
     bool table_draw_id_ = false;
