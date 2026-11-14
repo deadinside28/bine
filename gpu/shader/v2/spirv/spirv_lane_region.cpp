@@ -35,14 +35,14 @@ bool Builder::EmitLaneRegion(const Ir::Inst& inst) {
         const Sirit::Id body = module_.OpLabel();
         module_.OpSelectionMerge(region_merge_, spv::SelectionControlMask::MaskNone);
         module_.OpBranchConditional(active, body, region_merge_);
-        module_.AddLabel(body);
+        AddLabel(body);
         block_exit_labels_[current_block_] = body;
         return true;
     }
     // LaneRegionEnd: the body's last label is the merges' first predecessor.
     region_tail_ = CurrentLabel();
     module_.OpBranch(region_merge_);
-    module_.AddLabel(region_merge_);
+    AddLabel(region_merge_);
     block_exit_labels_[current_block_] = region_merge_;
     return true;
 }

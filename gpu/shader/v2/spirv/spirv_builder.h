@@ -99,6 +99,8 @@ private:
     Sirit::Id MulU32(Sirit::Id left, Sirit::Id right);
     /// The bits of a u32 constant emitted by this builder.
     bool WordConstant(Sirit::Id value, u32& bits) const;
+    /// The bits of any integer or float constant emitted by this builder, with its width.
+    bool ConstantOf(Sirit::Id value, u64& bits, u32& width) const;
     /// The push-data slot of a user-data SGPR, when the stage's push block carries it.
     bool UserDataSlot(u32 index, u32& slot) const;
     /// A user-data dword: the push constant when the slot exists, the flattened record otherwise.
@@ -133,6 +135,9 @@ private:
     [[nodiscard]] bool AluSupported(Ir::Op op) const;
     [[nodiscard]] bool MemorySupported(const Ir::Inst& inst, const Ir::MemInfo& mem);
 
+    /// Adds a block label and advances the epoch the per-label memo (LaneBit, SubgroupLane)
+    /// uses: a value defined in one branch does not dominate a later sibling.
+    void AddLabel(Sirit::Id label);
     Sirit::Id ExitLabel();
     Sirit::Id CfgLabel(u32 cfg_block);
     /// The block's entry label, or the merge label of the last EXEC guard opened in it: after a
@@ -453,6 +458,10 @@ private:
     Sirit::Id SourcePresent(u32 mrt, u32 source, u32 exp_mask, bool compressed);
     void AddInterface(Sirit::Id var);
     Sirit::Id SubgroupLane();
+    /// Whether bit `lane` of the 64-lane mask is set, as one predicate per IR value and block:
+    /// V_CNDMASK chains reuse the same EXEC/VCC mask hundreds of times in a block.
+    Sirit::Id LaneBit(u32 mask_value);
+    Sirit::Id LaneBitTest(Sirit::Id low, Sirit::Id high);
     /// The wave's 64-lane mask as the two dwords of SPIR-V's 128-bit subgroup ballot
     /// (OpGroupNonUniformBallot), i.e. EXEC/VCC. Shared by the ALU and the tessellation-address
     /// paths: the hull prologue derives the exec pair from a ballot and the address turns it
@@ -529,6 +538,19 @@ private:
     bool buffer_offsets_ = true;
     /// The bits of every u32 constant, for AddU32/MulU32 and a constant access-chain index.
     std::unordered_map<u32, u32> const_words_;
+    /// Every constant's bits and width, for folding OpBitcast/OpUConvert and integer ALU.
+    std::unordered_map<u32, std::pair<u64, u32>> const_bits_;
+    /// A bitcast result's source and the block it was emitted in: `bitcast(bitcast(x))` returns
+    /// x while x's definition still dominates (same block).
+    std::unordered_map<u32, std::pair<Sirit::Id, u64>> bitcast_origin_;
+    /// The two u32 words a Make64 was built from (a VCC/EXEC mask usually has this form).
+    std::unordered_map<u32, std::pair<Sirit::Id, Sirit::Id>> value64_halves_;
+    /// Per-label memo of LaneBit and SubgroupLane; both are pure per invocation, but a value
+    /// emitted inside a selection/lane region does not dominate the code after its merge.
+    std::unordered_map<u32, std::pair<u64, Sirit::Id>> lane_bits_;
+    Sirit::Id lane_load_ = {};
+    u64 lane_load_epoch_ = ~u64{0};
+    u64 label_epoch_ = 0;
     Sirit::Id user_data_var_ = {};
     bool uses_flat_ud_ = false; ///< UserDataVar or FlatWord was emitted (Error::uses_flat_ud)
     Sirit::Id user_data_struct_ = {};

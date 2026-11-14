@@ -1778,10 +1778,10 @@ bool Builder::EmitExport(const Ir::Block& block, const Ir::Inst& inst, const Ir:
         const Sirit::Id merge_label{module_.OpLabel()};
         module_.OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
         module_.OpBranchConditional(active, merge_label, inactive_label);
-        module_.AddLabel(inactive_label);
+        AddLabel(inactive_label);
         module_.OpDemoteToHelperInvocationEXT();
         module_.OpBranch(merge_label);
-        module_.AddLabel(merge_label);
+        AddLabel(merge_label);
         // Later code of this IR block now sits in the merge: a successor's phi must name it,
         // not the block's entry label.
         block_exit_labels_[current_block_] = merge_label;
@@ -2018,7 +2018,9 @@ bool Builder::EmitInterp(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         if (inst.args.size() < 2) {
             return Fail("interp_args", "P1 without the previous destination");
         }
-        SetValue(inst.result, Value(inst.args[1]), T(Basic::U32));
+        // The destination keeps its previous bits; `Value` may be a natural F32 id, so record
+        // an id whose SPIR-V type is the U32 the IR value is typed as.
+        SetValue(inst.result, AsU32(Value(inst.args[1])), T(Basic::U32));
         return true;
     }
     Sirit::Id bits{};

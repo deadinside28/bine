@@ -149,6 +149,10 @@ Sirit::Id Builder::ConstInt(Sirit::Id type, u64 bits) {
     }
     constants_.emplace(key, id);
     spv_types_[id.value] = type;
+    const_bits_.emplace(id.value,
+                        std::pair<u64, u32>{type.value == T(Basic::Bool).value ? (bits != 0 ? 1 : 0)
+                                                                              : bits,
+                                            BasicWidth(type)});
     if (type.value == T(Basic::U32).value) {
         const_words_.emplace(id.value, u32(bits));
     }
@@ -165,6 +169,16 @@ bool Builder::WordConstant(Sirit::Id value, u32& bits) const {
         return false;
     }
     bits = it->second;
+    return true;
+}
+
+bool Builder::ConstantOf(Sirit::Id value, u64& bits, u32& width) const {
+    const auto it = const_bits_.find(value.value);
+    if (it == const_bits_.end()) {
+        return false;
+    }
+    bits = it->second.first;
+    width = it->second.second;
     return true;
 }
 
@@ -281,6 +295,9 @@ Sirit::Id Builder::As(Sirit::Id value, Sirit::Id type) {
     if (value.value == 0 || from.value == 0 || from.value == type.value) {
         return value;
     }
+    u64 bits = 0;
+    u32 width = 0;
+    const bool constant = ConstantOf(value, bits, width);
     if (from.value == T(Basic::Bool).value) {
         // A predicate is not bit-castable to a number: materialize the 0/1 value instead.
         // The one of a float type is 1.0, not the raw word 1 (the smallest denormal).
@@ -292,11 +309,17 @@ Sirit::Id Builder::As(Sirit::Id value, Sirit::Id type) {
         } else if (type.value == T(Basic::F16).value) {
             one = ConstInt(type, 0x3c00u);
         }
+        if (constant) {
+            return bits != 0 ? one : ConstInt(type, 0);
+        }
         const Sirit::Id result = module_.OpSelect(type, value, one, ConstInt(type, 0));
         spv_types_[result.value] = type;
         return result;
     }
     if (type.value == T(Basic::Bool).value) {
+        if (constant) {
+            return ConstBool(bits != 0);
+        }
         const Sirit::Id zero = ConstInt(from, 0);
         const Sirit::Id result = module_.OpINotEqual(type, value, zero);
         spv_types_[result.value] = type;
@@ -310,8 +333,22 @@ Sirit::Id Builder::As(Sirit::Id value, Sirit::Id type) {
         Fail("bitcast_width", std::to_string(from_width) + "->" + std::to_string(type_width));
         return value;
     }
+    if (constant && width != 0 && width == type_width) {
+        // Bitcasting a constant is a constant of the target type: the mask arithmetic of a
+        // narrowed EXEC folds instead of running a 64-bit OpUConvert per use.
+        return ConstInt(type, bits);
+    }
+    // bitcast(bitcast(x)): x itself while the same label still sees its definition. Common with
+    // B32 IR values whose natural SPIR-V form is a float (a varying, a texel, a select). An
+    // origin defined inside a selection does not dominate the merge, hence the label epoch.
+    const auto origin = bitcast_origin_.find(value.value);
+    if (origin != bitcast_origin_.end() && origin->second.second == label_epoch_ &&
+        SpvTypeOf(origin->second.first).value == type.value) {
+        return origin->second.first;
+    }
     const Sirit::Id result = module_.OpBitcast(type, value);
     spv_types_[result.value] = type;
+    bitcast_origin_[result.value] = {value, label_epoch_};
     return result;
 }
 
@@ -347,6 +384,11 @@ Sirit::Id Builder::BoolToU32(Sirit::Id value) {
     if (SpvTypeOf(value).value == T(Basic::U32).value) {
         return value;
     }
+    u64 bits = 0;
+    u32 width = 0;
+    if (ConstantOf(value, bits, width) && width == 1) {
+        return ConstU32(bits != 0 ? 1 : 0);
+    }
     const Sirit::Id result =
         module_.OpSelect(T(Basic::U32), value, ConstU32(1), ConstU32(0));
     spv_types_[result.value] = T(Basic::U32);
@@ -354,6 +396,11 @@ Sirit::Id Builder::BoolToU32(Sirit::Id value) {
 }
 
 Sirit::Id Builder::U32ToBool(Sirit::Id value) {
+    u64 bits = 0;
+    u32 width = 0;
+    if (ConstantOf(value, bits, width) && width == 32) {
+        return ConstBool(bits != 0);
+    }
     const Sirit::Id result = module_.OpINotEqual(T(Basic::Bool), AsU32(value), ConstU32(0));
     spv_types_[result.value] = T(Basic::Bool);
     return result;
@@ -413,7 +460,9 @@ void Builder::SetValue(u32 id, Sirit::Id spv, Sirit::Id type) {
         // written where the IR defines it, including values materialized by an instruction
         // without being the machine instruction's own result (SCC/EXEC of a VOPC, for one).
         if (info.kind == Ir::ValueKind::Inst && info.block == current_block_) {
-            module_.OpStore(sm_spill_vars_[id], spv);
+            // A value may be represented in a natural SPIR-V type (a float select) while the
+            // spill variable holds the IR's bit type; store the same bits as that type.
+            module_.OpStore(sm_spill_vars_[id], As(spv, TypeOf(info.type)));
         }
     }
 }

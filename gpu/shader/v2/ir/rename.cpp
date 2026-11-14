@@ -256,15 +256,28 @@ void Emitter::RenameBlock(u32 cfg_block) {
     bool& region_open = lane_region_open;
     const auto flush_deferred = [&] {
         const bool merge = region_open;
+        // A merge's OpPhi operands must already have one type before the branch: convert the
+        // region's current value to the entry value's type here, inside the region body (a
+        // conversion emitted in the merge block would neither dominate the incoming edge nor
+        // precede the Phis). The type is the entry value's, which the other predecessors of the
+        // merge share.
+        std::vector<u32> merge_values;
         if (region_open) {
+            merge_values.reserve(deferred_vars.size());
+            for (const auto& [var, entry_value] : deferred_vars) {
+                merge_values.push_back(
+                    EnsureType(ValueOfVar(var), program.Value(entry_value).type));
+            }
             program.AddVoid(*block, Op::LaneRegionEnd, {}, 0, 0, current_pc);
             region_open = false;
         }
+        size_t merge_index = 0;
         for (const auto& [var, entry_value] : deferred_vars) {
-            const u32 value = ValueOfVar(var);
-            DefineVar(var, Emit(Op::LaneSelect, program.Value(value).type, false,
-                                {deferred_exec, value, entry_value}, 0,
-                                merge ? u32(FlagRegionMerge) : 0u));
+            const u32 value = merge ? merge_values[merge_index++] : ValueOfVar(var);
+            const Type type =
+                merge ? program.Value(entry_value).type : program.Value(value).type;
+            DefineVar(var, Emit(Op::LaneSelect, type, false, {deferred_exec, value, entry_value},
+                                0, merge ? u32(FlagRegionMerge) : 0u));
         }
         deferred_vars.clear();
         deferred_exec = NoValue;
