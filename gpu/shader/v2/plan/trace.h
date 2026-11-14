@@ -43,7 +43,6 @@ enum SamplerEdit : u32 {
     SamplerEditClearAniso = 1u << 3,     ///< s_and 0xfff8f1ff (ratio and threshold cleared)
 };
 
-const char* RefKindName(RefKind kind) noexcept;
 const char* DynamicReasonName(DynamicReason reason) noexcept;
 
 struct Origin {

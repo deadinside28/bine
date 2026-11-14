@@ -62,19 +62,6 @@ bool ConstBits(const Ir::Program& program, u32 value, u64& bits) {
 
 } // namespace
 
-const char* RefKindName(RefKind kind) noexcept {
-    switch (kind) {
-    case RefKind::None:
-        return "none";
-    case RefKind::UserData:
-        return "user-data";
-    case RefKind::Immediate:
-        return "immediate";
-    case RefKind::Dynamic:
-        return "dynamic";
-    }
-    return "?";
-}
 
 const char* DynamicReasonName(DynamicReason reason) noexcept {
     switch (reason) {
