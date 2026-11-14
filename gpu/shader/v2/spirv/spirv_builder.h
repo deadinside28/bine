@@ -65,7 +65,7 @@ class Builder {
 public:
     Builder(const Ir::Program& program, const Cfg::Program& cfg,
             const Cfg::Dominators& dominators, const Cfg::Tree& tree, const Plan::Plan& plan,
-            Stage stage, const VertexExportMap* exports, u32 subgroup_size,
+            Stage stage, u64 program_hash, const VertexExportMap* exports, u32 subgroup_size,
             const ComputeInfo* compute, const GeometryInfo* geometry,
             const TessellationInfo* tess, u32 user_data_binding, u32 user_data_mask,
             bool user_data_vertex, bool buffer_offsets, const VertexStageInfo* vertex,
@@ -469,6 +469,8 @@ private:
     const Cfg::Tree& tree_;
     const Plan::Plan& plan_;
     Stage stage_;
+    /// The caller's GCN program identity; non-zero names the module in OpSource.
+    u64 program_hash_ = 0;
     const VertexExportMap* exports_ = nullptr;
     u32 subgroup_size_ = 0;
     const ComputeInfo* compute_ = nullptr;

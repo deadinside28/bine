@@ -348,6 +348,12 @@ public:
     /// Assign a Result <id> to a string for use by other debug instructions.
     Id String(std::string_view string);
 
+    /// Add the module's source-language description. `source_language` and `language_version`
+    /// are what the producing frontend wrote; `file` names the OpString holding the source or
+    /// the module's stable name, and `source` is the optional text that follows it.
+    Id Source(spv::SourceLanguage source_language, Literal language_version,
+              std::optional<Id> file = std::nullopt, std::string_view source = {});
+
     /// Add source-level location information
     Id OpLine(Id file, Literal line, Literal column);
 
