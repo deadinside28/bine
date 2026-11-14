@@ -68,6 +68,13 @@ bool DeferLaneSelectEnabled() {
     return Game::V2DeferLaneSelect();
 }
 
+/// A decoded destination slot. The decoders keep a VOPC or VOP2 carry result in dst[1] while
+/// dst_count counts only the instruction's named destinations (the VCC is implicit in the
+/// encoding), so callers that ask what an instruction writes must look at every valid slot.
+bool IsDecodedDst(const GcnV2::InstOperand& dst) {
+    return dst.field != OperandField::Undefined && dst.type != GcnV2::ScalarType::Undefined;
+}
+
 /// A divergent block whose inactive lanes never show their VGPRs to another lane and whose EXEC
 /// stays: no instruction writes EXEC, none reads another lane's register (readlane, writelane,
 /// swizzle, permute; GCN 1.1 has no DPP).
@@ -80,9 +87,28 @@ bool WritesExec(const GcnV2::Inst& inst) {
         name.find("_FORK") != std::string_view::npos) {
         return true;
     }
-    for (u32 d = 0; d < inst.dst_count; ++d) {
-        const auto field = inst.dst[d].field;
-        if (field == OperandField::ExecLo || field == OperandField::ExecHi) {
+    for (const GcnV2::InstOperand& dst : inst.dst) {
+        if (!IsDecodedDst(dst)) {
+            continue;
+        }
+        if (dst.field == OperandField::ExecLo || dst.field == OperandField::ExecHi) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// A block a back edge returns to. The SPIR-V loop merge instruction must stay in that block,
+/// and a lane region moves the block's terminator (with its OpLoopMerge or OpSelectionMerge)
+/// into the region's merge block, so a region must not open there before the emitter learns to
+/// split the header (spirv_control.cpp does that for an If node, not for a region).
+bool BlockIsLoopHeader(const Cfg::Program& cfg, const Cfg::Dominators& dominators, u32 block) {
+    if (block >= cfg.blocks.size()) {
+        return false;
+    }
+    for (const u32 pred : cfg.blocks[block].pred) {
+        if (pred < dominators.reachable.size() && dominators.reachable[pred] != 0 &&
+            dominators.Dominates(block, pred)) {
             return true;
         }
     }
@@ -99,6 +125,13 @@ bool LaneRegionsEnabled() {
 /// written there would be missing in the other lanes), reads no other lane, needs no implicit
 /// derivatives (sampling in non-uniform control flow) and exports nothing. Scalar instructions
 /// without destinations (waits, nops) do not end a region.
+///
+/// The destination check looks at every decoded slot, not dst_count: a VOP2 V_ADD_I32/V_SUB_I32
+/// (and the other VOP3B forms in their VOP2 encoding) writes the carry into VCC implicitly, and
+/// the translator reproduces that carry with a subgroup ballot. A ballot inside the region's
+/// per-lane branch is executed in non-uniform control flow (undefined in Vulkan); inFAMOUS builds
+/// loop masks from such a carry and hung with the regions (2026-11-14), so the instruction has to
+/// stay on the select path. DS_APPEND/DS_CONSUME are the same through their GDS ballot.
 bool SafeInRegion(const GcnV2::Inst& inst) {
     const std::string_view name = inst.name ? inst.name : "";
     if (name.starts_with("S_")) {
@@ -106,14 +139,15 @@ bool SafeInRegion(const GcnV2::Inst& inst) {
                (name.starts_with("S_WAITCNT") || name.starts_with("S_NOP") ||
                 name.starts_with("S_SETPRIO") || name.starts_with("S_SLEEP"));
     }
-    for (u32 d = 0; d < inst.dst_count; ++d) {
-        if (inst.dst[d].field != OperandField::VectorGPR) {
+    for (const GcnV2::InstOperand& dst : inst.dst) {
+        if (IsDecodedDst(dst) && dst.field != OperandField::VectorGPR) {
             return false;
         }
     }
     if (name.find("LANE") != std::string_view::npos || name.find("SWIZZLE") != std::string_view::npos ||
         name.find("PERMUTE") != std::string_view::npos || name.starts_with("EXP") ||
-        name.starts_with("V_CMP") || name.starts_with("IMAGE_GET_LOD")) {
+        name.starts_with("V_CMP") || name.starts_with("IMAGE_GET_LOD") ||
+        name.starts_with("DS_APPEND") || name.starts_with("DS_CONSUME")) {
         return false;
     }
     if (name.starts_with("IMAGE_SAMPLE") || name.starts_with("IMAGE_GATHER")) {
@@ -235,7 +269,12 @@ void Emitter::RenameBlock(u32 cfg_block) {
         deferred_vars.clear();
         deferred_exec = NoValue;
     };
-    const bool regions = defer_lane_select && LaneRegionsEnabled();
+    // A loop header keeps the block's merge instruction (OpLoopMerge) after its instructions;
+    // moving the terminator into a region's merge block would leave the back edge without a
+    // loop header (spirv-val: "back-edges can only be formed between a block and a loop
+    // header"). The stretch keeps its deferred selects there.
+    const bool regions = defer_lane_select && LaneRegionsEnabled() &&
+                         !BlockIsLoopHeader(cfg, dominators, cfg_block);
     for (u32 i = machine_block.begin_index; i <= machine_block.end_index && i < insts.size();
          ++i) {
         current_pc = i < cfg.index_to_pc.size() ? cfg.index_to_pc[i] : 0;
