@@ -36,6 +36,12 @@ struct Program;
 
 namespace GcnV2::Spirv {
 
+/// The initial Ready subset reads constants and read-only unformatted V#s through the
+/// session page table. Images retain the old path until lookup misses can be replayed safely.
+struct ReadyInfo {
+    u32 page_shift = 0;
+};
+
 enum class Stage : u8 {
     Vertex,
     Fragment,
@@ -797,6 +803,7 @@ struct BindlessInfo {
                             bool buffer_offsets = true, const FloatModes* float_modes = nullptr,
                             const Inject::Program* injection = nullptr,
                             const BindlessInfo* bindless = nullptr, bool table = false,
-                            bool table_draw_id = false, u64 program_hash = 0);
+                            bool table_draw_id = false, u64 program_hash = 0,
+                            const ReadyInfo* ready = nullptr);
 
 } // namespace GcnV2::Spirv
