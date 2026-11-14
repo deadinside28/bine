@@ -93,6 +93,7 @@ struct Translation {
                                     bool bindless = false, bool table = false,
                                     bool table_draw_id = false,
                                     const Spirv::TessellationInfo* tess = nullptr,
-                                    u64 program_hash = 0);
+                                    u64 program_hash = 0,
+                                    const Spirv::ReadyInfo* ready = nullptr);
 
 } // namespace GcnV2
