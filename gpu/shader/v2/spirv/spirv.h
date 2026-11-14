@@ -25,6 +25,7 @@
 #include "shader/v2/decode/mimg_modifiers.h"
 #include "shader/v2/ir/program.h"
 #include "shader/v2/plan/plan.h"
+#include "shader/v2/plan/upscale_hints.h"
 
 namespace Gcn {
 struct VsOutputControl;
@@ -670,6 +671,10 @@ struct VertexStageInfo {
     bool motion_vectors = false;
     u64 motion_params_address = 0;
     u64 motion_positions_address = 0;
+    /// BB_V2_JITTER_SHADER: per-pass NDC jitter vec2<f32> loaded from this BDA buffer and added to
+    /// gl_Position.xy * w in the vertex epilogue (after EmitVertexMotion) for Scene3D/Skybox stages.
+    bool scene_jitter = false;
+    u64 scene_jitter_address = 0;
     /// PA_CL_CLIP_CNTL.UCP_ENA: the user clip planes the draw enables (bits 0..5). The module
     /// writes dot(position, plane) into gl_ClipDistance[p], as the old frontend's
     /// LowerUserClipPlanes does (the plane's four raw float dwords are module content).
@@ -797,6 +802,7 @@ struct BindlessInfo {
                             bool buffer_offsets = true, const FloatModes* float_modes = nullptr,
                             const Inject::Program* injection = nullptr,
                             const BindlessInfo* bindless = nullptr, bool table = false,
-                            bool table_draw_id = false, u64 program_hash = 0);
+                            bool table_draw_id = false, u64 program_hash = 0,
+                            Plan::VsRole vs_role = Plan::VsRole::Unknown);
 
 } // namespace GcnV2::Spirv

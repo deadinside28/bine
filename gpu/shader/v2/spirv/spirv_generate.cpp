@@ -106,13 +106,18 @@ Builder::Builder(const Ir::Program& program, const Cfg::Program& cfg,
                  bool buffer_offsets, const VertexStageInfo* vertex,
                  const FragmentStageInfo* fragment, const FloatModes* float_modes,
                  const Inject::Program* injection, const BindlessInfo* bindless, bool table,
-                 bool table_draw_id)
+                 bool table_draw_id, Plan::VsRole vs_role)
     : program_{program}, cfg_{cfg}, dominators_{dominators}, tree_{tree}, plan_{plan},
       stage_{stage}, program_hash_{program_hash}, exports_{exports},
       subgroup_size_{subgroup_size}, compute_{compute}, float_modes_{float_modes},
       geometry_{geometry}, tess_{tess}, vertex_{vertex}, fragment_{fragment},
       injection_{injection}, bindless_{bindless},
-      bindless_all_{fragment != nullptr && fragment->bindless_all}, table_{table},
+      bindless_all_{fragment != nullptr && fragment->bindless_all},
+      scene_jitter_enabled_{stage == Stage::Vertex && vertex != nullptr && vertex->scene_jitter &&
+                            vertex->scene_jitter_address != 0 && !vertex->clip_disabled &&
+                            (vs_role == Plan::VsRole::Scene3D ||
+                             vs_role == Plan::VsRole::Skybox)},
+      table_{table},
       table_draw_id_{table_draw_id && table}, user_data_binding_{user_data_binding},
       binding_slot_{BindingSlot(stage)}, user_data_mask_{user_data_mask},
       user_data_vertex_{user_data_vertex}, buffer_offsets_{buffer_offsets},
@@ -815,7 +820,7 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
     // addressing model for the whole module.
     const bool paged_compute = stage_ == Stage::Compute && compute_ != nullptr &&
                                compute_->paged_buffer_mask != 0;
-    const bool physical = vertex_motion || table_ || paged_compute;
+    const bool physical = vertex_motion || scene_jitter_enabled_ || table_ || paged_compute;
     module_.SetMemoryModel(physical ? spv::AddressingModel::PhysicalStorageBuffer64
                                     : spv::AddressingModel::Logical,
                            spv::MemoryModel::GLSL450);
@@ -1205,11 +1210,11 @@ bool Generate(const Ir::Program& program, const Cfg::Program& cfg,
               const FragmentStageInfo* fragment, u32 user_data_mask, bool user_data_vertex,
               bool buffer_offsets, const FloatModes* float_modes,
               const Inject::Program* injection, const BindlessInfo* bindless, bool table,
-              bool table_draw_id, u64 program_hash) {
+              bool table_draw_id, u64 program_hash, Plan::VsRole vs_role) {
     Builder builder{program, cfg, dominators, tree, plan, stage, program_hash, exports,
                     subgroup_size, compute, geometry, tess, user_data_binding, user_data_mask,
                     user_data_vertex, buffer_offsets, vertex, fragment, float_modes, injection,
-                    bindless, table, table_draw_id};
+                    bindless, table, table_draw_id, vs_role};
     return builder.Run(out, error);
 }
 
