@@ -102,6 +102,9 @@ struct BufferFormat {
     Gcn::NumberConversion num_conversion = Gcn::NumberConversion::None;
     u16 raw_dfmt = 0; ///< the descriptor/instruction bits, for refusal messages
     u16 raw_nfmt = 0;
+    /// The format is defined: the draw's V# named one, including the zero format (data_format
+    /// FormatInvalid, where typed reads are zero and typed stores are dropped). A typed
+    /// instruction with dfmt 0 names no format and is refused before this (FormatOfInstruction).
     bool valid = false;
 
     [[nodiscard]] bool operator==(const BufferFormat& other) const noexcept {
