@@ -743,9 +743,19 @@ bool Builder::EmitInst(const Ir::Block& block, const Ir::Inst& inst) {
     return EmitAlu(block, inst);
 }
 
+void Builder::AddLabel(Sirit::Id label) {
+    module_.AddLabel(label);
+    ++label_epoch_;
+}
+
 bool Builder::EmitBlock(const Ir::Block& block) {
     current_block_ = block.order;
-    module_.AddLabel(block_labels_[block.order]);
+    // Per-block memo: lane tests of one mask and the SubgroupLocalInvocationId load. The epoch
+    // also changes at every label a selection/lane region opens inside the block.
+    lane_bits_.clear();
+    lane_load_ = {};
+    lane_load_epoch_ = ~u64{0};
+    AddLabel(block_labels_[block.order]);
     if (state_machine_) {
         EmitStateMachinePhis(block);
     } else {
@@ -759,7 +769,7 @@ bool Builder::EmitBlock(const Ir::Block& block) {
         module_.OpLoopMerge(MergeLabel(block.cfg_block), ContinueLabel(block.cfg_block),
                             spv::LoopControlMask::MaskNone);
         module_.OpBranch(controls_[block.cfg_block].loop_body_label);
-        module_.AddLabel(controls_[block.cfg_block].loop_body_label);
+        AddLabel(controls_[block.cfg_block].loop_body_label);
         block_exit_labels_[block.order] = controls_[block.cfg_block].loop_body_label;
     }
     for (const Ir::Inst& inst : block.insts) {
@@ -896,7 +906,7 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
     fn_type_ = module_.TypeFunction(void_type);
     main_fn_ = module_.OpFunction(void_type, spv::FunctionControlMask::MaskNone, fn_type_);
     module_.Name(main_fn_, "main");
-    module_.AddLabel(entry_label_);
+    AddLabel(entry_label_);
     if (state_machine_) {
         DeclareStateMachine();
     }
@@ -931,10 +941,10 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
         }
         module_.OpStore(sm_state_var_, ConstU32(StateOf(cfg_.entry)));
         module_.OpBranch(sm_header_);
-        module_.AddLabel(sm_header_);
+        AddLabel(sm_header_);
         module_.OpLoopMerge(exit_label_, sm_continue_, spv::LoopControlMask::MaskNone);
         module_.OpBranch(sm_dispatch_);
-        module_.AddLabel(sm_dispatch_);
+        AddLabel(sm_dispatch_);
         const Sirit::Id state = module_.OpLoad(T(Basic::U32), sm_state_var_);
         module_.OpSelectionMerge(sm_join_, spv::SelectionControlMask::MaskNone);
         std::vector<Sirit::Literal> literals;
@@ -959,11 +969,11 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
                 return false;
             }
         }
-        module_.AddLabel(sm_done_);
+        AddLabel(sm_done_);
         module_.OpBranch(exit_label_);
-        module_.AddLabel(sm_join_);
+        AddLabel(sm_join_);
         module_.OpBranch(sm_continue_);
-        module_.AddLabel(sm_continue_);
+        AddLabel(sm_continue_);
         module_.OpBranch(sm_header_);
     } else {
         for (const Ir::Block& block : program_.blocks) {
@@ -982,7 +992,7 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
         EmitContinueBlocks(Cfg::NoBlock);
         EmitDeferredSplitMerges();
     }
-    module_.AddLabel(exit_label_);
+    AddLabel(exit_label_);
     // Every path that leaves the program reaches the exit block, so the old frontend's vertex
     // epilogue belongs here: it rewrites the position the program stored (depth range, then the
     // window-to-clip conversion), never the control flow. A mod's injection runs after it, on

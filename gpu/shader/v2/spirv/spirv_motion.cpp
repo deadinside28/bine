@@ -103,7 +103,7 @@ bool Builder::EmitVertexMotion() {
     const Sirit::Id store_merge = module_.OpLabel();
     module_.OpSelectionMerge(store_merge, spv::SelectionControlMask::MaskNone);
     module_.OpBranchConditional(do_store, store_label, store_merge);
-    module_.AddLabel(store_label);
+    AddLabel(store_label);
     const Sirit::Id store_address = address(
         ::Shader::MotionVectors::positions_address,
         module_.OpIAdd(u32_type, store_base, slot), 16);
@@ -120,13 +120,13 @@ bool Builder::EmitVertexMotion() {
                                  ConstU32(0), bits);
     }
     module_.OpBranch(store_merge);
-    module_.AddLabel(store_merge);
+    AddLabel(store_merge);
 
     const Sirit::Id load_label = module_.OpLabel();
     const Sirit::Id load_merge = module_.OpLabel();
     module_.OpSelectionMerge(load_merge, spv::SelectionControlMask::MaskNone);
     module_.OpBranchConditional(do_load, load_label, load_merge);
-    module_.AddLabel(load_label);
+    AddLabel(load_label);
     const Sirit::Id loaded = module_.OpLoad(
         vec4,
         module_.OpConvertUToPtr(
@@ -135,7 +135,7 @@ bool Builder::EmitVertexMotion() {
                     module_.OpIAdd(u32_type, load_base, load_slot), 16)),
         spv::MemoryAccessMask::Aligned, 16u);
     module_.OpBranch(load_merge);
-    module_.AddLabel(load_merge);
+    AddLabel(load_merge);
     // z carries the validity flag the fragment stage tests; x/y are the previous position.
     Sirit::Id previous = module_.OpPhi(vec4, position, store_merge, loaded, load_label);
     const Sirit::Id valid =

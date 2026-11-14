@@ -170,7 +170,7 @@ bool Builder::BeginExecGuard(const Ir::Inst& inst, const Ir::MemInfo& mem, Sirit
     merge = module_.OpLabel();
     module_.OpSelectionMerge(merge, spv::SelectionControlMask::MaskNone);
     module_.OpBranchConditional(active, body, merge);
-    module_.AddLabel(body);
+    AddLabel(body);
     block_exit_labels_[current_block_] = merge;
     return true;
 }
@@ -178,7 +178,7 @@ bool Builder::BeginExecGuard(const Ir::Inst& inst, const Ir::MemInfo& mem, Sirit
 void Builder::EndExecGuard(Sirit::Id merge) {
     if (merge.value != 0) {
         module_.OpBranch(merge);
-        module_.AddLabel(merge);
+        AddLabel(merge);
     }
 }
 
@@ -188,7 +188,7 @@ Sirit::Id Builder::EndExecGuardValue(Sirit::Id merge, Sirit::Id body, Sirit::Id 
         return value;
     }
     module_.OpBranch(merge);
-    module_.AddLabel(merge);
+    AddLabel(merge);
     // A lane outside EXEC never ran the atomic; zero is the defined stand-in for its result
     // (the IR only uses the old value of a lane the instruction executed).
     return module_.OpPhi(T(Basic::U32), value, body, ConstU32(0), from);

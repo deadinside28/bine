@@ -141,7 +141,7 @@ void Builder::EmitSplitMerge(u32 header) {
     // The split block dominates the shared merge block when every edge to it comes from
     // this construct, so it is emitted right before that block: SPIR-V requires a block to
     // appear after its dominator.
-    module_.AddLabel(split);
+    AddLabel(split);
     std::vector<Sirit::Id> values;
     const u32 ir_block =
         merge_cfg < cfg_.blocks.size() ? ir_of_cfg_[merge_cfg] : Ir::NoBlock;
@@ -529,7 +529,7 @@ void Builder::EmitContinueBlocks(u32 merge_cfg) {
             continue;
         }
         loop.emitted = true;
-        module_.AddLabel(loop.continue_label);
+        AddLabel(loop.continue_label);
         EmitContinuePhis(loop.header, loop.continue_label);
         module_.OpBranch(CfgLabel(loop.header));
     }

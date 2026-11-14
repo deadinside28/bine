@@ -726,7 +726,15 @@ Sirit::Id Builder::SubgroupLane() {
         }
         AddInterface(subgroup_lane_var_);
     }
-    return module_.OpLoad(T(Basic::U32), subgroup_lane_var_);
+    if (lane_load_.value != 0 && lane_load_epoch_ == label_epoch_) {
+        // The builtin is invariant per invocation; the lane tests of one label share a load.
+        return lane_load_;
+    }
+    const Sirit::Id load = NoteType(module_.OpLoad(T(Basic::U32), subgroup_lane_var_),
+                                    T(Basic::U32));
+    lane_load_ = load;
+    lane_load_epoch_ = label_epoch_;
+    return load;
 }
 
 Sirit::Id Builder::ComputeBuiltin(spv::BuiltIn builtin, u32 component) {
