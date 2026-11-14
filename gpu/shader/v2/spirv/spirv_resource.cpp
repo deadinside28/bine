@@ -560,14 +560,24 @@ bool BindlessCompatible(const Plan::Plan& plan, Stage stage,
            samplers <= ::Shader::AbiV2::BindlessMaxStageSamplers;
 }
 
-bool TableCompatible(const Plan::Plan& plan) {
+bool TableCompatible(const Plan::Plan& plan, bool allow_writable, bool allow_formatted) {
+    if (allow_writable) {
+        for (const auto& use : plan.dynamic) {
+            if (use.kind == Plan::ResourceKind::Buffer) {
+                return false;
+            }
+        }
+    }
     u32 buffers = 0;
+    u32 unsupported = 0;
+    if (!allow_writable) {
+        unsupported |= Plan::UsageWrite | Plan::UsageAtomic | Plan::UsageStore;
+    }
+    if (!allow_formatted) {
+        unsupported |= Plan::UsageFormatted;
+    }
     for (const auto& resource : plan.resources) {
         if (resource.kind == Plan::ResourceKind::Buffer) {
-            // A typed (formatted) load goes through the descriptor's format; a written or atomic
-            // V# would need a store path the table only reads. Those keep the descriptor.
-            constexpr u32 unsupported = Plan::UsageWrite | Plan::UsageAtomic | Plan::UsageStore |
-                                        Plan::UsageFormatted;
             if ((resource.usage & unsupported) != 0) {
                 return false;
             }

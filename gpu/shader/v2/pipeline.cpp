@@ -90,7 +90,8 @@ Translation Translate(std::span<const u32> code, Spirv::Stage stage,
                       bool user_data_vertex, bool buffer_offsets,
                       const Spirv::FloatModes* float_modes, const Inject::Program* injection,
                       bool bindless, bool table, bool table_draw_id,
-                      const Spirv::TessellationInfo* tess, u64 program_hash) {
+                      const Spirv::TessellationInfo* tess, u64 program_hash,
+                      bool table_writable, bool table_fmt_null) {
     Translation out;
     if (!BuildFrontEnd(code, out)) {
         return out;
@@ -116,7 +117,7 @@ Translation Translate(std::span<const u32> code, Spirv::Stage stage,
     // push offset 128 and is refused earlier; a compute module keeps its descriptors.
     out.table = table && injection == nullptr && (stage == Spirv::Stage::Vertex ||
                                                   stage == Spirv::Stage::Fragment) &&
-                Spirv::TableCompatible(out.plan);
+                Spirv::TableCompatible(out.plan, table_writable, table_fmt_null);
     out.table_draw_id = out.table && table_draw_id;
     Spirv::BindlessInfo bindless_info = Spirv::BindlessInfoFor(out.plan);
     Spirv::Error error;
@@ -126,6 +127,25 @@ Translation Translate(std::span<const u32> code, Spirv::Stage stage,
                          buffer_offsets, float_modes, injection,
                          out.bindless ? &bindless_info : nullptr, out.table, out.table_draw_id,
                          program_hash, out.upscale.vs_role)) {
+        // If a V2Table writable module hits a store/atomic in a loop header (where an
+        // in_range selection guard cannot be placed around the store without displacing
+        // OpLoopMerge), fall back to set-0 StorageBuffer descriptors for this program.
+        if (out.table && error.reason == "table_loop_store") {
+            out.table = false;
+            out.table_draw_id = false;
+            out.spirv.clear();
+            error = {};
+            if (Spirv::Generate(out.ir, out.cfg, out.dominators, out.tree, out.plan, stage,
+                                out.spirv, &error, exports, subgroup_size, compute, geometry, tess,
+                                user_data_binding, vertex, fragment, user_data_mask,
+                                user_data_vertex, buffer_offsets, float_modes, injection,
+                                out.bindless ? &bindless_info : nullptr, false, false,
+                                program_hash, out.upscale.vs_role)) {
+                out.uses_flat_ud = error.uses_flat_ud;
+                out.ok = true;
+                return out;
+            }
+        }
         out.reason = error.reason.empty() ? "unknown" : error.reason;
         out.detail = Trim(error.detail);
         return out;
