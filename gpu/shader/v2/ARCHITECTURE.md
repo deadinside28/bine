@@ -101,7 +101,7 @@ SPIRV-Tools in a Vulkan 1.1 environment when built with it.
 
 | Toggle | Effect |
 |---|---|
-| `BB_SHADER_V2=on/verify/shadow` | v2 as the renderer, verify against the old path, or shadow only |
+| `BB_SHADER_V2=on` | v2 as the renderer (the verify/shadow modes were removed) |
 | `BB_V2_BINDLESS`, `BB_V2_TABLE` | descriptor shapes the module is generated for |
 | `BB_V2_INSTANCE_MOTION` | instanced object history by per-instance matrix hash |
 | `BB_V2_MOTION_LOG` | log the first instanced draws with a v2 motion plan |

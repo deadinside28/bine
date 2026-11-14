@@ -86,7 +86,7 @@ struct Program {
 /// Reads `[shader_inject] params = [...]` from a mod.toml; missing numbers stay zero.
 [[nodiscard]] bool ReadParams(std::string_view manifest, std::array<float, 16>& params);
 
-/// BB_SHADER_V2=on (not =verify, not =off): injections are only emitted by the real v2 path.
+/// BB_SHADER_V2=on (not =off): injections are only emitted by the real v2 path.
 [[nodiscard]] bool Active();
 
 /// The injection of a vertex program hash, or null. Scans the enabled mods on the first call.
