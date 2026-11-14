@@ -18,6 +18,7 @@
 #include "common/types.h"
 #include "gcn/regs_geometry.h"
 #include "shader/abi_v2/bindings.h"
+#include "shader/abi_v2/bindless.h"
 #include "shader/frontend/tessellation.h"
 #include "shader/v2/cfg/dominators.h"
 #include "shader/v2/cfg/structure.h"
@@ -390,21 +391,85 @@ struct SamplerSpecialization {
     return (resource.usage & (Plan::UsageStore | Plan::UsageAtomic)) != 0;
 }
 
-/// Whether one plan image can live in the set-1 Bindless array: the arrays hold plain 2-D float
-/// sampled images (arrayed and depth variants have their own array). A 1-D/3-D/cube/integer
-/// image keeps its own set-0 descriptor while the stage's other images stay bindless. A number
-/// conversion does not change this: the sampled type is the remapped format's class, so a
-/// converted Float view (`UnormToUbnorm`, `SrgbToNorm`) still samples from the arrays and the
-/// integer classes are rejected by the sample test below.
-[[nodiscard]] inline bool ImageBindlessEligible(
+/// The set-1 array one plan image belongs to, or Count when it cannot live in one. The class is
+/// the SPIR-V image type the module declares: dimension, arrayed, depth compare and sampled
+/// type. A cube is a 2-D array view (the coordinate fix is code, not a type bit); a 3-D image
+/// is never arrayed. Storage images keep their set-0 descriptor: their declared format and the
+/// general layout differ from a sampled array.
+[[nodiscard]] constexpr ::Shader::AbiV2::BindlessImageKind BindlessImageKindOf(
     const Plan::Resource& resource, const ImageSpecialization* spec) noexcept {
-    if (spec != nullptr &&
-        (spec->dim != ImageDim::Dim2D || spec->cube ||
-         spec->sample != ImageSampleClass::Float)) {
+    if (IsStorageImageUsage(resource) ||
+        (resource.usage & (Plan::UsageSample | Plan::UsageGather | Plan::UsageLoad)) == 0) {
+        return ::Shader::AbiV2::BindlessImageKind::Count;
+    }
+    const ImageDim dim = spec != nullptr ? spec->dim : ImageDim::Dim2D;
+    const bool arrayed = spec != nullptr ? spec->arrayed
+                                         : (resource.usage & Plan::UsageArray) != 0;
+    const ImageSampleClass sample =
+        spec != nullptr ? spec->sample : ImageSampleClass::Float;
+    if (dim == ImageDim::Dim3D && arrayed) {
+        return ::Shader::AbiV2::BindlessImageKind::Count;
+    }
+    // A compare (PCF) sample needs a depth image; Vulkan's depth forms are 1-D/2-D, and a cube
+    // is the 2-D array one. The generator refuses a compare on an integer image, so the float
+    // test here only mirrors ImageType.
+    const bool depth = dim == ImageDim::Dim2D && sample == ImageSampleClass::Float &&
+                       (resource.usage & Plan::UsageCompare) != 0;
+    using Kind = ::Shader::AbiV2::BindlessImageKind;
+    if (depth) {
+        return arrayed ? Kind::Depth2DArray : Kind::Depth2D;
+    }
+    switch (dim) {
+    case ImageDim::Dim1D:
+        switch (sample) {
+        case ImageSampleClass::UInt:
+            return arrayed ? Kind::UInt1DArray : Kind::UInt1D;
+        case ImageSampleClass::SInt:
+            return arrayed ? Kind::SInt1DArray : Kind::SInt1D;
+        case ImageSampleClass::Float:
+            break;
+        }
+        return arrayed ? Kind::Float1DArray : Kind::Float1D;
+    case ImageDim::Dim3D:
+        switch (sample) {
+        case ImageSampleClass::UInt:
+            return Kind::UInt3D;
+        case ImageSampleClass::SInt:
+            return Kind::SInt3D;
+        case ImageSampleClass::Float:
+            break;
+        }
+        return Kind::Float3D;
+    case ImageDim::Dim2D:
+        break;
+    }
+    switch (sample) {
+    case ImageSampleClass::UInt:
+        return arrayed ? Kind::UInt2DArray : Kind::UInt2D;
+    case ImageSampleClass::SInt:
+        return arrayed ? Kind::SInt2DArray : Kind::SInt2D;
+    case ImageSampleClass::Float:
+        break;
+    }
+    return arrayed ? Kind::Array2D : Kind::Plain2D;
+}
+
+/// Whether one plan image lives in a set-1 array. `all` is BB_V2_BINDLESS_ALL: when off, only
+/// the step-1 forms (plain 2-D float, its arrayed variant and the depth forms) are accepted and
+/// a 1-D/3-D/cube/integer image keeps its set-0 descriptor while the stage's other images stay
+/// bindless. A number conversion does not change this: the sampled type is the remapped
+/// format's class. There is no default for `all`: the module's declared arrays and the binder's
+/// choice must follow one flag.
+[[nodiscard]] inline bool ImageBindlessEligible(
+    const Plan::Resource& resource, const ImageSpecialization* spec, bool all) noexcept {
+    if (BindlessImageKindOf(resource, spec) == ::Shader::AbiV2::BindlessImageKind::Count) {
         return false;
     }
-    return (resource.usage & Plan::UsageStore) == 0 &&
-           (resource.usage & (Plan::UsageSample | Plan::UsageGather | Plan::UsageLoad)) != 0;
+    if (all || spec == nullptr) {
+        return true;
+    }
+    return spec->dim == ImageDim::Dim2D && !spec->cube &&
+           spec->sample == ImageSampleClass::Float;
 }
 
 [[nodiscard]] inline const ImageSpecialization* FindImageSpecialization(
@@ -549,6 +614,9 @@ struct FragmentStageInfo {
     /// The plan's Sampler slots whose S# forces unnormalized coordinates or a software degamma.
     /// Empty for the usual program (the module samples with the bound S# unchanged).
     std::vector<SamplerSpecialization> samplers;
+    /// BB_V2_BINDLESS_ALL: the module may put every sampled image (1-D/3-D/cube/integer too) in
+    /// a set-1 array. Module content: part of the stage hash and of the saved-input record.
+    bool bindless_all = false;
 
     bool operator==(const FragmentStageInfo&) const noexcept = default;
 };
@@ -700,7 +768,8 @@ struct BindlessInfo {
 /// decides which images keep their set-0 descriptor: a 1-D/3-D/cube/integer image is bound
 /// directly while the stage's other images stay in the arrays.
 [[nodiscard]] bool BindlessCompatible(const Plan::Plan& plan, Stage stage,
-                                      const std::vector<ImageSpecialization>* images = nullptr);
+                                      const std::vector<ImageSpecialization>* images,
+                                      bool all);
 [[nodiscard]] BindlessInfo BindlessInfoFor(const Plan::Plan& plan);
 
 /// BB_V2_TABLE: the plan can read every V# buffer from the per-draw row: no buffer is written,

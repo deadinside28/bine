@@ -452,16 +452,16 @@ Sirit::Id Builder::BindlessIndex(bool image, u32 ordinal) {
 
 Sirit::Id Builder::LoadImage(u32 slot, Sirit::Id image_type) {
     const Plan::Resource& resource = plan_.resources[slot];
-    // A 1-D/3-D/cube/integer image keeps its set-0 descriptor; the stage's plain 2-D images stay
-    // in the set-1 arrays (the dense ordinal still counts every plan image, as the binder does).
+    // With BB_V2_BINDLESS_ALL=0 a 1-D/3-D/cube/integer image keeps its set-0 descriptor and the
+    // stage's plain 2-D images stay in the set-1 arrays (the dense ordinal still counts every
+    // plan image, as the binder does). With the flag on every sampled kind has an array.
     if (bindless_ != nullptr &&
-        ImageBindlessEligible(resource, ImageSpec(slot))) {
+        ImageBindlessEligible(resource, ImageSpec(slot), bindless_all_)) {
         const u32 ordinal = BindlessOrdinal(slot, Plan::ResourceKind::Image);
         if (ordinal >= bindless_->image_count) {
             return {};
         }
-        const auto kind = ::Shader::AbiV2::BindlessKind(
-            (resource.usage & Plan::UsageArray) != 0, (resource.usage & Plan::UsageCompare) != 0);
+        const auto kind = BindlessImageKindOf(resource, ImageSpec(slot));
         const Sirit::Id array = BindlessImageArray(kind, image_type);
         const Sirit::Id pointer =
             Ptr(spv::StorageClass::UniformConstant, image_type);
@@ -504,14 +504,12 @@ bool Builder::DeclareResources() {
         for (const auto& resource : plan_.resources) {
             if (resource.kind == Plan::ResourceKind::Image) {
                 // The dense ordinal counts every plan image (the binder increments it for the
-                // set-0 ones too), but only the plain 2-D float images live in the arrays.
+                // set-0 ones too), but only the eligible classes live in the arrays.
                 ++images;
-                if (!ImageBindlessEligible(resource, ImageSpec(resource.slot))) {
+                if (!ImageBindlessEligible(resource, ImageSpec(resource.slot), bindless_all_)) {
                     continue;
                 }
-                const auto kind = ::Shader::AbiV2::BindlessKind(
-                    (resource.usage & Plan::UsageArray) != 0,
-                    (resource.usage & Plan::UsageCompare) != 0);
+                const auto kind = BindlessImageKindOf(resource, ImageSpec(resource.slot));
                 const Sirit::Id type = ImageType(resource);
                 Sirit::Id& first = first_image_type[u32(kind)];
                 if (first.value == 0) {
@@ -531,7 +529,7 @@ bool Builder::DeclareResources() {
 }
 
 bool BindlessCompatible(const Plan::Plan& plan, Stage stage,
-                        const std::vector<ImageSpecialization>* images_specs) {
+                        const std::vector<ImageSpecialization>* images_specs, bool all) {
     if (stage != Stage::Fragment) {
         return false;
     }
@@ -547,16 +545,17 @@ bool BindlessCompatible(const Plan::Plan& plan, Stage stage,
             }
             ++images;
             if (ImageBindlessEligible(
-                    resource, FindImageSpecialization(images_specs, resource.slot))) {
+                    resource, FindImageSpecialization(images_specs, resource.slot), all)) {
                 ++eligible_images;
             }
         } else if (resource.kind == Plan::ResourceKind::Sampler) {
             ++samplers;
         }
     }
-    // The images may mix plain 2D, 2D array, depth compare and the extended forms: set 1 has one
-    // array per plain element type, and a 1-D/3-D/cube/integer image stays on set 0 while the
-    // rest of the stage keeps the arrays. An image-less program gains nothing from them.
+    // The images may mix plain 2D, 2D array, depth compare and (with BB_V2_BINDLESS_ALL) the
+    // 1-D/3-D/integer forms: set 1 has one array per SPIR-V image type. With the flag off a
+    // 1-D/3-D/cube/integer image stays on set 0 while the rest of the stage keeps the arrays.
+    // An image-less program gains nothing from them.
     return eligible_images != 0 && images <= ::Shader::AbiV2::BindlessMaxStageImages &&
            samplers <= ::Shader::AbiV2::BindlessMaxStageSamplers;
 }
