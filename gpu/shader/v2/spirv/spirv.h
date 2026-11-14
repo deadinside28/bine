@@ -777,10 +777,12 @@ struct BindlessInfo {
                                       bool all);
 [[nodiscard]] BindlessInfo BindlessInfoFor(const Plan::Plan& plan);
 
-/// BB_V2_TABLE: the plan can read every V# buffer from the per-draw row: no buffer is written,
-/// no atomics, no formatted access (typed loads need a descriptor with a format), and the plan
-/// stays within AbiV2::TableBuffers. Images and samplers are unaffected.
-[[nodiscard]] bool TableCompatible(const Plan::Plan& plan);
+/// BB_V2_TABLE: the plan can read every V# buffer from the per-draw row: written/atomic
+/// accesses require `allow_writable` (range-guarded PhysicalStorageBuffer stores/atomics),
+/// formatted accesses require `allow_formatted` (SPIR-V buffer format unpacking via BDA), and
+/// the plan stays within AbiV2::TableBuffers. Images and samplers are unaffected.
+[[nodiscard]] bool TableCompatible(const Plan::Plan& plan, bool allow_writable = false,
+                                   bool allow_formatted = false);
 
 /// `program_hash` is the GCN program identity the caller caches the module under. A non-zero
 /// hash is written into the debug section as the OpSource file name

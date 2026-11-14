@@ -207,6 +207,68 @@ Sirit::Id Builder::LoadTableWord(u32 slot, Sirit::Id byte_address) {
     return module_.OpSelect(u32_type, in_range, loaded, ConstU32(0u));
 }
 
+Sirit::Id Builder::LoadTableSubDword(u32 slot, Sirit::Id byte_address, u32 bytes) {
+    const u32 index = TableBufferIndex(slot);
+    if (index >= ::Shader::AbiV2::TableBuffers) {
+        return ConstU32(0u);
+    }
+    const u32 entry = ::Shader::AbiV2::TableEntryDword(index);
+    const Sirit::Id u32_type = T(Basic::U32);
+    const Sirit::Id u64_type = T(Basic::U64);
+    const Sirit::Id elem_type = T(bytes == 1 ? Basic::U8 : Basic::U16);
+    module_.AddCapability(bytes == 1 ? spv::Capability::StorageBuffer8BitAccess
+                                     : spv::Capability::StorageBuffer16BitAccess);
+    module_.AddExtension(bytes == 1 ? "SPV_KHR_8bit_storage" : "SPV_KHR_16bit_storage");
+    const Sirit::Id address = TableLoadU64(entry);
+    const Sirit::Id size = TableWord(entry + 2u);
+    const Sirit::Id offset = module_.OpUConvert(u64_type, AsU32(byte_address));
+    const Sirit::Id end = module_.OpIAdd(u64_type, offset, ConstU64(bytes));
+    const Sirit::Id in_range =
+        module_.OpULessThanEqual(T(Basic::Bool), end, module_.OpUConvert(u64_type, size));
+    const Sirit::Id last =
+        module_.OpSelect(u64_type,
+                         module_.OpUGreaterThanEqual(T(Basic::Bool), size, ConstU32(bytes)),
+                         module_.OpISub(u64_type, module_.OpUConvert(u64_type, size),
+                                        ConstU64(bytes)),
+                         ConstU64(0u));
+    const Sirit::Id clamped = module_.OpSelect(
+        u64_type, module_.OpULessThanEqual(T(Basic::Bool), offset, last), offset, last);
+    const Sirit::Id element = module_.OpConvertUToPtr(
+        Ptr(spv::StorageClass::PhysicalStorageBuffer, elem_type),
+        module_.OpIAdd(u64_type, address, clamped));
+    const Sirit::Id raw_elem = NoteType(
+        module_.OpLoad(elem_type, element, spv::MemoryAccessMask::Aligned, bytes), elem_type);
+    const Sirit::Id loaded = NoteType(module_.OpUConvert(u32_type, raw_elem), u32_type);
+    return module_.OpSelect(u32_type, in_range, loaded, ConstU32(0u));
+}
+
+Sirit::Id Builder::TableRangePointer(u32 slot, Sirit::Id byte_address, u32 bytes,
+                                     Sirit::Id elem_type, Sirit::Id& in_range,
+                                     bool require_dword_aligned) {
+    const u32 index = TableBufferIndex(slot);
+    if (index >= ::Shader::AbiV2::TableBuffers) {
+        Fail("table_bounds", "buffer slot past table capacity");
+        in_range = ConstBool(false);
+        return {};
+    }
+    const u32 entry = ::Shader::AbiV2::TableEntryDword(index);
+    const Sirit::Id u64_type = T(Basic::U64);
+    const Sirit::Id address = TableLoadU64(entry);
+    const Sirit::Id size = TableWord(entry + 2u);
+    const Sirit::Id offset = module_.OpUConvert(u64_type, AsU32(byte_address));
+    const Sirit::Id end = module_.OpIAdd(u64_type, offset, ConstU64(bytes));
+    in_range =
+        module_.OpULessThanEqual(T(Basic::Bool), end, module_.OpUConvert(u64_type, size));
+    if (require_dword_aligned) {
+        const Sirit::Id aligned_off = module_.OpIEqual(
+            T(Basic::Bool), module_.OpBitwiseAnd(u64_type, offset, ConstU64(3u)),
+            ConstU64(0u));
+        in_range = module_.OpLogicalAnd(T(Basic::Bool), in_range, aligned_off);
+    }
+    return module_.OpConvertUToPtr(Ptr(spv::StorageClass::PhysicalStorageBuffer, elem_type),
+                                   module_.OpIAdd(u64_type, address, offset));
+}
+
 Sirit::Id Builder::FlatWord(u32 index) {
     uses_flat_ud_ = true;
     // The row's flat entry of this stage: {address, size} of the flattened user-data record,
@@ -353,22 +415,34 @@ bool Builder::EmitBufferLoad(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     const Sirit::Id address = BufferAddress(inst, mem);
     const std::vector<u32> results = MemResults(inst.imm);
     if (mem.size == 1 || mem.size == 2) {
-        // The storage buffer is an array of dwords. Load the containing dword and extract the
-        // addressed byte/halfword, then zero- or sign-extend it to the GCN result dword.
-        const Sirit::Id word_address =
-            module_.OpBitwiseAnd(T(Basic::U32), address, ConstU32(~3u));
-        const Sirit::Id raw = LoadWord(inst, mem, word_address);
-        const Sirit::Id shift = module_.OpIMul(
-            T(Basic::U32),
-            module_.OpBitwiseAnd(T(Basic::U32), address, ConstU32(3u)), ConstU32(8));
         const u32 bits = u32(mem.size) * 8;
         Sirit::Id value{};
-        if ((mem.flags & Ir::MemSigned) != 0) {
-            value = module_.OpBitcast(
-                T(Basic::U32),
-                module_.OpBitFieldSExtract(T(Basic::I32), AsI32(raw), shift, ConstU32(bits)));
+        if (const u32 slot = MemSlot(inst); UsesTableBuffer(slot)) {
+            const Sirit::Id raw = LoadTableSubDword(slot, address, mem.size);
+            if ((mem.flags & Ir::MemSigned) != 0) {
+                value = module_.OpBitcast(
+                    T(Basic::U32), module_.OpBitFieldSExtract(T(Basic::I32), AsI32(raw),
+                                                              ConstU32(0u), ConstU32(bits)));
+            } else {
+                value = raw;
+            }
         } else {
-            value = module_.OpBitFieldUExtract(T(Basic::U32), raw, shift, ConstU32(bits));
+            // The storage buffer is an array of dwords. Load the containing dword and extract the
+            // addressed byte/halfword, then zero- or sign-extend it to the GCN result dword.
+            const Sirit::Id word_address =
+                module_.OpBitwiseAnd(T(Basic::U32), address, ConstU32(~3u));
+            const Sirit::Id raw = LoadWord(inst, mem, word_address);
+            const Sirit::Id shift = module_.OpIMul(
+                T(Basic::U32),
+                module_.OpBitwiseAnd(T(Basic::U32), address, ConstU32(3u)), ConstU32(8));
+            if ((mem.flags & Ir::MemSigned) != 0) {
+                value = module_.OpBitcast(
+                    T(Basic::U32),
+                    module_.OpBitFieldSExtract(T(Basic::I32), AsI32(raw), shift,
+                                               ConstU32(bits)));
+            } else {
+                value = module_.OpBitFieldUExtract(T(Basic::U32), raw, shift, ConstU32(bits));
+            }
         }
         if (!results.empty() && results[0] != Ir::NoValue) {
             SetValue(results[0], value, T(Basic::U32));
@@ -439,7 +513,30 @@ bool Builder::EmitBufferStore(const Ir::Inst& inst, const Ir::MemInfo& mem) {
             mem.data_arg >= inst.args.size()) {
             return Fail("buffer_store_size", std::to_string(mem.size));
         }
-        StoreSubDword(inst, mem, address, mem.size, Value(inst.args[mem.data_arg]));
+        return StoreSubDword(inst, mem, address, mem.size, Value(inst.args[mem.data_arg]));
+    }
+    if (UsesTableBuffer(MemSlot(inst))) {
+        const u32 slot = MemSlot(inst);
+        std::vector<Sirit::Id> values(mem.data_words);
+        for (u32 word = 0; word < mem.data_words; ++word) {
+            values[word] = AsU32(Value(inst.args[mem.data_arg + word]));
+        }
+        for (u32 word = 0; word < mem.data_words; ++word) {
+            const Sirit::Id offset =
+                word == 0 ? address : AddU32(address, ConstU32(word * 4));
+            Sirit::Id in_range{};
+            const Sirit::Id pointer =
+                TableRangePointer(slot, offset, 4u, T(Basic::U32), in_range);
+            if (pointer.value == 0) {
+                return false;
+            }
+            Sirit::Id merge{};
+            if (!BeginStoreGuard(inst, mem, in_range, merge)) {
+                return false;
+            }
+            module_.OpStore(pointer, values[word], spv::MemoryAccessMask::Aligned, 4u);
+            EndExecGuard(merge);
+        }
         return true;
     }
     const Sirit::Id buffer = BufferForMem(inst, mem);

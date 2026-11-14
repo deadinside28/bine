@@ -204,10 +204,10 @@ private:
     [[nodiscard]] bool EmitGeometryStore(const Ir::Inst& inst, const Ir::MemInfo& mem);
     Sirit::Id LoadSubDword(const Ir::Inst& inst, const Ir::MemInfo& mem, Sirit::Id byte_address,
                            u32 bytes);
-    void StoreBufferDword(const Ir::Inst& inst, const Ir::MemInfo& mem, Sirit::Id byte_address,
-                          Sirit::Id value);
-    void StoreSubDword(const Ir::Inst& inst, const Ir::MemInfo& mem, Sirit::Id byte_address,
-                       u32 bytes, Sirit::Id value);
+    [[nodiscard]] bool StoreBufferDword(const Ir::Inst& inst, const Ir::MemInfo& mem,
+                                        Sirit::Id byte_address, Sirit::Id value);
+    [[nodiscard]] bool StoreSubDword(const Ir::Inst& inst, const Ir::MemInfo& mem,
+                                     Sirit::Id byte_address, u32 bytes, Sirit::Id value);
     /// A store under a narrowed EXEC writes only for the lanes the mask names: SPIR-V has no
     /// per-lane execution mask, so the store(s) go into a selection on the lane's bit. The
     /// register writeback is masked differently (LaneSelect), so this is the memory half.
@@ -218,6 +218,13 @@ private:
     [[nodiscard]] bool BeginExecGuard(const Ir::Inst& inst, const Ir::MemInfo& mem,
                                       Sirit::Id& merge, Sirit::Id* body = nullptr,
                                       Sirit::Id* from = nullptr);
+    /// Combined EXEC + arbitrary predicate guard (e.g. V2Table bounds check `in_range`).
+    /// Opens a selection branch whenever either `mem.exec_arg != Ir::NoArg` or `extra_cond` is
+    /// provided; refuses `table_loop_store` if an unconditional table bounds guard lands in a
+    /// loop header so the pipeline can fall back to set-0 descriptors.
+    [[nodiscard]] bool BeginStoreGuard(const Ir::Inst& inst, const Ir::MemInfo& mem,
+                                       Sirit::Id extra_cond, Sirit::Id& merge,
+                                       Sirit::Id* body = nullptr, Sirit::Id* from = nullptr);
     void EndExecGuard(Sirit::Id merge);
     /// Closes the guard and returns the atomic's old value for the active lanes, zero for the
     /// others, through an OpPhi in the merge block. Without a guard, `value` is returned as is.
@@ -308,7 +315,14 @@ private:
     Sirit::Id PagedRecordWord(u32 slot, u32 word);
     /// BB_V2_TABLE: a plan buffer read through the row's {u64 address; u32 size; u32 pad} entry,
     /// with the element's byte offset bounds-checked against the size (out of range reads zero).
+    [[nodiscard]] bool UsesTableBuffer(u32 slot) const noexcept {
+        return table_ && slot != Plan::NoSlot && slot < plan_.resources.size() &&
+               plan_.resources[slot].kind == Plan::ResourceKind::Buffer && !PagedSlot(slot);
+    }
     Sirit::Id LoadTableWord(u32 slot, Sirit::Id byte_address);
+    Sirit::Id LoadTableSubDword(u32 slot, Sirit::Id byte_address, u32 bytes);
+    Sirit::Id TableRangePointer(u32 slot, Sirit::Id byte_address, u32 bytes, Sirit::Id elem_type,
+                                Sirit::Id& in_range, bool require_dword_aligned = false);
     /// The dense index of a plan buffer slot among the plan's buffers (the row's entry order).
     [[nodiscard]] u32 TableBufferIndex(u32 slot) const;
     Sirit::Id ImageCoordinate(const Ir::Inst& inst, const Ir::MemInfo& mem, bool arrayed,
