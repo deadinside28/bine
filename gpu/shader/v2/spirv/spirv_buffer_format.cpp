@@ -442,6 +442,17 @@ Sirit::Id Builder::F32ToUfloat(u32 mantissa_bits, Sirit::Id value) {
 
 bool Builder::EmitFormattedBufferLoad(const Ir::Inst& inst, const Ir::MemInfo& mem,
                                       const Plan::BufferFormat& format) {
+    if (format.data_format == Gcn::DataFormat::FormatInvalid) {
+        // The old frontend's null-sharp branch: a typed read of the zero format gives zeros and
+        // touches no memory, so the V# need not be bound. The result words are raw dwords.
+        const std::vector<u32> results = MemResults(inst.imm);
+        for (u32 word = 0; word < mem.words && word < 4; ++word) {
+            if (word < results.size() && results[word] != Ir::NoValue) {
+                SetValue(results[word], ConstU32(0), T(Basic::U32));
+            }
+        }
+        return true;
+    }
     const Layout layout = LayoutOf(format.data_format);
     if (layout.components == 0) {
         return Fail("buffer_form", "unsupported data format");
@@ -639,6 +650,10 @@ bool Builder::EmitFormattedBufferLoad(const Ir::Inst& inst, const Ir::MemInfo& m
 
 bool Builder::EmitFormattedBufferStore(const Ir::Inst& inst, const Ir::MemInfo& mem,
                                        const Plan::BufferFormat& format) {
+    if (format.data_format == Gcn::DataFormat::FormatInvalid) {
+        // A store through the zero format writes nothing (the old frontend invalidated it).
+        return true;
+    }
     const Layout layout = LayoutOf(format.data_format);
     if (layout.components == 0) {
         return Fail("buffer_form", "unsupported data format");
