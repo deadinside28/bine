@@ -110,7 +110,8 @@ Translation Translate(std::span<const u32> code, Spirv::Stage stage,
     // The stage's specializations say which images keep their set-0 descriptor.
     out.bindless =
         bindless && Spirv::BindlessCompatible(out.plan, stage,
-                                              fragment != nullptr ? &fragment->images : nullptr);
+                                              fragment != nullptr ? &fragment->images : nullptr,
+                                              fragment != nullptr && fragment->bindless_all);
     // BB_V2_TABLE: the row replaces the push block and the V# descriptors. A mod injection owns
     // push offset 128 and is refused earlier; a compute module keeps its descriptors.
     out.table = table && injection == nullptr && (stage == Spirv::Stage::Vertex ||

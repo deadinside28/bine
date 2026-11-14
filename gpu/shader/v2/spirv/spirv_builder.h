@@ -496,6 +496,8 @@ private:
     Sirit::Id bda_pagetable_var_ = {};
     const Inject::Program* injection_ = nullptr;
     const BindlessInfo* bindless_ = nullptr;
+    /// BB_V2_BINDLESS_ALL: every sampled image kind has a set-1 array (ImageBindlessEligible).
+    bool bindless_all_ = false;
     /// BB_V2_TABLE: PushData, the V# addresses and their sizes come from the row named by the
     /// push constant; the module declares the set-2 table instead of the buffer descriptors.
     bool table_ = false;
