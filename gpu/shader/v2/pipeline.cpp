@@ -127,10 +127,10 @@ Translation Translate(std::span<const u32> code, Spirv::Stage stage,
                          buffer_offsets, float_modes, injection,
                          out.bindless ? &bindless_info : nullptr, out.table, out.table_draw_id,
                          program_hash, out.upscale.vs_role)) {
-        // If a V2Table writable module hits a store/atomic in a loop header (where an
-        // in_range selection guard cannot be placed around the store without displacing
-        // OpLoopMerge), fall back to set-0 StorageBuffer descriptors for this program.
-        if (out.table && error.reason == "table_loop_store") {
+        // If a writable V2Table module fails table guard/bounds lowering (for instance, a store
+        // or atomic inside a loop header or past table row bounds), fall back to set-0
+        // StorageBuffer descriptors for this program rather than refusing v2 translation.
+        if (out.table && (table_writable || error.reason == "table_loop_store")) {
             out.table = false;
             out.table_draw_id = false;
             out.spirv.clear();
