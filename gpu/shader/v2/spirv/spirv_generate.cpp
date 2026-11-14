@@ -6,6 +6,7 @@
 // shape the first slice does not lower; the corpus report counts those reasons.
 #include <algorithm>
 #include <array>
+#include <cstdio>
 
 #include "shader/v2/decode/mimg_modifiers.h"
 #include "shader/v2/spirv/spirv_builder.h"
@@ -68,25 +69,53 @@ const char* StageName(Stage stage) noexcept {
     return "?";
 }
 
+namespace {
+
+/// The stage tag of the OpSource program name. GCN's own names (VS/PS/CS/ES/LS/GS/HS/DS) keep
+/// the shader-mod layer's identity obvious and stable across translator revisions.
+const char* StageTag(Stage stage) noexcept {
+    switch (stage) {
+    case Stage::Vertex:
+        return "VS";
+    case Stage::Fragment:
+        return "PS";
+    case Stage::Compute:
+        return "CS";
+    case Stage::Export:
+        return "ES";
+    case Stage::Local:
+        return "LS";
+    case Stage::Geometry:
+        return "GS";
+    case Stage::Hull:
+        return "HS";
+    case Stage::Domain:
+        return "DS";
+    }
+    return "??";
+}
+
+} // namespace
+
 Builder::Builder(const Ir::Program& program, const Cfg::Program& cfg,
                  const Cfg::Dominators& dominators, const Cfg::Tree& tree,
-                 const Plan::Plan& plan, Stage stage, const VertexExportMap* exports,
-                 u32 subgroup_size, const ComputeInfo* compute, const GeometryInfo* geometry,
-                 const TessellationInfo* tess, u32 user_data_binding, u32 user_data_mask,
-                 bool user_data_vertex, bool buffer_offsets, const VertexStageInfo* vertex,
+                 const Plan::Plan& plan, Stage stage, u64 program_hash,
+                 const VertexExportMap* exports, u32 subgroup_size, const ComputeInfo* compute,
+                 const GeometryInfo* geometry, const TessellationInfo* tess,
+                 u32 user_data_binding, u32 user_data_mask, bool user_data_vertex,
+                 bool buffer_offsets, const VertexStageInfo* vertex,
                  const FragmentStageInfo* fragment, const FloatModes* float_modes,
                  const Inject::Program* injection, const BindlessInfo* bindless, bool table,
                  bool table_draw_id)
     : program_{program}, cfg_{cfg}, dominators_{dominators}, tree_{tree}, plan_{plan},
-      stage_{stage}, exports_{exports}, subgroup_size_{subgroup_size}, compute_{compute},
-      float_modes_{float_modes}, geometry_{geometry}, tess_{tess}, vertex_{vertex},
-      fragment_{fragment}, injection_{injection}, bindless_{bindless}, table_{table},
-      table_draw_id_{table_draw_id && table},
-      user_data_binding_{user_data_binding}, binding_slot_{BindingSlot(stage)},
-      user_data_mask_{user_data_mask},
+      stage_{stage}, program_hash_{program_hash}, exports_{exports},
+      subgroup_size_{subgroup_size}, compute_{compute}, float_modes_{float_modes},
+      geometry_{geometry}, tess_{tess}, vertex_{vertex}, fragment_{fragment},
+      injection_{injection}, bindless_{bindless}, table_{table},
+      table_draw_id_{table_draw_id && table}, user_data_binding_{user_data_binding},
+      binding_slot_{BindingSlot(stage)}, user_data_mask_{user_data_mask},
       user_data_vertex_{user_data_vertex}, buffer_offsets_{buffer_offsets},
-      module_{0x00010300u},
-      ir_of_cfg_(cfg.blocks.size(), Ir::NoBlock),
+      module_{0x00010300u}, ir_of_cfg_(cfg.blocks.size(), Ir::NoBlock),
       cfg_of_ir_(program.blocks.size(), Cfg::NoBlock), loops_(cfg.blocks.size()),
       controls_(cfg.blocks.size()), merge_owner_(cfg.blocks.size() + 1, Cfg::NoBlock),
       split_merges_(cfg.blocks.size()), split_emitted_(cfg.blocks.size(), 0) {
@@ -1127,6 +1156,17 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
         add(float_modes->signed_zero_inf_nan64, spv::Capability::SignedZeroInfNanPreserve,
             spv::ExecutionMode::SignedZeroInfNanPreserve, 64);
     }
+    if (program_hash_ != 0) {
+        // A mod is bound to the GCN program, not to a module revision: the module bytes change
+        // with every translator edit, the program's name does not. The debug section carries it
+        // as OpSource's file name so the shader-mod layer can find the replacement by name and
+        // name its dumps GCN_<stage>_<hash>.spv. OpString must precede the OpSource that uses it.
+        std::array<char, 32> name{};
+        std::snprintf(name.data(), name.size(), "GCN_%s_%016llx", StageTag(stage_),
+                      static_cast<unsigned long long>(program_hash_));
+        const Sirit::Id file = module_.String(name.data());
+        module_.Source(spv::SourceLanguage::Unknown, 0u, file);
+    }
     out = module_.Assemble();
     if (!out.empty()) {
         // The SPIR-V magic is derived from the contributor table: a tampered table makes every
@@ -1154,9 +1194,9 @@ bool Generate(const Ir::Program& program, const Cfg::Program& cfg,
               const FragmentStageInfo* fragment, u32 user_data_mask, bool user_data_vertex,
               bool buffer_offsets, const FloatModes* float_modes,
               const Inject::Program* injection, const BindlessInfo* bindless, bool table,
-              bool table_draw_id) {
-    Builder builder{program, cfg, dominators, tree, plan, stage, exports, subgroup_size,
-                    compute, geometry, tess, user_data_binding, user_data_mask,
+              bool table_draw_id, u64 program_hash) {
+    Builder builder{program, cfg, dominators, tree, plan, stage, program_hash, exports,
+                    subgroup_size, compute, geometry, tess, user_data_binding, user_data_mask,
                     user_data_vertex, buffer_offsets, vertex, fragment, float_modes, injection,
                     bindless, table, table_draw_id};
     return builder.Run(out, error);

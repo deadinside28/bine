@@ -708,6 +708,11 @@ struct BindlessInfo {
 /// stays within AbiV2::TableBuffers. Images and samplers are unaffected.
 [[nodiscard]] bool TableCompatible(const Plan::Plan& plan);
 
+/// `program_hash` is the GCN program identity the caller caches the module under. A non-zero
+/// hash is written into the debug section as the OpSource file name
+/// `GCN_<VS|PS|CS|GS|HS|DS|ES|LS>_<16 hex>`, the identity a shader-mod layer can match across
+/// translator revisions (the module bytes change, the program name does not). Zero emits no
+/// OpSource, so compile-only callers keep their current modules.
 [[nodiscard]] bool Generate(const Ir::Program& program, const Cfg::Program& cfg,
                             const Cfg::Dominators& dominators, const Cfg::Tree& tree,
                             const Plan::Plan& plan, Stage stage, std::vector<u32>& out,
@@ -723,6 +728,6 @@ struct BindlessInfo {
                             bool buffer_offsets = true, const FloatModes* float_modes = nullptr,
                             const Inject::Program* injection = nullptr,
                             const BindlessInfo* bindless = nullptr, bool table = false,
-                            bool table_draw_id = false);
+                            bool table_draw_id = false, u64 program_hash = 0);
 
 } // namespace GcnV2::Spirv

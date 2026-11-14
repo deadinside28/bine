@@ -74,6 +74,9 @@ struct Translation {
 /// `Translation::plan.resources[i].format` values in its pipeline key, and recompiling with a
 /// different V# format is required. Without a fetcher such a program is refused with
 /// buffer_form, never compiled with a guessed format.
+///
+/// `program_hash` (non-zero) is written into the module's OpSource as the stable program name
+/// `GCN_<stage>_<16 hex>`; it names a mod target independently of the module revision.
 [[nodiscard]] Translation Translate(std::span<const u32> code, Spirv::Stage stage,
                                     const Spirv::VertexExportMap* exports = nullptr,
                                     u32 subgroup_size = 0,
@@ -89,6 +92,7 @@ struct Translation {
                                     const Inject::Program* injection = nullptr,
                                     bool bindless = false, bool table = false,
                                     bool table_draw_id = false,
-                                    const Spirv::TessellationInfo* tess = nullptr);
+                                    const Spirv::TessellationInfo* tess = nullptr,
+                                    u64 program_hash = 0);
 
 } // namespace GcnV2

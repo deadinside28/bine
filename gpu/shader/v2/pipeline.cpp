@@ -90,7 +90,7 @@ Translation Translate(std::span<const u32> code, Spirv::Stage stage,
                       bool user_data_vertex, bool buffer_offsets,
                       const Spirv::FloatModes* float_modes, const Inject::Program* injection,
                       bool bindless, bool table, bool table_draw_id,
-                      const Spirv::TessellationInfo* tess) {
+                      const Spirv::TessellationInfo* tess, u64 program_hash) {
     Translation out;
     if (!BuildFrontEnd(code, out)) {
         return out;
@@ -123,7 +123,8 @@ Translation Translate(std::span<const u32> code, Spirv::Stage stage,
                          &error, exports, subgroup_size, compute, geometry, tess,
                          user_data_binding, vertex, fragment, user_data_mask, user_data_vertex,
                          buffer_offsets, float_modes, injection,
-                         out.bindless ? &bindless_info : nullptr, out.table, out.table_draw_id)) {
+                         out.bindless ? &bindless_info : nullptr, out.table, out.table_draw_id,
+                         program_hash)) {
         out.reason = error.reason.empty() ? "unknown" : error.reason;
         out.detail = Trim(error.detail);
         return out;
