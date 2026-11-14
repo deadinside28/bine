@@ -13,9 +13,13 @@ using GcnV2::Inst;
 
 class Builder {
 public:
-    Builder(const Program& program_, const Dominators& dominators_, const LoopInfo& loops_)
+    /// `rotated_headers`: a conditional in a loop may take a guard's continuation as its merge
+    /// (LoopMerge). Only a retry after the plain structuring failed uses it, so a program that
+    /// structured before keeps exactly its old tree (inFAMOUS 204f45fe changed shape otherwise).
+    Builder(const Program& program_, const Dominators& dominators_, const LoopInfo& loops_,
+            bool rotated_headers_ = false)
         : program{program_}, dominators{dominators_}, loops{loops_},
-          visited(program_.blocks.size(), 0) {}
+          visited(program_.blocks.size(), 0), rotated_headers{rotated_headers_} {}
 
     [[nodiscard]] bool Build(Node& root) {
         return BuildRegion(program.entry, program.exit, NoBlock, root);
@@ -280,7 +284,7 @@ private:
         if (merge == NoBlock || merge == block) {
             return Fail(block, "conditional block has no usable post-dominator");
         }
-        if (loop != NoBlock) {
+        if (loop != NoBlock && rotated_headers) {
             merge = LoopMerge(block, merge, loop);
         }
         Node if_node{NodeKind::If};
@@ -329,6 +333,7 @@ private:
     const Dominators& dominators;
     const LoopInfo& loops;
     std::vector<u8> visited;
+    bool rotated_headers = false;
     StructureStats stats;
     std::string reason;
 };
@@ -339,12 +344,20 @@ bool BuildStructured(const Program& program, const Dominators& dominators, const
                      Node& root, StructureStats& stats, std::string& reason) {
     root = Node{NodeKind::Sequence};
     Builder builder{program, dominators, loops};
-    if (!builder.Build(root)) {
-        reason = builder.Reason();
-        return false;
+    if (builder.Build(root)) {
+        stats = builder.Stats();
+        return true;
     }
-    stats = builder.Stats();
-    return true;
+    // A rotated loop header (Bloodborne 42f2a521) reaches its body twice with the plain merges:
+    // retry with LoopMerge before the state machine.
+    root = Node{NodeKind::Sequence};
+    Builder rotated{program, dominators, loops, true};
+    if (rotated.Build(root)) {
+        stats = rotated.Stats();
+        return true;
+    }
+    reason = builder.Reason();
+    return false;
 }
 
 } // namespace GcnV2::Cfg
