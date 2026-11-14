@@ -1,0 +1,156 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// bbport translator v2: GPU-side "ready" draw ABI (BB_V2_READY). Modules built for ready draws
+// resolve SRT chains directly from pushed SPI user-data registers through the session's BDA page
+// table (Set 2 binding 0) and resolve T#/S# handles via fixed-size GPU hash tables (Set 2 bindings
+// 1..2) into the global bindless descriptor arrays (Set 1), without per-draw Set 0 writes.
+#pragma once
+
+#include <array>
+#include <cstddef>
+
+#include "common/types.h"
+#include "shader/abi_v2/bindless.h"
+
+namespace Shader::AbiV2 {
+
+/// Set index carrying the ready GPU page table, T#/S# lookup tables, and control block.
+inline constexpr u32 ReadySet = 2;
+
+inline constexpr u32 ReadyPageTableBinding = 0;    ///< readonly u32[] (pairs of u32 for BDA u64)
+inline constexpr u32 ReadyImageTableBinding = 1;   ///< readonly u32[] (ReadyImageEntry)
+inline constexpr u32 ReadySamplerTableBinding = 2; ///< readonly u32[] (ReadySamplerEntry)
+inline constexpr u32 ReadyControlBinding = 3;      ///< read-write u32[] (ReadyControlBuffer)
+
+/// Fixed-capacity open-addressed 8-way associative GPU hash tables.
+inline constexpr u32 ReadyImageSets = 2048;
+inline constexpr u32 ReadyImageWays = 8;
+inline constexpr u32 ReadyImageCapacity = ReadyImageSets * ReadyImageWays;
+
+inline constexpr u32 ReadySamplerSets = 256;
+inline constexpr u32 ReadySamplerWays = 8;
+inline constexpr u32 ReadySamplerCapacity = ReadySamplerSets * ReadySamplerWays;
+
+inline constexpr u32 ReadyImageEntryDwords = 12;   ///< 48 bytes
+inline constexpr u32 ReadySamplerEntryDwords = 8;  ///< 32 bytes
+inline constexpr u32 ReadyControlDwords = 8;       ///< 32 bytes
+
+/// Entry flags (ReadyImageEntry::flags / ReadySamplerEntry::flags).
+inline constexpr u32 ReadyEntryValid = 1u << 0;
+inline constexpr u32 ReadyEntryWrittenTarget = 1u << 1;
+
+/// Miss kinds written to ReadyControlBuffer::miss_kind.
+inline constexpr u32 ReadyMissNone = 0;
+inline constexpr u32 ReadyMissImage = 1;
+inline constexpr u32 ReadyMissSampler = 2;
+
+/// Tracked CE DumpConstRam 64 KiB guest-VA chunk bitmap (covers [PageTableBase, +PageTableSpan)).
+inline constexpr u32 ReadyCeChunkShift = 16;
+inline constexpr u32 ReadyCeChunkCount = u32{1} << (36 - ReadyCeChunkShift); ///< 1,048,576 chunks
+inline constexpr u32 ReadyCeBitmapWords = ReadyCeChunkCount / 64;             ///< 16,384 u64 words
+
+/// Push-constant block used by the shared Ready VkPipelineLayout (160 bytes).
+/// Both SPIR-V stages index members 0..8 directly inside ReadyPushBlock.
+struct ReadyPushData {
+    std::array<u32, 16> vs_ud{};     ///< Member 0: raw SPI_SHADER_USER_DATA_VS_0..15
+    std::array<u32, 16> ps_ud{};     ///< Member 1: raw SPI_SHADER_USER_DATA_PS_0..15
+    float xoffset = 0.0f;            ///< Member 2
+    float yoffset = 0.0f;            ///< Member 3
+    float xscale = 1.0f;             ///< Member 4
+    float yscale = 1.0f;             ///< Member 5
+    u32 motion_param = 0;            ///< Member 6
+    u32 scene_size = 0;              ///< Member 7
+    u32 zero_bda_lo = 0;             ///< Member 8: BDA low of Ready 64 KiB zero page
+    u32 zero_bda_hi = 0;             ///< Member 9: BDA high of Ready 64 KiB zero page
+};
+static_assert(sizeof(ReadyPushData) == 160);
+
+/// 48-byte GPU image hash entry (12 x u32).
+struct ReadyImageEntry {
+    std::array<u32, 8> tsharp{};
+    u32 spec_key = 0;
+    u32 bindless_index = 0;
+    u32 flags = 0;
+    u32 epoch = 0;
+};
+static_assert(sizeof(ReadyImageEntry) == ReadyImageEntryDwords * sizeof(u32));
+
+/// 32-byte GPU sampler hash entry (8 x u32).
+struct ReadySamplerEntry {
+    std::array<u32, 4> ssharp{};
+    u32 spec_key = 0;
+    u32 bindless_index = 0;
+    u32 flags = 0;
+    u32 epoch = 0;
+};
+static_assert(sizeof(ReadySamplerEntry) == ReadySamplerEntryDwords * sizeof(u32));
+
+/// 32-byte GPU control & miss-feedback buffer (8 x u32 at Set 2 binding 3).
+struct ReadyControlBuffer {
+    u32 miss_flag = 0;    ///< word 0: atomicOr(1u) by shader on T#/S# hash miss
+    u32 miss_kind = 0;    ///< word 1: ReadyMissImage / ReadyMissSampler
+    u32 miss_hash_lo = 0; ///< word 2: missed hash / sharp word 0
+    u32 miss_hash_hi = 0; ///< word 3: missed bucket / slot
+    u32 is_bound = 0;     ///< word 4: non-zero when a Ready draw touched this pass
+    u32 epoch = 1;        ///< word 5: active valid epoch (= Bindless::ReleaseEpoch() + 1)
+    u32 zero_bda_lo = 0;  ///< word 6: zero buffer BDA low
+    u32 zero_bda_hi = 0;  ///< word 7: zero buffer BDA high
+};
+static_assert(sizeof(ReadyControlBuffer) == ReadyControlDwords * sizeof(u32));
+
+/// Packs compile-time image view/format specialization alongside BindlessImageKind into 15 bits.
+[[nodiscard]] constexpr u32 ReadySpecKeyImage(BindlessImageKind kind, u32 dim, bool arrayed,
+                                              bool cube, u32 sample_class, u32 num_conversion,
+                                              bool is_srgb) noexcept {
+    return (u32(kind) & 0x1Fu) | ((dim & 3u) << 5) | (u32(arrayed) << 7) | (u32(cube) << 8) |
+           ((sample_class & 3u) << 9) | ((num_conversion & 7u) << 11) | (u32(is_srgb) << 14);
+}
+
+/// Packs sampler specialization bits into 9 bits (compare / sampler_edits / apply_scene_mip_bias).
+[[nodiscard]] constexpr u32 ReadySpecKeySampler(bool force_unnormalized, bool force_degamma,
+                                                bool gather_lz = false, bool compare = false,
+                                                u32 sampler_edits = 0,
+                                                bool apply_scene_mip_bias = false) noexcept {
+    return u32(force_unnormalized) | (u32(force_degamma) << 1) | (u32(gather_lz) << 2) |
+           (u32(compare) << 3) | ((sampler_edits & 0xFu) << 4) |
+           (u32(apply_scene_mip_bias) << 8);
+}
+
+/// One 32-bit FNV/golden-ratio mix step (must stay bit-identical to spirv_ready.cpp).
+[[nodiscard]] constexpr u32 ReadyHashStep(u32 h, u32 w) noexcept {
+    h ^= w;
+    h *= 0x9E3779B1u;
+    h ^= h >> 16;
+    return h;
+}
+
+[[nodiscard]] constexpr u32 ReadyHashTSharp(const std::array<u32, 8>& tsharp,
+                                            u32 spec_key) noexcept {
+    u32 h = 0x811C9DC5u;
+    for (u32 i = 0; i < 8; ++i) {
+        h = ReadyHashStep(h, tsharp[i]);
+    }
+    return ReadyHashStep(h, spec_key);
+}
+
+[[nodiscard]] constexpr u32 ReadyHashSSharp(const std::array<u32, 4>& ssharp,
+                                            u32 spec_key) noexcept {
+    u32 h = 0x811C9DC5u;
+    for (u32 i = 0; i < 4; ++i) {
+        h = ReadyHashStep(h, ssharp[i]);
+    }
+    return ReadyHashStep(h, spec_key);
+}
+
+[[nodiscard]] constexpr bool ReadyIsNullTSharp(u32 d0, u32 d1, u32 d3) noexcept {
+    const bool zero_base = d0 == 0 && (d1 & 0x3Fu) == 0;
+    const u32 dfmt = (d1 >> 20) & 0x3Fu;
+    const u32 type = (d3 >> 28) & 0xFu;
+    return zero_base || dfmt == 0 || (type & 8u) == 0;
+}
+
+[[nodiscard]] constexpr bool ReadyIsNullSSharp(u32 d0, u32 d1, u32 d2, u32 d3) noexcept {
+    return (d0 | d1 | d2 | d3) == 0;
+}
+
+} // namespace Shader::AbiV2
