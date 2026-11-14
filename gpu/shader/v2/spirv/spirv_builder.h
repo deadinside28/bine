@@ -72,7 +72,7 @@ public:
             const FragmentStageInfo* fragment, const FloatModes* float_modes,
             const Inject::Program* injection = nullptr,
             const BindlessInfo* bindless = nullptr, bool table = false,
-            bool table_draw_id = false);
+            bool table_draw_id = false, Plan::VsRole vs_role = Plan::VsRole::Unknown);
 
     [[nodiscard]] bool Run(std::vector<u32>& out, Error* error);
 
@@ -429,6 +429,7 @@ private:
     /// write both varyings the fragment stage turns into the motion attachment (the old
     /// backend's EmitVertexMotion).
     [[nodiscard]] bool EmitVertexMotion();
+    [[nodiscard]] bool EmitVertexSceneJitter();
     [[nodiscard]] bool EmitFragmentMotion();
     /// The mod's statements in a new block exiting the program: reads gl_Position, runs the
     /// DSL's expressions, writes gl_Position back. The push block is declared here (its layout
@@ -498,6 +499,8 @@ private:
     const BindlessInfo* bindless_ = nullptr;
     /// BB_V2_BINDLESS_ALL: every sampled image kind has a set-1 array (ImageBindlessEligible).
     bool bindless_all_ = false;
+    /// BB_V2_JITTER_SHADER: scene vertex shader shifts gl_Position.xy by ndc * w from a BDA slot.
+    bool scene_jitter_enabled_ = false;
     /// BB_V2_TABLE: PushData, the V# addresses and their sizes come from the row named by the
     /// push constant; the module declares the set-2 table instead of the buffer descriptors.
     bool table_ = false;

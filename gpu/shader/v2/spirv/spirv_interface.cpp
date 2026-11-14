@@ -1221,7 +1221,37 @@ bool Builder::EmitVertexEpilogue() {
     // After the injection: the module stores the final position, so the vectors include a mod's
     // displacement. The previous value is the one this vertex stored last frame, with the
     // injection of that frame, which is what keeps a swaying mod's vectors consistent.
-    return EmitVertexMotion();
+    if (!EmitVertexMotion()) {
+        return false;
+    }
+    return EmitVertexSceneJitter();
+}
+
+bool Builder::EmitVertexSceneJitter() {
+    if (!scene_jitter_enabled_) {
+        return true;
+    }
+    const Sirit::Id f32 = T(Basic::F32);
+    const Sirit::Id vec4 = Vec(f32, 4);
+    const Sirit::Id f32_ptr = Ptr(spv::StorageClass::PhysicalStorageBuffer, f32);
+    const Sirit::Id jx_ptr =
+        module_.OpConvertUToPtr(f32_ptr, ConstU64(vertex_->scene_jitter_address));
+    const Sirit::Id jy_ptr =
+        module_.OpConvertUToPtr(f32_ptr, ConstU64(vertex_->scene_jitter_address + 4u));
+    const Sirit::Id jx = module_.OpLoad(f32, jx_ptr, spv::MemoryAccessMask::Aligned, 4u);
+    const Sirit::Id jy = module_.OpLoad(f32, jy_ptr, spv::MemoryAccessMask::Aligned, 4u);
+    const Sirit::Id pos = module_.OpLoad(vec4, PositionOutput());
+    const Sirit::Id px = module_.OpCompositeExtract(f32, pos, 0u);
+    const Sirit::Id py = module_.OpCompositeExtract(f32, pos, 1u);
+    const Sirit::Id pw = module_.OpCompositeExtract(f32, pos, 3u);
+    const Sirit::Id jx_w = module_.OpFMul(f32, jx, pw);
+    const Sirit::Id jy_w = module_.OpFMul(f32, jy, pw);
+    const Sirit::Id jpx = module_.OpFAdd(f32, px, jx_w);
+    const Sirit::Id jpy = module_.OpFAdd(f32, py, jy_w);
+    const Sirit::Id pos1 = module_.OpCompositeInsert(vec4, jpx, pos, 0u);
+    const Sirit::Id pos2 = module_.OpCompositeInsert(vec4, jpy, pos1, 1u);
+    module_.OpStore(PositionOutput(), pos2);
+    return true;
 }
 
 } // namespace GcnV2::Spirv
