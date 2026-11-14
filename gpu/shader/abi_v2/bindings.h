@@ -112,10 +112,12 @@ inline constexpr u32 TableStageBit = 1u << 30;
 /// record in stage A and no user-data descriptor write in stage B. In the key because the
 /// binding differs; it follows from the stage modules, so it adds no key variants of its own.
 inline constexpr u32 FlatStageShift = 16;
-inline constexpr u32 FlatStageMask = 0x3FFFu << FlatStageShift;
+// 8 software-stage flat-user-data bits (16..23); bits 29 and 30 are reserved for Ready and Table.
+inline constexpr u32 FlatStageMask = 0xFFu << FlatStageShift;
 constexpr u32 FlatStageBit(u32 sw_stage) noexcept {
     return 1u << (FlatStageShift + sw_stage);
 }
+inline constexpr u32 ReadyStageBit = 1u << 29;
 inline constexpr u32 TableSet = 2;
 inline constexpr u32 TableBinding = 0;
 /// Entries in one row: the vertex stage's buffers first, then the fragment stage's, so one
