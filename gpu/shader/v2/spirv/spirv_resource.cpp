@@ -221,18 +221,22 @@ Sirit::Id Builder::BufferVar(u32 slot) {
     return var;
 }
 
+u32 Builder::BufferOrdinal(u32 slot) const {
+    u32 ordinal = 0;
+    for (u32 i = 0; i < slot && i < plan_.resources.size(); ++i) {
+        if (plan_.resources[i].kind == Plan::ResourceKind::Buffer) {
+            ++ordinal;
+        }
+    }
+    return ordinal;
+}
+
 u32 Builder::TableBufferIndex(u32 slot) const {
     if (slot >= plan_.resources.size()) {
         return ::Shader::AbiV2::TableBuffers;
     }
-    u32 index = 0;
-    for (u32 i = 0; i < slot; ++i) {
-        if (plan_.resources[i].kind == Plan::ResourceKind::Buffer) {
-            ++index;
-        }
-    }
     // The vertex stage's half comes first, then the fragment stage's.
-    return ::Shader::AbiV2::TableStageBase(stage_ == Stage::Vertex) + index;
+    return ::Shader::AbiV2::TableStageBase(stage_ == Stage::Vertex) + BufferOrdinal(slot);
 }
 
 Sirit::Id Builder::UserDataVar() {

@@ -340,6 +340,9 @@ private:
                                 Sirit::Id& in_range, bool require_dword_aligned = false);
     /// The dense index of a plan buffer slot among the plan's buffers (the row's entry order).
     [[nodiscard]] u32 TableBufferIndex(u32 slot) const;
+    /// The dense index of a plan buffer slot among the plan's Buffer resources: the
+    /// PushData::buf_offsets byte (BufferOffset) and the binders count buffers, not plan slots.
+    [[nodiscard]] u32 BufferOrdinal(u32 slot) const;
     Sirit::Id ImageCoordinate(const Ir::Inst& inst, const Ir::MemInfo& mem, bool arrayed,
                               const ImageSpecialization* spec, bool integer, u32 base,
                               bool cube_sample);
