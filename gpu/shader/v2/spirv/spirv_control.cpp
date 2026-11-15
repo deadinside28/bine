@@ -389,6 +389,13 @@ bool Builder::CollectControl(const Cfg::Node& node) {
         module_.Name(loop.continue_label, "continue_" + std::to_string(node.header));
         continue_labels_[node.header] = loop.continue_label;
         controls_[node.header].loop_header = node.header;
+        if (SplitComputeWave()) {
+            // A wave rendezvous adds its own loop. Keep those loops inside the guest loop,
+            // rather than moving its OpLoopMerge away from the back-edge target.
+            controls_[node.header].loop_body_label = module_.OpLabel();
+            module_.Name(controls_[node.header].loop_body_label,
+                         "loop_wave_" + std::to_string(node.header));
+        }
     }
     for (const Cfg::Node& child : node.children) {
         if (!CollectControl(child)) {
@@ -547,7 +554,8 @@ void Builder::EmitTerminator(const Ir::Block& block) {
         if (split_loop) {
             // The loop merge is on the header block (EmitBlock); this one is the selection
             // header the split gave the block's own If. A one-target block needs no merge.
-            if (cfg.succ.size() == 2) {
+            if (cfg.succ.size() == 2 && controls_[cfg_block].selection_merge != Cfg::NoBlock &&
+                controls_[cfg_block].selection_merge != MergeOf(cfg_block)) {
                 module_.OpSelectionMerge(SelectionMergeLabel(cfg_block),
                                          spv::SelectionControlMask::MaskNone);
             }

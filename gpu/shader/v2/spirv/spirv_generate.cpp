@@ -635,12 +635,20 @@ bool Builder::CheckSupported() {
         }
     }
     if (SplitComputeWave()) {
-        const u32 threads = compute_->num_thread[0] * compute_->num_thread[1] * compute_->num_thread[2];
         bool collective = plan_.swizzle_nodes != 0;
-        bool branches = false;
+        bool varying_control = false;
+        const auto check_control = [&](u32 id) {
+            if (id >= program_.values.size()) return;
+            const auto& value = program_.Value(id);
+            if (value.var == Ir::NoVar) return;
+            const auto kind = Ir::VariableOf(value.var).kind;
+            varying_control |= !value.uniform && (kind == Ir::VarKind::Scc ||
+                kind == Ir::VarKind::Exec || kind == Ir::VarKind::Vcc);
+        };
         for (const auto& block : program_.blocks) {
-            branches |= block.succ.size() > 1;
+            for (const auto& phi : block.phis) check_control(phi.result);
             for (const auto& inst : block.insts) {
+                check_control(inst.result);
                 collective |= inst.op == Ir::Op::Ballot || inst.op == Ir::Op::ReadLane ||
                               inst.op == Ir::Op::ReadFirstLane || inst.op == Ir::Op::Barrier;
                 if (Ir::IsMemoryOp(inst.op) && inst.imm < program_.mem.size()) {
@@ -649,11 +657,11 @@ bool Builder::CheckSupported() {
                 }
             }
         }
-        // Within one GCN wave every scalar branch is uniform; paired subgroup operations
-        // reconstruct its scalar masks. With several waves, scalar conditions can differ.
-        // A workgroup-uniformity proof is required before placing exchange barriers there.
-        if (collective && threads > 64 && branches) {
-            return Fail("wave32_workgroup_control", "multi-wave control flow with wave collectives");
+        // Lane regions remain selects in split compute. Scalar CFG conditions are uniform
+        // within the reconstructed GCN wave; different waves rendezvous independently.
+        // Refuse malformed/varying scalar control rather than spin on a missing partner.
+        if (collective && varying_control) {
+            return Fail("wave32_workgroup_control", "wave collective with varying scalar control");
         }
     }
     if (plan_.swizzle_nodes != 0 && subgroup_size_ != 32 && subgroup_size_ != 64) {
@@ -804,9 +812,8 @@ bool Builder::EmitBlock(const Ir::Block& block) {
     }
     if (!state_machine_ && block.cfg_block < controls_.size() &&
         controls_[block.cfg_block].loop_body_label.value != 0) {
-        // A loop header whose own If declares another selection merge: SPIR-V allows one merge
-        // instruction per block, so the header ends after its phis and the instructions move
-        // into a label inside the loop. Every edge that named this block now leaves from there.
+        // Keep the guest loop header separate from a nested selection or wave rendezvous.
+        // Every edge that named this block now leaves from its body label.
         module_.OpLoopMerge(MergeLabel(block.cfg_block), ContinueLabel(block.cfg_block),
                             spv::LoopControlMask::MaskNone);
         module_.OpBranch(controls_[block.cfg_block].loop_body_label);
@@ -950,6 +957,9 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
     AddLabel(entry_label_);
     if (state_machine_) {
         DeclareStateMachine();
+    }
+    if (SplitComputeWave()) {
+        InitWaveSync();
     }
     if (stage_ != Stage::Compute && subgroup_size_ == 32) {
         CollectWaveMasks();

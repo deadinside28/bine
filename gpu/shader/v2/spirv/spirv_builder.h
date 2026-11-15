@@ -509,10 +509,14 @@ private:
     Sirit::Id WaveLiveMask();
     Sirit::Id WaveShuffle(Sirit::Id value, Sirit::Id lane);
     Sirit::Id WaveBallot(Sirit::Id predicate);
+    void InitWaveSync();
+    void WaveRendezvous();
     void CollectWaveMasks();
     std::vector<u8> wave_masks_;
     Sirit::Id live_mask_{};
     Sirit::Id wave_scratch_{};
+    Sirit::Id wave_counters_{};
+    Sirit::Id wave_phase_{};
     /// Whether bit `lane` of the 64-lane mask is set, as one predicate per IR value and block:
     /// V_CNDMASK chains reuse the same EXEC/VCC mask hundreds of times in a block.
     Sirit::Id LaneBit(u32 mask_value);
