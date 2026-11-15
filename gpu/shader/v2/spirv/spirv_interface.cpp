@@ -49,6 +49,12 @@ Sirit::Id Builder::InterpInputVar(u32 location, InterpPrimary primary, InterpAux
     // every interpolant is declared one location past the draw's SPI_PS_INPUT_CNTL.OFFSET.
     const u32 declared =
         location + (fragment_ != nullptr && fragment_->clip_distance_emulation ? 1u : 0u);
+    if (declared >= 32) {
+        // The shift takes one of the 32 vec4 locations; a game input at 31 would land at 32,
+        // which no Vulkan device has.
+        Fail("interp_location", std::to_string(location));
+        return Sirit::Id{};
+    }
     if (table_draw_id_ && declared == ::Shader::AbiV2::TableRowLocation) {
         // The table row travels in this location; a game input here would collide with it (and
         // the pair is refused instead of guessing which one the validator would reject).
@@ -237,16 +243,22 @@ bool Builder::CollectInterpQualifiers() {
         }
         const FragmentInput& input = fragment_->inputs[mem.attr];
         if (mem.interp_mode == 2) {
-            // V_INTERP_MOV_F32 reads one vertex's value. This module declares the slot as the
-            // host's Flat input, which is that value only for a FLAT_SHADE slot (the vertices
-            // agree there); without FLAT_SHADE the selected vertex and P0 have no host input.
+            // V_INTERP_MOV_F32 reads one vertex's value. A FLAT_SHADE slot takes the host's Flat
+            // input (the vertices agree there); without it only the per-vertex arrays hold the
+            // selected vertex and P0.
             if (input.is_default) {
                 // The old translator has no USE_DEFAULT branch in MOV: it does not declare the
                 // input, so the value cannot be named.
                 return Fail("interp_default_mov", std::to_string(mem.attr));
             }
             if (!input.is_flat) {
-                return Fail("interp_pervertex", std::to_string(mem.attr));
+                // A host with barycentrics reads the three per-vertex values itself
+                // (EmitInterp's manual path, the old frontend's V_INTERP_MOV_F32); there is no
+                // host interpolant to name, so the slot needs no qualifier.
+                if (!fragment_->manual_interpolation) {
+                    return Fail("interp_pervertex", std::to_string(mem.attr));
+                }
+                continue;
             }
             interp_qualifiers_[mem.attr] = {InterpPrimary::Flat, InterpAux::None};
             interp_qualifier_set_[mem.attr] = 1;
@@ -416,9 +428,11 @@ Sirit::Id Builder::FragmentBarycentricKhr(BaryKind kind, u32 component) {
         if (component >= 2) {
             return AsU32(inv_w);
         }
-        const Sirit::Id ij =
-            module_.OpCompositeExtract(f32, module_.OpLoad(vec3, var), component + 1);
-        return AsU32(module_.OpFMul(f32, ij, inv_w));
+        const Sirit::Id ij = NoteType(
+            module_.OpCompositeExtract(f32, module_.OpLoad(vec3, var), component + 1), f32);
+        // NoteType before AsU32, as in FragmentBarycentricValue: As cannot bitcast an id whose
+        // type it does not know, and an untracked float would reach the VGPR phis as a float.
+        return AsU32(NoteType(module_.OpFMul(f32, ij, inv_w), f32));
     }
     Sirit::Id value{};
     if (kind == BaryKind::SmoothCentroid || kind == BaryKind::NoPerspCentroid) {
@@ -436,7 +450,7 @@ Sirit::Id Builder::FragmentBarycentricKhr(BaryKind kind, u32 component) {
     }
     // AMD's I/J pair is KHR's components 1 and 2: component 0 belongs to the vertex the GCN
     // pair omits (the old backend adds one to the component for the KHR builtins).
-    return AsU32(module_.OpCompositeExtract(f32, value, component + 1));
+    return AsU32(NoteType(module_.OpCompositeExtract(f32, value, component + 1), f32));
 }
 
 Sirit::Id Builder::PerVertexInputF32(u32 attr, u32 component, u32 vertex) {
@@ -704,6 +718,11 @@ Sirit::Id Builder::VertexOutputAt(u32 location, bool shift) {
     // parameter is declared one location past its slot. The caller decides: the motion varyings
     // keep their fixed locations so the fragment stage's matching inputs stay where they are.
     const u32 declared = location + (shift ? 1u : 0u);
+    if (declared >= 32) {
+        // The emulated clip distance takes Location 0; a game output at 31 cannot move to 32.
+        Fail("vertex_output_location", std::to_string(location));
+        return Sirit::Id{};
+    }
     if (const auto it = vertex_outputs_.find(declared); it != vertex_outputs_.end()) {
         return it->second;
     }

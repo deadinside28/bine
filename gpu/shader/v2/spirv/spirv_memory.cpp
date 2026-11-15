@@ -2138,7 +2138,9 @@ bool Builder::EmitInterp(const Ir::Inst& inst, const Ir::MemInfo& mem) {
                 value = module_.OpFSub(f32, value,
                                        PerVertexInputF32(mem.attr, mem.chan, 0u));
             }
-            bits = AsU32(value);
+            // NoteType before AsU32: the FSub is a fresh float id As cannot bitcast otherwise,
+            // and the VGPR entry value is the raw bits of this float.
+            bits = AsU32(NoteType(value, f32));
         } else {
             const Sirit::Id var =
                 InterpInputVar(input.location, InterpPrimary::Flat, InterpAux::None);
@@ -2178,7 +2180,7 @@ bool Builder::EmitInterp(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         const Sirit::Id i = AsF32(Value(inst.args[0]));
         const Sirit::Id value =
             module_.OpFma(f32, module_.OpFSub(f32, p1, p0), i, p0);
-        SetValue(inst.result, AsU32(value), T(Basic::U32));
+        SetValue(inst.result, AsU32(NoteType(value, f32)), T(Basic::U32));
         return true;
     }
     Sirit::Id bits{};
@@ -2208,7 +2210,7 @@ bool Builder::EmitInterp(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         const Sirit::Id accumulated = AsF32(Value(inst.args[1]));
         const Sirit::Id value =
             module_.OpFma(f32, module_.OpFSub(f32, p2, p0), j, accumulated);
-        bits = AsU32(value);
+        bits = AsU32(NoteType(value, f32));
     } else {
         if (interp_qualifier_set_[mem.attr] == 0) {
             return Fail("interp_source", std::to_string(mem.interp_source));
