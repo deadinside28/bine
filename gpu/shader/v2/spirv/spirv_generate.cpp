@@ -442,9 +442,9 @@ bool Builder::MemorySupported(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         if (fallback || plan_.resources[slot].kind != Plan::ResourceKind::Gds) {
             return Fail("gds_counter", std::string(name) + " without a GDS slot");
         }
-        // The counter update is one atomic per wave, reconstructed from a 64-lane ballot and
-        // the following MBCNT. GCN wave64 is a module assumption, like LDS and DS_SWIZZLE.
-        if (subgroup_size_ != 64) {
+        // The counter update follows the logical wave: native subgroup in graphics,
+        // native64 or paired32 in compute.
+        if (subgroup_size_ != 32 && subgroup_size_ != 64) {
             return Fail("wave_size", std::string(name));
         }
         return true;
@@ -605,11 +605,10 @@ bool Builder::CheckSupported() {
             // LocalSize, the TGID SGPRs and the LDS window are module content, not defaults.
             return Fail("compute_info", "missing COMPUTE_* register state");
         }
-        // GCN compute is a 64-lane wave and the old pipeline asks for it explicitly
-        // (pipeline.cpp Wave64); with any other subgroup the lane masks, MBCNT and the LDS
-        // layout would not match the hardware the program was written for.
-        if (subgroup_size_ != 64) {
-            return Fail("wave_size", "compute needs a 64-lane subgroup");
+        // Both native wave64 and paired wave32 keep the guest's 64-lane numbering.
+        // The latter uses workgroup scratch, with the control-flow gate below.
+        if (subgroup_size_ != 32 && subgroup_size_ != 64) {
+            return Fail("wave_size", "compute needs subgroup size 32 or 64");
         }
         u64 threads = 1;
         for (const u32 count : compute_->num_thread) {
@@ -630,6 +629,28 @@ bool Builder::CheckSupported() {
         }
         if (system > Ir::SgprCount) {
             return Fail("compute_userdata", std::to_string(compute_->user_data_dwords));
+        }
+    }
+    if (SplitComputeWave()) {
+        const u32 threads = compute_->num_thread[0] * compute_->num_thread[1] * compute_->num_thread[2];
+        bool collective = plan_.swizzle_nodes != 0;
+        bool branches = false;
+        for (const auto& block : program_.blocks) {
+            branches |= block.succ.size() > 1;
+            for (const auto& inst : block.insts) {
+                collective |= inst.op == Ir::Op::Ballot || inst.op == Ir::Op::ReadLane ||
+                              inst.op == Ir::Op::ReadFirstLane || inst.op == Ir::Op::Barrier;
+                if (Ir::IsMemoryOp(inst.op) && inst.imm < program_.mem.size()) {
+                    const auto kind = program_.mem[inst.imm].kind;
+                    collective |= kind == Ir::MemKind::DataAppend || kind == Ir::MemKind::DataConsume;
+                }
+            }
+        }
+        // Within one GCN wave every scalar branch is uniform; paired subgroup operations
+        // reconstruct its scalar masks. With several waves, scalar conditions can differ.
+        // A workgroup-uniformity proof is required before placing exchange barriers there.
+        if (collective && threads > 64 && branches) {
+            return Fail("wave32_workgroup_control", "multi-wave control flow with wave collectives");
         }
     }
     if (plan_.swizzle_nodes != 0 && subgroup_size_ != 32 && subgroup_size_ != 64) {
@@ -673,6 +694,17 @@ bool Builder::CheckSupported() {
                     inst.imm < program_.opaque_names.size() ? program_.opaque_names[inst.imm]
                                                             : "opaque";
                 return Fail("opaque_alu", name);
+            }
+            if (stage_ != Stage::Compute && subgroup_size_ == 32 && inst.op == Ir::Op::ReadLane) {
+                bool local = false;
+                if (inst.args.size() >= 2 && inst.args[1] < program_.values.size()) {
+                    const auto& value = program_.Value(inst.args[1]);
+                    if (value.kind == Ir::ValueKind::Inst && value.block < program_.blocks.size()) {
+                        const auto& def = program_.blocks[value.block].insts[value.index];
+                        local = def.op == Ir::Op::Const && (def.imm & 63u) < 32;
+                    }
+                }
+                if (!local) return Fail("wave32_readlane", "graphics source may name absent lane 32..63");
             }
             if (inst.op == Ir::Op::Nop) {
                 continue;
@@ -915,6 +947,10 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
     AddLabel(entry_label_);
     if (state_machine_) {
         DeclareStateMachine();
+    }
+    if (stage_ != Stage::Compute && subgroup_size_ == 32) {
+        CollectWaveMasks();
+        live_mask_ = BallotMask(ConstBool(true));
     }
     for (u32 id = 0; id < program_.values.size(); ++id) {
         if (program_.Value(id).kind == Ir::ValueKind::Entry) {

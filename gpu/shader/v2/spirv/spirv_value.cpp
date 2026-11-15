@@ -447,6 +447,17 @@ void Builder::SetValue(u32 id, Sirit::Id spv, Sirit::Id type) {
     if (id == Ir::NoValue || id >= values_.size()) {
         return;
     }
+    if (stage_ != Stage::Compute && subgroup_size_ == 32 && live_mask_.value != 0 &&
+        type.value == T(Basic::U64).value && program_.Value(id).kind != Ir::ValueKind::Phi &&
+        id < wave_masks_.size() && wave_masks_[id]) {
+        // Fragment helpers need EXEC bits for derivative calculations; ballot participation
+        // is not guaranteed for helpers. Preserve low32 there, but scalar zero tests below
+        // only wait for participating lanes. Other graphics stages use the entry live mask.
+        // Phi incoming masks are already clipped; emitting ALU between OpPhi is invalid and
+        // would also replace the ID that deferred phi patching must retain.
+        spv = module_.OpBitwiseAnd(type, spv,
+            stage_ == Stage::Fragment ? ConstU64(0xffffffffu) : live_mask_);
+    }
     values_[id] = spv;
     value_types_[id] = type;
     value_ready_[id] = 1;
