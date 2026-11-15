@@ -508,8 +508,12 @@ Sirit::Id Builder::FragmentInputValue(u32 vgpr) {
     }
     // A barycentric the module cannot fetch (neither SPV_AMD_shader_explicit_vertex_parameter
     // nor SPV_KHR_fragment_shader_barycentric) has no equivalent value here: the old prologue
-    // writes one only when the host has one of the two. Refusing is cheaper than guessing; the
-    // pair keeps the old module.
+    // writes one only when the host has one of the two. It advances past the slot and leaves the
+    // VGPR as it was, and such a host interpolates the smooth input itself (the P1/P2 form loads
+    // the input and never reads the partial), so the VGPR is only ever named as a VINTRP source.
+    // Refusing here would cost every smooth fragment program on that host, which is exactly the
+    // Pascal case the interpolated-integer fix exists for; the old prologue's unread slot is an
+    // undef value, not an error.
     const auto barycentric = [&](BaryKind bary_kind, u32 comp) -> Sirit::Id {
         switch (fragment_->barycentrics) {
         case BarycentricMode::Amd:
@@ -517,9 +521,8 @@ Sirit::Id Builder::FragmentInputValue(u32 vgpr) {
         case BarycentricMode::Khr:
             return FragmentBarycentricKhr(bary_kind, comp);
         case BarycentricMode::None:
-            break;
+            return Undef(u32_type);
         }
-        Fail("fragment_barycentric", std::to_string(vgpr));
         return Undef(u32_type);
     };
     BaryKind kind{};

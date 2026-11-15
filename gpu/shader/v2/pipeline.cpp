@@ -2,11 +2,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "shader/v2/pipeline.h"
 
+#include <atomic>
 #include <chrono>
+#include <cstdio>
 
 #include "shader/v2/cfg/cfg.h"
 #include "shader/v2/decode/decode.h"
 #include "shader/v2/ir/build.h"
+#include "shader/v2/ir/integer_interpolation.h"
 
 namespace GcnV2 {
 
@@ -95,6 +98,22 @@ Translation Translate(std::span<const u32> code, Spirv::Stage stage,
     Translation out;
     if (!BuildFrontEnd(code, out)) {
         return out;
+    }
+    // The Pascal integer-interpolation fix: before the plan analyses see the program, a truncation
+    // of an interpolated fragment input gets the 1 + 2^-16 scale the old backend applies on hosts
+    // without barycentrics. A stage that does not need it keeps its IR unchanged (and its hash).
+    if (stage == Spirv::Stage::Fragment && fragment != nullptr &&
+        fragment->integer_interpolation_fix) {
+        const u32 patched = Ir::ApplyIntegerInterpolationFix(out.ir);
+        // The old backend's pass printed the same line for its first programs; it names the
+        // program a scaled module belongs to when a run is read afterwards.
+        if (patched != 0) {
+            static std::atomic<u32> logged{0};
+            if (logged.fetch_add(1) < 32) {
+                std::printf("Shader: v2 integer interpolation fix, %u truncations in %016llx\n",
+                            patched, static_cast<unsigned long long>(program_hash));
+            }
+        }
     }
     out.motion = Plan::AnalyzeMotionPlan(out.ir, out.plan);
     out.upscale = Plan::AnalyzeUpscale(out.ir, out.plan, stage, vertex, fragment);
