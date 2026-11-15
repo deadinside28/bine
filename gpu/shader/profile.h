@@ -5,6 +5,7 @@
 #pragma once
 
 #include "common/types.h"
+#include <array>
 
 namespace Shader {
 
@@ -48,6 +49,13 @@ struct Profile {
     /// shaderDrawParameters (Vulkan 1.1): a v2 table module may read gl_DrawID. Appended after
     /// the macro lists so the earlier fields keep their offsets (the cache stores the struct).
     bool supports_shader_draw_parameters{};
+
+    /// Indexed by SwStage; saved with the device profile to invalidate incompatible modules.
+    std::array<u32, 6> stage_subgroup_sizes{};
+    u32 SubgroupSize(u32 stage) const {
+        return stage < stage_subgroup_sizes.size() && stage_subgroup_sizes[stage] != 0
+                   ? stage_subgroup_sizes[stage] : subgroup_size;
+    }
 
     bool operator==(const Profile&) const = default;
 };
