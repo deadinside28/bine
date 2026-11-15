@@ -22,18 +22,20 @@ inline constexpr u32 ReadyImageTableBinding = 1;   ///< readonly u32[] (ReadyIma
 inline constexpr u32 ReadySamplerTableBinding = 2; ///< readonly u32[] (ReadySamplerEntry)
 inline constexpr u32 ReadyControlBinding = 3;      ///< read-write u32[] (ReadyControlBuffer)
 
-/// Fixed-capacity open-addressed 8-way associative GPU hash tables.
+/// Growable open-addressed 8-way associative GPU hash tables (2x growth, no eviction).
 inline constexpr u32 ReadyImageSets = 2048;
+inline constexpr u32 ReadyMaxImageSets = 16384;
 inline constexpr u32 ReadyImageWays = 8;
 inline constexpr u32 ReadyImageCapacity = ReadyImageSets * ReadyImageWays;
 
 inline constexpr u32 ReadySamplerSets = 256;
+inline constexpr u32 ReadyMaxSamplerSets = 4096;
 inline constexpr u32 ReadySamplerWays = 8;
 inline constexpr u32 ReadySamplerCapacity = ReadySamplerSets * ReadySamplerWays;
 
 inline constexpr u32 ReadyImageEntryDwords = 12;   ///< 48 bytes
 inline constexpr u32 ReadySamplerEntryDwords = 8;  ///< 32 bytes
-inline constexpr u32 ReadyControlDwords = 8;       ///< 32 bytes
+inline constexpr u32 ReadyControlDwords = 12;      ///< 48 bytes
 
 /// Entry flags (ReadyImageEntry::flags / ReadySamplerEntry::flags).
 inline constexpr u32 ReadyEntryValid = 1u << 0;
@@ -85,16 +87,20 @@ struct ReadySamplerEntry {
 };
 static_assert(sizeof(ReadySamplerEntry) == ReadySamplerEntryDwords * sizeof(u32));
 
-/// 32-byte GPU control & miss-feedback buffer (8 x u32 at Set 2 binding 3).
+/// 48-byte GPU control & miss-feedback buffer (12 x u32 at Set 2 binding 3).
 struct ReadyControlBuffer {
-    u32 miss_flag = 0;    ///< word 0: atomicOr(1u) by shader on T#/S# hash miss
-    u32 miss_kind = 0;    ///< word 1: ReadyMissImage / ReadyMissSampler
-    u32 miss_hash_lo = 0; ///< word 2: missed hash / sharp word 0
-    u32 miss_hash_hi = 0; ///< word 3: missed bucket / slot
-    u32 is_bound = 0;     ///< word 4: non-zero when a Ready draw touched this pass
-    u32 epoch = 1;        ///< word 5: active valid epoch (= Bindless::ReleaseEpoch() + 1)
-    u32 zero_bda_lo = 0;  ///< word 6: zero buffer BDA low
-    u32 zero_bda_hi = 0;  ///< word 7: zero buffer BDA high
+    u32 miss_count = 0;                          ///< word 0: atomicAdd(1u) on T#/S# miss in verify
+    u32 miss_kind = 0;                           ///< word 1: ReadyMissImage / ReadyMissSampler
+    u32 miss_word0 = 0;                          ///< word 2: missed sharp word 0
+    u32 miss_word1 = 0;                          ///< word 3: missed sharp word 1
+    u32 miss_spec_key = 0;                       ///< word 4: missed specialization key
+    u32 epoch = 1;                               ///< word 5: valid epoch (= Bindless::ReleaseEpoch() + 1)
+    u32 image_set_mask = ReadyImageSets - 1;     ///< word 6: active (num_image_sets - 1)
+    u32 sampler_set_mask = ReadySamplerSets - 1; ///< word 7: active (num_sampler_sets - 1)
+    u32 is_bound = 0;                            ///< word 8: non-zero when a Ready draw touched pass
+    u32 reserved = 0;                            ///< word 9: alignment padding
+    u32 zero_bda_lo = 0;                         ///< word 10: zero buffer BDA low
+    u32 zero_bda_hi = 0;                         ///< word 11: zero buffer BDA high
 };
 static_assert(sizeof(ReadyControlBuffer) == ReadyControlDwords * sizeof(u32));
 

@@ -19,6 +19,7 @@
 #include "gcn/regs_geometry.h"
 #include "shader/abi_v2/bindings.h"
 #include "shader/abi_v2/bindless.h"
+#include "shader/abi_v2/ready.h"
 #include "shader/frontend/tessellation.h"
 #include "shader/v2/cfg/dominators.h"
 #include "shader/v2/cfg/structure.h"
@@ -36,10 +37,12 @@ struct Program;
 
 namespace GcnV2::Spirv {
 
-/// The initial Ready subset reads constants and read-only unformatted V#s through the
-/// session page table. Images retain the old path until lookup misses can be replayed safely.
+/// Ready mode configuration: BDA page table resolution plus optional Set 2 -> Set 1 image and
+/// sampler hash table lookup (and GPU miss feedback in BB_V2_READY=verify).
 struct ReadyInfo {
     u32 page_shift = 0;
+    bool allow_images = false;
+    bool verify = false;
 };
 
 enum class Stage : u8 {
@@ -502,6 +505,33 @@ struct SamplerSpecialization {
         }
     }
     return nullptr;
+}
+
+[[nodiscard]] constexpr u32 ReadyImageSpecKey(const Plan::Resource& resource,
+                                              const ImageSpecialization* spec) noexcept {
+    const auto kind = BindlessImageKindOf(resource, spec);
+    const ImageDim dim = spec != nullptr ? spec->dim : ImageDim::Dim2D;
+    const bool arrayed =
+        spec != nullptr ? spec->arrayed : (resource.usage & Plan::UsageArray) != 0;
+    const bool cube = spec != nullptr ? spec->cube : false;
+    const ImageSampleClass sample = spec != nullptr ? spec->sample : ImageSampleClass::Float;
+    const auto num_conversion =
+        spec != nullptr ? spec->num_conversion : Gcn::NumberConversion::None;
+    const bool is_srgb = spec != nullptr ? spec->is_srgb : false;
+    return ::Shader::AbiV2::ReadySpecKeyImage(kind, u32(dim), arrayed, cube, u32(sample),
+                                              u32(num_conversion), is_srgb);
+}
+
+[[nodiscard]] constexpr u32 ReadySamplerSpecKey(const Plan::Resource& resource,
+                                              const SamplerSpecialization* spec,
+                                              bool apply_scene_mip_bias = false) noexcept {
+    const bool force_unnormalized = spec != nullptr ? spec->force_unnormalized : false;
+    const bool force_degamma = spec != nullptr ? spec->force_degamma : false;
+    const bool gather_lz = (resource.usage & Plan::UsageGatherLevelZero) != 0;
+    const bool compare = (resource.usage & Plan::UsageCompare) != 0;
+    return ::Shader::AbiV2::ReadySpecKeySampler(force_unnormalized, force_degamma, gather_lz,
+                                                compare, resource.sampler_edits,
+                                                apply_scene_mip_bias);
 }
 
 [[nodiscard]] const char* StageName(Stage stage) noexcept;
