@@ -633,6 +633,11 @@ struct FragmentStageInfo {
     /// needs_manual_interpolation, vector_interpolation.cpp), and every smooth interpolant is a
     /// PerVertexKHR array. Module content.
     bool manual_interpolation = false;
+    /// The host has no barycentrics (Pascal): the module scales a truncation of an interpolated
+    /// input by 1 + 2^-16 before it (the old backend's interpolated_integer_pass), so an integer
+    /// attribute NVIDIA interpolates to 0.99999994 still truncates to its vertex value. Module
+    /// content.
+    bool integer_interpolation_fix = false;
     /// The vertex stage writes clip distances as a varying at Location 0 (the old backend's
     /// needs_clip_distance_emulation): this module reads it, shifts every other input by one
     /// location and demotes the invocation where a distance is negative. Module content.
