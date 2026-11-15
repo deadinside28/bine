@@ -592,7 +592,8 @@ struct FragmentInput {
 /// inputs are read from. All of it is module content, so a module cache key must include every
 /// field. `barycentrics` selects the barycentric builtins (AMD's explicit vertex parameters or
 /// the KHR fragment barycentrics): the old prologue only writes them on hosts with one of the
-/// two, and a host with neither keeps the old module (ShaderV2::PairCompatible).
+/// two, and a host with neither leaves those VGPRs as the undef the old prologue left (it
+/// interpolates the smooth input itself, so the partial is only named as a VINTRP source).
 struct FragmentStageInfo {
     bool persp_sample = false;   ///< SPI_PS_INPUT_ADDR allocations, in prologue order
     bool persp_center = false;
