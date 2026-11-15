@@ -49,16 +49,31 @@ enum class Basic : u8 {
 
 /// The interpolation decorations of a fragment input. The old backend derives them from the
 /// barycentric VGPR a V_INTERP_P2 reads (vector_interpolation.cpp, InterpolationOf); the barycentric
-/// kinds map to these two qualifiers.
+/// kinds map to these two qualifiers. PerVertex is a host with explicit per-vertex attribute
+/// access (ExplicitInterpAMD or PerVertexKHR): the input is an array of three vertices' values.
 enum class InterpPrimary : u8 {
     Smooth,
     NoPerspective,
     Flat,
+    PerVertex,
 };
 enum class InterpAux : u8 {
     None,
     Centroid,
     Sample,
+};
+
+/// The barycentric attribute a fragment prologue VGPR holds (the old frontend's
+/// IterateBarycentrics order).
+enum class BaryKind : u8 {
+    Smooth,
+    SmoothCentroid,
+    SmoothSample,
+    NoPersp,
+    NoPerspCentroid,
+    NoPerspSample,
+    PullModel,
+    LineStipple,
 };
 
 class Builder {
@@ -408,6 +423,18 @@ private:
     Sirit::Id FragmentInputValue(u32 vgpr);
     /// The barycentric builtin of one allocated prologue VGPR, as SPI_PS_INPUT_ADDR maps it.
     Sirit::Id FragmentBarycentricValue(spv::BuiltIn builtin, u32 comp);
+    /// The same value from SPV_KHR_fragment_shader_barycentric: BaryCoordKHR/BaryCoordNoPerspKHR
+    /// (component + 1: the KHR builtin is a vec3), OpInterpolateAtCentroid/AtSample for the
+    /// centroid/sample variants and FragCoord.w for the pull model, as the old backend's
+    /// EmitGetAttribute does for a host without SPV_AMD_shader_explicit_vertex_parameter.
+    Sirit::Id FragmentBarycentricKhr(BaryKind kind, u32 comp);
+    /// One component of one vertex's value of a PerVertex fragment input (the old backend's
+    /// GetAttribute(attribute, component, slot) on an array input).
+    Sirit::Id PerVertexInputF32(u32 attr, u32 component, u32 vertex);
+    /// The fragment stage's emulated clip distances: declares the Location 0 varying all other
+    /// inputs are shifted past and demotes every invocation whose distance is negative (the old
+    /// frontend's inject_clip_distance_attributes pass).
+    [[nodiscard]] bool EmitFragmentClipDistances();
     /// Resolves the interpolation qualifiers of the fragment program's V_INTERP_P2 instructions
     /// from their barycentric source VGPRs (the old translator's Info::fs_interpolation).
     [[nodiscard]] bool CollectInterpQualifiers();
