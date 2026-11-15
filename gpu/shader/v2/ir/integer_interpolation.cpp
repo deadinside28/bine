@@ -54,7 +54,8 @@ u32 InterpolatedSource(const Program& program, u32 value) {
     return NoValue;
 }
 
-/// 1.0f + 2^-16: one nudge up in the float mantissa, away from zero on both signs.
+/// 1.0f + 2^-16: one nudge up in the float mantissa, away from zero on both signs, so a value
+/// that fell just below an exact integer is pulled back onto it.
 constexpr u32 NudgeBits = 0x3F800080u;
 
 } // namespace
@@ -74,8 +75,14 @@ u32 ApplyIntegerInterpolationFix(Program& program) {
         std::vector<Insertion> insertions;
         for (u32 index = 0; index < block.insts.size(); ++index) {
             const Inst& inst = block.insts[index];
+            // Only a 32-bit interpolant exists (VINTRP writes one dword), and the FMul and the
+            // conversion that follows are emitted with the operand's own type: a wider
+            // conversion (V_CVT_I32_F64) is not this pattern and must not receive an F32 scale.
+            // InterpolatedSource also rejects NoValue and out-of-range ids, so the type lookup
+            // after it is in bounds.
             if (!IsTruncation(inst.op) || inst.args.empty() ||
-                InterpolatedSource(program, inst.args[0]) == NoValue) {
+                InterpolatedSource(program, inst.args[0]) == NoValue ||
+                program.Value(inst.args[0]).type != Type::F32) {
                 continue;
             }
             Insertion insertion;
