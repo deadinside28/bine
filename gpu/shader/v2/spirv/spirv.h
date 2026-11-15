@@ -554,6 +554,23 @@ inline constexpr std::array<std::array<float, 4>, 4> FragmentDefaultInputValues 
     std::array{1.0f, 1.0f, 1.0f, 1.0f},
 };
 
+/// The clip distances an NVIDIA host receives as a varying instead of the built-in (the old
+/// backend's runtime_info.h MaxEmulatedClipDistances: 4 of the 8 slots, the varying takes one
+/// location). Exported distances or user planes beyond the fourth are refused, not written out
+/// of the array.
+inline constexpr u32 EmulatedClipDistanceCount = 4;
+
+/// How the fragment module gets its interpolants. The old backend's `fs_interpolation` only has
+/// qualifiers; the extension that provides them decides the interface:
+/// `Amd` is SPV_AMD_shader_explicit_vertex_parameter (the I/J builtins and ExplicitInterpAMD),
+/// `Khr` is SPV_KHR_fragment_shader_barycentric (BaryCoordKHR and PerVertexKHR), `None` is a host
+/// with neither (nothing declares a barycentric; the pair keeps the old module).
+enum class BarycentricMode : unsigned char {
+    None,
+    Amd,
+    Khr,
+};
+
 /// One SPI_PS_INPUT_CNTL slot as the v2 fragment module needs it: the location the old module
 /// binds the interpolant at (SPI_PS_INPUT_CNTL_n.OFFSET) and the two flags that change what the
 /// old module reads instead of an interpolated value.
@@ -607,7 +624,19 @@ struct FragmentStageInfo {
     u32 num_samples = 1;              ///< only the coverage value, clamped to 1..16
     u32 num_inputs = 0;               ///< SPI_PS_IN_CONTROL.NUM_INTERP
     std::array<FragmentInput, 32> inputs{};
-    bool supports_amd = false; ///< SPV_AMD_shader_explicit_vertex_parameter for the barycentrics
+    /// SPV_AMD_shader_explicit_vertex_parameter (Amd), SPV_KHR_fragment_shader_barycentric
+    /// (Khr) or neither (None): which builtins the barycentric VGPRs come from, and whether a
+    /// per-vertex input is ExplicitInterpAMD or PerVertexKHR. Module content.
+    BarycentricMode barycentrics = BarycentricMode::None;
+    /// The host has barycentrics but no AMD explicit vertex parameters: V_INTERP_P1/P2
+    /// interpolate from the per-vertex values by hand (the old frontend's
+    /// needs_manual_interpolation, vector_interpolation.cpp), and every smooth interpolant is a
+    /// PerVertexKHR array. Module content.
+    bool manual_interpolation = false;
+    /// The vertex stage writes clip distances as a varying at Location 0 (the old backend's
+    /// needs_clip_distance_emulation): this module reads it, shifts every other input by one
+    /// location and demotes the invocation where a distance is negative. Module content.
+    bool clip_distance_emulation = false;
     bool motion_vectors = false; ///< object motion vectors (Shader::MotionVectors::Output)
     /// The plan's Image slots whose T# is not the default non-arrayed 2-D float form. Empty for
     /// the usual program: the generator then declares every image exactly as before.
@@ -679,6 +708,11 @@ struct VertexStageInfo {
     /// writes dot(position, plane) into gl_ClipDistance[p], as the old frontend's
     /// LowerUserClipPlanes does (the plane's four raw float dwords are module content).
     u8 user_clip_plane_mask = 0;
+    /// The vertex stage writes clip distances as a varying at Location 0 instead of the built-in
+    /// (the old backend's needs_clip_distance_emulation): every other output moves one location
+    /// up and the module declares the varying even when no distance is written (the fragment
+    /// stage discards by its zero-initialised components). Module content.
+    bool clip_distance_emulation = false;
     std::array<std::array<u32, 4>, 6> user_clip_planes{};
     /// See FragmentStageInfo::images.
     std::vector<ImageSpecialization> images;
