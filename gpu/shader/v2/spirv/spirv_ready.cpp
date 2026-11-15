@@ -85,8 +85,8 @@ Sirit::Id Builder::ReadyPush() {
     const auto f32 = T(Basic::F32);
     const auto ud = module_.TypeArray(u32_type, ConstU32(16));
     module_.Decorate(ud, spv::Decoration::ArrayStride, 4u);
-    const std::array<Sirit::Id, 10> members{
-        ud, ud, f32, f32, f32, f32, u32_type, u32_type, u32_type, u32_type};
+    const std::array<Sirit::Id, 12> members{
+        ud, ud, f32, f32, f32, f32, u32_type, u32_type, u32_type, u32_type, u32_type, u32_type};
     const auto block = module_.TypeStruct(members);
     module_.Decorate(block, spv::Decoration::Block);
     module_.Name(block, "ReadyPushData");
@@ -170,11 +170,11 @@ void Builder::DeclareReadyReader() {
     module_.Decorate(ready_control_var_, spv::Decoration::Binding,
                      Shader::AbiV2::ReadyControlBinding);
     if (!ready_->verify) {
-        module_.Decorate(ready_control_var_, spv::Decoration::NonWritable);
+        module_.Decorate(ready_control_var_, spv::Decoration::Coherent);
     }
 
     const auto emit_lookup_fn = [&](const char* name, Sirit::Id table_var, u32 dword_count,
-                                    bool check_null, u32 ways, u32 entry_dwords, u32 mask_word,
+                                    bool check_null, u32 ways, u32 entry_dwords, bool is_sampler,
                                     u32 miss_kind) -> Sirit::Id {
         std::vector<Sirit::Id> param_types(dword_count + 1, u32_type);
         const auto fn_type = module_.TypeFunction(u32_type, param_types);
@@ -234,8 +234,11 @@ void Builder::DeclareReadyReader() {
         }
         hash = hash_step(hash, spec_param);
 
-        const auto ctrl_epoch = load_buf(ready_control_var_, ConstU32(5));
-        const auto set_mask = load_buf(ready_control_var_, ConstU32(mask_word));
+        const auto ctrl_epoch = ReadyPushWord(10);
+        const auto packed_masks = ReadyPushWord(11);
+        const auto set_mask =
+            is_sampler ? module_.OpShiftRightLogical(u32_type, packed_masks, ConstU32(16))
+                       : module_.OpBitwiseAnd(u32_type, packed_masks, ConstU32(0xFFFFu));
         const auto bucket = module_.OpBitwiseAnd(u32_type, hash, set_mask);
         const auto set_base = module_.OpIMul(u32_type, bucket, ConstU32(ways * entry_dwords));
 
@@ -353,7 +356,7 @@ void Builder::DeclareReadyReader() {
         module_.Decorate(ready_image_table_var_, spv::Decoration::NonWritable);
         ready_lookup_image_fn_ = emit_lookup_fn(
             "ready_lookup_image", ready_image_table_var_, 8, true, Shader::AbiV2::ReadyImageWays,
-            Shader::AbiV2::ReadyImageEntryDwords, 6, Shader::AbiV2::ReadyMissImage);
+            Shader::AbiV2::ReadyImageEntryDwords, false, Shader::AbiV2::ReadyMissImage);
     }
 
     if (has_samplers) {
@@ -367,7 +370,7 @@ void Builder::DeclareReadyReader() {
         module_.Decorate(ready_sampler_table_var_, spv::Decoration::NonWritable);
         ready_lookup_sampler_fn_ = emit_lookup_fn(
             "ready_lookup_sampler", ready_sampler_table_var_, 4, false,
-            Shader::AbiV2::ReadySamplerWays, Shader::AbiV2::ReadySamplerEntryDwords, 7,
+            Shader::AbiV2::ReadySamplerWays, Shader::AbiV2::ReadySamplerEntryDwords, true,
             Shader::AbiV2::ReadyMissSampler);
     }
 }
@@ -461,7 +464,10 @@ Sirit::Id Builder::ReadyLoadImage(const Ir::Inst& inst, const Ir::MemInfo& mem, 
     const Sirit::Id array = BindlessImageArray(kind, image_type);
     const Sirit::Id element =
         module_.OpAccessChain(Ptr(spv::StorageClass::UniformConstant, image_type), array, index);
-    return module_.OpLoad(image_type, element);
+    module_.Decorate(element, spv::Decoration::NonUniform);
+    const Sirit::Id loaded = module_.OpLoad(image_type, element);
+    module_.Decorate(loaded, spv::Decoration::NonUniform);
+    return loaded;
 }
 
 Sirit::Id Builder::ReadyLoadSampler(const Ir::Inst& inst, const Ir::MemInfo& mem, u32 slot) {
@@ -486,7 +492,10 @@ Sirit::Id Builder::ReadyLoadSampler(const Ir::Inst& inst, const Ir::MemInfo& mem
     const Sirit::Id array = BindlessSamplerArray(sampler_type);
     const Sirit::Id element = module_.OpAccessChain(
         Ptr(spv::StorageClass::UniformConstant, sampler_type), array, index);
-    return module_.OpLoad(sampler_type, element);
+    module_.Decorate(element, spv::Decoration::NonUniform);
+    const Sirit::Id loaded = module_.OpLoad(sampler_type, element);
+    module_.Decorate(loaded, spv::Decoration::NonUniform);
+    return loaded;
 }
 
 } // namespace GcnV2::Spirv

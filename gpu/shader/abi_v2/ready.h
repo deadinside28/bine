@@ -51,8 +51,8 @@ inline constexpr u32 ReadyCeChunkShift = 16;
 inline constexpr u32 ReadyCeChunkCount = u32{1} << (36 - ReadyCeChunkShift); ///< 1,048,576 chunks
 inline constexpr u32 ReadyCeBitmapWords = ReadyCeChunkCount / 64;             ///< 16,384 u64 words
 
-/// Push-constant block used by the shared Ready VkPipelineLayout (160 bytes).
-/// Both SPIR-V stages index members 0..8 directly inside ReadyPushBlock.
+/// Push-constant block used by the shared Ready VkPipelineLayout (168 bytes).
+/// Both SPIR-V stages index members 0..11 directly inside ReadyPushBlock.
 struct ReadyPushData {
     std::array<u32, 16> vs_ud{};     ///< Member 0: raw SPI_SHADER_USER_DATA_VS_0..15
     std::array<u32, 16> ps_ud{};     ///< Member 1: raw SPI_SHADER_USER_DATA_PS_0..15
@@ -64,8 +64,15 @@ struct ReadyPushData {
     u32 scene_size = 0;              ///< Member 7
     u32 zero_bda_lo = 0;             ///< Member 8: BDA low of Ready 64 KiB zero page
     u32 zero_bda_hi = 0;             ///< Member 9: BDA high of Ready 64 KiB zero page
+    u32 table_epoch = 1;             ///< Member 10: published lookup epoch matching bound Set 2
+    u32 table_masks = 0;             ///< Member 11: low16 image_set_mask | high16 sampler_set_mask
 };
-static_assert(sizeof(ReadyPushData) == 160);
+static_assert(sizeof(ReadyPushData) == 168);
+
+[[nodiscard]] constexpr u32 ReadyPackTableMasks(u32 image_set_mask,
+                                                u32 sampler_set_mask) noexcept {
+    return (image_set_mask & 0xFFFFu) | ((sampler_set_mask & 0xFFFFu) << 16);
+}
 
 /// 48-byte GPU image hash entry (12 x u32).
 struct ReadyImageEntry {
