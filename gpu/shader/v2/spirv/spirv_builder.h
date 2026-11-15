@@ -106,6 +106,8 @@ private:
     /// A user-data dword: the push constant when the slot exists, the flattened record otherwise.
     Sirit::Id UserDataWord(u32 index);
     bool CheckReady();
+    /// True if an entry SSA value flows into any non-copy/bitcast instruction or branch mask.
+    [[nodiscard]] bool EntryReachesLiveInst(u32 entry_id) const;
     void DeclareReadyReader();
     Sirit::Id ReadyPush();
     Sirit::Id ReadyPushWord(u32 member);
