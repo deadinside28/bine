@@ -952,6 +952,9 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         }
         const Sirit::Id sampled = module_.OpSampledImage(
             module_.TypeSampledImage(image_type), image, sampler);
+        if (ready_ != nullptr) {
+            module_.Decorate(sampled, spv::Decoration::NonUniform);
+        }
         const Sirit::Id coordinate =
             ImageCoordinate(inst, mem, arrayed, spec, false, 0, false);
         // OpImageQueryLod's coordinate has the image's dimensionality: a scalar for 1-D, a vec2
@@ -1044,6 +1047,9 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         const bool no_conversion = (force_degamma && float_samples) || has_pcf;
         const Sirit::Id sampled = module_.OpSampledImage(
             module_.TypeSampledImage(image_type), image, sampler);
+        if (ready_ != nullptr) {
+            module_.Decorate(sampled, spv::Decoration::NonUniform);
+        }
         // The operand order is the bit order of the ImageOperands mask: Bias, Lod, Grad,
         // ConstOffset/Offset. The GCN VADDR order is different; arguments are read below
         // through the explicit indexes, not through the position in this list.
