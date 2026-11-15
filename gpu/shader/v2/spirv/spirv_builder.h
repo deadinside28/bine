@@ -112,6 +112,9 @@ private:
     Sirit::Id ReadyRead(Sirit::Id address, u32 bytes = 4);
     Sirit::Id ReadyLoad(const Ir::Inst& inst, const Ir::MemInfo& mem,
                         Sirit::Id offset, u32 bytes = 4);
+    Sirit::Id ReadyLoadImage(const Ir::Inst& inst, const Ir::MemInfo& mem, u32 slot,
+                             Sirit::Id image_type);
+    Sirit::Id ReadyLoadSampler(const Ir::Inst& inst, const Ir::MemInfo& mem, u32 slot);
     Sirit::Id ReadyPointer(Sirit::Id low, Sirit::Id high);
     Sirit::Id As(Sirit::Id value, Sirit::Id type);
     Sirit::Id NoteType(Sirit::Id value, Sirit::Id type);
@@ -511,6 +514,11 @@ private:
     bool table_ = false;
     const ReadyInfo* ready_ = nullptr;
     Sirit::Id ready_read_fn_{};
+    Sirit::Id ready_image_table_var_{};
+    Sirit::Id ready_sampler_table_var_{};
+    Sirit::Id ready_control_var_{};
+    Sirit::Id ready_lookup_image_fn_{};
+    Sirit::Id ready_lookup_sampler_fn_{};
     /// BB_V2_TABLE_DRAW_ID: the row is the pushed base row plus gl_DrawID (vertex) or the flat
     /// varying the vertex stage wrote (fragment).
     bool table_draw_id_ = false;

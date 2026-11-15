@@ -524,6 +524,25 @@ bool Builder::DeclareResources() {
         if (images != bindless_->image_count || samplers != bindless_->sampler_count) {
             return Fail("bindless_count", "plan counts differ");
         }
+    } else if (ready_ != nullptr && ready_->allow_images) {
+        std::array<Sirit::Id, ::Shader::AbiV2::BindlessImageKindCount> first_image_type{};
+        for (const auto& resource : plan_.resources) {
+            if (resource.kind != Plan::ResourceKind::Image) {
+                continue;
+            }
+            if (IsStorageImageUsage(resource) ||
+                !ImageBindlessEligible(resource, ImageSpec(resource.slot), true)) {
+                return Fail("ready_resource", "Ready images must be sampled bindless-eligible");
+            }
+            const auto kind = BindlessImageKindOf(resource, ImageSpec(resource.slot));
+            const Sirit::Id type = ImageType(resource);
+            Sirit::Id& first = first_image_type[u32(kind)];
+            if (first.value == 0) {
+                first = type;
+            } else if (type.value != first.value) {
+                return Fail("ready_image_type", "image types differ within one array");
+            }
+        }
     }
     return true;
 }
