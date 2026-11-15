@@ -108,7 +108,14 @@ bool Builder::EmitDataShareCounter(const Ir::Inst& inst, const Ir::MemInfo& mem,
     // rather than the lowest active lane: it always exists and executes this code, while
     // BallotFindLSB is undefined for an empty ballot (EXEC=0, where GCN would not run the
     // instruction at all and the zero update leaves the counter untouched).
-    const Sirit::Id elected = module_.OpIEqual(T(Basic::Bool), lane, ConstU32(0));
+    Sirit::Id leader = ConstU32(0);
+    if (subgroup_size_ == 32 && stage_ != Stage::Compute) {
+        // Graphics subgroups may be partially populated. Their first participating lane,
+        // rather than ID 0, must perform the update. Fragment helper election is refused.
+        leader = module_.OpFindILsb(T(Basic::U32),
+            module_.OpUConvert(T(Basic::U32), BallotMask(ConstBool(true))));
+    }
+    const Sirit::Id elected = module_.OpIEqual(T(Basic::Bool), lane, leader);
     const Sirit::Id amount =
         module_.OpSelect(T(Basic::U32), elected, count, ConstU32(0));
     const Sirit::Id scope_device = ConstU32(u32(spv::Scope::Device));
@@ -125,7 +132,7 @@ bool Builder::EmitDataShareCounter(const Ir::Inst& inst, const Ir::MemInfo& mem,
     module_.AddCapability(spv::Capability::GroupNonUniformShuffle);
     const Sirit::Id value =
         SplitComputeWave() ? WaveShuffle(old, ConstU32(0))
-            : module_.OpGroupNonUniformShuffle(T(Basic::U32), scope, old, ConstU32(0));
+            : module_.OpGroupNonUniformShuffle(T(Basic::U32), scope, old, leader);
     const std::vector<u32> results = MemResults(inst.imm);
     if (!results.empty() && results[0] != Ir::NoValue) {
         SetValue(results[0], value, T(Basic::U32));

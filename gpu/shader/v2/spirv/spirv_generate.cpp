@@ -430,6 +430,9 @@ bool Builder::MemorySupported(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     case Ir::MemKind::DataAppend:
     case Ir::MemKind::DataConsume: {
         const std::string_view name = MemName(program_, mem);
+        if (subgroup_size_ == 32 && stage_ == Stage::Fragment) {
+            return Fail("wave32_fragment_gds", "helper invocation cannot carry the counter update");
+        }
         if (name == "DS_ORDERED_COUNT") {
             // The ordered form has stronger ordering than the append counter; lowering it as a
             // plain atomic would lose that guarantee.
