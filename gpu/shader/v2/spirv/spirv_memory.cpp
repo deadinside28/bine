@@ -2131,7 +2131,7 @@ bool Builder::EmitInterp(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         }
         Sirit::Id bits{};
         if (manual) {
-            const u32 f32 = T(Basic::F32);
+            const Sirit::Id f32 = T(Basic::F32);
             Sirit::Id value = PerVertexInputF32(mem.attr, mem.chan,
                                                 (mem.interp_source + 1u) % 3u);
             if (mem.interp_source != 2 && !input.is_passthrough) {
@@ -2172,7 +2172,7 @@ bool Builder::EmitInterp(const Ir::Inst& inst, const Ir::MemInfo& mem) {
             return Fail("interp_args", "P1 without the previous destination");
         }
         // VDST = (P1 - P0) * I + P0, the old translator's manual V_INTERP_P1_F32.
-        const u32 f32 = T(Basic::F32);
+        const Sirit::Id f32 = T(Basic::F32);
         const Sirit::Id p0 = PerVertexInputF32(mem.attr, mem.chan, 0u);
         const Sirit::Id p1 = PerVertexInputF32(mem.attr, mem.chan, 1u);
         const Sirit::Id i = AsF32(Value(inst.args[0]));
@@ -2201,7 +2201,7 @@ bool Builder::EmitInterp(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         if (inst.args.size() < 2) {
             return Fail("interp_args", "P2 without the accumulated destination");
         }
-        const u32 f32 = T(Basic::F32);
+        const Sirit::Id f32 = T(Basic::F32);
         const Sirit::Id p0 = PerVertexInputF32(mem.attr, mem.chan, 0u);
         const Sirit::Id p2 = PerVertexInputF32(mem.attr, mem.chan, 2u);
         const Sirit::Id j = AsF32(Value(inst.args[0]));
