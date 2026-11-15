@@ -16,24 +16,28 @@ void Builder::CollectWaveMasks() {
     bool changed = true;
     while (changed) {
         changed = false;
-        const auto mark = [&](u32 id) {
-            if (id < wave_masks_.size() && !wave_masks_[id]) {
-                wave_masks_[id] = 1;
+        const auto mark = [&](u32 id, u8 role) {
+            if (id < wave_masks_.size() && (wave_masks_[id] | role) != wave_masks_[id]) {
+                wave_masks_[id] |= role; // 1: full64, 2: low32, 4: high32
                 changed = true;
             }
         };
-        const auto masked = [&](u32 id) { return id < wave_masks_.size() && wave_masks_[id]; };
+        const auto role = [&](u32 id) -> u8 { return id < wave_masks_.size() ? wave_masks_[id] : 0; };
         for (const auto& block : program_.blocks) {
             for (const auto& phi : block.phis) {
-                for (const auto arg : phi.incoming) if (masked(arg)) mark(phi.result);
+                for (const auto arg : phi.incoming) mark(phi.result, role(arg));
             }
             for (const auto& inst : block.insts) {
-                if (inst.op == Ir::Op::Ballot) mark(inst.result);
-                if (inst.op == Ir::Op::Copy || inst.op == Ir::Op::Bitcast ||
-                    inst.op == Ir::Op::Lo32 || inst.op == Ir::Op::Hi32 || inst.op == Ir::Op::Make64 ||
-                    inst.op == Ir::Op::And || inst.op == Ir::Op::Or || inst.op == Ir::Op::Xor ||
-                    inst.op == Ir::Op::Not || inst.op == Ir::Op::QuadMask || inst.op == Ir::Op::Select) {
-                    for (const auto arg : inst.args) if (masked(arg)) mark(inst.result);
+                if (inst.op == Ir::Op::Ballot) mark(inst.result, 1);
+                if (inst.op == Ir::Op::Lo32 || inst.op == Ir::Op::Hi32) {
+                    if (!inst.args.empty() && role(inst.args[0]))
+                        mark(inst.result, inst.op == Ir::Op::Lo32 ? 2 : 4);
+                } else if (inst.op == Ir::Op::Make64) {
+                    for (const auto arg : inst.args) if (role(arg)) mark(inst.result, 1);
+                } else if (inst.op == Ir::Op::Copy || inst.op == Ir::Op::Bitcast ||
+                           inst.op == Ir::Op::And || inst.op == Ir::Op::Or || inst.op == Ir::Op::Xor ||
+                           inst.op == Ir::Op::Not || inst.op == Ir::Op::QuadMask || inst.op == Ir::Op::Select) {
+                    for (const auto arg : inst.args) mark(inst.result, role(arg));
                 }
             }
         }
@@ -92,7 +96,7 @@ Sirit::Id Builder::WaveShuffle(Sirit::Id value, Sirit::Id lane) {
     const auto result = module_.OpLoad(T(Basic::U32),
                                        module_.OpAccessChain(pointer_type, scratch, safe));
     if (!EmitBarrier()) return {}; // every reader finishes before the next exchange reuses the words
-    return module_.OpSelect(T(Basic::U32), present, result, ConstU32(0));
+    return NoteType(module_.OpSelect(T(Basic::U32), present, result, ConstU32(0)), T(Basic::U32));
 }
 
 Sirit::Id Builder::WaveBallot(Sirit::Id predicate) {

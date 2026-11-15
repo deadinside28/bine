@@ -458,6 +458,12 @@ void Builder::SetValue(u32 id, Sirit::Id spv, Sirit::Id type) {
         spv = module_.OpBitwiseAnd(type, spv,
             stage_ == Stage::Fragment ? ConstU64(0xffffffffu) : live_mask_);
     }
+    if (stage_ != Stage::Compute && subgroup_size_ == 32 &&
+        type.value == T(Basic::U32).value && program_.Value(id).kind != Ir::ValueKind::Phi &&
+        id < wave_masks_.size() && wave_masks_[id] == 4) {
+        // A logical wave32 has no high mask word, including a complemented saved high word.
+        spv = ConstU32(0);
+    }
     values_[id] = spv;
     value_types_[id] = type;
     value_ready_[id] = 1;
