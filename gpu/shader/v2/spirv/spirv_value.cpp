@@ -488,6 +488,71 @@ Sirit::Id Builder::EntryValueOfVar(u32 var, Ir::Type type) {
     return Undef(TypeOf(type));
 }
 
+bool Builder::EntryReachesLiveInst(u32 entry_id) const {
+    if (entry_id >= program_.values.size()) {
+        return true;
+    }
+    const auto is_control_var = [](u32 var_id) noexcept {
+        if (var_id == Ir::NoVar) {
+            return false;
+        }
+        const Ir::VarKind kind = Ir::VariableOf(var_id).kind;
+        return kind == Ir::VarKind::Scc || kind == Ir::VarKind::Vcc || kind == Ir::VarKind::Exec;
+    };
+    std::vector<u8> visited(program_.values.size(), 0);
+    visited[entry_id] = 1;
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (const auto& block : program_.blocks) {
+            for (const auto& phi : block.phis) {
+                bool hits = false;
+                for (const u32 inc : phi.incoming) {
+                    if (inc < visited.size() && visited[inc] != 0) {
+                        hits = true;
+                        break;
+                    }
+                }
+                if (!hits) {
+                    continue;
+                }
+                if (is_control_var(phi.var)) {
+                    return true;
+                }
+                if (phi.result != Ir::NoValue && phi.result < visited.size() &&
+                    visited[phi.result] == 0) {
+                    visited[phi.result] = 1;
+                    changed = true;
+                }
+            }
+            for (const auto& inst : block.insts) {
+                bool hits = false;
+                for (const u32 arg : inst.args) {
+                    if (arg < visited.size() && visited[arg] != 0) {
+                        hits = true;
+                        break;
+                    }
+                }
+                if (!hits) {
+                    continue;
+                }
+                if (inst.op != Ir::Op::Copy && inst.op != Ir::Op::Bitcast) {
+                    return true;
+                }
+                if (inst.result == Ir::NoValue ||
+                    is_control_var(program_.Value(inst.result).var)) {
+                    return true;
+                }
+                if (inst.result < visited.size() && visited[inst.result] == 0) {
+                    visited[inst.result] = 1;
+                    changed = true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 void Builder::MaterializeEntry(u32 id) {
     const Ir::ValueInfo& value = program_.Value(id);
     const Sirit::Id type = TypeOf(value.type);
@@ -553,6 +618,11 @@ void Builder::MaterializeEntry(u32 id) {
                 --ordinal;
             }
             SetValue(id, Undef(type), type);
+            return;
+        }
+        if (ready_ != nullptr && var.index >= ::Shader::NUM_USER_DATA_REGS &&
+            !EntryReachesLiveInst(id)) {
+            SetValue(id, ConstU32(0), type);
             return;
         }
         SetValue(id, UserDataWord(var.index), type);
