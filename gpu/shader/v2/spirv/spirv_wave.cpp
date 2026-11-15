@@ -80,14 +80,14 @@ Sirit::Id Builder::WaveLiveMask() {
 }
 
 Sirit::Id Builder::WaveShuffle(Sirit::Id value, Sirit::Id lane) {
-    // Callers prove workgroup-uniform control flow. Each invocation owns one ordinary LDS
+    // Callers prove wave-uniform control flow. Each invocation owns one ordinary LDS
     // word; no assumption about the driver's subgroup-to-LocalInvocationId mapping is needed.
     const auto linear = LocalLinearId();
     const auto base = module_.OpBitwiseAnd(T(Basic::U32), linear, ConstU32(~63u));
     const auto pointer_type = Ptr(spv::StorageClass::Workgroup, T(Basic::U32));
     const auto scratch = WaveScratch();
     module_.OpStore(module_.OpAccessChain(pointer_type, scratch, linear), value);
-    if (!EmitBarrier()) return {};
+    WaveRendezvous();
     const auto index = module_.OpIAdd(T(Basic::U32), base, lane);
     const u32 threads = compute_->num_thread[0] * compute_->num_thread[1] * compute_->num_thread[2];
     const auto present = module_.OpULessThan(T(Basic::Bool), index, ConstU32(threads));
@@ -95,7 +95,7 @@ Sirit::Id Builder::WaveShuffle(Sirit::Id value, Sirit::Id lane) {
     const auto safe = module_.OpSelect(T(Basic::U32), present, index, linear);
     const auto result = module_.OpLoad(T(Basic::U32),
                                        module_.OpAccessChain(pointer_type, scratch, safe));
-    if (!EmitBarrier()) return {}; // every reader finishes before the next exchange reuses the words
+    WaveRendezvous(); // every reader finishes before the next exchange reuses the words
     return NoteType(module_.OpSelect(T(Basic::U32), present, result, ConstU32(0)), T(Basic::U32));
 }
 
@@ -119,7 +119,7 @@ Sirit::Id Builder::WaveBallot(Sirit::Id predicate) {
                         ConstU32(0), ConstU32(0));
     module_.OpAtomicExchange(T(Basic::U32), hi_ptr, ConstU32(u32(spv::Scope::Workgroup)),
                         ConstU32(0), ConstU32(0));
-    if (!EmitBarrier()) return {};
+    WaveRendezvous();
     const auto half = module_.OpShiftRightLogical(T(Basic::U32), lane, ConstU32(5));
     const auto ptr = module_.OpAccessChain(pointer_type, scratch,
                                           module_.OpIAdd(T(Basic::U32), base, half));
@@ -127,12 +127,12 @@ Sirit::Id Builder::WaveBallot(Sirit::Id predicate) {
                                                module_.OpBitwiseAnd(T(Basic::U32), lane, ConstU32(31)));
     const auto active = module_.OpSelect(T(Basic::U32), predicate, bit, ConstU32(0));
     module_.OpAtomicOr(T(Basic::U32), ptr, ConstU32(u32(spv::Scope::Workgroup)), ConstU32(0), active);
-    if (!EmitBarrier()) return {};
+    WaveRendezvous();
     const auto low = module_.OpUConvert(T(Basic::U64), module_.OpLoad(T(Basic::U32), lo_ptr));
     const auto high = module_.OpShiftLeftLogical(T(Basic::U64),
         module_.OpUConvert(T(Basic::U64), module_.OpLoad(T(Basic::U32), hi_ptr)), ConstU32(32));
     const auto result = module_.OpBitwiseOr(T(Basic::U64), low, high);
-    if (!EmitBarrier()) return {};
+    WaveRendezvous();
     return result;
 }
 
