@@ -277,6 +277,48 @@ bool Builder::CollectInterpQualifiers() {
     return true;
 }
 
+bool Builder::EmitFragmentClipDistances() {
+    if (stage_ != Stage::Fragment || fragment_ == nullptr ||
+        !fragment_->clip_distance_emulation) {
+        return true;
+    }
+    // The vertex stage writes the emulated clip distances as one vec4 varying at Location 0
+    // (DistanceOutput): the old frontend's inject_clip_distance_attributes pass reads the same
+    // input and discards where a distance is negative. The zero-initialised vertex output is
+    // the "not outside" value for a distance the program does not write.
+    const Sirit::Id f32 = T(Basic::F32);
+    const Sirit::Id vec4 = Vec(f32, 4);
+    const Sirit::Id var = module_.AddGlobalVariable(Ptr(spv::StorageClass::Input, vec4),
+                                                   spv::StorageClass::Input);
+    module_.Name(var, "cldist_attr0");
+    module_.Decorate(var, spv::Decoration::Location, 0u);
+    AddInterface(var);
+    const Sirit::Id value = module_.OpLoad(vec4, var);
+    module_.AddExtension("SPV_EXT_demote_to_helper_invocation");
+    module_.AddCapability(spv::Capability::DemoteToHelperInvocation);
+    const Sirit::Id zero = ConstF32(0.0f);
+    Sirit::Id outside{};
+    for (u32 component = 0; component < EmulatedClipDistanceCount; ++component) {
+        const Sirit::Id distance = module_.OpCompositeExtract(f32, value, component);
+        const Sirit::Id beyond = module_.OpFOrdLessThan(T(Basic::Bool), distance, zero);
+        outside = outside.value == 0
+                      ? beyond
+                      : module_.OpLogicalOr(T(Basic::Bool), outside, beyond);
+    }
+    // One branch for all four planes, at the top of the program: a lane outside any of them
+    // becomes a helper invocation (the old backend's EmitDiscard), so the stores of this
+    // invocation are dropped while its derivatives stay defined for the active lanes.
+    const Sirit::Id outside_label{module_.OpLabel()};
+    const Sirit::Id merge_label{module_.OpLabel()};
+    module_.OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
+    module_.OpBranchConditional(outside, outside_label, merge_label);
+    AddLabel(outside_label);
+    module_.OpDemoteToHelperInvocationEXT();
+    module_.OpBranch(merge_label);
+    AddLabel(merge_label);
+    return true;
+}
+
 Sirit::Id Builder::FragmentBuiltin(spv::BuiltIn builtin, Sirit::Id type) {
     if (const auto it = fragment_builtin_vars_.find(u32(builtin));
         it != fragment_builtin_vars_.end()) {
@@ -654,20 +696,28 @@ Sirit::Id Builder::GeometryPosition(Sirit::Id vertex, u32 component) {
 }
 
 Sirit::Id Builder::VertexOutput(u32 location) {
-    if (const auto it = vertex_outputs_.find(location); it != vertex_outputs_.end()) {
+    return VertexOutputAt(location, vertex_ != nullptr && vertex_->clip_distance_emulation);
+}
+
+Sirit::Id Builder::VertexOutputAt(u32 location, bool shift) {
+    // The emulated clip distance takes Location 0 (the old backend's cldist_attr0), so a game
+    // parameter is declared one location past its slot. The caller decides: the motion varyings
+    // keep their fixed locations so the fragment stage's matching inputs stay where they are.
+    const u32 declared = location + (shift ? 1u : 0u);
+    if (const auto it = vertex_outputs_.find(declared); it != vertex_outputs_.end()) {
         return it->second;
     }
-    if (table_draw_id_ && location == ::Shader::AbiV2::TableRowLocation) {
+    if (table_draw_id_ && declared == ::Shader::AbiV2::TableRowLocation) {
         // A game export at the row location: the same refusal as the fragment input's.
-        Fail("table_row_location", std::to_string(location));
+        Fail("table_row_location", std::to_string(declared));
         return Sirit::Id{};
     }
     const Sirit::Id type = Vec(T(Basic::F32), 4);
     const Sirit::Id pointer = Ptr(spv::StorageClass::Output, type);
     const Sirit::Id var = module_.AddGlobalVariable(pointer, spv::StorageClass::Output);
-    module_.Name(var, "param_out_" + std::to_string(location));
-    module_.Decorate(var, spv::Decoration::Location, location);
-    vertex_outputs_.emplace(location, var);
+    module_.Name(var, "param_out_" + std::to_string(declared));
+    module_.Decorate(var, spv::Decoration::Location, declared);
+    vertex_outputs_.emplace(declared, var);
     AddInterface(var);
     return var;
 }
@@ -766,6 +816,24 @@ Sirit::Id Builder::ViewportIndexOutput() {
 Sirit::Id Builder::DistanceOutput(bool cull) {
     Sirit::Id& output = cull ? cull_distance_output_ : clip_distance_output_;
     if (output.value != 0) {
+        return output;
+    }
+    if (!cull && vertex_ != nullptr && vertex_->clip_distance_emulation) {
+        // A host without clip distances takes the four emulated ones as one varying at
+        // Location 0, as the old backend's cldist_attr0 does: the built-in has no support on
+        // such a driver, and the fragment stage reads the varying and demotes there
+        // (EmitFragmentClipDistances). Every other vertex output is one location past its slot
+        // (VertexOutput). The zero initializer makes a distance the shader does not write read
+        // zero ("not outside") instead of undefined.
+        const Sirit::Id type = Vec(T(Basic::F32), 4);
+        std::array<Sirit::Id, EmulatedClipDistanceCount> zeros;
+        zeros.fill(ConstF32(0.0f));
+        output = module_.AddGlobalVariable(Ptr(spv::StorageClass::Output, type),
+                                          spv::StorageClass::Output,
+                                          module_.ConstantComposite(type, zeros));
+        module_.Name(output, "cldist_attr0");
+        module_.Decorate(output, spv::Decoration::Location, 0u);
+        AddInterface(output);
         return output;
     }
     module_.AddCapability(cull ? spv::Capability::CullDistance : spv::Capability::ClipDistance);
@@ -1255,6 +1323,11 @@ bool Builder::EmitVertexEpilogue() {
             for (u32 plane = 0; plane < vertex_->user_clip_planes.size(); ++plane) {
                 if (((vertex_->user_clip_plane_mask >> plane) & 1u) == 0) {
                     continue;
+                }
+                if (vertex_->clip_distance_emulation && plane >= EmulatedClipDistanceCount) {
+                    // The emulated varying holds four distances (stage_v2_stage.cpp refuses a
+                    // larger mask); writing a fifth would leave the vector.
+                    return Fail("clip_plane_index", std::to_string(plane));
                 }
                 Sirit::Id distance{};
                 for (u32 component = 0; component < 4; ++component) {

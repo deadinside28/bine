@@ -485,6 +485,9 @@ private:
     Sirit::Id GeometryPosition(Sirit::Id vertex, u32 component);
     Sirit::Id GlInVar();
     Sirit::Id VertexOutput(u32 location);
+    /// A vertex output at exactly `location` (`shift` false) or one past it (the emulated clip
+    /// distance takes Location 0; the motion varyings keep theirs).
+    Sirit::Id VertexOutputAt(u32 location, bool shift);
     Sirit::Id MrtOutput(u32 target);
     Sirit::Id PositionOutput();
     Sirit::Id DepthOutput();

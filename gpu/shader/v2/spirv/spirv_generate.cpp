@@ -921,6 +921,13 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
             MaterializeEntry(id);
         }
     }
+    if (!EmitFragmentClipDistances()) {
+        if (error != nullptr) {
+            error->reason = reason_;
+            error->detail = detail_;
+        }
+        return false;
+    }
     if (stage_ == Stage::Vertex && table_draw_id_) {
         // BB_V2_TABLE_DRAW_ID: written once in the entry block, before any branch, so every
         // vertex of the draw (and the fragment stage reading the flat varying) sees the row.

@@ -590,9 +590,9 @@ struct FragmentInput {
 /// prologue writes into the first VGPRs, the SPI_PS_INPUT_ENA values that fill an allocated slot
 /// with zero instead of the builtin, and the SPI_PS_INPUT_CNTL locations/defaults the VINTRP
 /// inputs are read from. All of it is module content, so a module cache key must include every
-/// field. `supports_amd` selects the barycentric builtins: the old prologue only writes them on
-/// hosts with SPV_AMD_shader_explicit_vertex_parameter, and a pair on another host keeps the old
-/// module (ShaderV2::PairCompatible).
+/// field. `barycentrics` selects the barycentric builtins (AMD's explicit vertex parameters or
+/// the KHR fragment barycentrics): the old prologue only writes them on hosts with one of the
+/// two, and a host with neither keeps the old module (ShaderV2::PairCompatible).
 struct FragmentStageInfo {
     bool persp_sample = false;   ///< SPI_PS_INPUT_ADDR allocations, in prologue order
     bool persp_center = false;

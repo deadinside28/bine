@@ -1938,6 +1938,16 @@ bool Builder::EmitExport(const Ir::Block& block, const Ir::Inst& inst, const Ir:
             case ExportOutput::ClipDistance:
             case ExportOutput::CullDistance: {
                 const u32 index = outputs[component_index].index;
+                if (vertex_ != nullptr && vertex_->clip_distance_emulation) {
+                    // The emulated varying is one vec4 at Location 0 (DistanceOutput): four clip
+                    // distances and no cull builtin, which the host does not have either.
+                    if (outputs[component_index].output == ExportOutput::CullDistance) {
+                        return Fail("export_cull_emulation", "distance " + std::to_string(index));
+                    }
+                    if (index >= EmulatedClipDistanceCount) {
+                        return Fail("export_clip_emulation", "distance " + std::to_string(index));
+                    }
+                }
                 if (index >= MaxDistanceOutputs) {
                     return Fail("export_target", "distance index " + std::to_string(index));
                 }
@@ -2098,43 +2108,77 @@ bool Builder::EmitInterp(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         return Fail("interp_slot", std::to_string(mem.attr));
     }
     const FragmentInput& input = fragment_->inputs[mem.attr];
+    // The host has barycentrics but no AMD explicit vertex parameters: the P1/P2 pair
+    // interpolates from the per-vertex values by hand, as the old frontend's
+    // needs_manual_interpolation does (frontend/translate/vector_interpolation.cpp). A default
+    // slot, a flat slot and a passthrough MOV keep the host-interpolated or flat form below.
+    const bool manual =
+        fragment_->manual_interpolation && !input.is_default && !input.is_flat;
     if (mem.interp_mode == 2) {
         // V_INTERP_MOV_F32: selector 0 reads P10 and subtracts P0, 1 reads P20 and subtracts P0,
         // 2 reads P0 itself (vector_interpolation.cpp). A FLAT_SHADE slot has the same value at
         // every vertex, so the Flat input is every P and the select-0/1 delta is zero (emitted as
         // the same subtraction so an equal NaN pair keeps its old result). A non-FLAT_SHADE MOV
-        // never reaches the emitter (CollectInterpQualifiers refuses it as interp_pervertex).
+        // reads one vertex's value from the per-vertex array, or has no host input at all.
         if (input.is_default) {
             return Fail("interp_default_mov", std::to_string(mem.attr));
-        }
-        if (!input.is_flat) {
-            return Fail("interp_pervertex", std::to_string(mem.attr));
         }
         if (mem.interp_source > 2) {
             return Fail("interp_selector", std::to_string(mem.interp_source));
         }
-        const Sirit::Id var =
-            InterpInputVar(input.location, InterpPrimary::Flat, InterpAux::None);
-        if (var.value == 0) {
-            return false;
+        if (!input.is_flat && !manual) {
+            return Fail("interp_pervertex", std::to_string(mem.attr));
         }
-        const Sirit::Id value = module_.OpLoad(Vec(T(Basic::F32), 4), var);
-        Sirit::Id component = module_.OpCompositeExtract(T(Basic::F32), value, mem.chan);
-        if (mem.interp_source != 2 && !input.is_passthrough) {
-            component = module_.OpFSub(T(Basic::F32), component, component);
+        Sirit::Id bits{};
+        if (manual) {
+            const u32 f32 = T(Basic::F32);
+            Sirit::Id value = PerVertexInputF32(mem.attr, mem.chan,
+                                                (mem.interp_source + 1u) % 3u);
+            if (mem.interp_source != 2 && !input.is_passthrough) {
+                value = module_.OpFSub(f32, value,
+                                       PerVertexInputF32(mem.attr, mem.chan, 0u));
+            }
+            bits = AsU32(value);
+        } else {
+            const Sirit::Id var =
+                InterpInputVar(input.location, InterpPrimary::Flat, InterpAux::None);
+            if (var.value == 0) {
+                return false;
+            }
+            const Sirit::Id value = module_.OpLoad(Vec(T(Basic::F32), 4), var);
+            Sirit::Id component = module_.OpCompositeExtract(T(Basic::F32), value, mem.chan);
+            if (mem.interp_source != 2 && !input.is_passthrough) {
+                component = module_.OpFSub(T(Basic::F32), component, component);
+            }
+            bits = module_.OpBitcast(T(Basic::U32), component);
         }
-        SetValue(inst.result, module_.OpBitcast(T(Basic::U32), component), T(Basic::U32));
+        SetValue(inst.result, bits, T(Basic::U32));
         return true;
     }
     if (mem.interp_mode == 0) {
-        // The host interpolates P2; the old translator's V_INTERP_P1_F32 returns without writing
-        // VDST (vector_interpolation.cpp), so the destination keeps its previous value.
+        if (!manual) {
+            // The host interpolates P2; the old translator's V_INTERP_P1_F32 returns without
+            // writing VDST (vector_interpolation.cpp), so the destination keeps its previous
+            // value.
+            if (inst.args.size() < 2) {
+                return Fail("interp_args", "P1 without the previous destination");
+            }
+            // The destination keeps its previous bits; `Value` may be a natural F32 id, so
+            // record an id whose SPIR-V type is the U32 the IR value is typed as.
+            SetValue(inst.result, AsU32(Value(inst.args[1])), T(Basic::U32));
+            return true;
+        }
         if (inst.args.size() < 2) {
             return Fail("interp_args", "P1 without the previous destination");
         }
-        // The destination keeps its previous bits; `Value` may be a natural F32 id, so record
-        // an id whose SPIR-V type is the U32 the IR value is typed as.
-        SetValue(inst.result, AsU32(Value(inst.args[1])), T(Basic::U32));
+        // VDST = (P1 - P0) * I + P0, the old translator's manual V_INTERP_P1_F32.
+        const u32 f32 = T(Basic::F32);
+        const Sirit::Id p0 = PerVertexInputF32(mem.attr, mem.chan, 0u);
+        const Sirit::Id p1 = PerVertexInputF32(mem.attr, mem.chan, 1u);
+        const Sirit::Id i = AsF32(Value(inst.args[0]));
+        const Sirit::Id value =
+            module_.OpFma(f32, module_.OpFSub(f32, p1, p0), i, p0);
+        SetValue(inst.result, AsU32(value), T(Basic::U32));
         return true;
     }
     Sirit::Id bits{};
@@ -2152,6 +2196,19 @@ bool Builder::EmitInterp(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         const Sirit::Id value = module_.OpLoad(Vec(T(Basic::F32), 4), var);
         bits = module_.OpBitcast(T(Basic::U32),
                                  module_.OpCompositeExtract(T(Basic::F32), value, mem.chan));
+    } else if (manual) {
+        // VDST = (P2 - P0) * J + VDST, accumulated into the P1 result the instruction carries.
+        if (inst.args.size() < 2) {
+            return Fail("interp_args", "P2 without the accumulated destination");
+        }
+        const u32 f32 = T(Basic::F32);
+        const Sirit::Id p0 = PerVertexInputF32(mem.attr, mem.chan, 0u);
+        const Sirit::Id p2 = PerVertexInputF32(mem.attr, mem.chan, 2u);
+        const Sirit::Id j = AsF32(Value(inst.args[0]));
+        const Sirit::Id accumulated = AsF32(Value(inst.args[1]));
+        const Sirit::Id value =
+            module_.OpFma(f32, module_.OpFSub(f32, p2, p0), j, accumulated);
+        bits = AsU32(value);
     } else {
         if (interp_qualifier_set_[mem.attr] == 0) {
             return Fail("interp_source", std::to_string(mem.interp_source));
