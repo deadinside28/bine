@@ -16,20 +16,62 @@ bool Builder::CheckReady() {
         if (resource.kind == Plan::ResourceKind::Constant) {
             continue; // S_LOAD addresses are evaluated from SSA, including nested SRT pointers.
         }
-        if (resource.kind != Plan::ResourceKind::Buffer || resource.source_count != 4 ||
-            (resource.usage & (Plan::UsageWrite | Plan::UsageStore | Plan::UsageAtomic |
-                               Plan::UsageFormatted | Plan::UsageTyped)) != 0) {
-            return Fail("ready_resource", "Ready subset accepts only read-only raw buffers");
+        if (resource.kind == Plan::ResourceKind::Buffer) {
+            if (resource.source_count != 4 ||
+                (resource.usage & (Plan::UsageWrite | Plan::UsageStore | Plan::UsageAtomic |
+                                   Plan::UsageFormatted | Plan::UsageTyped)) != 0) {
+                return Fail("ready_resource", "Ready subset accepts only read-only raw buffers");
+            }
+            continue;
         }
+        if (ready_->allow_images && resource.kind == Plan::ResourceKind::Sampler) {
+            if (resource.source_count != 4) {
+                return Fail("ready_resource", "Ready sampler requires a 4-word S#");
+            }
+            continue;
+        }
+        if (ready_->allow_images && resource.kind == Plan::ResourceKind::Image) {
+            if (resource.source_count != 8 ||
+                (resource.usage & (Plan::UsageWrite | Plan::UsageStore | Plan::UsageAtomic)) != 0 ||
+                IsStorageImageUsage(resource) ||
+                !ImageBindlessEligible(resource, ImageSpec(resource.slot), true)) {
+                return Fail("ready_resource", "Ready images accept only read-only sampled T#");
+            }
+            continue;
+        }
+        return Fail("ready_resource", "Ready subset accepts only read-only raw buffers");
     }
-    for (const auto& mem : program_.mem) {
+    for (u32 mem_idx = 0; mem_idx < program_.mem.size(); ++mem_idx) {
+        const auto& mem = program_.mem[mem_idx];
+        const bool is_image_op = mem.kind == Ir::MemKind::ImageSample ||
+                                 mem.kind == Ir::MemKind::ImageGather ||
+                                 mem.kind == Ir::MemKind::ImageLoad ||
+                                 mem.kind == Ir::MemKind::ImageQuery;
         if (mem.kind != Ir::MemKind::ScalarLoad && mem.kind != Ir::MemKind::BufferLoad &&
-            mem.kind != Ir::MemKind::Export && mem.kind != Ir::MemKind::Interp) {
+            mem.kind != Ir::MemKind::Export && mem.kind != Ir::MemKind::Interp &&
+            !(ready_->allow_images && is_image_op)) {
             return Fail("ready_memory", "memory operation outside the Ready read-only subset");
         }
-        if (mem.resource_arg != Ir::NoArg &&
-            (mem.group >= plan_.node_slots.size() || plan_.node_slots[mem.group] == Plan::NoSlot)) {
-            return Fail("ready_dynamic", "untraced V#");
+        if ((mem.resource_arg != Ir::NoArg || is_image_op) &&
+            (mem_idx >= plan_.node_slots.size() || plan_.node_slots[mem_idx] == Plan::NoSlot ||
+             plan_.node_slots[mem_idx] >= plan_.resources.size())) {
+            return Fail("ready_dynamic", is_image_op ? "untraced T#" : "untraced V#");
+        }
+        if (is_image_op) {
+            const std::string_view mem_name =
+                mem.name < program_.mem_names.size()
+                    ? std::string_view(program_.mem_names[mem.name])
+                    : std::string_view{};
+            const bool needs_sampler =
+                mem.kind == Ir::MemKind::ImageSample ||
+                mem.kind == Ir::MemKind::ImageGather ||
+                (mem.kind == Ir::MemKind::ImageQuery && !mem_name.starts_with("IMAGE_GET_RESINFO"));
+            if (needs_sampler &&
+                (mem.sampler_arg == Ir::NoArg || mem_idx >= plan_.node_sampler_slots.size() ||
+                 plan_.node_sampler_slots[mem_idx] == Plan::NoSlot ||
+                 plan_.node_sampler_slots[mem_idx] >= plan_.resources.size())) {
+                return Fail("ready_dynamic", "untraced S#");
+            }
         }
     }
     return true;
@@ -108,6 +150,226 @@ void Builder::DeclareReadyReader() {
     const auto loaded = module_.OpLoad(u32_type, ptr, spv::MemoryAccessMask::Aligned, 4u);
     module_.OpReturnValue(module_.OpSelect(u32_type, mapped, loaded, ConstU32(0)));
     module_.OpFunctionEnd();
+
+    bool has_images = false;
+    bool has_samplers = false;
+    if (ready_->allow_images) {
+        for (const auto& resource : plan_.resources) {
+            has_images |= resource.kind == Plan::ResourceKind::Image;
+            has_samplers |= resource.kind == Plan::ResourceKind::Sampler;
+        }
+    }
+    if (!has_images && !has_samplers) {
+        return;
+    }
+
+    ready_control_var_ = module_.AddGlobalVariable(Ptr(storage, BufferStruct()), storage);
+    module_.Name(ready_control_var_, "ready_control");
+    module_.Decorate(ready_control_var_, spv::Decoration::DescriptorSet,
+                     Shader::AbiV2::ReadySet);
+    module_.Decorate(ready_control_var_, spv::Decoration::Binding,
+                     Shader::AbiV2::ReadyControlBinding);
+    if (!ready_->verify) {
+        module_.Decorate(ready_control_var_, spv::Decoration::NonWritable);
+    }
+
+    const auto emit_lookup_fn = [&](const char* name, Sirit::Id table_var, u32 dword_count,
+                                    bool check_null, u32 ways, u32 entry_dwords, u32 mask_word,
+                                    u32 miss_kind) -> Sirit::Id {
+        std::vector<Sirit::Id> param_types(dword_count + 1, u32_type);
+        const auto fn_type = module_.TypeFunction(u32_type, param_types);
+        const auto fn = module_.OpFunction(u32_type, spv::FunctionControlMask::MaskNone, fn_type);
+        module_.Name(fn, name);
+        std::vector<Sirit::Id> params(dword_count);
+        for (u32 i = 0; i < dword_count; ++i) {
+            params[i] = module_.OpFunctionParameter(u32_type);
+        }
+        const auto spec_param = module_.OpFunctionParameter(u32_type);
+        module_.AddLabel(module_.OpLabel());
+
+        const auto fn_u32_ptr = Ptr(spv::StorageClass::Function, u32_type);
+        const auto fn_bool_ptr = Ptr(spv::StorageClass::Function, b1);
+        const auto way_var = module_.AddLocalVariable(fn_u32_ptr, spv::StorageClass::Function);
+        const auto found_var = module_.AddLocalVariable(fn_bool_ptr, spv::StorageClass::Function);
+        const auto result_var = module_.AddLocalVariable(fn_u32_ptr, spv::StorageClass::Function);
+        module_.OpStore(way_var, ConstU32(0));
+        module_.OpStore(found_var, ConstBool(false));
+        module_.OpStore(result_var, ConstU32(0));
+
+        const auto after_lookup = module_.OpLabel();
+        if (check_null) {
+            const auto zero_base = module_.OpLogicalAnd(
+                b1, module_.OpIEqual(b1, params[0], ConstU32(0)),
+                module_.OpIEqual(b1, module_.OpBitwiseAnd(u32_type, params[1], ConstU32(0x3Fu)),
+                                 ConstU32(0)));
+            const auto dfmt_zero = module_.OpIEqual(
+                b1, module_.OpBitFieldUExtract(u32_type, params[1], ConstU32(20), ConstU32(6)),
+                ConstU32(0));
+            const auto type_bad = module_.OpIEqual(
+                b1, module_.OpBitwiseAnd(u32_type, params[3], ConstU32(0x80000000u)),
+                ConstU32(0));
+            const auto is_null = module_.OpLogicalOr(
+                b1, zero_base, module_.OpLogicalOr(b1, dfmt_zero, type_bad));
+            const auto non_null_lbl = module_.OpLabel();
+            const auto not_null = module_.OpLogicalNot(b1, is_null);
+            module_.OpSelectionMerge(after_lookup, spv::SelectionControlMask::MaskNone);
+            module_.OpBranchConditional(not_null, non_null_lbl, after_lookup);
+            module_.AddLabel(non_null_lbl);
+        }
+
+        const auto load_buf = [&](Sirit::Id var, Sirit::Id idx) {
+            return module_.OpLoad(
+                u32_type, module_.OpAccessChain(Ptr(storage, u32_type), var, ConstU32(0), idx));
+        };
+        const auto hash_step = [&](Sirit::Id h, Sirit::Id w) {
+            h = module_.OpBitwiseXor(u32_type, h, w);
+            h = module_.OpIMul(u32_type, h, ConstU32(0x9E3779B1u));
+            return module_.OpBitwiseXor(
+                u32_type, h, module_.OpShiftRightLogical(u32_type, h, ConstU32(16)));
+        };
+
+        Sirit::Id hash = ConstU32(0x811C9DC5u);
+        for (u32 i = 0; i < dword_count; ++i) {
+            hash = hash_step(hash, params[i]);
+        }
+        hash = hash_step(hash, spec_param);
+
+        const auto ctrl_epoch = load_buf(ready_control_var_, ConstU32(5));
+        const auto set_mask = load_buf(ready_control_var_, ConstU32(mask_word));
+        const auto bucket = module_.OpBitwiseAnd(u32_type, hash, set_mask);
+        const auto set_base = module_.OpIMul(u32_type, bucket, ConstU32(ways * entry_dwords));
+
+        const auto loop_hdr = module_.OpLabel();
+        const auto loop_body = module_.OpLabel();
+        const auto loop_cont = module_.OpLabel();
+        const auto loop_merge = module_.OpLabel();
+        module_.OpBranch(loop_hdr);
+
+        module_.AddLabel(loop_hdr);
+        const auto way = module_.OpLoad(u32_type, way_var);
+        const auto found = module_.OpLoad(b1, found_var);
+        const auto loop_cond = module_.OpLogicalAnd(
+            b1, module_.OpULessThan(b1, way, ConstU32(ways)), module_.OpLogicalNot(b1, found));
+        module_.OpLoopMerge(loop_merge, loop_cont, spv::LoopControlMask::MaskNone);
+        module_.OpBranchConditional(loop_cond, loop_body, loop_merge);
+
+        module_.AddLabel(loop_body);
+        const auto base =
+            module_.OpIAdd(u32_type, set_base, module_.OpIMul(u32_type, way, ConstU32(entry_dwords)));
+        const auto entry_spec =
+            load_buf(table_var, module_.OpIAdd(u32_type, base, ConstU32(dword_count + 0)));
+        const auto flags =
+            load_buf(table_var, module_.OpIAdd(u32_type, base, ConstU32(dword_count + 2)));
+        const auto entry_epoch =
+            load_buf(table_var, module_.OpIAdd(u32_type, base, ConstU32(dword_count + 3)));
+
+        Sirit::Id diff = module_.OpBitwiseXor(u32_type, entry_spec, spec_param);
+        diff = module_.OpBitwiseOr(u32_type, diff,
+                                   module_.OpBitwiseXor(u32_type, entry_epoch, ctrl_epoch));
+        for (u32 i = 0; i < dword_count; ++i) {
+            const auto w = load_buf(table_var, module_.OpIAdd(u32_type, base, ConstU32(i)));
+            diff = module_.OpBitwiseOr(u32_type, diff, module_.OpBitwiseXor(u32_type, w, params[i]));
+        }
+        const auto alive = module_.OpINotEqual(
+            b1,
+            module_.OpBitwiseAnd(u32_type, flags, ConstU32(Shader::AbiV2::ReadyEntryValid)),
+            ConstU32(0));
+        const auto hit = module_.OpLogicalAnd(b1, alive, module_.OpIEqual(b1, diff, ConstU32(0)));
+
+        const auto hit_then = module_.OpLabel();
+        const auto hit_merge = module_.OpLabel();
+        module_.OpSelectionMerge(hit_merge, spv::SelectionControlMask::MaskNone);
+        module_.OpBranchConditional(hit, hit_then, hit_merge);
+
+        module_.AddLabel(hit_then);
+        const auto bindless_idx =
+            load_buf(table_var, module_.OpIAdd(u32_type, base, ConstU32(dword_count + 1)));
+        module_.OpStore(result_var, bindless_idx);
+        module_.OpStore(found_var, ConstBool(true));
+        module_.OpBranch(hit_merge);
+
+        module_.AddLabel(hit_merge);
+        module_.OpBranch(loop_cont);
+
+        module_.AddLabel(loop_cont);
+        module_.OpStore(way_var, module_.OpIAdd(u32_type, module_.OpLoad(u32_type, way_var),
+                                                ConstU32(1)));
+        module_.OpBranch(loop_hdr);
+
+        module_.AddLabel(loop_merge);
+        if (ready_->verify) {
+            const auto missed = module_.OpLogicalNot(b1, module_.OpLoad(b1, found_var));
+            const auto miss_then = module_.OpLabel();
+            const auto miss_merge = module_.OpLabel();
+            module_.OpSelectionMerge(miss_merge, spv::SelectionControlMask::MaskNone);
+            module_.OpBranchConditional(missed, miss_then, miss_merge);
+
+            module_.AddLabel(miss_then);
+            const auto miss_ptr = module_.OpAccessChain(Ptr(storage, u32_type), ready_control_var_,
+                                                        ConstU32(0), ConstU32(0));
+            const auto old = module_.OpAtomicIAdd(
+                u32_type, miss_ptr, ConstU32(u32(spv::Scope::Device)),
+                ConstU32(u32(spv::MemorySemanticsMask::MaskNone)), ConstU32(1));
+            const auto first_then = module_.OpLabel();
+            const auto first_merge = module_.OpLabel();
+            const auto is_first = module_.OpIEqual(b1, old, ConstU32(0));
+            module_.OpSelectionMerge(first_merge, spv::SelectionControlMask::MaskNone);
+            module_.OpBranchConditional(is_first, first_then, first_merge);
+
+            module_.AddLabel(first_then);
+            const auto store_ctrl = [&](u32 word_idx, Sirit::Id val) {
+                module_.OpStore(module_.OpAccessChain(Ptr(storage, u32_type), ready_control_var_,
+                                                      ConstU32(0), ConstU32(word_idx)),
+                                val);
+            };
+            store_ctrl(1, ConstU32(miss_kind));
+            store_ctrl(2, params[0]);
+            store_ctrl(3, params[1]);
+            store_ctrl(4, spec_param);
+            module_.OpBranch(first_merge);
+
+            module_.AddLabel(first_merge);
+            module_.OpBranch(miss_merge);
+
+            module_.AddLabel(miss_merge);
+        }
+
+        if (check_null) {
+            module_.OpBranch(after_lookup);
+            module_.AddLabel(after_lookup);
+        }
+        module_.OpReturnValue(module_.OpLoad(u32_type, result_var));
+        module_.OpFunctionEnd();
+        return fn;
+    };
+
+    if (has_images) {
+        ready_image_table_var_ = module_.AddGlobalVariable(Ptr(storage, BufferStruct()), storage);
+        module_.Name(ready_image_table_var_, "ready_image_table");
+        module_.Decorate(ready_image_table_var_, spv::Decoration::DescriptorSet,
+                         Shader::AbiV2::ReadySet);
+        module_.Decorate(ready_image_table_var_, spv::Decoration::Binding,
+                         Shader::AbiV2::ReadyImageTableBinding);
+        module_.Decorate(ready_image_table_var_, spv::Decoration::NonWritable);
+        ready_lookup_image_fn_ = emit_lookup_fn(
+            "ready_lookup_image", ready_image_table_var_, 8, true, Shader::AbiV2::ReadyImageWays,
+            Shader::AbiV2::ReadyImageEntryDwords, 6, Shader::AbiV2::ReadyMissImage);
+    }
+
+    if (has_samplers) {
+        ready_sampler_table_var_ =
+            module_.AddGlobalVariable(Ptr(storage, BufferStruct()), storage);
+        module_.Name(ready_sampler_table_var_, "ready_sampler_table");
+        module_.Decorate(ready_sampler_table_var_, spv::Decoration::DescriptorSet,
+                         Shader::AbiV2::ReadySet);
+        module_.Decorate(ready_sampler_table_var_, spv::Decoration::Binding,
+                         Shader::AbiV2::ReadySamplerTableBinding);
+        module_.Decorate(ready_sampler_table_var_, spv::Decoration::NonWritable);
+        ready_lookup_sampler_fn_ = emit_lookup_fn(
+            "ready_lookup_sampler", ready_sampler_table_var_, 4, false,
+            Shader::AbiV2::ReadySamplerWays, Shader::AbiV2::ReadySamplerEntryDwords, 7,
+            Shader::AbiV2::ReadyMissSampler);
+    }
 }
 
 Sirit::Id Builder::ReadyRead(Sirit::Id address, u32 bytes) {
@@ -173,6 +435,58 @@ Sirit::Id Builder::ReadyLoad(const Ir::Inst& inst, const Ir::MemInfo& mem,
         module_.OpIAdd(u64_type, base, module_.OpUConvert(u64_type, offset)), ConstU64(0));
     const auto value = ReadyRead(address, bytes);
     return module_.OpSelect(u32_type, in_range, value, ConstU32(0));
+}
+
+Sirit::Id Builder::ReadyLoadImage(const Ir::Inst& inst, const Ir::MemInfo& mem, u32 slot,
+                                  Sirit::Id image_type) {
+    if (ready_lookup_image_fn_.value == 0 || slot >= plan_.resources.size()) {
+        Fail("ready_dynamic", "missing Ready T# table");
+        return {};
+    }
+    if (mem.resource_arg == Ir::NoArg || mem.resource_arg + 8u > inst.args.size()) {
+        Fail("ready_descriptor", "image op lacks 8-word T# operand");
+        return {};
+    }
+    const Plan::Resource& resource = plan_.resources[slot];
+    std::array<Sirit::Id, 9> args{};
+    for (u32 i = 0; i < 8; ++i) {
+        args[i] = AsU32(Value(inst.args[mem.resource_arg + i]));
+    }
+    const ImageSpecialization* spec = ImageSpec(resource.slot);
+    args[8] = ConstU32(ReadyImageSpecKey(resource, spec));
+    const Sirit::Id index =
+        module_.OpFunctionCall(T(Basic::U32), ready_lookup_image_fn_, args);
+    module_.Decorate(index, spv::Decoration::NonUniform);
+    const auto kind = BindlessImageKindOf(resource, spec);
+    const Sirit::Id array = BindlessImageArray(kind, image_type);
+    const Sirit::Id element =
+        module_.OpAccessChain(Ptr(spv::StorageClass::UniformConstant, image_type), array, index);
+    return module_.OpLoad(image_type, element);
+}
+
+Sirit::Id Builder::ReadyLoadSampler(const Ir::Inst& inst, const Ir::MemInfo& mem, u32 slot) {
+    if (ready_lookup_sampler_fn_.value == 0 || slot >= plan_.resources.size()) {
+        Fail("ready_dynamic", "missing Ready S# table");
+        return {};
+    }
+    if (mem.sampler_arg == Ir::NoArg || mem.sampler_arg + 4u > inst.args.size()) {
+        Fail("ready_descriptor", "sampler op lacks 4-word S# operand");
+        return {};
+    }
+    const Plan::Resource& resource = plan_.resources[slot];
+    std::array<Sirit::Id, 5> args{};
+    for (u32 i = 0; i < 4; ++i) {
+        args[i] = AsU32(Value(inst.args[mem.sampler_arg + i]));
+    }
+    args[4] = ConstU32(ReadySamplerSpecKey(resource, SamplerSpec(resource.slot)));
+    const Sirit::Id index =
+        module_.OpFunctionCall(T(Basic::U32), ready_lookup_sampler_fn_, args);
+    module_.Decorate(index, spv::Decoration::NonUniform);
+    const Sirit::Id sampler_type = module_.TypeSampler();
+    const Sirit::Id array = BindlessSamplerArray(sampler_type);
+    const Sirit::Id element = module_.OpAccessChain(
+        Ptr(spv::StorageClass::UniformConstant, sampler_type), array, index);
+    return module_.OpLoad(sampler_type, element);
 }
 
 } // namespace GcnV2::Spirv

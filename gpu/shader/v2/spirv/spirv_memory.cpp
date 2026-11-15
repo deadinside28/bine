@@ -810,8 +810,13 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
                                      spv::ImageFormat::Unknown)
                  : ImageType(*resource);
     const Sirit::Id image =
-        fallback ? module_.OpLoad(image_type, FallbackImage(DescriptorRoot(inst, mem)))
-                 : LoadImage(slot, image_type);
+        ready_ != nullptr
+            ? ReadyLoadImage(inst, mem, slot, image_type)
+            : (fallback ? module_.OpLoad(image_type, FallbackImage(DescriptorRoot(inst, mem)))
+                        : LoadImage(slot, image_type));
+    if (image.value == 0) {
+        return false;
+    }
     const u32 offset_index = 0;
     const u32 bias_index = has_offset ? 1u : 0u;
     const u32 compare_index = (has_offset ? 1u : 0u) + (has_bias ? 1u : 0u);
@@ -931,7 +936,12 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         }
         const u32 sampler_slot = plan_.node_sampler_slots[inst.imm];
         Sirit::Id sampler{};
-        if (sampler_slot == Plan::NoSlot) {
+        if (ready_ != nullptr) {
+            sampler = ReadyLoadSampler(inst, mem, sampler_slot);
+            if (sampler.value == 0) {
+                return false;
+            }
+        } else if (sampler_slot == Plan::NoSlot) {
             const u32 sampler_root =
                 mem.sampler_arg != Ir::NoArg && mem.sampler_arg < inst.args.size()
                     ? ConstantRoot(inst.args[mem.sampler_arg])
@@ -966,7 +976,12 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     if (mem.kind == Ir::MemKind::ImageSample || mem.kind == Ir::MemKind::ImageGather) {
         const u32 sampler_slot = plan_.node_sampler_slots[inst.imm];
         Sirit::Id sampler{};
-        if (sampler_slot == Plan::NoSlot) {
+        if (ready_ != nullptr) {
+            sampler = ReadyLoadSampler(inst, mem, sampler_slot);
+            if (sampler.value == 0) {
+                return false;
+            }
+        } else if (sampler_slot == Plan::NoSlot) {
             const u32 sampler_root =
                 mem.sampler_arg != Ir::NoArg && mem.sampler_arg < inst.args.size()
                     ? ConstantRoot(inst.args[mem.sampler_arg])
