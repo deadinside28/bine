@@ -149,37 +149,36 @@ static_assert(TableRowBytes % 16u == 0, "rows keep the stream ring's alignment")
     return TableBuffers + (vertex ? 0u : 1u);
 }
 
-/// Index into Shader::PushData::buf_offsets. The old backend hands a vertex stage its buffer
-/// slots from NUM_BUFFERS - 1 down and a fragment stage from 0 up; using the same split keeps a
-/// mixed or full v2 pair's sub-alignment bytes apart for up to half the array each.
-[[nodiscard]] constexpr u32 BufferOffsetIndex(bool vertex, u32 slot) {
-    return vertex ? NUM_BUFFERS - 1 - slot : slot;
-}
-
-/// The same table for a multi-stage pipeline: each software stage gets an eight-entry slice, so
-/// the tessellation and geometry modules cannot overwrite the vertex or fragment stage's bytes.
-/// The fragment stage keeps its 0 + slot split, the vertex stage its NUM_BUFFERS-1-slot split.
-/// A stage with more than eight buffers is refused by the multi-stage gate (the slices collide).
+/// Each software stage of a multi-stage pipeline gets an eight-entry slice, so the tessellation
+/// and geometry modules cannot overwrite the vertex or fragment stage's bytes.
 inline constexpr u32 MultistageBufferOffsetSlice = 8;
 
-[[nodiscard]] constexpr u32 BufferOffsetIndexForSlot(u32 stage_slot, u32 slot) {
+/// Index into Shader::PushData::buf_offsets. `buffer_ordinal` is the dense position of a plan
+/// Buffer among the plan's Buffer resources (TableBufferIndex order), not the plan slot: a slot
+/// is a global resource index that images, samplers and constants advance too, so it can pass
+/// NUM_BUFFERS while the plan binds far fewer buffers than the array holds (NVIDIA's 16-byte
+/// storage alignment used to refuse exactly those programs, plan_buffer_offset).
+/// The old backend hands a vertex stage its buffer slots from NUM_BUFFERS - 1 down and a
+/// fragment stage from 0 up; using the same split keeps a mixed or full v2 pair's sub-alignment
+/// bytes apart for up to half the array each.
+[[nodiscard]] constexpr u32 BufferOffsetIndex(u32 stage_slot, u32 buffer_ordinal) {
     switch (stage_slot) {
     case StageSlotVertex:
-        return NUM_BUFFERS - 1 - slot;
+        return NUM_BUFFERS - 1 - buffer_ordinal;
     case StageSlotTessellationControl:
-        return 1 * MultistageBufferOffsetSlice + slot;
+        return 1 * MultistageBufferOffsetSlice + buffer_ordinal;
     case StageSlotTessellationEval:
-        return 2 * MultistageBufferOffsetSlice + slot;
+        return 2 * MultistageBufferOffsetSlice + buffer_ordinal;
     case StageSlotGeometry:
-        return 3 * MultistageBufferOffsetSlice + slot;
+        return 3 * MultistageBufferOffsetSlice + buffer_ordinal;
     default:
-        return slot; // Fragment, Compute: the plan slot, as before
+        return buffer_ordinal; // Fragment, Compute: 0 + ordinal, as the old PS
     }
 }
 
 /// Whether every buffer of a multi-stage module fits its stage's BufferOffsetIndex slice. The
-/// fragment stage is capped too: its 0 + slot slice ends where the tessellation control stage's
-/// begins. A plain VS+PS pair keeps the old split and is not checked here.
+/// fragment stage is capped too: its 0 + ordinal slice ends where the tessellation control
+/// stage's begins. A plain VS+PS pair keeps the old split and is not checked here.
 [[nodiscard]] constexpr bool MultistageBufferOffsetsFit(u32 stage_slot, u32 num_buffers) {
     return stage_slot == StageSlotVertex || stage_slot == StageSlotCompute ||
            num_buffers <= MultistageBufferOffsetSlice;

@@ -1241,11 +1241,15 @@ Sirit::Id Builder::MotionParam() {
 }
 
 Sirit::Id Builder::BufferOffset(u32 slot) {
-    // Shader::PushData::buf_offsets[slot]: the bytes below the storage alignment the descriptor
-    // could not express (the binder binds aligned down, the old backend adds the rest here too).
-    // The member is ten dwords; four byte offsets share one, so take the dword and shift. A
-    // vertex stage uses its own half of the array, like the old backend's vertex slots.
-    const u32 index = ::Shader::AbiV2::BufferOffsetIndexForSlot(binding_slot_, slot);
+    // Shader::PushData::buf_offsets[ordinal]: the bytes below the storage alignment the
+    // descriptor could not express (the binder binds aligned down, the old backend adds the rest
+    // here too). The index is the buffer's dense ordinal among the plan's Buffer resources, not
+    // its plan slot (images and samplers advance the slot past NUM_BUFFERS); the binder writes
+    // the same byte (DescriptorBinding::offset_index). The member is ten dwords; four byte
+    // offsets share one, so take the dword and shift. A vertex stage uses its own half of the
+    // array, like the old backend's vertex slots.
+    const u32 index =
+        ::Shader::AbiV2::BufferOffsetIndex(binding_slot_, BufferOrdinal(slot));
     Sirit::Id loaded{};
     if (table_) {
         // The row carries the same 40 bytes; only the first ten dwords were ever written.
