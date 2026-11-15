@@ -601,17 +601,26 @@ bool Builder::EmitAlu(const Ir::Block& block, const Ir::Inst& inst) {
         Sirit::Id a = as_component(0);
         Sirit::Id b = as_component(1);
         const auto cond = static_cast<Ir::IntCond>(inst.imm);
-        if (wide && !signed_op && stage_ != Stage::Compute && subgroup_size_ == 32 &&
+        if (stage_ != Stage::Compute && subgroup_size_ == 32 &&
             (cond == Ir::IntCond::Eq || cond == Ir::IntCond::Ne)) {
+            const auto clip = [&](u32 id, Sirit::Id value) {
+                Sirit::Id live = live_mask_;
+                if (!wide) {
+                    live = wave_masks_[id] == 4 ? ConstU32(0)
+                        : module_.OpUConvert(T(Basic::U32), live_mask_);
+                }
+                if (signed_op) live = module_.OpBitcast(component, live);
+                return module_.OpBitwiseAnd(component, value, live);
+            };
             u64 bits = 1;
             u32 width = 0;
             if (inst.args[0] < wave_masks_.size() && wave_masks_[inst.args[0]] &&
                 ConstantOf(b, bits, width) && bits == 0) {
-                a = module_.OpBitwiseAnd(T(Basic::U64), a, live_mask_);
+                a = clip(inst.args[0], a);
             }
             if (inst.args[1] < wave_masks_.size() && wave_masks_[inst.args[1]] &&
                 ConstantOf(a, bits, width) && bits == 0) {
-                b = module_.OpBitwiseAnd(T(Basic::U64), b, live_mask_);
+                b = clip(inst.args[1], b);
             }
         }
         Sirit::Id result{};
