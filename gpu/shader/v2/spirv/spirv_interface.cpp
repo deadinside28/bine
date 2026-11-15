@@ -900,6 +900,10 @@ void Builder::AddInterface(Sirit::Id var) {
 }
 
 Sirit::Id Builder::SubgroupLane() {
+    if (SplitComputeWave()) {
+        return NoteType(module_.OpBitwiseAnd(T(Basic::U32), LocalLinearId(), ConstU32(63)),
+                        T(Basic::U32));
+    }
     if (subgroup_lane_var_.value == 0) {
         module_.AddCapability(spv::Capability::GroupNonUniform);
         const Sirit::Id pointer = Ptr(spv::StorageClass::Input, T(Basic::U32));

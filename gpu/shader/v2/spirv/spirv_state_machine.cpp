@@ -212,7 +212,9 @@ Sirit::Id Builder::BranchCondition(const Ir::Block& block) {
                                              ? Ir::VarKind::Vcc
                                              : Ir::VarKind::Exec,
                                          Ir::Type::B64);
-        return module_.OpIEqual(T(Basic::Bool), AsU64(v), ConstU64(0));
+        const auto mask = stage_ != Stage::Compute && subgroup_size_ == 32
+                              ? module_.OpBitwiseAnd(T(Basic::U64), AsU64(v), live_mask_) : AsU64(v);
+        return module_.OpIEqual(T(Basic::Bool), mask, ConstU64(0));
     }
     case Cfg::BranchCond::Vccnz:
     case Cfg::BranchCond::Execnz: {
@@ -220,7 +222,9 @@ Sirit::Id Builder::BranchCondition(const Ir::Block& block) {
                                              ? Ir::VarKind::Vcc
                                              : Ir::VarKind::Exec,
                                          Ir::Type::B64);
-        return module_.OpINotEqual(T(Basic::Bool), AsU64(v), ConstU64(0));
+        const auto mask = stage_ != Stage::Compute && subgroup_size_ == 32
+                              ? module_.OpBitwiseAnd(T(Basic::U64), AsU64(v), live_mask_) : AsU64(v);
+        return module_.OpINotEqual(T(Basic::Bool), mask, ConstU64(0));
     }
     case Cfg::BranchCond::Indirect:
         Fail("indirect_branch", "block " + std::to_string(cfg_block));

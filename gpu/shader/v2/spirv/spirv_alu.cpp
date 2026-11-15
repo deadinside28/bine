@@ -117,12 +117,14 @@ bool Builder::AluSupported(Ir::Op op) const {
 }
 
 Sirit::Id Builder::BallotMask(Sirit::Id predicate) {
+    if (SplitComputeWave()) return WaveBallot(predicate);
     module_.AddCapability(spv::Capability::GroupNonUniformBallot);
     module_.AddCapability(spv::Capability::GroupNonUniform);
     const Sirit::Id ballot = module_.OpGroupNonUniformBallot(Vec(T(Basic::U32), 4),
                                                               ConstU32(3), predicate);
     const Sirit::Id low = module_.OpCompositeExtract(T(Basic::U32), ballot, 0u);
-    const Sirit::Id high = module_.OpCompositeExtract(T(Basic::U32), ballot, 1u);
+    const Sirit::Id high = subgroup_size_ == 32 ? ConstU32(0)
+        : module_.OpCompositeExtract(T(Basic::U32), ballot, 1u);
     const Sirit::Id high64 = module_.OpShiftLeftLogical(
         T(Basic::U64), module_.OpUConvert(T(Basic::U64), high), ConstU32(32));
     return module_.OpBitwiseOr(T(Basic::U64), module_.OpUConvert(T(Basic::U64), low), high64);
@@ -596,9 +598,22 @@ bool Builder::EmitAlu(const Ir::Block& block, const Ir::Inst& inst) {
             }
             return signed_op ? AsI32(value) : AsU32(value);
         };
-        const Sirit::Id a = as_component(0);
-        const Sirit::Id b = as_component(1);
+        Sirit::Id a = as_component(0);
+        Sirit::Id b = as_component(1);
         const auto cond = static_cast<Ir::IntCond>(inst.imm);
+        if (wide && !signed_op && stage_ != Stage::Compute && subgroup_size_ == 32 &&
+            (cond == Ir::IntCond::Eq || cond == Ir::IntCond::Ne)) {
+            u64 bits = 1;
+            u32 width = 0;
+            if (inst.args[0] < wave_masks_.size() && wave_masks_[inst.args[0]] &&
+                ConstantOf(b, bits, width) && bits == 0) {
+                a = module_.OpBitwiseAnd(T(Basic::U64), a, live_mask_);
+            }
+            if (inst.args[1] < wave_masks_.size() && wave_masks_[inst.args[1]] &&
+                ConstantOf(a, bits, width) && bits == 0) {
+                b = module_.OpBitwiseAnd(T(Basic::U64), b, live_mask_);
+            }
+        }
         Sirit::Id result{};
         switch (cond) {
         case Ir::IntCond::Eq: result = module_.OpIEqual(T(Basic::Bool), a, b); break;
@@ -874,6 +889,10 @@ bool Builder::EmitAlu(const Ir::Block& block, const Ir::Inst& inst) {
             module_.AddCapability(spv::Capability::GroupNonUniformShuffle);
         }
         const Sirit::Id scope = ConstU32(3);
+        const auto shuffle = [&](Sirit::Id scalar_type, Sirit::Id value, Sirit::Id lane) {
+            if (SplitComputeWave()) return As(WaveShuffle(AsU32(value), lane), scalar_type);
+            return module_.OpGroupNonUniformShuffle(scalar_type, scope, value, lane);
+        };
         // V_READFIRSTLANE reads the lowest lane EXEC holds (lane 0 when EXEC is empty). The
         // module emulates EXEC, so every invocation stays active and BroadcastFirst would always
         // pick lane 0: a waterfall loop (one tile or material per pass) would then process the
@@ -911,9 +930,9 @@ bool Builder::EmitAlu(const Ir::Block& block, const Ir::Inst& inst) {
                                        : (first_from_exec ? first_exec_lane() : ConstU32(0));
             Sirit::Id out_low{};
             Sirit::Id out_high{};
-            if (inst.op == Ir::Op::ReadLane || first_from_exec) {
-                out_low = module_.OpGroupNonUniformShuffle(T(Basic::U32), scope, low, lane);
-                out_high = module_.OpGroupNonUniformShuffle(T(Basic::U32), scope, high, lane);
+            if (inst.op == Ir::Op::ReadLane || first_from_exec || SplitComputeWave()) {
+                out_low = shuffle(T(Basic::U32), low, lane);
+                out_high = shuffle(T(Basic::U32), high, lane);
             } else {
                 out_low = module_.OpGroupNonUniformBroadcastFirst(T(Basic::U32), scope, low);
                 out_high = module_.OpGroupNonUniformBroadcastFirst(T(Basic::U32), scope, high);
@@ -924,14 +943,17 @@ bool Builder::EmitAlu(const Ir::Block& block, const Ir::Inst& inst) {
                                            module_.OpUConvert(T(Basic::U64), out_low), high64));
         }
         if (first_from_exec) {
-            return set(module_.OpGroupNonUniformShuffle(type, scope, arg(0), first_exec_lane()));
+            return set(shuffle(type, arg(0), first_exec_lane()));
+        }
+        if (inst.op == Ir::Op::ReadFirstLane && SplitComputeWave()) {
+            return set(shuffle(type, arg(0), ConstU32(0)));
         }
         if (inst.op == Ir::Op::ReadFirstLane) {
             return set(module_.OpGroupNonUniformBroadcastFirst(type, scope, arg(0)));
         }
         const Sirit::Id lane =
             module_.OpBitwiseAnd(T(Basic::U32), AsU32(arg(1)), ConstU32(63));
-        return set(module_.OpGroupNonUniformShuffle(type, scope, arg(0), lane));
+        return set(shuffle(type, arg(0), lane));
     }
     case Ir::Op::WriteLane: {
         if (!need(3)) return false;

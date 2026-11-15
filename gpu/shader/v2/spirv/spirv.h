@@ -732,26 +732,26 @@ struct VertexStageInfo {
 /// to attribute location/component (see Shader::ParseCopyShader), the same information the old
 /// frontend's RingAccessElimination consumes (ir/passes/ring_access_elimination.cpp).
 ///
-/// `subgroup_size` is the device's subgroup size. DS_SWIZZLE_B32's bitmask mode permutes lanes
-/// inside each 32-lane half of a GCN wave; subgroup shuffles cannot cross a subgroup, so the
-/// lowering is only valid when the subgroup is exactly 32 or 64 lanes. With 64 both halves are
-/// in one subgroup and the index keeps them apart, with 32 each half is its own subgroup. The
-/// default 0 means "unknown" and refuses any program that uses DS_SWIZZLE_B32 (wave_size), as
-/// does any other size; the runtime must pass
-/// VkPhysicalDeviceSubgroupProperties::subgroupSize and only use such a pipeline when the
-/// subgroup supports VK_SUBGROUP_FEATURE_SHUFFLE_BIT in the shader's stage.
+/// `subgroup_size` is the actual pipeline stage's subgroup size (32 or 64). Graphics
+/// uses one subgroup as its logical wave: at size 32, EXEC/VCC have no upper-half lanes,
+/// MBCNT_HI contributes zero, and explicit cross-half ReadLane is refused. There is no Vulkan
+/// workgroup joining arbitrary graphics invocations into a guest wave64.
 ///
-/// DS_APPEND/DS_CONSUME are lowered with a subgroup ballot and a shuffle, and need a 64-lane
-/// subgroup (wave_size otherwise). Besides requiredSubgroupSize = 64, the runtime must only use
-/// such a pipeline when the stage supports VK_SUBGROUP_FEATURE_BALLOT_BIT and
-/// VK_SUBGROUP_FEATURE_SHUFFLE_BIT.
+/// Compute preserves the GCN wave64 at either size. At size 32, lane64 is linear
+/// LocalInvocationId modulo 64, and ballot/shuffle exchange through a separate Workgroup
+/// scratch array (4 bytes per invocation, padded to 64). This does not consume guest LDS
+/// addresses. Lane regions stay selects. Additional workgroup barriers require uniform
+/// control: a single logical wave is supported; multi-wave control with collectives is
+/// refused until workgroup uniformity can be proved. Straight-line multi-wave programs and
+/// programs without wave collectives are supported. DS_SWIZZLE stays within each 32-lane
+/// half, using the same exchange on split compute waves. Append/consume aggregate a whole
+/// logical wave before the elected lane updates GDS.
 ///
-/// A compute program additionally needs the dispatch register state (`compute`, required for
-/// Stage::Compute and ignored otherwise): LocalSize, the TGID SGPRs and the LDS window are all
-/// module content. The slice assumes a 64-lane wave, as the old pipeline does with
-/// VkPipelineShaderStageRequiredSubgroupSizeCreateInfo{64} (render/pipeline.cpp): the runtime
-/// must create the pipeline with requiredSubgroupSize = 64. On a device without subgroup-size
-/// control the compute program is refused (wave_size), not compiled for another wave size.
+/// A compute program requires dispatch state (`compute`): LocalSize, TGID SGPRs and the
+/// guest LDS window are module content. The runtime must match this size to the pipeline's
+/// actual subgroup requirement and account for the additional scratch in the shared-memory
+/// limit. Other sizes are refused. Native subgroup operations require the corresponding
+/// Vulkan subgroup feature bits in the stage.
 ///
 /// Stage::Export and Stage::Local build the vertex-class module of a geometry or hull pipeline
 /// (see IsVertexClass). Export writes gl_Position for the first 16 bytes of the ES ring and one

@@ -1712,8 +1712,8 @@ bool Builder::EmitSwizzle(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     module_.AddCapability(spv::Capability::GroupNonUniform);
     module_.AddCapability(spv::Capability::GroupNonUniformShuffle);
     const Sirit::Id source = AsU32(Value(inst.args[0]));
-    const Sirit::Id result = module_.OpGroupNonUniformShuffle(
-        T(Basic::U32), ConstU32(3), source, index);
+    const Sirit::Id result = SplitComputeWave() ? WaveShuffle(source, index)
+        : module_.OpGroupNonUniformShuffle(T(Basic::U32), ConstU32(3), source, index);
     SetValue(inst.result, result, T(Basic::U32));
     return true;
 }

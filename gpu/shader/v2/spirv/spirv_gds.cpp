@@ -38,9 +38,8 @@ bool Builder::EmitDataShareCounter(const Ir::Inst& inst, const Ir::MemInfo& mem,
         // Its ordering is stronger than a plain counter update; refusing beats a silent loss.
         return Fail("gds_counter", "DS_ORDERED_COUNT");
     }
-    if (subgroup_size_ != 64) {
-        // The ballot and the lane's MBCNT use GCN's 64-lane wave; a smaller subgroup would
-        // count and index a different number of lanes.
+    if (subgroup_size_ != 32 && subgroup_size_ != 64) {
+        // A different physical size needs an explicit logical-wave implementation.
         return Fail("wave_size", std::string(name));
     }
     if (mem.address_arg == Ir::NoArg || mem.address_arg >= inst.args.size() ||
@@ -89,10 +88,20 @@ bool Builder::EmitDataShareCounter(const Ir::Inst& inst, const Ir::MemInfo& mem,
                              ConstU64(1));
     const Sirit::Id active = module_.OpINotEqual(
         T(Basic::Bool), module_.OpUConvert(T(Basic::U32), bit), ConstU32(0));
+    Sirit::Id count{};
+    if (SplitComputeWave()) {
+        const auto mask = BallotMask(active);
+        const auto low = module_.OpUConvert(T(Basic::U32), mask);
+        const auto high = module_.OpUConvert(T(Basic::U32),
+            module_.OpShiftRightLogical(T(Basic::U64), mask, ConstU32(32)));
+        count = module_.OpIAdd(T(Basic::U32), module_.OpBitCount(T(Basic::U32), low),
+                                module_.OpBitCount(T(Basic::U32), high));
+    } else {
     const Sirit::Id ballot = module_.OpGroupNonUniformBallot(Vec(T(Basic::U32), 4), scope,
                                                               active);
-    const Sirit::Id count = module_.OpGroupNonUniformBallotBitCount(
+    count = module_.OpGroupNonUniformBallotBitCount(
         T(Basic::U32), scope, spv::GroupOperation::Reduce, ballot);
+    }
 
     // Exactly one lane adds the wave's active count. The others add/subtract zero, which does
     // not change the counter; their old values are discarded by the shuffle. Lane 0 is used
@@ -115,7 +124,8 @@ bool Builder::EmitDataShareCounter(const Ir::Inst& inst, const Ir::MemInfo& mem,
     // same result here and is defined even when the ballot is empty.
     module_.AddCapability(spv::Capability::GroupNonUniformShuffle);
     const Sirit::Id value =
-        module_.OpGroupNonUniformShuffle(T(Basic::U32), scope, old, ConstU32(0));
+        SplitComputeWave() ? WaveShuffle(old, ConstU32(0))
+            : module_.OpGroupNonUniformShuffle(T(Basic::U32), scope, old, ConstU32(0));
     const std::vector<u32> results = MemResults(inst.imm);
     if (!results.empty() && results[0] != Ir::NoValue) {
         SetValue(results[0], value, T(Basic::U32));

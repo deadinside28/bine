@@ -503,6 +503,16 @@ private:
     Sirit::Id SourcePresent(u32 mrt, u32 source, u32 exp_mask, bool compressed);
     void AddInterface(Sirit::Id var);
     Sirit::Id SubgroupLane();
+    bool SplitComputeWave() const { return stage_ == Stage::Compute && subgroup_size_ == 32; }
+    Sirit::Id LocalLinearId();
+    Sirit::Id WaveScratch();
+    Sirit::Id WaveLiveMask();
+    Sirit::Id WaveShuffle(Sirit::Id value, Sirit::Id lane);
+    Sirit::Id WaveBallot(Sirit::Id predicate);
+    void CollectWaveMasks();
+    std::vector<u8> wave_masks_;
+    Sirit::Id live_mask_{};
+    Sirit::Id wave_scratch_{};
     /// Whether bit `lane` of the 64-lane mask is set, as one predicate per IR value and block:
     /// V_CNDMASK chains reuse the same EXEC/VCC mask hundreds of times in a block.
     Sirit::Id LaneBit(u32 mask_value);
@@ -626,11 +636,12 @@ private:
     /// The label instructions are emitted into now (an EXEC guard's merge, else the block's).
     [[nodiscard]] Sirit::Id CurrentLabel() const;
     bool EmitLaneRegion(const Ir::Inst& inst);
-    /// Whether lane regions become branches: not in the state machine (every block is a case)
+    /// Whether lane regions become branches: split compute must keep wave-exchange barriers
+    /// outside divergent lane control; not in the state machine (every block is a case)
     /// and not in hull/domain modules, whose addresses are rebuilt from cached terms at each
     /// access (spirv_tess.cpp), so a term cached in one region would be reused in the next.
     [[nodiscard]] bool LaneRegionsEmitted() const {
-        return !state_machine_ && stage_ != Stage::Hull && stage_ != Stage::Domain;
+        return !SplitComputeWave() && !state_machine_ && stage_ != Stage::Hull && stage_ != Stage::Domain;
     }
     std::vector<u32> ir_of_cfg_;
     std::vector<u32> cfg_of_ir_;
