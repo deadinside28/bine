@@ -368,9 +368,13 @@ bool Builder::CollectControl(const Cfg::Node& node) {
             }
             merge_owner_[node.merge] = node.block;
             controls_[node.block].selection_merge = node.merge;
-            controls_[node.block].loop_body_label = module_.OpLabel();
-            module_.Name(controls_[node.block].loop_body_label,
-                         "loop_sel_" + std::to_string(node.block));
+            // The loop split of this same header may already have allocated the label the
+            // block's instructions move into; one label holds both constructs.
+            if (controls_[node.block].loop_body_label.value == 0) {
+                controls_[node.block].loop_body_label = module_.OpLabel();
+                module_.Name(controls_[node.block].loop_body_label,
+                             "loop_sel_" + std::to_string(node.block));
+            }
         } else {
             if (!claim_merge(node.block, node.merge)) {
                 return false;
@@ -389,9 +393,10 @@ bool Builder::CollectControl(const Cfg::Node& node) {
         module_.Name(loop.continue_label, "continue_" + std::to_string(node.header));
         continue_labels_[node.header] = loop.continue_label;
         controls_[node.header].loop_header = node.header;
-        if (SplitComputeWave()) {
+        if (SplitComputeWave() && controls_[node.header].loop_body_label.value == 0) {
             // A wave rendezvous adds its own loop. Keep those loops inside the guest loop,
-            // rather than moving its OpLoopMerge away from the back-edge target.
+            // rather than moving its OpLoopMerge away from the back-edge target. An If at
+            // this header may have allocated the same body label already.
             controls_[node.header].loop_body_label = module_.OpLabel();
             module_.Name(controls_[node.header].loop_body_label,
                          "loop_wave_" + std::to_string(node.header));
