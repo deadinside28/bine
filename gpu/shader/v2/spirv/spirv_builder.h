@@ -50,16 +50,31 @@ enum class Basic : u8 {
 
 /// The interpolation decorations of a fragment input. The old backend derives them from the
 /// barycentric VGPR a V_INTERP_P2 reads (vector_interpolation.cpp, InterpolationOf); the barycentric
-/// kinds map to these two qualifiers.
+/// kinds map to these two qualifiers. PerVertex is a host with explicit per-vertex attribute
+/// access (ExplicitInterpAMD or PerVertexKHR): the input is an array of three vertices' values.
 enum class InterpPrimary : u8 {
     Smooth,
     NoPerspective,
     Flat,
+    PerVertex,
 };
 enum class InterpAux : u8 {
     None,
     Centroid,
     Sample,
+};
+
+/// The barycentric attribute a fragment prologue VGPR holds (the old frontend's
+/// IterateBarycentrics order).
+enum class BaryKind : u8 {
+    Smooth,
+    SmoothCentroid,
+    SmoothSample,
+    NoPersp,
+    NoPerspCentroid,
+    NoPerspSample,
+    PullModel,
+    LineStipple,
 };
 
 class Builder {
@@ -73,7 +88,8 @@ public:
             const FragmentStageInfo* fragment, const FloatModes* float_modes,
             const Inject::Program* injection = nullptr,
             const BindlessInfo* bindless = nullptr, bool table = false,
-            bool table_draw_id = false, const ReadyInfo* ready = nullptr);
+            bool table_draw_id = false, const ReadyInfo* ready = nullptr,
+            Plan::VsRole vs_role = Plan::VsRole::Unknown);
 
     [[nodiscard]] bool Run(std::vector<u32>& out, Error* error);
 
@@ -232,10 +248,10 @@ private:
     [[nodiscard]] bool EmitGeometryStore(const Ir::Inst& inst, const Ir::MemInfo& mem);
     Sirit::Id LoadSubDword(const Ir::Inst& inst, const Ir::MemInfo& mem, Sirit::Id byte_address,
                            u32 bytes);
-    void StoreBufferDword(const Ir::Inst& inst, const Ir::MemInfo& mem, Sirit::Id byte_address,
-                          Sirit::Id value);
-    void StoreSubDword(const Ir::Inst& inst, const Ir::MemInfo& mem, Sirit::Id byte_address,
-                       u32 bytes, Sirit::Id value);
+    [[nodiscard]] bool StoreBufferDword(const Ir::Inst& inst, const Ir::MemInfo& mem,
+                                        Sirit::Id byte_address, Sirit::Id value);
+    [[nodiscard]] bool StoreSubDword(const Ir::Inst& inst, const Ir::MemInfo& mem,
+                                     Sirit::Id byte_address, u32 bytes, Sirit::Id value);
     /// A store under a narrowed EXEC writes only for the lanes the mask names: SPIR-V has no
     /// per-lane execution mask, so the store(s) go into a selection on the lane's bit. The
     /// register writeback is masked differently (LaneSelect), so this is the memory half.
@@ -246,6 +262,13 @@ private:
     [[nodiscard]] bool BeginExecGuard(const Ir::Inst& inst, const Ir::MemInfo& mem,
                                       Sirit::Id& merge, Sirit::Id* body = nullptr,
                                       Sirit::Id* from = nullptr);
+    /// Combined EXEC + arbitrary predicate guard (e.g. V2Table bounds check `in_range`).
+    /// Opens a selection branch whenever either `mem.exec_arg != Ir::NoArg` or `extra_cond` is
+    /// provided; refuses `table_loop_store` if an unconditional table bounds guard lands in a
+    /// loop header so the pipeline can fall back to set-0 descriptors.
+    [[nodiscard]] bool BeginStoreGuard(const Ir::Inst& inst, const Ir::MemInfo& mem,
+                                       Sirit::Id extra_cond, Sirit::Id& merge,
+                                       Sirit::Id* body = nullptr, Sirit::Id* from = nullptr);
     void EndExecGuard(Sirit::Id merge);
     /// Closes the guard and returns the atomic's old value for the active lanes, zero for the
     /// others, through an OpPhi in the merge block. Without a guard, `value` is returned as is.
@@ -336,9 +359,19 @@ private:
     Sirit::Id PagedRecordWord(u32 slot, u32 word);
     /// BB_V2_TABLE: a plan buffer read through the row's {u64 address; u32 size; u32 pad} entry,
     /// with the element's byte offset bounds-checked against the size (out of range reads zero).
+    [[nodiscard]] bool UsesTableBuffer(u32 slot) const noexcept {
+        return table_ && slot != Plan::NoSlot && slot < plan_.resources.size() &&
+               plan_.resources[slot].kind == Plan::ResourceKind::Buffer && !PagedSlot(slot);
+    }
     Sirit::Id LoadTableWord(u32 slot, Sirit::Id byte_address);
+    Sirit::Id LoadTableSubDword(u32 slot, Sirit::Id byte_address, u32 bytes);
+    Sirit::Id TableRangePointer(u32 slot, Sirit::Id byte_address, u32 bytes, Sirit::Id elem_type,
+                                Sirit::Id& in_range, bool require_dword_aligned = false);
     /// The dense index of a plan buffer slot among the plan's buffers (the row's entry order).
     [[nodiscard]] u32 TableBufferIndex(u32 slot) const;
+    /// The dense index of a plan buffer slot among the plan's Buffer resources: the
+    /// PushData::buf_offsets byte (BufferOffset) and the binders count buffers, not plan slots.
+    [[nodiscard]] u32 BufferOrdinal(u32 slot) const;
     Sirit::Id ImageCoordinate(const Ir::Inst& inst, const Ir::MemInfo& mem, bool arrayed,
                               const ImageSpecialization* spec, bool integer, u32 base,
                               bool cube_sample);
@@ -422,6 +455,18 @@ private:
     Sirit::Id FragmentInputValue(u32 vgpr);
     /// The barycentric builtin of one allocated prologue VGPR, as SPI_PS_INPUT_ADDR maps it.
     Sirit::Id FragmentBarycentricValue(spv::BuiltIn builtin, u32 comp);
+    /// The same value from SPV_KHR_fragment_shader_barycentric: BaryCoordKHR/BaryCoordNoPerspKHR
+    /// (component + 1: the KHR builtin is a vec3), OpInterpolateAtCentroid/AtSample for the
+    /// centroid/sample variants and FragCoord.w for the pull model, as the old backend's
+    /// EmitGetAttribute does for a host without SPV_AMD_shader_explicit_vertex_parameter.
+    Sirit::Id FragmentBarycentricKhr(BaryKind kind, u32 comp);
+    /// One component of one vertex's value of a PerVertex fragment input (the old backend's
+    /// GetAttribute(attribute, component, slot) on an array input).
+    Sirit::Id PerVertexInputF32(u32 attr, u32 component, u32 vertex);
+    /// The fragment stage's emulated clip distances: declares the Location 0 varying all other
+    /// inputs are shifted past and demotes every invocation whose distance is negative (the old
+    /// frontend's inject_clip_distance_attributes pass).
+    [[nodiscard]] bool EmitFragmentClipDistances();
     /// Resolves the interpolation qualifiers of the fragment program's V_INTERP_P2 instructions
     /// from their barycentric source VGPRs (the old translator's Info::fs_interpolation).
     [[nodiscard]] bool CollectInterpQualifiers();
@@ -457,6 +502,7 @@ private:
     /// write both varyings the fragment stage turns into the motion attachment (the old
     /// backend's EmitVertexMotion).
     [[nodiscard]] bool EmitVertexMotion();
+    [[nodiscard]] bool EmitVertexSceneJitter();
     [[nodiscard]] bool EmitFragmentMotion();
     /// The mod's statements in a new block exiting the program: reads gl_Position, runs the
     /// DSL's expressions, writes gl_Position back. The push block is declared here (its layout
@@ -471,6 +517,9 @@ private:
     Sirit::Id GeometryPosition(Sirit::Id vertex, u32 component);
     Sirit::Id GlInVar();
     Sirit::Id VertexOutput(u32 location);
+    /// A vertex output at exactly `location` (`shift` false) or one past it (the emulated clip
+    /// distance takes Location 0; the motion varyings keep theirs).
+    Sirit::Id VertexOutputAt(u32 location, bool shift);
     Sirit::Id MrtOutput(u32 target);
     Sirit::Id PositionOutput();
     Sirit::Id DepthOutput();
@@ -486,6 +535,20 @@ private:
     Sirit::Id SourcePresent(u32 mrt, u32 source, u32 exp_mask, bool compressed);
     void AddInterface(Sirit::Id var);
     Sirit::Id SubgroupLane();
+    bool SplitComputeWave() const { return stage_ == Stage::Compute && subgroup_size_ == 32; }
+    Sirit::Id LocalLinearId();
+    Sirit::Id WaveScratch();
+    Sirit::Id WaveLiveMask();
+    Sirit::Id WaveShuffle(Sirit::Id value, Sirit::Id lane);
+    Sirit::Id WaveBallot(Sirit::Id predicate);
+    void InitWaveSync();
+    void WaveRendezvous();
+    void CollectWaveMasks();
+    std::vector<u8> wave_masks_;
+    Sirit::Id live_mask_{};
+    Sirit::Id wave_scratch_{};
+    Sirit::Id wave_counters_{};
+    Sirit::Id wave_phase_{};
     /// Whether bit `lane` of the 64-lane mask is set, as one predicate per IR value and block:
     /// V_CNDMASK chains reuse the same EXEC/VCC mask hundreds of times in a block.
     Sirit::Id LaneBit(u32 mask_value);
@@ -526,6 +589,8 @@ private:
     const BindlessInfo* bindless_ = nullptr;
     /// BB_V2_BINDLESS_ALL: every sampled image kind has a set-1 array (ImageBindlessEligible).
     bool bindless_all_ = false;
+    /// BB_V2_JITTER_SHADER: scene vertex shader shifts gl_Position.xy by ndc * w from a BDA slot.
+    bool scene_jitter_enabled_ = false;
     /// BB_V2_TABLE: PushData, the V# addresses and their sizes come from the row named by the
     /// push constant; the module declares the set-2 table instead of the buffer descriptors.
     bool table_ = false;
@@ -618,11 +683,12 @@ private:
     /// The label instructions are emitted into now (an EXEC guard's merge, else the block's).
     [[nodiscard]] Sirit::Id CurrentLabel() const;
     bool EmitLaneRegion(const Ir::Inst& inst);
-    /// Whether lane regions become branches: not in the state machine (every block is a case)
+    /// Whether lane regions become branches: split compute must keep wave-exchange barriers
+    /// outside divergent lane control; not in the state machine (every block is a case)
     /// and not in hull/domain modules, whose addresses are rebuilt from cached terms at each
     /// access (spirv_tess.cpp), so a term cached in one region would be reused in the next.
     [[nodiscard]] bool LaneRegionsEmitted() const {
-        return !state_machine_ && stage_ != Stage::Hull && stage_ != Stage::Domain;
+        return !SplitComputeWave() && !state_machine_ && stage_ != Stage::Hull && stage_ != Stage::Domain;
     }
     std::vector<u32> ir_of_cfg_;
     std::vector<u32> cfg_of_ir_;

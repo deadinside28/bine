@@ -26,6 +26,7 @@
 #include "shader/v2/decode/mimg_modifiers.h"
 #include "shader/v2/ir/program.h"
 #include "shader/v2/plan/plan.h"
+#include "shader/v2/plan/upscale_hints.h"
 
 namespace Gcn {
 struct VsOutputControl;
@@ -596,6 +597,23 @@ inline constexpr std::array<std::array<float, 4>, 4> FragmentDefaultInputValues 
     std::array{1.0f, 1.0f, 1.0f, 1.0f},
 };
 
+/// The clip distances an NVIDIA host receives as a varying instead of the built-in (the old
+/// backend's runtime_info.h MaxEmulatedClipDistances: 4 of the 8 slots, the varying takes one
+/// location). Exported distances or user planes beyond the fourth are refused, not written out
+/// of the array.
+inline constexpr u32 EmulatedClipDistanceCount = 4;
+
+/// How the fragment module gets its interpolants. The old backend's `fs_interpolation` only has
+/// qualifiers; the extension that provides them decides the interface:
+/// `Amd` is SPV_AMD_shader_explicit_vertex_parameter (the I/J builtins and ExplicitInterpAMD),
+/// `Khr` is SPV_KHR_fragment_shader_barycentric (BaryCoordKHR and PerVertexKHR), `None` is a host
+/// with neither (nothing declares a barycentric; the pair keeps the old module).
+enum class BarycentricMode : unsigned char {
+    None,
+    Amd,
+    Khr,
+};
+
 /// One SPI_PS_INPUT_CNTL slot as the v2 fragment module needs it: the location the old module
 /// binds the interpolant at (SPI_PS_INPUT_CNTL_n.OFFSET) and the two flags that change what the
 /// old module reads instead of an interpolated value.
@@ -615,9 +633,10 @@ struct FragmentInput {
 /// prologue writes into the first VGPRs, the SPI_PS_INPUT_ENA values that fill an allocated slot
 /// with zero instead of the builtin, and the SPI_PS_INPUT_CNTL locations/defaults the VINTRP
 /// inputs are read from. All of it is module content, so a module cache key must include every
-/// field. `supports_amd` selects the barycentric builtins: the old prologue only writes them on
-/// hosts with SPV_AMD_shader_explicit_vertex_parameter, and a pair on another host keeps the old
-/// module (ShaderV2::PairCompatible).
+/// field. `barycentrics` selects the barycentric builtins (AMD's explicit vertex parameters or
+/// the KHR fragment barycentrics): the old prologue only writes them on hosts with one of the
+/// two, and a host with neither leaves those VGPRs as the undef the old prologue left (it
+/// interpolates the smooth input itself, so the partial is only named as a VINTRP source).
 struct FragmentStageInfo {
     bool persp_sample = false;   ///< SPI_PS_INPUT_ADDR allocations, in prologue order
     bool persp_center = false;
@@ -649,7 +668,24 @@ struct FragmentStageInfo {
     u32 num_samples = 1;              ///< only the coverage value, clamped to 1..16
     u32 num_inputs = 0;               ///< SPI_PS_IN_CONTROL.NUM_INTERP
     std::array<FragmentInput, 32> inputs{};
-    bool supports_amd = false; ///< SPV_AMD_shader_explicit_vertex_parameter for the barycentrics
+    /// SPV_AMD_shader_explicit_vertex_parameter (Amd), SPV_KHR_fragment_shader_barycentric
+    /// (Khr) or neither (None): which builtins the barycentric VGPRs come from, and whether a
+    /// per-vertex input is ExplicitInterpAMD or PerVertexKHR. Module content.
+    BarycentricMode barycentrics = BarycentricMode::None;
+    /// The host has barycentrics but no AMD explicit vertex parameters: V_INTERP_P1/P2
+    /// interpolate from the per-vertex values by hand (the old frontend's
+    /// needs_manual_interpolation, vector_interpolation.cpp), and every smooth interpolant is a
+    /// PerVertexKHR array. Module content.
+    bool manual_interpolation = false;
+    /// The host has no barycentrics (Pascal): the module scales a truncation of an interpolated
+    /// input by 1 + 2^-16 before it (the old backend's interpolated_integer_pass), so an integer
+    /// attribute NVIDIA interpolates to 0.99999994 still truncates to its vertex value. Module
+    /// content.
+    bool integer_interpolation_fix = false;
+    /// The vertex stage writes clip distances as a varying at Location 0 (the old backend's
+    /// needs_clip_distance_emulation): this module reads it, shifts every other input by one
+    /// location and demotes the invocation where a distance is negative. Module content.
+    bool clip_distance_emulation = false;
     bool motion_vectors = false; ///< object motion vectors (Shader::MotionVectors::Output)
     /// The plan's Image slots whose T# is not the default non-arrayed 2-D float form. Empty for
     /// the usual program: the generator then declares every image exactly as before.
@@ -734,10 +770,19 @@ struct VertexStageInfo {
     bool motion_vectors = false;
     u64 motion_params_address = 0;
     u64 motion_positions_address = 0;
+    /// BB_V2_JITTER_SHADER: per-pass NDC jitter vec2<f32> loaded from this BDA buffer and added to
+    /// gl_Position.xy * w in the vertex epilogue (after EmitVertexMotion) for Scene3D/Skybox stages.
+    bool scene_jitter = false;
+    u64 scene_jitter_address = 0;
     /// PA_CL_CLIP_CNTL.UCP_ENA: the user clip planes the draw enables (bits 0..5). The module
     /// writes dot(position, plane) into gl_ClipDistance[p], as the old frontend's
     /// LowerUserClipPlanes does (the plane's four raw float dwords are module content).
     u8 user_clip_plane_mask = 0;
+    /// The vertex stage writes clip distances as a varying at Location 0 instead of the built-in
+    /// (the old backend's needs_clip_distance_emulation): every other output moves one location
+    /// up and the module declares the varying even when no distance is written (the fragment
+    /// stage discards by its zero-initialised components). Module content.
+    bool clip_distance_emulation = false;
     std::array<std::array<u32, 4>, 6> user_clip_planes{};
     /// See FragmentStageInfo::images.
     std::vector<ImageSpecialization> images;
@@ -757,26 +802,26 @@ struct VertexStageInfo {
 /// to attribute location/component (see Shader::ParseCopyShader), the same information the old
 /// frontend's RingAccessElimination consumes (ir/passes/ring_access_elimination.cpp).
 ///
-/// `subgroup_size` is the device's subgroup size. DS_SWIZZLE_B32's bitmask mode permutes lanes
-/// inside each 32-lane half of a GCN wave; subgroup shuffles cannot cross a subgroup, so the
-/// lowering is only valid when the subgroup is exactly 32 or 64 lanes. With 64 both halves are
-/// in one subgroup and the index keeps them apart, with 32 each half is its own subgroup. The
-/// default 0 means "unknown" and refuses any program that uses DS_SWIZZLE_B32 (wave_size), as
-/// does any other size; the runtime must pass
-/// VkPhysicalDeviceSubgroupProperties::subgroupSize and only use such a pipeline when the
-/// subgroup supports VK_SUBGROUP_FEATURE_SHUFFLE_BIT in the shader's stage.
+/// `subgroup_size` is the actual pipeline stage's subgroup size (32 or 64). Graphics
+/// uses one subgroup as its logical wave: at size 32, EXEC/VCC have no upper-half lanes,
+/// MBCNT_HI contributes zero, and explicit cross-half ReadLane is refused. There is no Vulkan
+/// workgroup joining arbitrary graphics invocations into a guest wave64.
 ///
-/// DS_APPEND/DS_CONSUME are lowered with a subgroup ballot and a shuffle, and need a 64-lane
-/// subgroup (wave_size otherwise). Besides requiredSubgroupSize = 64, the runtime must only use
-/// such a pipeline when the stage supports VK_SUBGROUP_FEATURE_BALLOT_BIT and
-/// VK_SUBGROUP_FEATURE_SHUFFLE_BIT.
+/// Compute preserves the GCN wave64 at either size. At size 32, lane64 is linear
+/// LocalInvocationId modulo 64, and ballot/shuffle exchange through a separate Workgroup
+/// scratch array (4 bytes per invocation, padded to 64). This does not consume guest LDS
+/// addresses. Lane regions stay selects. Additional workgroup barriers require uniform
+/// control: a single logical wave is supported; multi-wave control with collectives is
+/// refused until workgroup uniformity can be proved. Straight-line multi-wave programs and
+/// programs without wave collectives are supported. DS_SWIZZLE stays within each 32-lane
+/// half, using the same exchange on split compute waves. Append/consume aggregate a whole
+/// logical wave before the elected lane updates GDS.
 ///
-/// A compute program additionally needs the dispatch register state (`compute`, required for
-/// Stage::Compute and ignored otherwise): LocalSize, the TGID SGPRs and the LDS window are all
-/// module content. The slice assumes a 64-lane wave, as the old pipeline does with
-/// VkPipelineShaderStageRequiredSubgroupSizeCreateInfo{64} (render/pipeline.cpp): the runtime
-/// must create the pipeline with requiredSubgroupSize = 64. On a device without subgroup-size
-/// control the compute program is refused (wave_size), not compiled for another wave size.
+/// A compute program requires dispatch state (`compute`): LocalSize, TGID SGPRs and the
+/// guest LDS window are module content. The runtime must match this size to the pipeline's
+/// actual subgroup requirement and account for the additional scratch in the shared-memory
+/// limit. Other sizes are refused. Native subgroup operations require the corresponding
+/// Vulkan subgroup feature bits in the stage.
 ///
 /// Stage::Export and Stage::Local build the vertex-class module of a geometry or hull pipeline
 /// (see IsVertexClass). Export writes gl_Position for the first 16 bytes of the ES ring and one
@@ -836,10 +881,12 @@ struct BindlessInfo {
                                       bool all);
 [[nodiscard]] BindlessInfo BindlessInfoFor(const Plan::Plan& plan);
 
-/// BB_V2_TABLE: the plan can read every V# buffer from the per-draw row: no buffer is written,
-/// no atomics, no formatted access (typed loads need a descriptor with a format), and the plan
-/// stays within AbiV2::TableBuffers. Images and samplers are unaffected.
-[[nodiscard]] bool TableCompatible(const Plan::Plan& plan);
+/// BB_V2_TABLE: the plan can read every V# buffer from the per-draw row: written/atomic
+/// accesses require `allow_writable` (range-guarded PhysicalStorageBuffer stores/atomics),
+/// formatted accesses require `allow_formatted` (SPIR-V buffer format unpacking via BDA), and
+/// the plan stays within AbiV2::TableBuffers. Images and samplers are unaffected.
+[[nodiscard]] bool TableCompatible(const Plan::Plan& plan, bool allow_writable = false,
+                                   bool allow_formatted = false);
 
 /// `program_hash` is the GCN program identity the caller caches the module under. A non-zero
 /// hash is written into the debug section as the OpSource file name
@@ -862,6 +909,7 @@ struct BindlessInfo {
                             const Inject::Program* injection = nullptr,
                             const BindlessInfo* bindless = nullptr, bool table = false,
                             bool table_draw_id = false, u64 program_hash = 0,
-                            const ReadyInfo* ready = nullptr);
+                            const ReadyInfo* ready = nullptr,
+                            Plan::VsRole vs_role = Plan::VsRole::Unknown);
 
 } // namespace GcnV2::Spirv

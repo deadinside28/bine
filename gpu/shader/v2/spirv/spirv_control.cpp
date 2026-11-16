@@ -368,9 +368,13 @@ bool Builder::CollectControl(const Cfg::Node& node) {
             }
             merge_owner_[node.merge] = node.block;
             controls_[node.block].selection_merge = node.merge;
-            controls_[node.block].loop_body_label = module_.OpLabel();
-            module_.Name(controls_[node.block].loop_body_label,
-                         "loop_sel_" + std::to_string(node.block));
+            // The loop split of this same header may already have allocated the label the
+            // block's instructions move into; one label holds both constructs.
+            if (controls_[node.block].loop_body_label.value == 0) {
+                controls_[node.block].loop_body_label = module_.OpLabel();
+                module_.Name(controls_[node.block].loop_body_label,
+                             "loop_sel_" + std::to_string(node.block));
+            }
         } else {
             if (!claim_merge(node.block, node.merge)) {
                 return false;
@@ -389,6 +393,25 @@ bool Builder::CollectControl(const Cfg::Node& node) {
         module_.Name(loop.continue_label, "continue_" + std::to_string(node.header));
         continue_labels_[node.header] = loop.continue_label;
         controls_[node.header].loop_header = node.header;
+        bool memory_guard = false;
+        const u32 ir = ir_of_cfg_[node.header];
+        if (ir != Ir::NoBlock) {
+            for (const auto& inst : program_.blocks[ir].insts) {
+                if ((inst.op == Ir::Op::ImageStore || inst.op == Ir::Op::ImageAtomic ||
+                     inst.op == Ir::Op::SharedStore) && inst.imm < program_.mem.size() &&
+                    program_.mem[inst.imm].exec_arg != Ir::NoArg)
+                    memory_guard = true;
+            }
+        }
+        if ((SplitComputeWave() || memory_guard) &&
+            controls_[node.header].loop_body_label.value == 0) {
+            // Rendezvous loops and memory EXEC guards need their own merge. Keep them inside
+            // the guest loop without moving its OpLoopMerge off the back-edge target. An If
+            // at this header may have allocated the same body label already.
+            controls_[node.header].loop_body_label = module_.OpLabel();
+            module_.Name(controls_[node.header].loop_body_label,
+                         "loop_wave_" + std::to_string(node.header));
+        }
     }
     for (const Cfg::Node& child : node.children) {
         if (!CollectControl(child)) {
@@ -547,7 +570,8 @@ void Builder::EmitTerminator(const Ir::Block& block) {
         if (split_loop) {
             // The loop merge is on the header block (EmitBlock); this one is the selection
             // header the split gave the block's own If. A one-target block needs no merge.
-            if (cfg.succ.size() == 2) {
+            if (cfg.succ.size() == 2 && controls_[cfg_block].selection_merge != Cfg::NoBlock &&
+                controls_[cfg_block].selection_merge != MergeOf(cfg_block)) {
                 module_.OpSelectionMerge(SelectionMergeLabel(cfg_block),
                                          spv::SelectionControlMask::MaskNone);
             }
