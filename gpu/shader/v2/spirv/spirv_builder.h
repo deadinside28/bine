@@ -5,6 +5,7 @@
 // failure carries the machine opcode or the memory kind that was outside the first slice.
 #pragma once
 
+#include <array>
 #include <map>
 #include <optional>
 #include <span>
@@ -109,6 +110,16 @@ private:
     /// True if an entry SSA value flows into any non-copy/bitcast instruction or branch mask.
     [[nodiscard]] bool EntryReachesLiveInst(u32 entry_id) const;
     void DeclareReadyReader();
+    /// BB_V2_READY_TYPED (spirv_ready_typed.cpp): the runtime data/number format and DST_SEL
+    /// decoder shared by Ready typed buffer loads and BB_V2_READY_VERTEX_PULL.
+    bool NeedsReadyTyped() const;
+    void DeclareReadyTyped();
+    Sirit::Id ReadyTypedLayoutCall(Sirit::Id v3, Sirit::Id override_fmt);
+    Sirit::Id ReadyTypedElement(const std::array<Sirit::Id, 4>& sharp, Sirit::Id offset,
+                                Sirit::Id readable, Sirit::Id override_fmt, Sirit::Id dst_sel,
+                                bool vertex_defaults);
+    Sirit::Id ReadyTypedLoad(const Ir::Inst& inst, const Ir::MemInfo& mem,
+                             const Plan::BufferFormat& format, u32 element_bytes);
     /// BB_V2_READY_VERTEX_PULL (spirv_vertex_pull.cpp): the fetch decoder function, and one
     /// pulled attribute's component (the V# read and the call cached per attribute).
     void DeclareVertexPull();
@@ -520,6 +531,8 @@ private:
     bool table_ = false;
     const ReadyInfo* ready_ = nullptr;
     Sirit::Id ready_read_fn_{};
+    Sirit::Id ready_typed_layout_fn_{};
+    Sirit::Id ready_typed_element_fn_{};
     Sirit::Id vertex_pull_fn_{};
     std::unordered_map<u32, Sirit::Id> pulled_values_; ///< by VertexStageInfo::pulled index
     Sirit::Id ready_image_table_var_{};
