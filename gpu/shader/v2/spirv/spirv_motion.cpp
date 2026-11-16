@@ -141,8 +141,8 @@ bool Builder::EmitVertexMotion() {
     const Sirit::Id valid =
         module_.OpSelect(f32_type, do_load, ConstF32(1.0f), ConstF32(0.0f));
     previous = module_.OpCompositeInsert(vec4, valid, previous, 2u);
-    module_.OpStore(VertexOutput(::Shader::MotionVectors::CurrentLocation), position);
-    module_.OpStore(VertexOutput(::Shader::MotionVectors::PreviousLocation), previous);
+    module_.OpStore(VertexOutputAt(::Shader::MotionVectors::CurrentLocation, false), position);
+    module_.OpStore(VertexOutputAt(::Shader::MotionVectors::PreviousLocation, false), previous);
     return true;
 }
 

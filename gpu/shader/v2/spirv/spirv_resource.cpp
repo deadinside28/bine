@@ -221,18 +221,22 @@ Sirit::Id Builder::BufferVar(u32 slot) {
     return var;
 }
 
+u32 Builder::BufferOrdinal(u32 slot) const {
+    u32 ordinal = 0;
+    for (u32 i = 0; i < slot && i < plan_.resources.size(); ++i) {
+        if (plan_.resources[i].kind == Plan::ResourceKind::Buffer) {
+            ++ordinal;
+        }
+    }
+    return ordinal;
+}
+
 u32 Builder::TableBufferIndex(u32 slot) const {
     if (slot >= plan_.resources.size()) {
         return ::Shader::AbiV2::TableBuffers;
     }
-    u32 index = 0;
-    for (u32 i = 0; i < slot; ++i) {
-        if (plan_.resources[i].kind == Plan::ResourceKind::Buffer) {
-            ++index;
-        }
-    }
     // The vertex stage's half comes first, then the fragment stage's.
-    return ::Shader::AbiV2::TableStageBase(stage_ == Stage::Vertex) + index;
+    return ::Shader::AbiV2::TableStageBase(stage_ == Stage::Vertex) + BufferOrdinal(slot);
 }
 
 Sirit::Id Builder::UserDataVar() {
@@ -579,14 +583,24 @@ bool BindlessCompatible(const Plan::Plan& plan, Stage stage,
            samplers <= ::Shader::AbiV2::BindlessMaxStageSamplers;
 }
 
-bool TableCompatible(const Plan::Plan& plan) {
+bool TableCompatible(const Plan::Plan& plan, bool allow_writable, bool allow_formatted) {
+    if (allow_writable) {
+        for (const auto& use : plan.dynamic) {
+            if (use.kind == Plan::ResourceKind::Buffer) {
+                return false;
+            }
+        }
+    }
     u32 buffers = 0;
+    u32 unsupported = 0;
+    if (!allow_writable) {
+        unsupported |= Plan::UsageWrite | Plan::UsageAtomic | Plan::UsageStore;
+    }
+    if (!allow_formatted) {
+        unsupported |= Plan::UsageFormatted;
+    }
     for (const auto& resource : plan.resources) {
         if (resource.kind == Plan::ResourceKind::Buffer) {
-            // A typed (formatted) load goes through the descriptor's format; a written or atomic
-            // V# would need a store path the table only reads. Those keep the descriptor.
-            constexpr u32 unsupported = Plan::UsageWrite | Plan::UsageAtomic | Plan::UsageStore |
-                                        Plan::UsageFormatted;
             if ((resource.usage & unsupported) != 0) {
                 return false;
             }

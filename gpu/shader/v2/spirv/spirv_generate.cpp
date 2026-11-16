@@ -106,14 +106,19 @@ Builder::Builder(const Ir::Program& program, const Cfg::Program& cfg,
                  bool buffer_offsets, const VertexStageInfo* vertex,
                  const FragmentStageInfo* fragment, const FloatModes* float_modes,
                  const Inject::Program* injection, const BindlessInfo* bindless, bool table,
-                 bool table_draw_id, const ReadyInfo* ready)
+                 bool table_draw_id, const ReadyInfo* ready, Plan::VsRole vs_role)
     : program_{program}, cfg_{cfg}, dominators_{dominators}, tree_{tree}, plan_{plan},
       stage_{stage}, program_hash_{program_hash}, exports_{exports},
       subgroup_size_{subgroup_size}, compute_{compute}, float_modes_{float_modes},
       geometry_{geometry}, tess_{tess}, vertex_{vertex}, fragment_{fragment},
       injection_{injection}, bindless_{bindless},
-      bindless_all_{fragment != nullptr && fragment->bindless_all}, table_{table},
-      ready_{ready}, table_draw_id_{table_draw_id && table}, user_data_binding_{user_data_binding},
+      bindless_all_{fragment != nullptr && fragment->bindless_all},
+      scene_jitter_enabled_{stage == Stage::Vertex && vertex != nullptr && vertex->scene_jitter &&
+                            vertex->scene_jitter_address != 0 && !vertex->clip_disabled &&
+                            (vs_role == Plan::VsRole::Scene3D ||
+                             vs_role == Plan::VsRole::Skybox)},
+      table_{table}, ready_{ready},
+      table_draw_id_{table_draw_id && table}, user_data_binding_{user_data_binding},
       binding_slot_{BindingSlot(stage)}, user_data_mask_{user_data_mask},
       user_data_vertex_{user_data_vertex}, buffer_offsets_{buffer_offsets},
       module_{0x00010300u}, ir_of_cfg_(cfg.blocks.size(), Ir::NoBlock),
@@ -425,6 +430,9 @@ bool Builder::MemorySupported(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     case Ir::MemKind::DataAppend:
     case Ir::MemKind::DataConsume: {
         const std::string_view name = MemName(program_, mem);
+        if (subgroup_size_ == 32 && stage_ == Stage::Fragment) {
+            return Fail("wave32_fragment_gds", "helper invocation cannot carry the counter update");
+        }
         if (name == "DS_ORDERED_COUNT") {
             // The ordered form has stronger ordering than the append counter; lowering it as a
             // plain atomic would lose that guarantee.
@@ -437,9 +445,9 @@ bool Builder::MemorySupported(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         if (fallback || plan_.resources[slot].kind != Plan::ResourceKind::Gds) {
             return Fail("gds_counter", std::string(name) + " without a GDS slot");
         }
-        // The counter update is one atomic per wave, reconstructed from a 64-lane ballot and
-        // the following MBCNT. GCN wave64 is a module assumption, like LDS and DS_SWIZZLE.
-        if (subgroup_size_ != 64) {
+        // The counter update follows the logical wave: native subgroup in graphics,
+        // native64 or paired32 in compute.
+        if (subgroup_size_ != 32 && subgroup_size_ != 64) {
             return Fail("wave_size", std::string(name));
         }
         return true;
@@ -600,11 +608,10 @@ bool Builder::CheckSupported() {
             // LocalSize, the TGID SGPRs and the LDS window are module content, not defaults.
             return Fail("compute_info", "missing COMPUTE_* register state");
         }
-        // GCN compute is a 64-lane wave and the old pipeline asks for it explicitly
-        // (pipeline.cpp Wave64); with any other subgroup the lane masks, MBCNT and the LDS
-        // layout would not match the hardware the program was written for.
-        if (subgroup_size_ != 64) {
-            return Fail("wave_size", "compute needs a 64-lane subgroup");
+        // Both native wave64 and paired wave32 keep the guest's 64-lane numbering.
+        // The latter uses workgroup scratch, with the control-flow gate below.
+        if (subgroup_size_ != 32 && subgroup_size_ != 64) {
+            return Fail("wave_size", "compute needs subgroup size 32 or 64");
         }
         u64 threads = 1;
         for (const u32 count : compute_->num_thread) {
@@ -625,6 +632,36 @@ bool Builder::CheckSupported() {
         }
         if (system > Ir::SgprCount) {
             return Fail("compute_userdata", std::to_string(compute_->user_data_dwords));
+        }
+    }
+    if (SplitComputeWave()) {
+        bool collective = plan_.swizzle_nodes != 0;
+        bool varying_control = false;
+        const auto check_control = [&](u32 id) {
+            if (id >= program_.values.size()) return;
+            const auto& value = program_.Value(id);
+            if (value.var == Ir::NoVar) return;
+            const auto kind = Ir::VariableOf(value.var).kind;
+            varying_control |= !value.uniform && (kind == Ir::VarKind::Scc ||
+                kind == Ir::VarKind::Exec || kind == Ir::VarKind::Vcc);
+        };
+        for (const auto& block : program_.blocks) {
+            for (const auto& phi : block.phis) check_control(phi.result);
+            for (const auto& inst : block.insts) {
+                check_control(inst.result);
+                collective |= inst.op == Ir::Op::Ballot || inst.op == Ir::Op::ReadLane ||
+                              inst.op == Ir::Op::ReadFirstLane || inst.op == Ir::Op::Barrier;
+                if (Ir::IsMemoryOp(inst.op) && inst.imm < program_.mem.size()) {
+                    const auto kind = program_.mem[inst.imm].kind;
+                    collective |= kind == Ir::MemKind::DataAppend || kind == Ir::MemKind::DataConsume;
+                }
+            }
+        }
+        // Lane regions remain selects in split compute. Scalar CFG conditions are uniform
+        // within the reconstructed GCN wave; different waves rendezvous independently.
+        // Refuse malformed/varying scalar control rather than spin on a missing partner.
+        if (collective && varying_control) {
+            return Fail("wave32_workgroup_control", "wave collective with varying scalar control");
         }
     }
     if (plan_.swizzle_nodes != 0 && subgroup_size_ != 32 && subgroup_size_ != 64) {
@@ -668,6 +705,17 @@ bool Builder::CheckSupported() {
                     inst.imm < program_.opaque_names.size() ? program_.opaque_names[inst.imm]
                                                             : "opaque";
                 return Fail("opaque_alu", name);
+            }
+            if (stage_ != Stage::Compute && subgroup_size_ == 32 && inst.op == Ir::Op::ReadLane) {
+                bool local = false;
+                if (inst.args.size() >= 2 && inst.args[1] < program_.values.size()) {
+                    const auto& value = program_.Value(inst.args[1]);
+                    if (value.kind == Ir::ValueKind::Inst && value.block < program_.blocks.size()) {
+                        const auto& def = program_.blocks[value.block].insts[value.index];
+                        local = def.op == Ir::Op::Const && (def.imm & 63u) < 32;
+                    }
+                }
+                if (!local) return Fail("wave32_readlane", "graphics source may name absent lane 32..63");
             }
             if (inst.op == Ir::Op::Nop) {
                 continue;
@@ -764,9 +812,8 @@ bool Builder::EmitBlock(const Ir::Block& block) {
     }
     if (!state_machine_ && block.cfg_block < controls_.size() &&
         controls_[block.cfg_block].loop_body_label.value != 0) {
-        // A loop header whose own If declares another selection merge: SPIR-V allows one merge
-        // instruction per block, so the header ends after its phis and the instructions move
-        // into a label inside the loop. Every edge that named this block now leaves from there.
+        // Keep the guest loop header separate from a nested selection or wave rendezvous.
+        // Every edge that named this block now leaves from its body label.
         module_.OpLoopMerge(MergeLabel(block.cfg_block), ContinueLabel(block.cfg_block),
                             spv::LoopControlMask::MaskNone);
         module_.OpBranch(controls_[block.cfg_block].loop_body_label);
@@ -822,7 +869,8 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
         }
         return false;
     }
-    const bool physical = vertex_motion || table_ || paged_compute || ready_ != nullptr;
+    const bool physical =
+        vertex_motion || scene_jitter_enabled_ || table_ || paged_compute || ready_ != nullptr;
     module_.SetMemoryModel(physical ? spv::AddressingModel::PhysicalStorageBuffer64
                                     : spv::AddressingModel::Logical,
                            spv::MemoryModel::GLSL450);
@@ -930,10 +978,24 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
     if (state_machine_) {
         DeclareStateMachine();
     }
+    if (SplitComputeWave()) {
+        InitWaveSync();
+    }
+    if (stage_ != Stage::Compute && subgroup_size_ == 32) {
+        CollectWaveMasks();
+        live_mask_ = BallotMask(ConstBool(true));
+    }
     for (u32 id = 0; id < program_.values.size(); ++id) {
         if (program_.Value(id).kind == Ir::ValueKind::Entry) {
             MaterializeEntry(id);
         }
+    }
+    if (!EmitFragmentClipDistances()) {
+        if (error != nullptr) {
+            error->reason = reason_;
+            error->detail = detail_;
+        }
+        return false;
     }
     if (stage_ == Stage::Vertex && table_draw_id_) {
         // BB_V2_TABLE_DRAW_ID: written once in the entry block, before any branch, so every
@@ -1224,11 +1286,11 @@ bool Generate(const Ir::Program& program, const Cfg::Program& cfg,
               const FragmentStageInfo* fragment, u32 user_data_mask, bool user_data_vertex,
               bool buffer_offsets, const FloatModes* float_modes,
               const Inject::Program* injection, const BindlessInfo* bindless, bool table,
-              bool table_draw_id, u64 program_hash, const ReadyInfo* ready) {
+              bool table_draw_id, u64 program_hash, const ReadyInfo* ready, Plan::VsRole vs_role) {
     Builder builder{program, cfg, dominators, tree, plan, stage, program_hash, exports,
                     subgroup_size, compute, geometry, tess, user_data_binding, user_data_mask,
                     user_data_vertex, buffer_offsets, vertex, fragment, float_modes, injection,
-                    bindless, table, table_draw_id, ready};
+                    bindless, table, table_draw_id, ready, vs_role};
     return builder.Run(out, error);
 }
 
