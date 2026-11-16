@@ -118,15 +118,27 @@ bool Builder::EmitBufferAtomic(const Ir::Inst& inst, const Ir::MemInfo& mem) {
                             mem.data_arg + data_words > inst.args.size())) {
         return Fail("memory_payload", std::string(name));
     }
-    const Sirit::Id buffer = BufferForMem(inst, mem);
-    if (buffer.value == 0) {
-        return Fail("dynamic_resource", std::string(name));
-    }
     const Sirit::Id address = BufferAddress(inst, mem);
-    const Sirit::Id index =
-        module_.OpShiftRightLogical(T(Basic::U32), AsU32(address), ConstU32(2));
-    const Sirit::Id pointer = module_.OpAccessChain(
-        Ptr(spv::StorageClass::StorageBuffer, T(Basic::U32)), buffer, ConstU32(0), index);
+    const u32 slot = MemSlot(inst);
+    const bool table_buf = UsesTableBuffer(slot);
+    Sirit::Id pointer{};
+    Sirit::Id in_range{};
+    if (table_buf) {
+        pointer = TableRangePointer(slot, address, 4u, T(Basic::U32), in_range,
+                                    /*require_dword_aligned=*/true);
+        if (pointer.value == 0) {
+            return false;
+        }
+    } else {
+        const Sirit::Id buffer = BufferForMem(inst, mem);
+        if (buffer.value == 0) {
+            return Fail("dynamic_resource", std::string(name));
+        }
+        const Sirit::Id index =
+            module_.OpShiftRightLogical(T(Basic::U32), AsU32(address), ConstU32(2));
+        pointer = module_.OpAccessChain(
+            Ptr(spv::StorageClass::StorageBuffer, T(Basic::U32)), buffer, ConstU32(0), index);
+    }
     // GCN atomics have no ordering beyond the instruction: relaxed, device scope for the
     // globally visible buffer. GLC selects the old-value result; SLC only widens the cache
     // level and needs no SPIR-V operand without the Vulkan memory model.
@@ -140,7 +152,8 @@ bool Builder::EmitBufferAtomic(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     Sirit::Id merge{};
     Sirit::Id body{};
     Sirit::Id from{};
-    if (!BeginExecGuard(inst, mem, merge, &body, &from)) {
+    if (!(table_buf ? BeginStoreGuard(inst, mem, in_range, merge, &body, &from)
+                    : BeginExecGuard(inst, mem, merge, &body, &from))) {
         return false;
     }
     Sirit::Id old{};

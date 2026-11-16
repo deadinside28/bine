@@ -45,18 +45,42 @@ Sirit::Id Builder::InterpInputVar(u32 location, InterpPrimary primary, InterpAux
         }
         return it->second;
     }
-    if (table_draw_id_ && location == ::Shader::AbiV2::TableRowLocation) {
+    // An emulated clip distance varying takes Location 0 (the old backend's cldist_attr0), so
+    // every interpolant is declared one location past the draw's SPI_PS_INPUT_CNTL.OFFSET.
+    const u32 declared =
+        location + (fragment_ != nullptr && fragment_->clip_distance_emulation ? 1u : 0u);
+    if (declared >= 32) {
+        // The shift takes one of the 32 vec4 locations; a game input at 31 would land at 32,
+        // which no Vulkan device has.
+        Fail("interp_location", std::to_string(location));
+        return Sirit::Id{};
+    }
+    if (table_draw_id_ && declared == ::Shader::AbiV2::TableRowLocation) {
         // The table row travels in this location; a game input here would collide with it (and
         // the pair is refused instead of guessing which one the validator would reject).
         Fail("table_row_location", std::to_string(location));
         return Sirit::Id{};
     }
-    const Sirit::Id type = Vec(T(Basic::F32), 4);
+    const Sirit::Id value_type = Vec(T(Basic::F32), 4);
+    const bool per_vertex = primary == InterpPrimary::PerVertex;
+    // A per-vertex input is the three vertices' values of one attribute (the old backend's
+    // input_params[slot].is_array); one location still matches the vertex stage's vec4 output.
+    const Sirit::Id type =
+        per_vertex ? module_.TypeArray(value_type, ConstU32(3u)) : value_type;
     const Sirit::Id pointer = Ptr(spv::StorageClass::Input, type);
     const Sirit::Id var = module_.AddGlobalVariable(pointer, spv::StorageClass::Input);
-    module_.Name(var, "param_in_" + std::to_string(location));
-    module_.Decorate(var, spv::Decoration::Location, location);
-    if (primary == InterpPrimary::NoPerspective) {
+    module_.Name(var, "param_in_" + std::to_string(declared));
+    module_.Decorate(var, spv::Decoration::Location, declared);
+    if (per_vertex) {
+        if (fragment_->barycentrics == BarycentricMode::Amd) {
+            module_.AddExtension("SPV_AMD_shader_explicit_vertex_parameter");
+            module_.Decorate(var, spv::Decoration::ExplicitInterpAMD);
+        } else {
+            module_.AddExtension("SPV_KHR_fragment_shader_barycentric");
+            module_.AddCapability(spv::Capability::FragmentBarycentricKHR);
+            module_.Decorate(var, spv::Decoration::PerVertexKHR);
+        }
+    } else if (primary == InterpPrimary::NoPerspective) {
         module_.Decorate(var, spv::Decoration::NoPerspective);
     } else if (primary == InterpPrimary::Flat) {
         module_.Decorate(var, spv::Decoration::Flat);
@@ -77,19 +101,6 @@ Sirit::Id Builder::InterpInputVar(u32 location, InterpPrimary primary, InterpAux
 }
 
 namespace {
-
-/// The barycentric attribute a fragment prologue VGPR holds (the old frontend's
-/// IterateBarycentrics order).
-enum class BaryKind : u8 {
-    Smooth,
-    SmoothCentroid,
-    SmoothSample,
-    NoPersp,
-    NoPerspCentroid,
-    NoPerspSample,
-    PullModel,
-    LineStipple,
-};
 
 /// The VGPRs SPI_PS_INPUT_ADDR allocates for barycentrics, in prologue order. The old prologue
 /// advances the destination VGPR past every allocation even when the host has no barycentric
@@ -153,6 +164,31 @@ bool BarycentricAt(const FragmentStageInfo& fs, u32 vgpr, BaryKind& kind, u32& c
     return false;
 }
 
+/// The AMD builtin a BaryKind reads (the SPV_AMD_shader_explicit_vertex_parameter form).
+spv::BuiltIn AmdBuiltin(BaryKind kind) {
+    switch (kind) {
+    case BaryKind::Smooth:
+        return spv::BuiltIn::BaryCoordSmoothAMD;
+    case BaryKind::SmoothCentroid:
+        return spv::BuiltIn::BaryCoordSmoothCentroidAMD;
+    case BaryKind::SmoothSample:
+        return spv::BuiltIn::BaryCoordSmoothSampleAMD;
+    case BaryKind::NoPersp:
+        return spv::BuiltIn::BaryCoordNoPerspAMD;
+    case BaryKind::NoPerspCentroid:
+        return spv::BuiltIn::BaryCoordNoPerspCentroidAMD;
+    case BaryKind::NoPerspSample:
+        return spv::BuiltIn::BaryCoordNoPerspSampleAMD;
+    case BaryKind::PullModel:
+        return spv::BuiltIn::BaryCoordPullModelAMD;
+    case BaryKind::LineStipple:
+        break;
+    }
+    // A line-stipple slot has no builtin (the emitter returns undef before asking); this is the
+    // component the frontend's vgpr_to_interp maps it to so the switch stays total.
+    return spv::BuiltIn::BaryCoordSmoothAMD;
+}
+
 /// The interpolation the old backend derives from a barycentric VGPR
 /// (vector_interpolation.cpp, InterpolationOf).
 void QualifierOf(BaryKind kind, InterpPrimary& primary, InterpAux& aux) {
@@ -207,16 +243,22 @@ bool Builder::CollectInterpQualifiers() {
         }
         const FragmentInput& input = fragment_->inputs[mem.attr];
         if (mem.interp_mode == 2) {
-            // V_INTERP_MOV_F32 reads one vertex's value. This module declares the slot as the
-            // host's Flat input, which is that value only for a FLAT_SHADE slot (the vertices
-            // agree there); without FLAT_SHADE the selected vertex and P0 have no host input.
+            // V_INTERP_MOV_F32 reads one vertex's value. A FLAT_SHADE slot takes the host's Flat
+            // input (the vertices agree there); without it only the per-vertex arrays hold the
+            // selected vertex and P0.
             if (input.is_default) {
                 // The old translator has no USE_DEFAULT branch in MOV: it does not declare the
                 // input, so the value cannot be named.
                 return Fail("interp_default_mov", std::to_string(mem.attr));
             }
             if (!input.is_flat) {
-                return Fail("interp_pervertex", std::to_string(mem.attr));
+                // A host with barycentrics reads the three per-vertex values itself
+                // (EmitInterp's manual path, the old frontend's V_INTERP_MOV_F32); there is no
+                // host interpolant to name, so the slot needs no qualifier.
+                if (!fragment_->manual_interpolation) {
+                    return Fail("interp_pervertex", std::to_string(mem.attr));
+                }
+                continue;
             }
             interp_qualifiers_[mem.attr] = {InterpPrimary::Flat, InterpAux::None};
             interp_qualifier_set_[mem.attr] = 1;
@@ -247,6 +289,48 @@ bool Builder::CollectInterpQualifiers() {
     return true;
 }
 
+bool Builder::EmitFragmentClipDistances() {
+    if (stage_ != Stage::Fragment || fragment_ == nullptr ||
+        !fragment_->clip_distance_emulation) {
+        return true;
+    }
+    // The vertex stage writes the emulated clip distances as one vec4 varying at Location 0
+    // (DistanceOutput): the old frontend's inject_clip_distance_attributes pass reads the same
+    // input and discards where a distance is negative. The zero-initialised vertex output is
+    // the "not outside" value for a distance the program does not write.
+    const Sirit::Id f32 = T(Basic::F32);
+    const Sirit::Id vec4 = Vec(f32, 4);
+    const Sirit::Id var = module_.AddGlobalVariable(Ptr(spv::StorageClass::Input, vec4),
+                                                   spv::StorageClass::Input);
+    module_.Name(var, "cldist_attr0");
+    module_.Decorate(var, spv::Decoration::Location, 0u);
+    AddInterface(var);
+    const Sirit::Id value = module_.OpLoad(vec4, var);
+    module_.AddExtension("SPV_EXT_demote_to_helper_invocation");
+    module_.AddCapability(spv::Capability::DemoteToHelperInvocation);
+    const Sirit::Id zero = ConstF32(0.0f);
+    Sirit::Id outside{};
+    for (u32 component = 0; component < EmulatedClipDistanceCount; ++component) {
+        const Sirit::Id distance = module_.OpCompositeExtract(f32, value, component);
+        const Sirit::Id beyond = module_.OpFOrdLessThan(T(Basic::Bool), distance, zero);
+        outside = outside.value == 0
+                      ? beyond
+                      : module_.OpLogicalOr(T(Basic::Bool), outside, beyond);
+    }
+    // One branch for all four planes, at the top of the program: a lane outside any of them
+    // becomes a helper invocation (the old backend's EmitDiscard), so the stores of this
+    // invocation are dropped while its derivatives stay defined for the active lanes.
+    const Sirit::Id outside_label{module_.OpLabel()};
+    const Sirit::Id merge_label{module_.OpLabel()};
+    module_.OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
+    module_.OpBranchConditional(outside, outside_label, merge_label);
+    AddLabel(outside_label);
+    module_.OpDemoteToHelperInvocationEXT();
+    module_.OpBranch(merge_label);
+    AddLabel(merge_label);
+    return true;
+}
+
 Sirit::Id Builder::FragmentBuiltin(spv::BuiltIn builtin, Sirit::Id type) {
     if (const auto it = fragment_builtin_vars_.find(u32(builtin));
         it != fragment_builtin_vars_.end()) {
@@ -261,6 +345,13 @@ Sirit::Id Builder::FragmentBuiltin(spv::BuiltIn builtin, Sirit::Id type) {
     case spv::BuiltIn::BaryCoordNoPerspSampleAMD:
     case spv::BuiltIn::BaryCoordPullModelAMD:
         module_.AddExtension("SPV_AMD_shader_explicit_vertex_parameter");
+        break;
+    case spv::BuiltIn::BaryCoordKHR:
+    case spv::BuiltIn::BaryCoordNoPerspKHR:
+        // The KHR barycentrics are one vec3 per (no-)perspective interpolation: three weights,
+        // while AMD's builtins carry the two the fragment prologue's I/J pair holds.
+        module_.AddExtension("SPV_KHR_fragment_shader_barycentric");
+        module_.AddCapability(spv::Capability::FragmentBarycentricKHR);
         break;
     case spv::BuiltIn::SampleId:
     case spv::BuiltIn::SampleMask:
@@ -319,6 +410,66 @@ Sirit::Id Builder::FragmentBarycentricValue(spv::BuiltIn builtin, u32 component)
     return AsU32(NoteType(module_.OpLoad(T(Basic::F32), pointer), T(Basic::F32)));
 }
 
+Sirit::Id Builder::FragmentBarycentricKhr(BaryKind kind, u32 component) {
+    if (kind == BaryKind::LineStipple) {
+        // The old prologue advances past the slot but writes nothing.
+        return Undef(T(Basic::U32));
+    }
+    const Sirit::Id f32 = T(Basic::F32);
+    const Sirit::Id vec3 = Vec(f32, 3);
+    const bool nopersp = kind == BaryKind::NoPersp || kind == BaryKind::NoPerspCentroid ||
+                         kind == BaryKind::NoPerspSample;
+    const Sirit::Id var = FragmentBuiltin(
+        nopersp ? spv::BuiltIn::BaryCoordNoPerspKHR : spv::BuiltIn::BaryCoordKHR, vec3);
+    if (kind == BaryKind::PullModel) {
+        // The old backend's pull model without AMD's builtins: FragCoord.w is 1/W, and the
+        // perspective barycentrics times it give I/W and J/W (component 2 is 1/W itself).
+        const Sirit::Id inv_w = FragCoordComponent(3u);
+        if (component >= 2) {
+            return AsU32(inv_w);
+        }
+        const Sirit::Id ij = NoteType(
+            module_.OpCompositeExtract(f32, module_.OpLoad(vec3, var), component + 1), f32);
+        // NoteType before AsU32, as in FragmentBarycentricValue: As cannot bitcast an id whose
+        // type it does not know, and an untracked float would reach the VGPR phis as a float.
+        return AsU32(NoteType(module_.OpFMul(f32, ij, inv_w), f32));
+    }
+    Sirit::Id value{};
+    if (kind == BaryKind::SmoothCentroid || kind == BaryKind::NoPerspCentroid) {
+        // The interpolant is the variable itself (the spec's OpInterpolateAtCentroid operand),
+        // as the old backend passes it.
+        module_.AddCapability(spv::Capability::InterpolationFunction);
+        value = module_.OpInterpolateAtCentroid(vec3, var);
+    } else if (kind == BaryKind::SmoothSample || kind == BaryKind::NoPerspSample) {
+        module_.AddCapability(spv::Capability::InterpolationFunction);
+        const Sirit::Id sample = module_.OpLoad(
+            T(Basic::U32), FragmentBuiltin(spv::BuiltIn::SampleId, T(Basic::U32)));
+        value = module_.OpInterpolateAtSample(vec3, var, sample);
+    } else {
+        value = module_.OpLoad(vec3, var);
+    }
+    // AMD's I/J pair is KHR's components 1 and 2: component 0 belongs to the vertex the GCN
+    // pair omits (the old backend adds one to the component for the KHR builtins).
+    return AsU32(NoteType(module_.OpCompositeExtract(f32, value, component + 1), f32));
+}
+
+Sirit::Id Builder::PerVertexInputF32(u32 attr, u32 component, u32 vertex) {
+    if (fragment_ == nullptr || attr >= fragment_->inputs.size() || component >= 4 ||
+        vertex >= 3) {
+        Fail("interp_attr", std::to_string(attr));
+        return Undef(T(Basic::F32));
+    }
+    const Sirit::Id var = InterpInputVar(fragment_->inputs[attr].location,
+                                         InterpPrimary::PerVertex, InterpAux::None);
+    if (var.value == 0) {
+        return Undef(T(Basic::F32));
+    }
+    const Sirit::Id pointer = module_.OpAccessChain(
+        Ptr(spv::StorageClass::Input, T(Basic::F32)), var, ConstU32(vertex),
+        ConstU32(component));
+    return NoteType(module_.OpLoad(T(Basic::F32), pointer), T(Basic::F32));
+}
+
 Sirit::Id Builder::FragCoordComponent(u32 component) {
     const Sirit::Id var = FragmentBuiltin(spv::BuiltIn::FragCoord, Vec(T(Basic::F32), 4));
     const Sirit::Id pointer =
@@ -355,16 +506,24 @@ Sirit::Id Builder::FragmentInputValue(u32 vgpr) {
     if (fragment_ == nullptr) {
         return Undef(u32_type);
     }
-    // A barycentric the module cannot fetch (no SPV_AMD_shader_explicit_vertex_parameter) has
-    // no equivalent value here: the old prologue writes one only when the host supports the AMD
-    // or the KHR builtins, and the KHR form (an array of vertex values) is not this interface.
-    // Refusing is cheaper than guessing; the pair keeps the old module.
-    const auto barycentric = [&](spv::BuiltIn builtin, u32 comp) -> Sirit::Id {
-        if (!fragment_->supports_amd) {
-            Fail("fragment_barycentric", std::to_string(vgpr));
+    // A barycentric the module cannot fetch (neither SPV_AMD_shader_explicit_vertex_parameter
+    // nor SPV_KHR_fragment_shader_barycentric) has no equivalent value here: the old prologue
+    // writes one only when the host has one of the two. It advances past the slot and leaves the
+    // VGPR as it was, and such a host interpolates the smooth input itself (the P1/P2 form loads
+    // the input and never reads the partial), so the VGPR is only ever named as a VINTRP source.
+    // Refusing here would cost every smooth fragment program on that host, which is exactly the
+    // Pascal case the interpolated-integer fix exists for; the old prologue's unread slot is an
+    // undef value, not an error.
+    const auto barycentric = [&](BaryKind bary_kind, u32 comp) -> Sirit::Id {
+        switch (fragment_->barycentrics) {
+        case BarycentricMode::Amd:
+            return FragmentBarycentricValue(AmdBuiltin(bary_kind), comp);
+        case BarycentricMode::Khr:
+            return FragmentBarycentricKhr(bary_kind, comp);
+        case BarycentricMode::None:
             return Undef(u32_type);
         }
-        return FragmentBarycentricValue(builtin, comp);
+        return Undef(u32_type);
     };
     BaryKind kind{};
     u32 component = 0;
@@ -372,19 +531,19 @@ Sirit::Id Builder::FragmentInputValue(u32 vgpr) {
     if (BarycentricAt(*fragment_, vgpr, kind, component, first)) {
         switch (kind) {
         case BaryKind::Smooth:
-            return barycentric(spv::BuiltIn::BaryCoordSmoothAMD, component);
+            return barycentric(BaryKind::Smooth, component);
         case BaryKind::SmoothCentroid:
-            return barycentric(spv::BuiltIn::BaryCoordSmoothCentroidAMD, component);
+            return barycentric(BaryKind::SmoothCentroid, component);
         case BaryKind::SmoothSample:
-            return barycentric(spv::BuiltIn::BaryCoordSmoothSampleAMD, component);
+            return barycentric(BaryKind::SmoothSample, component);
         case BaryKind::NoPersp:
-            return barycentric(spv::BuiltIn::BaryCoordNoPerspAMD, component);
+            return barycentric(BaryKind::NoPersp, component);
         case BaryKind::NoPerspCentroid:
-            return barycentric(spv::BuiltIn::BaryCoordNoPerspCentroidAMD, component);
+            return barycentric(BaryKind::NoPerspCentroid, component);
         case BaryKind::NoPerspSample:
-            return barycentric(spv::BuiltIn::BaryCoordNoPerspSampleAMD, component);
+            return barycentric(BaryKind::NoPerspSample, component);
         case BaryKind::PullModel:
-            return barycentric(spv::BuiltIn::BaryCoordPullModelAMD, component);
+            return barycentric(BaryKind::PullModel, component);
         case BaryKind::LineStipple:
             // The old prologue advances past the slot but writes nothing.
             return Undef(u32_type);
@@ -554,20 +713,33 @@ Sirit::Id Builder::GeometryPosition(Sirit::Id vertex, u32 component) {
 }
 
 Sirit::Id Builder::VertexOutput(u32 location) {
-    if (const auto it = vertex_outputs_.find(location); it != vertex_outputs_.end()) {
+    return VertexOutputAt(location, vertex_ != nullptr && vertex_->clip_distance_emulation);
+}
+
+Sirit::Id Builder::VertexOutputAt(u32 location, bool shift) {
+    // The emulated clip distance takes Location 0 (the old backend's cldist_attr0), so a game
+    // parameter is declared one location past its slot. The caller decides: the motion varyings
+    // keep their fixed locations so the fragment stage's matching inputs stay where they are.
+    const u32 declared = location + (shift ? 1u : 0u);
+    if (declared >= 32) {
+        // The emulated clip distance takes Location 0; a game output at 31 cannot move to 32.
+        Fail("vertex_output_location", std::to_string(location));
+        return Sirit::Id{};
+    }
+    if (const auto it = vertex_outputs_.find(declared); it != vertex_outputs_.end()) {
         return it->second;
     }
-    if (table_draw_id_ && location == ::Shader::AbiV2::TableRowLocation) {
+    if (table_draw_id_ && declared == ::Shader::AbiV2::TableRowLocation) {
         // A game export at the row location: the same refusal as the fragment input's.
-        Fail("table_row_location", std::to_string(location));
+        Fail("table_row_location", std::to_string(declared));
         return Sirit::Id{};
     }
     const Sirit::Id type = Vec(T(Basic::F32), 4);
     const Sirit::Id pointer = Ptr(spv::StorageClass::Output, type);
     const Sirit::Id var = module_.AddGlobalVariable(pointer, spv::StorageClass::Output);
-    module_.Name(var, "param_out_" + std::to_string(location));
-    module_.Decorate(var, spv::Decoration::Location, location);
-    vertex_outputs_.emplace(location, var);
+    module_.Name(var, "param_out_" + std::to_string(declared));
+    module_.Decorate(var, spv::Decoration::Location, declared);
+    vertex_outputs_.emplace(declared, var);
     AddInterface(var);
     return var;
 }
@@ -668,6 +840,24 @@ Sirit::Id Builder::DistanceOutput(bool cull) {
     if (output.value != 0) {
         return output;
     }
+    if (!cull && vertex_ != nullptr && vertex_->clip_distance_emulation) {
+        // A host without clip distances takes the four emulated ones as one varying at
+        // Location 0, as the old backend's cldist_attr0 does: the built-in has no support on
+        // such a driver, and the fragment stage reads the varying and demotes there
+        // (EmitFragmentClipDistances). Every other vertex output is one location past its slot
+        // (VertexOutput). The zero initializer makes a distance the shader does not write read
+        // zero ("not outside") instead of undefined.
+        const Sirit::Id type = Vec(T(Basic::F32), 4);
+        std::array<Sirit::Id, EmulatedClipDistanceCount> zeros;
+        zeros.fill(ConstF32(0.0f));
+        output = module_.AddGlobalVariable(Ptr(spv::StorageClass::Output, type),
+                                          spv::StorageClass::Output,
+                                          module_.ConstantComposite(type, zeros));
+        module_.Name(output, "cldist_attr0");
+        module_.Decorate(output, spv::Decoration::Location, 0u);
+        AddInterface(output);
+        return output;
+    }
     module_.AddCapability(cull ? spv::Capability::CullDistance : spv::Capability::ClipDistance);
     const Sirit::Id type = module_.TypeArray(T(Basic::F32), ConstU32(MaxDistanceOutputs));
     const Sirit::Id pointer = Ptr(spv::StorageClass::Output, type);
@@ -713,6 +903,10 @@ void Builder::AddInterface(Sirit::Id var) {
 }
 
 Sirit::Id Builder::SubgroupLane() {
+    if (SplitComputeWave()) {
+        return NoteType(module_.OpBitwiseAnd(T(Basic::U32), LocalLinearId(), ConstU32(63)),
+                        T(Basic::U32));
+    }
     if (subgroup_lane_var_.value == 0) {
         module_.AddCapability(spv::Capability::GroupNonUniform);
         const Sirit::Id pointer = Ptr(spv::StorageClass::Input, T(Basic::U32));
@@ -1059,11 +1253,15 @@ Sirit::Id Builder::MotionParam() {
 }
 
 Sirit::Id Builder::BufferOffset(u32 slot) {
-    // Shader::PushData::buf_offsets[slot]: the bytes below the storage alignment the descriptor
-    // could not express (the binder binds aligned down, the old backend adds the rest here too).
-    // The member is ten dwords; four byte offsets share one, so take the dword and shift. A
-    // vertex stage uses its own half of the array, like the old backend's vertex slots.
-    const u32 index = ::Shader::AbiV2::BufferOffsetIndexForSlot(binding_slot_, slot);
+    // Shader::PushData::buf_offsets[ordinal]: the bytes below the storage alignment the
+    // descriptor could not express (the binder binds aligned down, the old backend adds the rest
+    // here too). The index is the buffer's dense ordinal among the plan's Buffer resources, not
+    // its plan slot (images and samplers advance the slot past NUM_BUFFERS); the binder writes
+    // the same byte (DescriptorBinding::offset_index). The member is ten dwords; four byte
+    // offsets share one, so take the dword and shift. A vertex stage uses its own half of the
+    // array, like the old backend's vertex slots.
+    const u32 index =
+        ::Shader::AbiV2::BufferOffsetIndex(binding_slot_, BufferOrdinal(slot));
     Sirit::Id loaded{};
     if (table_) {
         // The row carries the same 40 bytes; only the first ten dwords were ever written.
@@ -1165,6 +1363,11 @@ bool Builder::EmitVertexEpilogue() {
                 if (((vertex_->user_clip_plane_mask >> plane) & 1u) == 0) {
                     continue;
                 }
+                if (vertex_->clip_distance_emulation && plane >= EmulatedClipDistanceCount) {
+                    // The emulated varying holds four distances (stage_v2_stage.cpp refuses a
+                    // larger mask); writing a fifth would leave the vector.
+                    return Fail("clip_plane_index", std::to_string(plane));
+                }
                 Sirit::Id distance{};
                 for (u32 component = 0; component < 4; ++component) {
                     const Sirit::Id value = module_.OpCompositeExtract(f32, position, component);
@@ -1230,7 +1433,37 @@ bool Builder::EmitVertexEpilogue() {
     // After the injection: the module stores the final position, so the vectors include a mod's
     // displacement. The previous value is the one this vertex stored last frame, with the
     // injection of that frame, which is what keeps a swaying mod's vectors consistent.
-    return EmitVertexMotion();
+    if (!EmitVertexMotion()) {
+        return false;
+    }
+    return EmitVertexSceneJitter();
+}
+
+bool Builder::EmitVertexSceneJitter() {
+    if (!scene_jitter_enabled_) {
+        return true;
+    }
+    const Sirit::Id f32 = T(Basic::F32);
+    const Sirit::Id vec4 = Vec(f32, 4);
+    const Sirit::Id f32_ptr = Ptr(spv::StorageClass::PhysicalStorageBuffer, f32);
+    const Sirit::Id jx_ptr =
+        module_.OpConvertUToPtr(f32_ptr, ConstU64(vertex_->scene_jitter_address));
+    const Sirit::Id jy_ptr =
+        module_.OpConvertUToPtr(f32_ptr, ConstU64(vertex_->scene_jitter_address + 4u));
+    const Sirit::Id jx = module_.OpLoad(f32, jx_ptr, spv::MemoryAccessMask::Aligned, 4u);
+    const Sirit::Id jy = module_.OpLoad(f32, jy_ptr, spv::MemoryAccessMask::Aligned, 4u);
+    const Sirit::Id pos = module_.OpLoad(vec4, PositionOutput());
+    const Sirit::Id px = module_.OpCompositeExtract(f32, pos, 0u);
+    const Sirit::Id py = module_.OpCompositeExtract(f32, pos, 1u);
+    const Sirit::Id pw = module_.OpCompositeExtract(f32, pos, 3u);
+    const Sirit::Id jx_w = module_.OpFMul(f32, jx, pw);
+    const Sirit::Id jy_w = module_.OpFMul(f32, jy, pw);
+    const Sirit::Id jpx = module_.OpFAdd(f32, px, jx_w);
+    const Sirit::Id jpy = module_.OpFAdd(f32, py, jy_w);
+    const Sirit::Id pos1 = module_.OpCompositeInsert(vec4, jpx, pos, 0u);
+    const Sirit::Id pos2 = module_.OpCompositeInsert(vec4, jpy, pos1, 1u);
+    module_.OpStore(PositionOutput(), pos2);
+    return true;
 }
 
 } // namespace GcnV2::Spirv

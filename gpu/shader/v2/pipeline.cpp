@@ -2,11 +2,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "shader/v2/pipeline.h"
 
+#include <atomic>
 #include <chrono>
+#include <cstdio>
 
 #include "shader/v2/cfg/cfg.h"
 #include "shader/v2/decode/decode.h"
 #include "shader/v2/ir/build.h"
+#include "shader/v2/ir/integer_interpolation.h"
 
 namespace GcnV2 {
 
@@ -91,10 +94,27 @@ Translation Translate(std::span<const u32> code, Spirv::Stage stage,
                       const Spirv::FloatModes* float_modes, const Inject::Program* injection,
                       bool bindless, bool table, bool table_draw_id,
                       const Spirv::TessellationInfo* tess, u64 program_hash,
+                      bool table_writable, bool table_fmt_null,
                       const Spirv::ReadyInfo* ready) {
     Translation out;
     if (!BuildFrontEnd(code, out)) {
         return out;
+    }
+    // The Pascal integer-interpolation fix: before the plan analyses see the program, a truncation
+    // of an interpolated fragment input gets the 1 + 2^-16 scale the old backend applies on hosts
+    // without barycentrics. A stage that does not need it keeps its IR unchanged (and its hash).
+    if (stage == Spirv::Stage::Fragment && fragment != nullptr &&
+        fragment->integer_interpolation_fix) {
+        const u32 patched = Ir::ApplyIntegerInterpolationFix(out.ir);
+        // The old backend's pass printed the same line for its first programs; it names the
+        // program a scaled module belongs to when a run is read afterwards.
+        if (patched != 0) {
+            static std::atomic<u32> logged{0};
+            if (logged.fetch_add(1) < 32) {
+                std::printf("Shader: v2 integer interpolation fix, %u truncations in %016llx\n",
+                            patched, static_cast<unsigned long long>(program_hash));
+            }
+        }
     }
     out.motion = Plan::AnalyzeMotionPlan(out.ir, out.plan);
     out.upscale = Plan::AnalyzeUpscale(out.ir, out.plan, stage, vertex, fragment);
@@ -117,7 +137,7 @@ Translation Translate(std::span<const u32> code, Spirv::Stage stage,
     // push offset 128 and is refused earlier; a compute module keeps its descriptors.
     out.table = table && injection == nullptr && (stage == Spirv::Stage::Vertex ||
                                                   stage == Spirv::Stage::Fragment) &&
-                Spirv::TableCompatible(out.plan);
+                Spirv::TableCompatible(out.plan, table_writable, table_fmt_null);
     out.table_draw_id = out.table && table_draw_id;
     Spirv::BindlessInfo bindless_info = Spirv::BindlessInfoFor(out.plan);
     Spirv::Error error;
@@ -126,7 +146,26 @@ Translation Translate(std::span<const u32> code, Spirv::Stage stage,
                          user_data_binding, vertex, fragment, user_data_mask, user_data_vertex,
                          buffer_offsets, float_modes, injection,
                          out.bindless ? &bindless_info : nullptr, out.table, out.table_draw_id,
-                         program_hash, ready)) {
+                         program_hash, ready, out.upscale.vs_role)) {
+        // If a writable V2Table module fails table guard/bounds lowering (for instance, a store
+        // or atomic inside a loop header or past table row bounds), fall back to set-0
+        // StorageBuffer descriptors for this program rather than refusing v2 translation.
+        if (out.table && (table_writable || error.reason == "table_loop_store")) {
+            out.table = false;
+            out.table_draw_id = false;
+            out.spirv.clear();
+            error = {};
+            if (Spirv::Generate(out.ir, out.cfg, out.dominators, out.tree, out.plan, stage,
+                                out.spirv, &error, exports, subgroup_size, compute, geometry, tess,
+                                user_data_binding, vertex, fragment, user_data_mask,
+                                user_data_vertex, buffer_offsets, float_modes, injection,
+                                out.bindless ? &bindless_info : nullptr, false, false,
+                                program_hash, ready, out.upscale.vs_role)) {
+                out.uses_flat_ud = error.uses_flat_ud;
+                out.ok = true;
+                return out;
+            }
+        }
         out.reason = error.reason.empty() ? "unknown" : error.reason;
         out.detail = Trim(error.detail);
         return out;
