@@ -744,6 +744,15 @@ void Builder::MaterializeEntry(u32 id) {
 }
 
 Sirit::Id Builder::VertexInputValue(u32 vgpr) {
+    if (vertex_ != nullptr && !vertex_->pulled.empty() && vertex_pull_fn_.value != 0) {
+        // BB_V2_READY_VERTEX_PULL: the same precedence over the loads the module makes itself.
+        for (u32 i = u32(vertex_->pulled.size()); i-- > 0;) {
+            const auto& a = vertex_->pulled[i];
+            if (vgpr >= a.dest_vgpr && vgpr - a.dest_vgpr < 4) {
+                return PulledVertexComponent(i, vgpr - a.dest_vgpr);
+            }
+        }
+    }
     if (vertex_ != nullptr) {
         // The fetch shader's stores win over the prologue: a program's first reads see the
         // attribute the V# load wrote, and an attribute that overlaps v0..v3 hides the id the

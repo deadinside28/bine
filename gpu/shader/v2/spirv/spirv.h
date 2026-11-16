@@ -672,6 +672,24 @@ struct VertexInputAttribute {
     bool operator==(const VertexInputAttribute&) const noexcept = default;
 };
 
+/// BB_V2_READY_VERTEX_PULL: one fetch-shader attribute the Ready vertex module loads itself
+/// through the guest page table instead of a Vulkan vertex input. Everything here is fetch-shader
+/// code (where the V# lives, the load's offset, index and typed format), never V# contents: the
+/// module reads the V# at run time and decodes its data/number format and DST_SEL, so one module
+/// serves every vertex format and needs no per-draw vertex state on the CPU (the same property
+/// a precompiled or device-generated draw needs).
+struct PulledVertexAttribute {
+    u8 dest_vgpr = 0;     ///< first VGPR the fetch shader writes (four dwords)
+    u8 sgpr_base = 0;     ///< user-data register pair holding the V# table pointer
+    u8 dword_offset = 0;  ///< the V#'s dword offset in that table
+    u8 inst_offset = 0;   ///< the load's byte offset
+    u8 instance_data = 0; ///< Shader::Gcn::VertexAttribute::InstanceIdType
+    u8 data_format = 0;   ///< typed load (TBUFFER): the instruction's formats, else 0
+    u8 num_format = 0;
+
+    bool operator==(const PulledVertexAttribute&) const noexcept = default;
+};
+
 /// The vertex program's draw state besides its code: the fetch attributes (input locations,
 /// types, conversions) and the old frontend's prologue and epilogue registers. All of it is
 /// module content, so a module cache key must include every field.
@@ -679,6 +697,9 @@ struct VertexStageInfo {
     static constexpr u32 NoSgpr = ~0u;
 
     std::vector<VertexInputAttribute> attributes;
+    /// BB_V2_READY_VERTEX_PULL (Ready modules only): the fetch attributes loaded by the module
+    /// itself; `attributes` is empty then and the module declares no vertex inputs.
+    std::vector<PulledVertexAttribute> pulled;
     u32 num_input_vgprs = 0;       ///< VGPR_COMP_CNT: v0..v3 are written up to this count
     u32 step_rate_0 = 0;           ///< VGT_INSTANCE_STEP_RATE_0 (v1)
     u32 step_rate_1 = 0;           ///< VGT_INSTANCE_STEP_RATE_1 (v2)
