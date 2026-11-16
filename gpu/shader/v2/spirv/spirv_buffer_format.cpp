@@ -154,10 +154,11 @@ bool Builder::BeginStoreGuard(const Ir::Inst& inst, const Ir::MemInfo& mem, Siri
         return Fail("exec_mask", "divergent store outside a block");
     }
     const Ir::Block& block = program_.blocks[current_block_];
-    if (IsLoopHeader(block.cfg_block)) {
-        // The merge label becomes the block's predecessor in its successors' phis, so a guard
-        // in a loop header would move OpLoopMerge out of the header. Refuse rather than leave a
-        // store that writes for the whole wave or past the buffer end.
+    if (IsLoopHeader(block.cfg_block) &&
+        controls_[block.cfg_block].loop_body_label.value == 0) {
+        // Without a separate body label a guard would move OpLoopMerge off the back-edge
+        // target. Refuse rather than leave a store that writes for the whole wave or past
+        // the buffer end. Split headers retain their loop merge and can host this guard.
         if (has_exec) {
             return Fail("exec_mask", "divergent store in a loop header");
         }
