@@ -398,6 +398,9 @@ void Builder::DeclareReadyReader() {
             store_ctrl(2, params[0]);
             store_ctrl(3, params[1]);
             store_ctrl(4, spec_param);
+            store_ctrl(12, ctrl_epoch);
+            store_ctrl(13, params[2]);
+            store_ctrl(14, params[3]);
             module_.OpBranch(first_merge);
 
             module_.AddLabel(first_merge);
