@@ -4,7 +4,26 @@
 #include "shader/profile.h"
 #include "shader/v2/spirv/spirv_builder.h"
 
+#include <string>
+
 namespace GcnV2::Spirv {
+namespace {
+/// BB_V2_READY_CENSUS: the detail names one class the census counts, so the refusal string must
+/// start with a stable token (the first flag in the list is the class, the rest is context).
+std::string BufferUsageDetail(u32 usage) {
+    std::string detail;
+    const auto add = [&](const char* name) {
+        if (!detail.empty()) detail += ",";
+        detail += name;
+    };
+    if ((usage & Plan::UsageWrite) != 0) add("write");
+    if ((usage & Plan::UsageStore) != 0) add("store");
+    if ((usage & Plan::UsageAtomic) != 0) add("atomic");
+    if ((usage & Plan::UsageFormatted) != 0) add("formatted");
+    if ((usage & Plan::UsageTyped) != 0) add("typed");
+    return "usage=" + detail;
+}
+} // namespace
 
 bool Builder::CheckReady() {
     if ((stage_ != Stage::Vertex && stage_ != Stage::Fragment) || table_ ||
@@ -17,29 +36,55 @@ bool Builder::CheckReady() {
             continue; // S_LOAD addresses are evaluated from SSA, including nested SRT pointers.
         }
         if (resource.kind == Plan::ResourceKind::Buffer) {
-            if (resource.source_count != 4 ||
-                (resource.usage & (Plan::UsageWrite | Plan::UsageStore | Plan::UsageAtomic |
-                                   Plan::UsageFormatted | Plan::UsageTyped)) != 0) {
-                return Fail("ready_resource", "Ready subset accepts only read-only raw buffers");
+            if (resource.source_count != 4) {
+                return Fail("ready_resource",
+                            "v#-words=" + std::to_string(resource.source_count));
+            }
+            const u32 bad_usage = resource.usage & (Plan::UsageWrite | Plan::UsageStore |
+                                                    Plan::UsageAtomic | Plan::UsageFormatted |
+                                                    Plan::UsageTyped);
+            if (bad_usage != 0) {
+                const char* const cls =
+                    (bad_usage & Plan::UsageWrite) != 0     ? "v#-write"
+                    : (bad_usage & Plan::UsageStore) != 0   ? "v#-store"
+                    : (bad_usage & Plan::UsageAtomic) != 0  ? "v#-atomic"
+                    : (bad_usage & Plan::UsageFormatted) != 0 ? "v#-formatted"
+                                                              : "v#-typed";
+                return Fail("ready_resource",
+                            std::string(cls) + " " + BufferUsageDetail(bad_usage));
             }
             continue;
         }
         if (ready_->allow_images && resource.kind == Plan::ResourceKind::Sampler) {
             if (resource.source_count != 4) {
-                return Fail("ready_resource", "Ready sampler requires a 4-word S#");
+                return Fail("ready_resource",
+                            "s#-words=" + std::to_string(resource.source_count));
             }
             continue;
         }
         if (ready_->allow_images && resource.kind == Plan::ResourceKind::Image) {
-            if (resource.source_count != 8 ||
-                (resource.usage & (Plan::UsageWrite | Plan::UsageStore | Plan::UsageAtomic)) != 0 ||
-                IsStorageImageUsage(resource) ||
-                !ImageBindlessEligible(resource, ImageSpec(resource.slot), true)) {
-                return Fail("ready_resource", "Ready images accept only read-only sampled T#");
+            if (resource.source_count != 8) {
+                return Fail("ready_resource",
+                            "t#-words=" + std::to_string(resource.source_count));
+            }
+            if ((resource.usage & Plan::UsageWrite) != 0) {
+                return Fail("ready_resource", "t#-write");
+            }
+            if ((resource.usage & Plan::UsageStore) != 0) {
+                return Fail("ready_resource", "t#-store");
+            }
+            if ((resource.usage & Plan::UsageAtomic) != 0) {
+                return Fail("ready_resource", "t#-atomic");
+            }
+            if (IsStorageImageUsage(resource)) {
+                return Fail("ready_resource", "t#-storage");
+            }
+            if (!ImageBindlessEligible(resource, ImageSpec(resource.slot), true)) {
+                return Fail("ready_resource", "t#-bindless");
             }
             continue;
         }
-        return Fail("ready_resource", "Ready subset accepts only read-only raw buffers");
+        return Fail("ready_resource", std::string("kind=") + Plan::ResourceKindName(resource.kind));
     }
     for (u32 mem_idx = 0; mem_idx < program_.mem.size(); ++mem_idx) {
         const auto& mem = program_.mem[mem_idx];
