@@ -1789,6 +1789,10 @@ bool Builder::EmitShared(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     const u32 scale = bytes * (stride ? 64u : 1u);
     const std::vector<u32> results = MemResults(inst.imm);
     if (store) {
+        Sirit::Id merge;
+        if (!BeginExecGuard(inst, mem, merge)) {
+            return false;
+        }
         const u32 lane_words = element_words;
         u32 data = mem.data_arg;
         for (u32 lane = 0; lane < lanes; ++lane) {
@@ -1807,6 +1811,7 @@ bool Builder::EmitShared(const Ir::Inst& inst, const Ir::MemInfo& mem) {
             }
             data += lane_words;
         }
+        EndExecGuard(merge);
         return true;
     }
     for (u32 lane = 0; lane < lanes; ++lane) {
