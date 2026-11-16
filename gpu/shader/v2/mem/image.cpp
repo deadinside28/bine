@@ -106,6 +106,13 @@ void Emitter::EmitImageMemory(const GcnV2::Inst& inst) {
     }
 
     const u32 vdata = inst.dst[0].code;
+    if ((info.kind == MemKind::ImageStore || info.kind == MemKind::ImageAtomic) &&
+        block != nullptr && block->divergent) {
+        // Lane regions may lower to selects (paired compute waves, for example). Memory
+        // side effects still need their own EXEC operand, just like buffer stores/atomics.
+        info.exec_arg = u8(args.size());
+        args.push_back(Exec());
+    }
     if (info.kind == MemKind::ImageStore) {
         info.data_words = u8(std::popcount(mimg.dmask));
         info.words = 0;

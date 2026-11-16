@@ -393,10 +393,20 @@ bool Builder::CollectControl(const Cfg::Node& node) {
         module_.Name(loop.continue_label, "continue_" + std::to_string(node.header));
         continue_labels_[node.header] = loop.continue_label;
         controls_[node.header].loop_header = node.header;
-        if (SplitComputeWave() && controls_[node.header].loop_body_label.value == 0) {
-            // A wave rendezvous adds its own loop. Keep those loops inside the guest loop,
-            // rather than moving its OpLoopMerge away from the back-edge target. An If at
-            // this header may have allocated the same body label already.
+        bool image_guard = false;
+        const u32 ir = ir_of_cfg_[node.header];
+        if (ir != Ir::NoBlock) {
+            for (const auto& inst : program_.blocks[ir].insts) {
+                if ((inst.op == Ir::Op::ImageStore || inst.op == Ir::Op::ImageAtomic) &&
+                    inst.imm < program_.mem.size() && program_.mem[inst.imm].exec_arg != Ir::NoArg)
+                    image_guard = true;
+            }
+        }
+        if ((SplitComputeWave() || image_guard) &&
+            controls_[node.header].loop_body_label.value == 0) {
+            // Rendezvous loops and image EXEC guards need their own merge. Keep them inside
+            // the guest loop without moving its OpLoopMerge off the back-edge target. An If
+            // at this header may have allocated the same body label already.
             controls_[node.header].loop_body_label = module_.OpLabel();
             module_.Name(controls_[node.header].loop_body_label,
                          "loop_wave_" + std::to_string(node.header));
