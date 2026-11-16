@@ -8,8 +8,9 @@ void Builder::CollectWaveMasks() {
     wave_masks_.assign(program_.values.size(), 0);
     for (u32 i = 0; i < program_.values.size(); ++i) {
         const auto& value = program_.Value(i);
-        wave_masks_[i] = value.var == Ir::VariableId(Ir::VarKind::Exec, 0) ||
-                         value.var == Ir::VariableId(Ir::VarKind::Vcc, 0);
+        // VCC is also an ordinary scalar register pair. Only ballot-derived VCC values
+        // are masks: treating a scalar VCC_HI loop counter as a mask pins it to zero.
+        wave_masks_[i] = value.var == Ir::VariableId(Ir::VarKind::Exec, 0);
     }
     // Saved EXEC masks live in SGPRs and still feed SCC-based waterfall loops. Follow their
     // mask operations too; plain 64-bit addresses and counters must retain their full width.
