@@ -532,7 +532,7 @@ bool Builder::DeclareResources() {
             }
             if (IsStorageImageUsage(resource) ||
                 !ImageBindlessEligible(resource, ImageSpec(resource.slot), true)) {
-                return Fail("ready_resource", "Ready images must be sampled bindless-eligible");
+                return Fail("ready_resource", "t#-bindless");
             }
             const auto kind = BindlessImageKindOf(resource, ImageSpec(resource.slot));
             const Sirit::Id type = ImageType(resource);
