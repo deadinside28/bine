@@ -118,6 +118,9 @@ constexpr u32 FlatStageBit(u32 sw_stage) noexcept {
     return 1u << (FlatStageShift + sw_stage);
 }
 inline constexpr u32 ReadyStageBit = 1u << 29;
+/// BB_V2_READY_VERTEX_PULL: the Ready vertex module loads its fetch attributes itself; the
+/// pipeline has no vertex input and its draws bind no vertex buffers.
+inline constexpr u32 VertexPullStageBit = 1u << 28;
 inline constexpr u32 TableSet = 2;
 inline constexpr u32 TableBinding = 0;
 /// Entries in one row: the vertex stage's buffers first, then the fragment stage's, so one

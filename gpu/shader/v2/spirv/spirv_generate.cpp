@@ -914,6 +914,12 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
     fn_type_ = module_.TypeFunction(void_type);
     if (ready_ != nullptr) {
         DeclareReadyReader();
+        if (stage_ == Stage::Vertex && vertex_ != nullptr && !vertex_->pulled.empty()) {
+            DeclareVertexPull();
+        }
+    } else if (vertex_ != nullptr && !vertex_->pulled.empty()) {
+        // Pulled attributes read through the Ready page table; no other module has one.
+        Fail("vertex_pull_mode", "pulled vertex attributes need a Ready module");
     }
     main_fn_ = module_.OpFunction(void_type, spv::FunctionControlMask::MaskNone, fn_type_);
     module_.Name(main_fn_, "main");

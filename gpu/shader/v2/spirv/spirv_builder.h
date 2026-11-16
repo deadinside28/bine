@@ -109,6 +109,10 @@ private:
     /// True if an entry SSA value flows into any non-copy/bitcast instruction or branch mask.
     [[nodiscard]] bool EntryReachesLiveInst(u32 entry_id) const;
     void DeclareReadyReader();
+    /// BB_V2_READY_VERTEX_PULL (spirv_vertex_pull.cpp): the fetch decoder function, and one
+    /// pulled attribute's component (the V# read and the call cached per attribute).
+    void DeclareVertexPull();
+    Sirit::Id PulledVertexComponent(u32 attribute, u32 component);
     Sirit::Id ReadyPush();
     Sirit::Id ReadyPushWord(u32 member);
     Sirit::Id ReadyRead(Sirit::Id address, u32 bytes = 4);
@@ -516,6 +520,8 @@ private:
     bool table_ = false;
     const ReadyInfo* ready_ = nullptr;
     Sirit::Id ready_read_fn_{};
+    Sirit::Id vertex_pull_fn_{};
+    std::unordered_map<u32, Sirit::Id> pulled_values_; ///< by VertexStageInfo::pulled index
     Sirit::Id ready_image_table_var_{};
     Sirit::Id ready_sampler_table_var_{};
     Sirit::Id ready_control_var_{};
