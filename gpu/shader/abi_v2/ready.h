@@ -35,7 +35,7 @@ inline constexpr u32 ReadySamplerCapacity = ReadySamplerSets * ReadySamplerWays;
 
 inline constexpr u32 ReadyImageEntryDwords = 12;   ///< 48 bytes
 inline constexpr u32 ReadySamplerEntryDwords = 8;  ///< 32 bytes
-inline constexpr u32 ReadyControlDwords = 12;      ///< 48 bytes
+inline constexpr u32 ReadyControlDwords = 16;      ///< 64 bytes
 
 /// Entry flags (ReadyImageEntry::flags / ReadySamplerEntry::flags).
 inline constexpr u32 ReadyEntryValid = 1u << 0;
@@ -94,7 +94,7 @@ struct ReadySamplerEntry {
 };
 static_assert(sizeof(ReadySamplerEntry) == ReadySamplerEntryDwords * sizeof(u32));
 
-/// 48-byte GPU control & miss-feedback buffer (12 x u32 at Set 2 binding 3).
+/// 64-byte GPU control & miss-feedback buffer (16 x u32 at Set 2 binding 3).
 struct ReadyControlBuffer {
     u32 miss_count = 0;                          ///< word 0: atomicAdd(1u) on T#/S# miss in verify
     u32 miss_kind = 0;                           ///< word 1: ReadyMissImage / ReadyMissSampler
@@ -108,6 +108,10 @@ struct ReadyControlBuffer {
     u32 reserved = 0;                            ///< word 9: alignment padding
     u32 zero_bda_lo = 0;                         ///< word 10: zero buffer BDA low
     u32 zero_bda_hi = 0;                         ///< word 11: zero buffer BDA high
+    u32 miss_epoch = 0;                          ///< word 12: push table_epoch of the missed lookup
+    u32 miss_word2 = 0;                          ///< word 13: missed sharp word 2
+    u32 miss_word3 = 0;                          ///< word 14: missed sharp word 3
+    u32 reserved2 = 0;                           ///< word 15: alignment padding
 };
 static_assert(sizeof(ReadyControlBuffer) == ReadyControlDwords * sizeof(u32));
 
