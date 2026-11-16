@@ -914,6 +914,9 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
     fn_type_ = module_.TypeFunction(void_type);
     if (ready_ != nullptr) {
         DeclareReadyReader();
+        if (NeedsReadyTyped()) {
+            DeclareReadyTyped();
+        }
         if (stage_ == Stage::Vertex && vertex_ != nullptr && !vertex_->pulled.empty()) {
             DeclareVertexPull();
         }

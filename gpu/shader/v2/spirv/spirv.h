@@ -45,6 +45,13 @@ struct ReadyInfo {
     bool verify = false;
 };
 
+/// BB_V2_READY_TYPED: the shared runtime typed-buffer decoder (spirv_ready_typed.cpp) lowers
+/// every format the translation-time formatted-load path lowers except SnormNz and Ubnorm.
+/// The values match the old path; the only differences are the 2_10_10_10 SNORM saturation at
+/// -1 (UnpackSnorm's rule, which the vertex pull also uses) and an unobservable ufloat NaN
+/// payload.
+[[nodiscard]] bool ReadyTypedFormatDecodable(const Plan::BufferFormat& format);
+
 enum class Stage : u8 {
     Vertex,
     Fragment,
