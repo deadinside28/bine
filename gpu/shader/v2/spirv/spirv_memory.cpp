@@ -1487,8 +1487,13 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
                 integer_store);
             components.assign(stored.begin(), stored.end());
         }
+        Sirit::Id merge{};
+        if (!BeginExecGuard(inst, mem, merge)) {
+            return false;
+        }
         module_.OpImageWrite(image, coordinate,
                              module_.OpCompositeConstruct(Vec(sampled_type, 4), components));
+        EndExecGuard(merge);
         return true;
     }
     return Fail("image_kind", "unsupported image operation");
@@ -1586,6 +1591,10 @@ bool Builder::EmitImageAtomic(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         const Sirit::Id raw = Value(inst.args[mem.data_arg + arg]);
         return sint ? AsI32(raw) : AsU32(raw);
     };
+    Sirit::Id merge{}, body{}, from{};
+    if (!BeginStoreGuard(inst, mem, {}, merge, &body, &from)) {
+        return false;
+    }
     Sirit::Id old{};
     switch (op) {
     case Op::Swap:
@@ -1633,7 +1642,10 @@ bool Builder::EmitImageAtomic(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     }
     const std::vector<u32> results = MemResults(inst.imm);
     if (!results.empty() && results[0] != Ir::NoValue) {
-        SetValue(results[0], ImageResultBits(old, spec), T(Basic::U32));
+        SetValue(results[0], EndExecGuardValue(merge, body, from, ImageResultBits(old, spec)),
+                 T(Basic::U32));
+    } else {
+        EndExecGuard(merge);
     }
     return true;
 }
