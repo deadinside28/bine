@@ -460,6 +460,33 @@ bool Builder::EmitFormattedBufferLoad(const Ir::Inst& inst, const Ir::MemInfo& m
     if (layout.components == 0) {
         return Fail("buffer_form", "unsupported data format");
     }
+    if (ready_ != nullptr) {
+        // BB_V2_READY_TYPED: the module reads the element through the guest page table and
+        // decodes the instruction's dfmt/nfmt at run time (spirv_ready_typed.cpp), so one
+        // module serves every draw of the program. A BUFFER_*_FORMAT_* load would need the V#'s
+        // draw-state format; the Ready gate keeps refusing it.
+        if ((mem.flags & Ir::MemTyped) == 0) {
+            return Fail("ready_typed", "formatted buffer load without an instruction format");
+        }
+        if (mem.words > 4) {
+            return Fail("ready_typed", "typed load with " + std::to_string(mem.words) + " words");
+        }
+        const u32 last = layout.components - 1;
+        const u32 element_bytes = (FieldOffset(layout, last) + layout.width[last] + 7) / 8;
+        const Sirit::Id decoded = ReadyTypedLoad(inst, mem, format, element_bytes);
+        if (decoded.value == 0) {
+            return false;
+        }
+        const std::vector<u32> results = MemResults(inst.imm);
+        for (u32 word = 0; word < mem.words && word < 4; ++word) {
+            if (word < results.size() && results[word] != Ir::NoValue) {
+                SetValue(results[word],
+                         module_.OpCompositeExtract(T(Basic::U32), decoded, word),
+                         T(Basic::U32));
+            }
+        }
+        return true;
+    }
     const Sirit::Id address = BufferAddress(inst, mem);
     const auto word_at = [&](u32 word) {
         return word == 0 ? address : AddU32(address, ConstU32(word * 4));

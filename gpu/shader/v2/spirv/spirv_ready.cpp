@@ -4,6 +4,8 @@
 #include "shader/profile.h"
 #include "shader/v2/spirv/spirv_builder.h"
 
+#include "shim/bb_env.h"
+
 #include <string>
 
 namespace GcnV2::Spirv {
@@ -31,6 +33,11 @@ bool Builder::CheckReady() {
         ready_->page_shift > 30 || (vertex_ != nullptr && vertex_->motion_vectors)) {
         return Fail("ready_mode", "Ready requires a plain VS/PS and a valid page shift");
     }
+    // BB_V2_READY_TYPED: a read-only V# may be a TBUFFER_LOAD_FORMAT_* target. Its dfmt/nfmt
+    // are instruction bits (not draw state), so the module decodes them at run time and the
+    // Ready key stays content-independent. Writes, stores, atomics, BUFFER_*_FORMAT_* (the
+    // format comes from the draw's V#) and formats the decoder does not lower stay refusals.
+    const bool ready_typed = bb_env_on("BB_V2_READY_TYPED") != 0;
     for (const auto& resource : plan_.resources) {
         if (resource.kind == Plan::ResourceKind::Constant) {
             continue; // S_LOAD addresses are evaluated from SSA, including nested SRT pointers.
@@ -40,9 +47,10 @@ bool Builder::CheckReady() {
                 return Fail("ready_resource",
                             "v#-words=" + std::to_string(resource.source_count));
             }
+            const u32 typed_mask = ready_typed ? 0u : u32(Plan::UsageTyped);
             const u32 bad_usage = resource.usage & (Plan::UsageWrite | Plan::UsageStore |
                                                     Plan::UsageAtomic | Plan::UsageFormatted |
-                                                    Plan::UsageTyped);
+                                                    typed_mask);
             if (bad_usage != 0) {
                 const char* const cls =
                     (bad_usage & Plan::UsageWrite) != 0     ? "v#-write"
@@ -88,6 +96,22 @@ bool Builder::CheckReady() {
     }
     for (u32 mem_idx = 0; mem_idx < program_.mem.size(); ++mem_idx) {
         const auto& mem = program_.mem[mem_idx];
+        if (ready_typed && (mem.flags & Ir::MemTyped) != 0) {
+            // The typed read decodes the instruction's own format, so an unsupported dfmt/nfmt
+            // must fall back before the module is generated (the emitter would fail with
+            // buffer_form, which is not a Ready refusal and loses the old path). A TFE load's
+            // status word has no Ready lowering and would be decoded as a format component.
+            if ((mem.flags & Ir::MemTfe) != 0) {
+                return Fail("ready_resource", "v#-typed tfe");
+            }
+            const Plan::BufferFormat format = Plan::FormatOfInstruction(mem.dfmt, mem.nfmt);
+            if (mem.kind != Ir::MemKind::BufferLoad || !format.valid ||
+                !ReadyTypedFormatDecodable(format)) {
+                return Fail("ready_resource",
+                            "v#-typed dfmt=" + std::to_string(mem.dfmt) +
+                                " nfmt=" + std::to_string(mem.nfmt));
+            }
+        }
         const bool is_image_op = mem.kind == Ir::MemKind::ImageSample ||
                                  mem.kind == Ir::MemKind::ImageGather ||
                                  mem.kind == Ir::MemKind::ImageLoad ||
