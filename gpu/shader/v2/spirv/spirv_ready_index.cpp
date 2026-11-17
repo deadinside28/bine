@@ -1,0 +1,144 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+// BB_V2_READY_TSHARP_INDEX: the Ready ABI's T#/S# bindless indices computed on the CPU. The
+// admission already resolves every descriptor of an admitted draw by value, and publication
+// turns each (sharp, spec) into a bindless array index; the draw's push block carries those
+// indices so the module reads one instead of hashing the sharp and walking the Set 2 table.
+// A 0xFFFF entry (and any ordinal past the eight per stage) keeps the old hash lookup: the
+// index block is an optimization, never the only way to resolve a descriptor.
+#include "shader/abi_v2/ready.h"
+#include "shader/v2/spirv/spirv_builder.h"
+
+namespace GcnV2::Spirv {
+namespace {
+
+/// The dense ordinal of `slot` among the plan's resources of one kind. The CPU reproduces it by
+/// counting the same kind over `pipeline.V2Descriptors(stage)` (plan order there too).
+u32 OrdinalOf(const Plan::Plan& plan, u32 slot, Plan::ResourceKind kind) {
+    u32 ordinal = 0;
+    for (u32 i = 0; i < slot && i < plan.resources.size(); ++i) {
+        if (plan.resources[i].kind == kind) {
+            ++ordinal;
+        }
+    }
+    return ordinal;
+}
+
+} // namespace
+
+void Builder::DeclareReadyIndexPick() {
+    if (ready_ == nullptr || !ready_->tsharp_index) {
+        return;
+    }
+    const auto u32_type = T(Basic::U32);
+    const auto b1 = T(Basic::Bool);
+    const auto storage = spv::StorageClass::StorageBuffer;
+    const auto fn_u32_ptr = Ptr(spv::StorageClass::Function, u32_type);
+    // A stage's entries: fragment 0..7, vertex 8..15. The function is per plan slot because the
+    // spec key is compile-time content of the module (and of the GPU table key).
+    const u32 base = stage_ == Stage::Vertex ? Shader::AbiV2::ReadyIndexPerStage : 0;
+    for (u32 slot = 0; slot < plan_.resources.size(); ++slot) {
+        const auto& resource = plan_.resources[slot];
+        const bool sampler = resource.kind == Plan::ResourceKind::Sampler;
+        if (!sampler && resource.kind != Plan::ResourceKind::Image) {
+            continue;
+        }
+        if (!ready_->allow_images) {
+            continue;
+        }
+        const u32 ordinal =
+            OrdinalOf(plan_, slot, sampler ? Plan::ResourceKind::Sampler : Plan::ResourceKind::Image);
+        if (ordinal >= Shader::AbiV2::ReadyIndexPerStage) {
+            continue; // beyond the block: the slot keeps the hash lookup
+        }
+        const u32 entry = base + ordinal;
+        const u32 member = (sampler ? Shader::AbiV2::ReadyFirstSamplerIndexMember
+                                    : Shader::AbiV2::ReadyFirstImageIndexMember) +
+                           entry / 2u;
+        const u32 shift = (entry % 2u) * 16u;
+        const u32 spec_key =
+            sampler ? ReadySamplerSpecKey(resource, SamplerSpec(slot))
+                    : ReadyImageSpecKey(resource, ImageSpec(slot));
+        const Sirit::Id lookup =
+            sampler ? ready_lookup_sampler_fn_ : ready_lookup_image_fn_;
+        if (lookup.value == 0) {
+            return; // the control/lookup block was not declared: not a Ready image module
+        }
+        const u32 sharp_words = sampler ? 4u : 8u;
+        std::vector<Sirit::Id> param_types(sharp_words, u32_type);
+        const auto fn_type = module_.TypeFunction(u32_type, param_types);
+        const auto fn = module_.OpFunction(u32_type, spv::FunctionControlMask::MaskNone, fn_type);
+        module_.Name(fn, sampler ? "ready_index_sampler_" + std::to_string(slot)
+                                 : "ready_index_image_" + std::to_string(slot));
+        std::vector<Sirit::Id> params(sharp_words);
+        for (u32 i = 0; i < sharp_words; ++i) {
+            params[i] = module_.OpFunctionParameter(u32_type);
+        }
+        module_.AddLabel(module_.OpLabel());
+        const auto packed = ReadyPushWord(member);
+        const auto index = module_.OpBitFieldUExtract(u32_type, packed, ConstU32(shift),
+                                                      ConstU32(16));
+        const auto has_index =
+            module_.OpINotEqual(b1, index, ConstU32(Shader::AbiV2::ReadyNoIndex));
+        std::vector<Sirit::Id> call_args = params;
+        call_args.push_back(ConstU32(spec_key));
+        if (ready_->verify) {
+            // Verify mode is the oracle for the CPU index: the hash lookup still runs, a
+            // disagreement lands in ReadyControlBuffer::index_mismatch (word 9), and the
+            // rendered image stays the CPU's so the frame compares against C0.
+            const auto hashed = module_.OpFunctionCall(u32_type, lookup, call_args);
+            const auto differs =
+                module_.OpINotEqual(b1, hashed, index);
+            const auto mismatch = module_.OpLogicalAnd(b1, has_index, differs);
+            const auto then_label = module_.OpLabel();
+            const auto merge_label = module_.OpLabel();
+            module_.OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
+            module_.OpBranchConditional(mismatch, then_label, merge_label);
+            module_.AddLabel(then_label);
+            const auto mismatch_ptr = module_.OpAccessChain(
+                Ptr(storage, u32_type), ready_control_var_, ConstU32(0), ConstU32(9));
+            module_.OpAtomicIAdd(u32_type, mismatch_ptr, ConstU32(u32(spv::Scope::Device)),
+                                 ConstU32(u32(spv::MemorySemanticsMask::MaskNone)), ConstU32(1));
+            module_.OpBranch(merge_label);
+            module_.AddLabel(merge_label);
+            module_.OpReturnValue(module_.OpSelect(u32_type, has_index, index, hashed));
+        } else {
+            // One uniform branch on the pushed word: the hash lookup (and its loop) is not
+            // executed for a draw whose CPU index is present.
+            const auto result_var = module_.AddLocalVariable(fn_u32_ptr,
+                                                             spv::StorageClass::Function);
+            const auto then_label = module_.OpLabel();
+            const auto else_label = module_.OpLabel();
+            const auto merge_label = module_.OpLabel();
+            module_.OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
+            module_.OpBranchConditional(has_index, then_label, else_label);
+            module_.AddLabel(then_label);
+            module_.OpStore(result_var, index);
+            module_.OpBranch(merge_label);
+            module_.AddLabel(else_label);
+            module_.OpStore(result_var, module_.OpFunctionCall(u32_type, lookup, call_args));
+            module_.OpBranch(merge_label);
+            module_.AddLabel(merge_label);
+            module_.OpReturnValue(module_.OpLoad(u32_type, result_var));
+        }
+        module_.OpFunctionEnd();
+        (sampler ? ready_pick_sampler_fn_ : ready_pick_image_fn_).emplace(slot, fn);
+    }
+}
+
+Sirit::Id Builder::ReadyIndexPick(u32 slot, bool sampler,
+                                  const std::array<Sirit::Id, 8>& sharp) {
+    const auto& functions = sampler ? ready_pick_sampler_fn_ : ready_pick_image_fn_;
+    const auto it = functions.find(slot);
+    if (it == functions.end()) {
+        return {};
+    }
+    const auto u32_type = T(Basic::U32);
+    if (sampler) {
+        const std::array<Sirit::Id, 4> args{sharp[0], sharp[1], sharp[2], sharp[3]};
+        return module_.OpFunctionCall(u32_type, it->second, args);
+    }
+    return module_.OpFunctionCall(u32_type, it->second, sharp);
+}
+
+} // namespace GcnV2::Spirv

@@ -51,8 +51,19 @@ inline constexpr u32 ReadyCeChunkShift = 16;
 inline constexpr u32 ReadyCeChunkCount = u32{1} << (36 - ReadyCeChunkShift); ///< 1,048,576 chunks
 inline constexpr u32 ReadyCeBitmapWords = ReadyCeChunkCount / 64;             ///< 16,384 u64 words
 
-/// Push-constant block used by the shared Ready VkPipelineLayout (168 bytes).
-/// Both SPIR-V stages index members 0..11 directly inside ReadyPushBlock.
+/// BB_V2_READY_TSHARP_INDEX: per-stage bindless indices in the push block, packed two u16 per
+/// u32. Entry e of a stage's image half is at `image_index[e / 2]`, bits (e % 2) * 16; the
+/// fragment stage owns entries 0..7 and the vertex stage entries 8..15 (same split for
+/// samplers). ReadyNoIndex means "the CPU has no index: run the hash lookup".
+inline constexpr u32 ReadyIndexPerStage = 8;
+inline constexpr u32 ReadyIndexEntries = 2 * ReadyIndexPerStage;
+inline constexpr u32 ReadyIndexWords = ReadyIndexEntries / 2;
+inline constexpr u32 ReadyNoIndex = 0xFFFFu;
+inline constexpr u32 ReadyFirstImageIndexMember = 12;
+inline constexpr u32 ReadyFirstSamplerIndexMember = 20;
+
+/// Push-constant block used by the shared Ready VkPipelineLayout (232 bytes). Both SPIR-V stages
+/// index members 0..11 directly; members 12..27 carry the optional u16 index pairs.
 struct ReadyPushData {
     std::array<u32, 16> vs_ud{};     ///< Member 0: raw SPI_SHADER_USER_DATA_VS_0..15
     std::array<u32, 16> ps_ud{};     ///< Member 1: raw SPI_SHADER_USER_DATA_PS_0..15
@@ -66,8 +77,16 @@ struct ReadyPushData {
     u32 zero_bda_hi = 0;             ///< Member 9: BDA high of Ready 64 KiB zero page
     u32 table_epoch = 1;             ///< Member 10: published lookup epoch matching bound Set 2
     u32 table_masks = 0;             ///< Member 11: low16 image_set_mask | high16 sampler_set_mask
+    /// Members 12..19: packed image indices, fragment entries 0..7 then vertex 0..7.
+    std::array<u32, ReadyIndexWords> image_index{};
+    /// Members 20..27: packed sampler indices, same split.
+    std::array<u32, ReadyIndexWords> sampler_index{};
 };
-static_assert(sizeof(ReadyPushData) == 168);
+/// The flag-off layout: the SPIR-V module only reads members 0..11 and the pipeline layout may
+/// stop here on a device whose push limit is below the index block.
+inline constexpr u32 ReadyBasePushBytes = 168;
+static_assert(offsetof(ReadyPushData, image_index) == ReadyBasePushBytes);
+static_assert(sizeof(ReadyPushData) == 232);
 
 [[nodiscard]] constexpr u32 ReadyPackTableMasks(u32 image_set_mask,
                                                 u32 sampler_set_mask) noexcept {
@@ -105,7 +124,7 @@ struct ReadyControlBuffer {
     u32 image_set_mask = ReadyImageSets - 1;     ///< word 6: active (num_image_sets - 1)
     u32 sampler_set_mask = ReadySamplerSets - 1; ///< word 7: active (num_sampler_sets - 1)
     u32 is_bound = 0;                            ///< word 8: non-zero when a Ready draw touched pass
-    u32 reserved = 0;                            ///< word 9: alignment padding
+    u32 index_mismatch = 0; ///< word 9: verify: pushed T#/S# index disagreed with the hash lookup
     u32 zero_bda_lo = 0;                         ///< word 10: zero buffer BDA low
     u32 zero_bda_hi = 0;                         ///< word 11: zero buffer BDA high
     u32 miss_epoch = 0;                          ///< word 12: push table_epoch of the missed lookup
