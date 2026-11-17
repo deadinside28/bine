@@ -27,6 +27,10 @@ std::string BufferUsageDetail(u32 usage) {
 }
 } // namespace
 
+// The one-walk read takes the spilled dword through the same base when the requested bytes stay
+// inside the page; that arithmetic is exact only when the window starts a page (it does: 2^35).
+static_assert((Shader::PageTableBase & 0xFFF) == 0, "page cache assumes a page-aligned window");
+
 bool Builder::CheckReady() {
     if ((stage_ != Stage::Vertex && stage_ != Stage::Fragment) || table_ ||
         bindless_ != nullptr || injection_ != nullptr || ready_->page_shift < 12 ||
@@ -653,11 +657,13 @@ Sirit::Id Builder::ReadyPageBase(Sirit::Id address, Sirit::Id page, Sirit::Id ca
     return module_.OpLoad(u64_type, ready_cache_base_var_);
 }
 
-Sirit::Id Builder::ReadyCachedBase(Sirit::Id address) {
+Sirit::Id Builder::ReadyCachedBase(Sirit::Id address, Sirit::Id relative) {
     const auto u32_type = T(Basic::U32);
     const auto u64_type = T(Basic::U64);
     const auto b1 = T(Basic::Bool);
-    const auto relative = module_.OpISub(u64_type, address, ConstU64(Shader::PageTableBase));
+    if (relative.value == 0) {
+        relative = module_.OpISub(u64_type, address, ConstU64(Shader::PageTableBase));
+    }
     const auto in_window = module_.OpULessThan(b1, relative, ConstU64(Shader::PageTableSpan));
     const auto page = module_.OpSelect(u32_type, in_window,
         module_.OpUConvert(u32_type,
@@ -668,11 +674,13 @@ Sirit::Id Builder::ReadyCachedBase(Sirit::Id address) {
                          module_.OpLoad(u32_type, ready_cache_page_var_));
 }
 
-Sirit::Id Builder::ReadyWordAt(Sirit::Id base, Sirit::Id address) {
+Sirit::Id Builder::ReadyWordAt(Sirit::Id base, Sirit::Id address, Sirit::Id relative) {
     const auto u32_type = T(Basic::U32);
     const auto u64_type = T(Basic::U64);
     const auto b1 = T(Basic::Bool);
-    const auto relative = module_.OpISub(u64_type, address, ConstU64(Shader::PageTableBase));
+    if (relative.value == 0) {
+        relative = module_.OpISub(u64_type, address, ConstU64(Shader::PageTableBase));
+    }
     const auto mapped = module_.OpINotEqual(b1, base, ConstU64(0));
     const auto offset = module_.OpBitwiseAnd(u64_type, relative,
         ConstU64(((u64{1} << ready_->page_shift) - 1) & ~u64{3}));
@@ -686,7 +694,10 @@ Sirit::Id Builder::ReadyWordAt(Sirit::Id base, Sirit::Id address) {
 }
 
 Sirit::Id Builder::ReadyCachedWord(Sirit::Id address) {
-    return ReadyWordAt(ReadyCachedBase(address), address);
+    // Share the one address conversion between the page select and the offset: without the flag
+    // this is the pre-one-walk module, instruction for instruction.
+    const auto relative = module_.OpISub(T(Basic::U64), address, ConstU64(Shader::PageTableBase));
+    return ReadyWordAt(ReadyCachedBase(address, relative), address, relative);
 }
 
 Sirit::Id Builder::CombineDwords(Sirit::Id low, Sirit::Id high, Sirit::Id shift) {
@@ -712,8 +723,11 @@ Sirit::Id Builder::ReadyRead(Sirit::Id address, u32 bytes, bool uniform) {
     Sirit::Id base{};
     Sirit::Id low{};
     if (one_walk) {
-        base = ReadyCachedBase(aligned);
-        low = ReadyWordAt(base, aligned);
+        // One address conversion feeds both the page select and the offset of the low dword.
+        const auto relative =
+            module_.OpISub(u64_type, aligned, ConstU64(Shader::PageTableBase));
+        base = ReadyCachedBase(aligned, relative);
+        low = ReadyWordAt(base, aligned, relative);
     } else {
         low = cached ? ReadyCachedWord(aligned)
                      : module_.OpFunctionCall(u32_type, ready_read_fn_, aligned);
