@@ -593,6 +593,12 @@ void Builder::DeclareReadyCache() {
     module_.Name(ready_cache_page_var_, "ready_cache_page");
     ready_cache_base_var_ = module_.AddLocalVariable(Ptr(fn, u64_type), fn);
     module_.Name(ready_cache_base_var_, "ready_cache_base");
+    if (ready_->one_walk) {
+        // Declared here with the other Function OpVariables: the spill selection writes the
+        // answer on both arms and the merge reads it back.
+        ready_read_result_var_ = module_.AddLocalVariable(Ptr(fn, u32_type), fn);
+        module_.Name(ready_read_result_var_, "ready_read_result");
+    }
     // No in-window page id equals the sentinel (CheckReady admits shift >= 12 and Span is 1<<36,
     // so a page id is below 1<<24), so the first read always takes the walk; a hit only ever
     // carries a mapped base.
@@ -647,7 +653,7 @@ Sirit::Id Builder::ReadyPageBase(Sirit::Id address, Sirit::Id page, Sirit::Id ca
     return module_.OpLoad(u64_type, ready_cache_base_var_);
 }
 
-Sirit::Id Builder::ReadyCachedWord(Sirit::Id address) {
+Sirit::Id Builder::ReadyCachedBase(Sirit::Id address) {
     const auto u32_type = T(Basic::U32);
     const auto u64_type = T(Basic::U64);
     const auto b1 = T(Basic::Bool);
@@ -658,8 +664,15 @@ Sirit::Id Builder::ReadyCachedWord(Sirit::Id address) {
                            module_.OpShiftRightLogical(u64_type, relative,
                                                        ConstU64(ready_->page_shift))),
         ConstU32(0xFFFFFFFFu));
-    const auto base = ReadyPageBase(address, page,
-                                    module_.OpLoad(u32_type, ready_cache_page_var_));
+    return ReadyPageBase(address, page,
+                         module_.OpLoad(u32_type, ready_cache_page_var_));
+}
+
+Sirit::Id Builder::ReadyWordAt(Sirit::Id base, Sirit::Id address) {
+    const auto u32_type = T(Basic::U32);
+    const auto u64_type = T(Basic::U64);
+    const auto b1 = T(Basic::Bool);
+    const auto relative = module_.OpISub(u64_type, address, ConstU64(Shader::PageTableBase));
     const auto mapped = module_.OpINotEqual(b1, base, ConstU64(0));
     const auto offset = module_.OpBitwiseAnd(u64_type, relative,
         ConstU64(((u64{1} << ready_->page_shift) - 1) & ~u64{3}));
@@ -672,6 +685,16 @@ Sirit::Id Builder::ReadyCachedWord(Sirit::Id address) {
     return NoteType(module_.OpSelect(u32_type, mapped, loaded, ConstU32(0)), u32_type);
 }
 
+Sirit::Id Builder::ReadyCachedWord(Sirit::Id address) {
+    return ReadyWordAt(ReadyCachedBase(address), address);
+}
+
+Sirit::Id Builder::CombineDwords(Sirit::Id low, Sirit::Id high, Sirit::Id shift) {
+    const auto combined = module_.OpShiftRightLogical(
+        T(Basic::U64), ReadyPointer(low, high), module_.OpUConvert(T(Basic::U64), shift));
+    return module_.OpUConvert(T(Basic::U32), combined);
+}
+
 Sirit::Id Builder::ReadyRead(Sirit::Id address, u32 bytes, bool uniform) {
     const auto u32_type = T(Basic::U32);
     const auto u64_type = T(Basic::U64);
@@ -682,21 +705,69 @@ Sirit::Id Builder::ReadyRead(Sirit::Id address, u32 bytes, bool uniform) {
         address = ReadyUniform(address);
     }
     const bool cached = ready_->page_cache && ready_->cost == 0;
+    // The one-walk read takes both dwords through the cached base, so it exists only there.
+    const bool one_walk = cached && ready_->one_walk && bytes <= 4 &&
+                          ready_read_result_var_.value != 0;
     const auto aligned = module_.OpBitwiseAnd(u64_type, address, ConstU64(~u64{3}));
-    const auto low = cached ? ReadyCachedWord(aligned)
-                            : module_.OpFunctionCall(u32_type, ready_read_fn_, aligned);
+    Sirit::Id base{};
+    Sirit::Id low{};
+    if (one_walk) {
+        base = ReadyCachedBase(aligned);
+        low = ReadyWordAt(base, aligned);
+    } else {
+        low = cached ? ReadyCachedWord(aligned)
+                     : module_.OpFunctionCall(u32_type, ready_read_fn_, aligned);
+    }
     const auto byte = module_.OpBitwiseAnd(u32_type, module_.OpUConvert(u32_type, address), ConstU32(3));
     const auto shift = MulU32(byte, ConstU32(8));
     auto result = module_.OpShiftRightLogical(u32_type, low, shift);
-    if (bytes > 1) {
+    if (bytes > 1 && one_walk) {
+        // BB_V2_READY_ONE_WALK: the second dword exists only when the requested bytes spill past
+        // the aligned dword (a 4-byte read at a 4-byte-aligned address is one load). A read that
+        // stays inside its page takes it through the base resolved above; only a read crossing
+        // the page boundary translates the next page again.
+        const auto spills = module_.OpUGreaterThan(T(Basic::Bool), byte, ConstU32(4u - bytes));
+        const auto spill_label = module_.OpLabel();
+        const auto merge_label = module_.OpLabel();
+        module_.OpStore(ready_read_result_var_, result);
+        module_.OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
+        module_.OpBranchConditional(spills, spill_label, merge_label);
+        module_.AddLabel(spill_label);
+        const auto next = module_.OpIAdd(u64_type, aligned, ConstU64(4));
+        const auto relative =
+            module_.OpISub(u64_type, address, ConstU64(Shader::PageTableBase));
+        const auto page_offset = module_.OpBitwiseAnd(
+            u64_type, relative, ConstU64((u64{1} << ready_->page_shift) - 1));
+        const auto in_page = module_.OpULessThanEqual(
+            T(Basic::Bool), module_.OpIAdd(u64_type, page_offset, ConstU64(bytes)),
+            ConstU64(u64{1} << ready_->page_shift));
+        const auto same_label = module_.OpLabel();
+        const auto next_label = module_.OpLabel();
+        const auto high_merge = module_.OpLabel();
+        module_.OpSelectionMerge(high_merge, spv::SelectionControlMask::MaskNone);
+        module_.OpBranchConditional(in_page, same_label, next_label);
+        module_.AddLabel(same_label);
+        module_.OpStore(ready_read_result_var_,
+                        CombineDwords(low, ReadyWordAt(base, next), shift));
+        module_.OpBranch(high_merge);
+        module_.AddLabel(next_label);
+        module_.OpStore(ready_read_result_var_, CombineDwords(low, ReadyCachedWord(next), shift));
+        module_.OpBranch(high_merge);
+        AddLabel(high_merge);
+        module_.OpBranch(merge_label);
+        AddLabel(merge_label);
+        result = module_.OpLoad(u32_type, ready_read_result_var_);
+        // The selection split the IR block: an edge that named this block leaves from the merge.
+        if (current_block_ < block_exit_labels_.size()) {
+            block_exit_labels_[current_block_] = merge_label;
+        }
+    } else if (bytes > 1) {
         // The second aligned access translates its own page, so an unaligned read crossing a
         // page boundary never assumes physically contiguous guest pages.
         const auto next = module_.OpIAdd(u64_type, aligned, ConstU64(4));
         const auto high = cached ? ReadyCachedWord(next)
                                  : module_.OpFunctionCall(u32_type, ready_read_fn_, next);
-        const auto combined = module_.OpShiftRightLogical(u64_type, ReadyPointer(low, high),
-                                                         module_.OpUConvert(u64_type, shift));
-        result = module_.OpUConvert(u32_type, combined);
+        result = CombineDwords(low, high, shift);
     }
     if (bytes < 4) {
         result = module_.OpBitwiseAnd(u32_type, result, ConstU32((1u << (bytes * 8u)) - 1));
