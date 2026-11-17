@@ -154,8 +154,14 @@ Sirit::Id Builder::ReadyPush() {
     const auto f32 = T(Basic::F32);
     const auto ud = module_.TypeArray(u32_type, ConstU32(16));
     module_.Decorate(ud, spv::Decoration::ArrayStride, 4u);
-    const std::array<Sirit::Id, 12> members{
-        ud, ud, f32, f32, f32, f32, u32_type, u32_type, u32_type, u32_type, u32_type, u32_type};
+    std::vector<Sirit::Id> members{ud, ud, f32, f32, f32, f32, u32_type, u32_type, u32_type,
+                                   u32_type, u32_type, u32_type};
+    if (ready_->tsharp_index) {
+        // BB_V2_READY_TSHARP_INDEX: members 12..19 and 20..27 are the packed u16 image and
+        // sampler indices; the fragment entries come first, the vertex stage's after them.
+        members.resize(Shader::AbiV2::ReadyFirstSamplerIndexMember +
+                       Shader::AbiV2::ReadyIndexWords, u32_type);
+    }
     const auto block = module_.TypeStruct(members);
     module_.Decorate(block, spv::Decoration::Block);
     module_.Name(block, "ReadyPushData");
@@ -817,8 +823,18 @@ Sirit::Id Builder::ReadyLoadImage(const Ir::Inst& inst, const Ir::MemInfo& mem, 
     }
     const ImageSpecialization* spec = ImageSpec(resource.slot);
     args[8] = ConstU32(ReadyImageSpecKey(resource, spec));
-    const Sirit::Id index =
-        module_.OpFunctionCall(T(Basic::U32), ready_lookup_image_fn_, args);
+    // BB_V2_READY_TSHARP_INDEX: a picker reads this slot's pushed index and only runs the hash
+    // lookup when the CPU had none. A slot without a picker (a ninth image, or the flag off)
+    // keeps the lookup, so the fallback path is unchanged.
+    Sirit::Id index{};
+    if (ready_->tsharp_index) {
+        const std::vector<Sirit::Id> sharp{args[0], args[1], args[2], args[3],
+                                           args[4], args[5], args[6], args[7]};
+        index = ReadyIndexPick(slot, false, sharp);
+    }
+    if (index.value == 0) {
+        index = module_.OpFunctionCall(T(Basic::U32), ready_lookup_image_fn_, args);
+    }
     module_.Decorate(index, spv::Decoration::NonUniform);
     const auto kind = BindlessImageKindOf(resource, spec);
     const Sirit::Id array = BindlessImageArray(kind, image_type);
@@ -845,8 +861,14 @@ Sirit::Id Builder::ReadyLoadSampler(const Ir::Inst& inst, const Ir::MemInfo& mem
         args[i] = AsU32(Value(inst.args[mem.sampler_arg + i]));
     }
     args[4] = ConstU32(ReadySamplerSpecKey(resource, SamplerSpec(resource.slot)));
-    const Sirit::Id index =
-        module_.OpFunctionCall(T(Basic::U32), ready_lookup_sampler_fn_, args);
+    Sirit::Id index{};
+    if (ready_->tsharp_index) {
+        const std::vector<Sirit::Id> sharp{args[0], args[1], args[2], args[3]};
+        index = ReadyIndexPick(slot, true, sharp);
+    }
+    if (index.value == 0) {
+        index = module_.OpFunctionCall(T(Basic::U32), ready_lookup_sampler_fn_, args);
+    }
     module_.Decorate(index, spv::Decoration::NonUniform);
     const Sirit::Id sampler_type = module_.TypeSampler();
     const Sirit::Id array = BindlessSamplerArray(sampler_type);

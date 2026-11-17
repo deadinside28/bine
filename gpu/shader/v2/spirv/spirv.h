@@ -54,6 +54,9 @@ struct ReadyInfo {
     /// BB_V2_READY_COST (diagnostic): 0 off, 1 no page-table read, 2 no physical load, 3 no
     /// T#/S# hash lookup. Changes the module, so it is part of the stage state.
     u32 cost = 0;
+    /// BB_V2_READY_TSHARP_INDEX: the module reads its T#/S# bindless index from the push block
+    /// and only falls back to the Set 2 hash tables when the pushed entry is ReadyNoIndex.
+    bool tsharp_index = false;
 };
 
 /// BB_V2_READY_TYPED: the shared runtime typed-buffer decoder (spirv_ready_typed.cpp) lowers

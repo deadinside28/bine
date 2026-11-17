@@ -962,6 +962,7 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
     fn_type_ = module_.TypeFunction(void_type);
     if (ready_ != nullptr) {
         DeclareReadyReader();
+        DeclareReadyIndexPick();
         if (NeedsReadyTyped()) {
             DeclareReadyTyped();
         }
