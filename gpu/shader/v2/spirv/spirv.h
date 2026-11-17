@@ -44,6 +44,12 @@ struct ReadyInfo {
     u32 page_shift = 0;
     bool allow_images = false;
     bool verify = false;
+    /// BB_V2_READY_PAGE_CACHE: the reader keeps the last resolved page base in a function-local
+    /// variable and loads the page-table entry as one 64-bit word.
+    bool page_cache = false;
+    /// BB_V2_READY_COST (diagnostic): 0 off, 1 no page-table read, 2 no physical load, 3 no
+    /// T#/S# hash lookup. Changes the module, so it is part of the stage state.
+    u32 cost = 0;
 };
 
 /// BB_V2_READY_TYPED: the shared runtime typed-buffer decoder (spirv_ready_typed.cpp) lowers
