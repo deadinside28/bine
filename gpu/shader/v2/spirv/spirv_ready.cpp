@@ -257,7 +257,7 @@ void Builder::DeclareReadyReader() {
         module_.OpFunctionEnd();
     }
 
-    const bool vec_reader = ready_->cost == 0 &&
+    const bool vec_reader = ready_->ReadsRealData() &&
         (ready_->srt_direct || (ready_->typed_fast && NeedsReadyTyped()));
     if (vec_reader) {
         // ready_read_vec16(address): one 16-byte physical read at a 16-byte-aligned guest
@@ -595,7 +595,7 @@ void Builder::DeclareReadyCache() {
 }
 
 void Builder::DeclareReadyWide() {
-    if (ready_ == nullptr || !ready_->srt_direct || ready_->cost != 0) {
+    if (ready_ == nullptr || !ready_->srt_direct || !ready_->ReadsRealData()) {
         return;
     }
     // Function OpVariables must be the first instructions of the first block: one scratch set
