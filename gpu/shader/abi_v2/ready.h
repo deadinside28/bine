@@ -17,7 +17,9 @@ namespace Shader::AbiV2 {
 /// Set index carrying the ready GPU page table, T#/S# lookup tables, and control block.
 inline constexpr u32 ReadySet = 2;
 
-inline constexpr u32 ReadyPageTableBinding = 0;    ///< readonly u32[] (pairs of u32 for BDA u64)
+inline constexpr u32 ReadyPageTableBinding = 0;    ///< one BDA u64 per page; the non-cache
+                                                   ///< reader views it as u32 pairs, the cached
+                                                   ///< reader as a u64 array with stride 8
 inline constexpr u32 ReadyImageTableBinding = 1;   ///< readonly u32[] (ReadyImageEntry)
 inline constexpr u32 ReadySamplerTableBinding = 2; ///< readonly u32[] (ReadySamplerEntry)
 inline constexpr u32 ReadyControlBinding = 3;      ///< read-write u32[] (ReadyControlBuffer)
