@@ -129,7 +129,7 @@ private:
     /// BB_V2_READY_TSHARP_INDEX (spirv_ready_index.cpp): per-slot index pickers declared with
     /// the other Ready helpers, because SPIR-V function definitions cannot nest.
     void DeclareReadyIndexPick();
-    Sirit::Id ReadyIndexPick(u32 slot, bool sampler, const std::array<Sirit::Id, 8>& sharp);
+    Sirit::Id ReadyIndexPick(u32 slot, bool sampler, const std::vector<Sirit::Id>& sharp);
     /// BB_V2_READY_TYPED (spirv_ready_typed.cpp): the runtime data/number format and DST_SEL
     /// decoder shared by Ready typed buffer loads and BB_V2_READY_VERTEX_PULL.
     bool NeedsReadyTyped() const;
