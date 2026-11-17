@@ -64,8 +64,9 @@ inline constexpr u32 ReadyNoIndex = 0xFFFFu;
 inline constexpr u32 ReadyFirstImageIndexMember = 12;
 inline constexpr u32 ReadyFirstSamplerIndexMember = 20;
 
-/// Push-constant block used by the shared Ready VkPipelineLayout (232 bytes). Both SPIR-V stages
-/// index members 0..11 directly; members 12..27 carry the optional u16 index pairs.
+/// Push-constant block used by the shared Ready VkPipelineLayout (232 bytes, 240 with
+/// BB_V2_READY_FLAT_ROOTS). Both SPIR-V stages index members 0..11 directly; members 12..27
+/// carry the optional u16 index pairs, 28..29 the optional flat-argument row's BDA.
 struct ReadyPushData {
     std::array<u32, 16> vs_ud{};     ///< Member 0: raw SPI_SHADER_USER_DATA_VS_0..15
     std::array<u32, 16> ps_ud{};     ///< Member 1: raw SPI_SHADER_USER_DATA_PS_0..15
@@ -83,12 +84,49 @@ struct ReadyPushData {
     std::array<u32, ReadyIndexWords> image_index{};
     /// Members 20..27: packed sampler indices, same split.
     std::array<u32, ReadyIndexWords> sampler_index{};
+    /// BB_V2_READY_FLAT_ROOTS: BDA of this draw's ReadyFlatArgs row (0: the module keeps the
+    /// page-table reader for every root and V#).
+    u32 flat_bda_lo = 0;             ///< Member 28
+    u32 flat_bda_hi = 0;             ///< Member 29
 };
 /// The flag-off layout: the SPIR-V module only reads members 0..11 and the pipeline layout may
 /// stop here on a device whose push limit is below the index block.
 inline constexpr u32 ReadyBasePushBytes = 168;
+inline constexpr u32 ReadyIndexPushBytes = 232;
+inline constexpr u32 ReadyFlatPushBytes = 240;
 static_assert(offsetof(ReadyPushData, image_index) == ReadyBasePushBytes);
-static_assert(sizeof(ReadyPushData) == 232);
+static_assert(offsetof(ReadyPushData, flat_bda_lo) == ReadyIndexPushBytes);
+static_assert(sizeof(ReadyPushData) == ReadyFlatPushBytes);
+
+/// BB_V2_READY_FLAT_ROOTS: per-draw row of device addresses the recording CPU resolved with
+/// BbLayer::GpuMemory. A root whose entry is 0 (not resolved by one source, nothing read) and a
+/// V# slot whose tag does not match the instruction's sharp keep the page-table reader.
+inline constexpr u32 ReadyFlatRootsPerStage = 16;
+inline constexpr u32 ReadyFlatVSharpSlots = 8;
+
+/// One dense V# slot of a stage: the resolved device address of the sharp's guest base plus the
+/// two words the module compares the instruction's own sharp against. d1_tag carries the UINT
+/// bit (bit 31) as "this slot was filled"; the module compares d0 and the low 8 address bits.
+struct ReadyFlatBufferSlot {
+    u32 bda_lo = 0;
+    u32 bda_hi = 0;
+    u32 d0 = 0;
+    u32 d1_tag = 0;
+};
+static_assert(sizeof(ReadyFlatBufferSlot) == 16);
+
+/// One 512-byte row of flat argument data. Field offsets are the module's constants: a stage's
+/// root array is at 0 (vertex) or 128 (fragment), its V# slots at 256 or 384.
+struct ReadyFlatArgs {
+    std::array<u64, ReadyFlatRootsPerStage> vs_root_bda{};
+    std::array<u64, ReadyFlatRootsPerStage> ps_root_bda{};
+    std::array<ReadyFlatBufferSlot, ReadyFlatVSharpSlots> vs_vsharp{};
+    std::array<ReadyFlatBufferSlot, ReadyFlatVSharpSlots> ps_vsharp{};
+};
+static_assert(offsetof(ReadyFlatArgs, ps_root_bda) == 128);
+static_assert(offsetof(ReadyFlatArgs, vs_vsharp) == 256);
+static_assert(offsetof(ReadyFlatArgs, ps_vsharp) == 384);
+static_assert(sizeof(ReadyFlatArgs) == 512);
 
 [[nodiscard]] constexpr u32 ReadyPackTableMasks(u32 image_set_mask,
                                                 u32 sampler_set_mask) noexcept {
@@ -132,7 +170,7 @@ struct ReadyControlBuffer {
     u32 miss_epoch = 0;                          ///< word 12: push table_epoch of the missed lookup
     u32 miss_word2 = 0;                          ///< word 13: missed sharp word 2
     u32 miss_word3 = 0;                          ///< word 14: missed sharp word 3
-    u32 reserved2 = 0;                           ///< word 15: alignment padding
+    u32 flat_mismatch_count = 0; ///< word 15: verify: a flat read disagreed with the page-table one
 };
 static_assert(sizeof(ReadyControlBuffer) == ReadyControlDwords * sizeof(u32));
 
