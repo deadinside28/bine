@@ -51,6 +51,10 @@ struct ReadyInfo {
     /// 16-byte chunk (a 16-byte aligned chunk never crosses a page), with the per-dword reader
     /// kept for an unaligned address.
     bool srt_direct = false;
+    /// BB_V2_READY_TYPED_FAST: the typed element is read as one 16-byte-aligned chunk (two only
+    /// when the element straddles a chunk boundary) behind one readable guard, instead of one
+    /// guarded 4-byte read per dword with a second read for the unaligned tail.
+    bool typed_fast = false;
     /// BB_V2_READY_COST (diagnostic): 0 off, 1 no page-table read, 2 no physical load, 3 no
     /// T#/S# hash lookup. Changes the module, so it is part of the stage state.
     u32 cost = 0;

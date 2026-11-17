@@ -123,15 +123,35 @@ void Builder::DeclareReadyTyped() {
         module_.AddLabel(module_.OpLabel());
 
         const auto fn_u32_ptr = Ptr(spv::StorageClass::Function, u32_type);
+        const auto vec4_type = Vec(u32_type, 4);
+        // BB_V2_READY_TYPED_FAST: the element is at most 16 bytes, so one 16-byte-aligned chunk
+        // holds it unless it starts late in a chunk. Read the chunk(s) once behind the caller's
+        // range check and take the element's dwords from that window; the per-dword reader was
+        // up to eight dependent reads, each with its own selection.
+        const bool fast = ready_->typed_fast && ready_->cost == 0 &&
+                          ready_read_vec_fn_.value != 0;
         std::array<Sirit::Id, 4> dword_vars{};
-        for (auto& var : dword_vars) {
-            var = module_.AddLocalVariable(fn_u32_ptr, spv::StorageClass::Function);
+        Sirit::Id hi_var{};
+        Sirit::Id vec0_var{};
+        Sirit::Id vec1_var{};
+        if (fast) {
+            const auto fn_vec_ptr = Ptr(spv::StorageClass::Function, vec4_type);
+            vec0_var = module_.AddLocalVariable(fn_vec_ptr, spv::StorageClass::Function);
+            vec1_var = module_.AddLocalVariable(fn_vec_ptr, spv::StorageClass::Function);
+            const std::vector<Sirit::Id> zeros(4, ConstU32(0));
+            const auto zero_vec = module_.ConstantComposite(vec4_type, zeros);
+            module_.OpStore(vec0_var, zero_vec);
+            module_.OpStore(vec1_var, zero_vec);
+        } else {
+            for (auto& var : dword_vars) {
+                var = module_.AddLocalVariable(fn_u32_ptr, spv::StorageClass::Function);
+            }
+            hi_var = module_.AddLocalVariable(fn_u32_ptr, spv::StorageClass::Function);
+            for (const auto& var : dword_vars) {
+                module_.OpStore(var, ConstU32(0));
+            }
+            module_.OpStore(hi_var, ConstU32(0));
         }
-        const auto hi_var = module_.AddLocalVariable(fn_u32_ptr, spv::StorageClass::Function);
-        for (const auto& var : dword_vars) {
-            module_.OpStore(var, ConstU32(0));
-        }
-        module_.OpStore(hi_var, ConstU32(0));
 
         const auto has_override = module_.OpINotEqual(b1, override_fmt, ConstU32(0));
         const auto dfmt = select_u32(has_override, bits(override_fmt, 0, 8), bits(v[3], 15, 4));
@@ -151,6 +171,72 @@ void Builder::DeclareReadyTyped() {
             u32_type, module_.OpIAdd(u32_type, total, ConstU32(31)), ConstU32(5));
         const auto base = module_.OpIAdd(u64_type, ReadyPointer(v[0], bits(v[1], 0, 8)), offset);
 
+        // One 16-byte-aligned chunk of the element (two when it starts past the last 16 bytes the
+        // element needs): the window holds every dword the element can touch. `readable` gates
+        // both reads, so an out-of-range element is all zero; the second read is a uniform
+        // branch (the element address's chunk position does not vary within a draw).
+        const auto read_window = [&] {
+            const auto chunk = module_.OpBitwiseAnd(u64_type, base, ConstU64(~u64{15}));
+            const auto low = module_.OpIMul(
+                u32_type,
+                module_.OpUConvert(u32_type,
+                                   module_.OpBitwiseAnd(u64_type, base, ConstU64(15))),
+                ConstU32(8));
+            const auto crosses = module_.OpUGreaterThan(
+                b1, module_.OpIAdd(u32_type, low, total), ConstU32(128));
+            const auto read_label = module_.OpLabel();
+            const auto guard_merge = module_.OpLabel();
+            module_.OpSelectionMerge(guard_merge, spv::SelectionControlMask::MaskNone);
+            module_.OpBranchConditional(readable, read_label, guard_merge);
+            module_.AddLabel(read_label);
+            module_.OpStore(vec0_var, ReadyReadVec(chunk));
+            const auto next_label = module_.OpLabel();
+            const auto next_merge = module_.OpLabel();
+            module_.OpSelectionMerge(next_merge, spv::SelectionControlMask::MaskNone);
+            module_.OpBranchConditional(crosses, next_label, next_merge);
+            module_.AddLabel(next_label);
+            module_.OpStore(vec1_var, ReadyReadVec(module_.OpIAdd(u64_type, chunk,
+                                                                 ConstU64(16))));
+            module_.OpBranch(next_merge);
+            module_.AddLabel(next_merge);
+            module_.OpBranch(guard_merge);
+            module_.AddLabel(guard_merge);
+            const auto low_vec = module_.OpLoad(vec4_type, vec0_var);
+            const auto high_vec = module_.OpLoad(vec4_type, vec1_var);
+            std::array<Sirit::Id, 8> window{};
+            for (u32 k = 0; k < 4; ++k) {
+                window[k] = module_.OpCompositeExtract(u32_type, low_vec, k);
+                window[4 + k] = module_.OpCompositeExtract(u32_type, high_vec, k);
+            }
+            // dword `i` of the element is bits [32i, 32i+32) of the window at its chunk offset:
+            // the dword at (element & 15) / 4 plus i, funneled by the byte offset.
+            const auto q = module_.OpBitwiseAnd(
+                u32_type,
+                module_.OpShiftRightLogical(
+                    u32_type, module_.OpUConvert(u32_type, base), ConstU32(2)),
+                ConstU32(3));
+            const auto shift = module_.OpBitwiseAnd(u32_type, low, ConstU32(31));
+            const auto aligned = eq(shift, 0);
+            const auto back = module_.OpBitwiseAnd(
+                u32_type, module_.OpISub(u32_type, ConstU32(32), shift), ConstU32(31));
+            const auto pick = [&](u32 k) {
+                Sirit::Id value = window[k];
+                for (u32 j = 1; j < 4; ++j) {
+                    value = select_u32(eq(q, j), window[k + j], value);
+                }
+                return value;
+            };
+            std::array<Sirit::Id, 4> words{};
+            for (u32 i = 0; i < 4; ++i) {
+                const auto lo = pick(i);
+                const auto hi = pick(i + 1);
+                const auto joined = module_.OpBitwiseOr(
+                    u32_type, module_.OpShiftRightLogical(u32_type, lo, shift),
+                    module_.OpShiftLeftLogical(u32_type, hi, back));
+                words[i] = select_u32(aligned, lo, joined);
+            }
+            return words;
+        };
         // One dword of the element, unaligned when the element is (8- and 16-bit formats): the
         // second aligned read translates its own page.
         const auto read_dword = [&](Sirit::Id address) {
@@ -179,29 +265,34 @@ void Builder::DeclareReadyTyped() {
                     u32_type, high, module_.OpISub(u32_type, ConstU32(32), shift)));
             return select_u32(unaligned, combined, low);
         };
-        // Nested selections: dword i is read only when the element is readable and has it.
-        std::array<Sirit::Id, 4> merges{};
-        for (u32 i = 0; i < 4; ++i) {
-            const auto has_dword = i == 0
-                                       ? readable
-                                       : module_.OpLogicalAnd(
-                                             b1, readable,
-                                             module_.OpUGreaterThan(b1, dwords, ConstU32(i)));
-            const auto then_label = module_.OpLabel();
-            merges[i] = module_.OpLabel();
-            module_.OpSelectionMerge(merges[i], spv::SelectionControlMask::MaskNone);
-            module_.OpBranchConditional(has_dword, then_label, merges[i]);
-            module_.AddLabel(then_label);
-            module_.OpStore(dword_vars[i],
-                            read_dword(module_.OpIAdd(u64_type, base, ConstU64(u64(i) * 4))));
-        }
-        for (u32 i = 4; i-- > 0;) {
-            module_.OpBranch(merges[i]);
-            module_.AddLabel(merges[i]);
-        }
         std::array<Sirit::Id, 4> d{};
-        for (u32 i = 0; i < 4; ++i) {
-            d[i] = module_.OpLoad(u32_type, dword_vars[i]);
+        if (fast) {
+            d = read_window();
+        } else {
+            // Nested selections: dword i is read only when the element is readable and has it.
+            std::array<Sirit::Id, 4> merges{};
+            for (u32 i = 0; i < 4; ++i) {
+                const auto has_dword = i == 0
+                                           ? readable
+                                           : module_.OpLogicalAnd(
+                                                 b1, readable,
+                                                 module_.OpUGreaterThan(b1, dwords,
+                                                                        ConstU32(i)));
+                const auto then_label = module_.OpLabel();
+                merges[i] = module_.OpLabel();
+                module_.OpSelectionMerge(merges[i], spv::SelectionControlMask::MaskNone);
+                module_.OpBranchConditional(has_dword, then_label, merges[i]);
+                module_.AddLabel(then_label);
+                module_.OpStore(dword_vars[i],
+                                read_dword(module_.OpIAdd(u64_type, base, ConstU64(u64(i) * 4))));
+            }
+            for (u32 i = 4; i-- > 0;) {
+                module_.OpBranch(merges[i]);
+                module_.AddLabel(merges[i]);
+            }
+            for (u32 i = 0; i < 4; ++i) {
+                d[i] = module_.OpLoad(u32_type, dword_vars[i]);
+            }
         }
 
         const auto as_bits = [&](Sirit::Id f) { return module_.OpBitcast(u32_type, f); };
