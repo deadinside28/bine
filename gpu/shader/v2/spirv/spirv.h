@@ -44,6 +44,9 @@ struct ReadyInfo {
     u32 page_shift = 0;
     bool allow_images = false;
     bool verify = false;
+    /// BB_V2_READY_TSHARP_INDEX: the module reads its T#/S# bindless index from the push block
+    /// and only falls back to the Set 2 hash tables when the pushed entry is ReadyNoIndex.
+    bool tsharp_index = false;
 };
 
 /// BB_V2_READY_TYPED: the shared runtime typed-buffer decoder (spirv_ready_typed.cpp) lowers
