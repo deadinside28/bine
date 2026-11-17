@@ -379,7 +379,7 @@ bool Builder::EmitScalarLoad(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     // BB_V2_READY_SRT_DIRECT: a run of SRT words goes through one 16-byte load per chunk. The
     // reader returns the raw words; the SRT path has no V# range check to apply per word.
     if (ready_ != nullptr && ready_->srt_direct && ready_->ReadsRealData() && mem.words >= 2) {
-        const auto wide = ReadySrtWords(inst, mem, address, mem.words);
+        const auto wide = ReadySrtWords(inst, mem, address, mem.words, ready_->uniform_reads);
         if (wide[0].value != 0) {
             for (u32 word = 0; word < mem.words; ++word) {
                 if (word < results.size() && results[word] != Ir::NoValue) {
