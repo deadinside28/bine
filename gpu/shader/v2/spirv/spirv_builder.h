@@ -132,6 +132,10 @@ private:
     /// BB_V2_READY_SRT_DIRECT: the entry block's eight scratch dwords a wide read fills inside
     /// its two arms (a Function OpVariable must be in the function's first block).
     void DeclareReadyWide();
+    /// BB_V2_READY_TSHARP_INDEX (spirv_ready_index.cpp): per-slot index pickers declared with
+    /// the other Ready helpers, because SPIR-V function definitions cannot nest.
+    void DeclareReadyIndexPick();
+    Sirit::Id ReadyIndexPick(u32 slot, bool sampler, const std::vector<Sirit::Id>& sharp);
     /// BB_V2_READY_TYPED (spirv_ready_typed.cpp): the runtime data/number format and DST_SEL
     /// decoder shared by Ready typed buffer loads and BB_V2_READY_VERTEX_PULL.
     bool NeedsReadyTyped() const;
@@ -631,6 +635,9 @@ private:
     std::array<Sirit::Id, 8> ready_wide_vars_{};
     Sirit::Id ready_lookup_image_fn_{};
     Sirit::Id ready_lookup_sampler_fn_{};
+    /// BB_V2_READY_TSHARP_INDEX: pick functions by plan slot (spec key is baked per slot).
+    std::unordered_map<u32, Sirit::Id> ready_pick_image_fn_;
+    std::unordered_map<u32, Sirit::Id> ready_pick_sampler_fn_;
     /// BB_V2_TABLE_DRAW_ID: the row is the pushed base row plus gl_DrawID (vertex) or the flat
     /// varying the vertex stage wrote (fragment).
     bool table_draw_id_ = false;
