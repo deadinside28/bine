@@ -529,8 +529,9 @@ void Builder::DeclareReadyCache() {
     module_.Name(ready_cache_page_var_, "ready_cache_page");
     ready_cache_base_var_ = module_.AddLocalVariable(Ptr(fn, u64_type), fn);
     module_.Name(ready_cache_base_var_, "ready_cache_base");
-    // No in-window page id equals the sentinel (Span >> shift <= 1 << 22 for shift >= 14), so
-    // the first read always takes the walk; a hit only ever carries a mapped base.
+    // No in-window page id equals the sentinel (CheckReady admits shift >= 12 and Span is 1<<36,
+    // so a page id is below 1<<24), so the first read always takes the walk; a hit only ever
+    // carries a mapped base.
     module_.OpStore(ready_cache_page_var_, ConstU32(0xFFFFFFFFu));
     module_.OpStore(ready_cache_base_var_, ConstU64(0));
 }
@@ -553,7 +554,17 @@ Sirit::Id Builder::ReadyPageBase(Sirit::Id address, Sirit::Id page, Sirit::Id ca
                     module_.OpSelect(u32_type, mapped, page, ConstU32(0xFFFFFFFFu)));
     module_.OpStore(ready_cache_base_var_, walk);
     module_.OpBranch(miss_merge);
-    module_.AddLabel(miss_merge);
+    // AddLabel, not module_.AddLabel: the merge ends the block's straight-line code, so the
+    // memoized lane tests must not survive it.
+    AddLabel(miss_merge);
+    // The check splits the IR block in two: an edge that named this block now leaves from the
+    // merge label, so a phi or split merge that takes the block as a predecessor must name that
+    // label (spirv_control.cpp: BlockExit; BeginStoreGuard keeps the same record). Without it a
+    // guest read in a selection arm left the join's OpPhi naming the arm's first label, and the
+    // whole module was refused as invalid.
+    if (current_block_ < block_exit_labels_.size()) {
+        block_exit_labels_[current_block_] = miss_merge;
+    }
     // A hit leaves the cache untouched and returns its base; a miss just stored the walk's
     // answer (0 for an unmapped page, which the caller turns into a zero read).
     return module_.OpLoad(u64_type, ready_cache_base_var_);
