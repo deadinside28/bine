@@ -726,8 +726,9 @@ std::array<Sirit::Id, 8> Builder::ReadyReadWide(Sirit::Id address, u32 words) {
     module_.OpBranch(merge);
     module_.AddLabel(slow);
     for (u32 i = 0; i < words; ++i) {
-        module_.OpStore(vars[i], module_.OpFunctionCall(
-            u32_type, ready_read_fn_, module_.OpIAdd(u64_type, address, ConstU64(u64(i) * 4))));
+        // The per-word reader keeps its own alignment handling and page cache: an SRT address
+        // that is not 16-aligned may still not be dword-aligned.
+        module_.OpStore(vars[i], ReadyRead(module_.OpIAdd(u64_type, address, ConstU64(u64(i) * 4))));
     }
     module_.OpBranch(merge);
     AddLabel(merge);

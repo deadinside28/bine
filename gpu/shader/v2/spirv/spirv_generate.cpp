@@ -976,8 +976,10 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
     module_.Name(main_fn_, "main");
     AddLabel(entry_label_);
     if (ready_ != nullptr) {
-        DeclareReadyCache();
+        // Function OpVariables must be the first instructions of the first block: declare the
+        // wide reader's scratch before the page cache's stores land in the entry block.
         DeclareReadyWide();
+        DeclareReadyCache();
     }
     if (state_machine_) {
         DeclareStateMachine();
