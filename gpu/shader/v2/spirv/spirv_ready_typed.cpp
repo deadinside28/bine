@@ -128,7 +128,7 @@ void Builder::DeclareReadyTyped() {
         // holds it unless it starts late in a chunk. Read the chunk(s) once behind the caller's
         // range check and take the element's dwords from that window; the per-dword reader was
         // up to eight dependent reads, each with its own selection.
-        const bool fast = ready_->typed_fast && ready_->cost == 0 &&
+        const bool fast = ready_->typed_fast && ready_->ReadsRealData() &&
                           ready_read_vec_fn_.value != 0;
         std::array<Sirit::Id, 4> dword_vars{};
         Sirit::Id hi_var{};
