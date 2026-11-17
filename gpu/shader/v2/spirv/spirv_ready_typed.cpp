@@ -173,8 +173,9 @@ void Builder::DeclareReadyTyped() {
 
         // One 16-byte-aligned chunk of the element (two when it starts past the last 16 bytes the
         // element needs): the window holds every dword the element can touch. `readable` gates
-        // both reads, so an out-of-range element is all zero; the second read is a uniform
-        // branch (the element address's chunk position does not vary within a draw).
+        // both reads, so an out-of-range element is all zero. The second read's condition is a
+        // uniform branch for a typed buffer load (V# base plus the instruction's offset); a
+        // pulled vertex takes the branch per vertex.
         const auto read_window = [&] {
             const auto chunk = module_.OpBitwiseAnd(u64_type, base, ConstU64(~u64{15}));
             const auto low = module_.OpIMul(
