@@ -997,6 +997,11 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
             MaterializeEntry(id);
         }
     }
+    // BB_V2_READY_SRT_HOIST: the entry values are now materialized, so a repeated SRT read can
+    // be emitted here and every later use reuses its value.
+    if (ready_ != nullptr && ready_->srt_hoist) {
+        EmitReadySrtHoist();
+    }
     if (!EmitFragmentClipDistances()) {
         if (error != nullptr) {
             error->reason = reason_;
