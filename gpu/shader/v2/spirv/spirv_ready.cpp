@@ -257,6 +257,62 @@ void Builder::DeclareReadyReader() {
         module_.OpFunctionEnd();
     }
 
+    if (ready_->srt_direct && ready_->cost == 0) {
+        // ready_read_vec16(address): one 16-byte physical read at a 16-byte-aligned guest
+        // address. A 16-byte aligned chunk never crosses a page, so one walk covers the whole
+        // vector; the caller emits one call per chunk of a run of SRT words.
+        const auto vec4_type = Vec(u32_type, 4);
+        const auto vec_fn_type = module_.TypeFunction(vec4_type, u64_type);
+        ready_read_vec_fn_ =
+            module_.OpFunction(vec4_type, spv::FunctionControlMask::MaskNone, vec_fn_type);
+        module_.Name(ready_read_vec_fn_, "ready_read_vec16");
+        const auto vec_address = module_.OpFunctionParameter(u64_type);
+        module_.AddLabel(module_.OpLabel());
+        const auto vec_relative =
+            module_.OpISub(u64_type, vec_address, ConstU64(Shader::PageTableBase));
+        const auto vec_in_window =
+            module_.OpULessThan(b1, vec_relative, ConstU64(Shader::PageTableSpan));
+        const auto vec_page = module_.OpSelect(u64_type, vec_in_window,
+            module_.OpShiftRightLogical(u64_type, vec_relative, ConstU64(ready_->page_shift)),
+            ConstU64(0));
+        Sirit::Id vec_base{};
+        if (page_cache) {
+            vec_base = module_.OpLoad(u64_type, module_.OpAccessChain(
+                Ptr(storage, u64_type), pt, ConstU32(0), module_.OpUConvert(u32_type, vec_page)));
+        } else {
+            const auto vec_index =
+                module_.OpIMul(u32_type, module_.OpUConvert(u32_type, vec_page), ConstU32(2));
+            const auto vec_word = [&](Sirit::Id i) {
+                return module_.OpLoad(u32_type,
+                    module_.OpAccessChain(Ptr(storage, u32_type), pt, ConstU32(0), i));
+            };
+            vec_base = ReadyPointer(vec_word(vec_index),
+                                    vec_word(AddU32(vec_index, ConstU32(1))));
+        }
+        const auto vec_mapped = module_.OpLogicalAnd(b1, vec_in_window,
+            module_.OpINotEqual(b1, vec_base, ConstU64(0)));
+        const auto vec_offset = module_.OpBitwiseAnd(u64_type, vec_relative,
+            ConstU64(((u64{1} << ready_->page_shift) - 1) & ~u64{15}));
+        const auto vec_zero = ReadyPointer(ReadyPushWord(8), ReadyPushWord(9));
+        const auto vec_safe = module_.OpSelect(u64_type, vec_mapped,
+            module_.OpIAdd(u64_type, vec_base, vec_offset), vec_zero);
+        const auto vec_ptr = module_.OpConvertUToPtr(
+            Ptr(spv::StorageClass::PhysicalStorageBuffer, vec4_type), vec_safe);
+        const auto vec_loaded =
+            module_.OpLoad(vec4_type, vec_ptr, spv::MemoryAccessMask::Aligned, 16u);
+        // OpSelect of a vector result needs a vector condition: select per component.
+        std::array<Sirit::Id, 4> vec_components{};
+        for (u32 i = 0; i < 4; ++i) {
+            vec_components[i] = module_.OpSelect(
+                u32_type, vec_mapped, module_.OpCompositeExtract(u32_type, vec_loaded, i),
+                ConstU32(0));
+        }
+        module_.OpReturnValue(module_.OpCompositeConstruct(vec4_type, vec_components[0],
+                                                           vec_components[1], vec_components[2],
+                                                           vec_components[3]));
+        module_.OpFunctionEnd();
+    }
+
     if (page_cache) {
         // ready_page_base(address): the page's device address, 0 when the address is outside the
         // window or the page is not mapped. The caller keeps it in the entry block's cache.
@@ -536,6 +592,19 @@ void Builder::DeclareReadyCache() {
     module_.OpStore(ready_cache_base_var_, ConstU64(0));
 }
 
+void Builder::DeclareReadyWide() {
+    if (ready_ == nullptr || !ready_->srt_direct || ready_->cost != 0) {
+        return;
+    }
+    // Function OpVariables must be the first instructions of the first block: one scratch set
+    // shared by every wide read (each read fills and drains it before the next one runs).
+    const auto u32_ptr = Ptr(spv::StorageClass::Function, T(Basic::U32));
+    for (auto& var : ready_wide_vars_) {
+        var = module_.AddLocalVariable(u32_ptr, spv::StorageClass::Function);
+        module_.Name(var, "ready_wide_word");
+    }
+}
+
 Sirit::Id Builder::ReadyPageBase(Sirit::Id address, Sirit::Id page, Sirit::Id cached) {
     const auto u32_type = T(Basic::U32);
     const auto u64_type = T(Basic::U64);
@@ -622,6 +691,70 @@ Sirit::Id Builder::ReadyRead(Sirit::Id address, u32 bytes) {
         result = module_.OpBitwiseAnd(u32_type, result, ConstU32((1u << (bytes * 8u)) - 1));
     }
     return NoteType(result, u32_type);
+}
+
+Sirit::Id Builder::ReadyReadVec(Sirit::Id address) {
+    return module_.OpFunctionCall(Vec(T(Basic::U32), 4), ready_read_vec_fn_, address);
+}
+
+std::array<Sirit::Id, 8> Builder::ReadyReadWide(Sirit::Id address, u32 words) {
+    std::array<Sirit::Id, 8> out{};
+    if (ready_wide_vars_[0].value == 0) {
+        return out;
+    }
+    const auto u32_type = T(Basic::U32);
+    const auto u64_type = T(Basic::U64);
+    const auto b1 = T(Basic::Bool);
+    const auto& vars = ready_wide_vars_;
+    const auto aligned = module_.OpBitwiseAnd(u64_type, address, ConstU64(~u64{15}));
+    const auto is_aligned = module_.OpIEqual(
+        b1, module_.OpBitwiseAnd(u64_type, address, ConstU64(15)), ConstU64(0));
+    const auto fast = module_.OpLabel();
+    const auto slow = module_.OpLabel();
+    const auto merge = module_.OpLabel();
+    module_.OpSelectionMerge(merge, spv::SelectionControlMask::MaskNone);
+    module_.OpBranchConditional(is_aligned, fast, slow);
+    module_.AddLabel(fast);
+    // 16-byte aligned chunks: one walk and one uvec4 load each, never crossing a page. The
+    // address was masked to 16 bytes, so the run may need one chunk more than words/4.
+    for (u32 chunk = 0; chunk * 4 < words; ++chunk) {
+        const auto vec = ReadyReadVec(module_.OpIAdd(u64_type, aligned, ConstU64(u64(chunk) * 16)));
+        for (u32 k = 0; k < 4 && chunk * 4 + k < words; ++k) {
+            module_.OpStore(vars[chunk * 4 + k], module_.OpCompositeExtract(u32_type, vec, k));
+        }
+    }
+    module_.OpBranch(merge);
+    module_.AddLabel(slow);
+    for (u32 i = 0; i < words; ++i) {
+        module_.OpStore(vars[i], module_.OpFunctionCall(
+            u32_type, ready_read_fn_, module_.OpIAdd(u64_type, address, ConstU64(u64(i) * 4))));
+    }
+    module_.OpBranch(merge);
+    AddLabel(merge);
+    // The selection ends the block's straight-line code: an edge that named this block now
+    // leaves from the merge label (the same record ReadyPageBase keeps).
+    if (current_block_ < block_exit_labels_.size()) {
+        block_exit_labels_[current_block_] = merge;
+    }
+    for (u32 i = 0; i < words; ++i) {
+        out[i] = NoteType(module_.OpLoad(u32_type, vars[i]), u32_type);
+    }
+    return out;
+}
+
+std::array<Sirit::Id, 8> Builder::ReadySrtWords(const Ir::Inst& inst, const Ir::MemInfo& mem,
+                                                Sirit::Id offset, u32 words) {
+    std::array<Sirit::Id, 8> out{};
+    if (ready_read_vec_fn_.value == 0 || words < 2 || words > 8 ||
+        mem.kind != Ir::MemKind::ScalarLoad || mem.resource_arg != Ir::NoArg ||
+        mem.address_arg == Ir::NoArg || mem.address_arg >= inst.args.size()) {
+        return out;
+    }
+    const auto u64_type = T(Basic::U64);
+    const auto base = module_.OpBitwiseAnd(u64_type, AsU64(Value(inst.args[mem.address_arg])),
+                                          ConstU64(0xFFFFFFFFFFFFull));
+    const auto address = module_.OpIAdd(u64_type, base, module_.OpUConvert(u64_type, offset));
+    return ReadyReadWide(address, words);
 }
 
 Sirit::Id Builder::ReadyLoad(const Ir::Inst& inst, const Ir::MemInfo& mem,
