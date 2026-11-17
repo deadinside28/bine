@@ -672,11 +672,14 @@ Sirit::Id Builder::ReadyCachedWord(Sirit::Id address) {
     return NoteType(module_.OpSelect(u32_type, mapped, loaded, ConstU32(0)), u32_type);
 }
 
-Sirit::Id Builder::ReadyRead(Sirit::Id address, u32 bytes) {
+Sirit::Id Builder::ReadyRead(Sirit::Id address, u32 bytes, bool uniform) {
     const auto u32_type = T(Basic::U32);
     const auto u64_type = T(Basic::U64);
     if (ready_->cost == 1) {
         return ConstU32(0);
+    }
+    if (uniform) {
+        address = ReadyUniform(address);
     }
     const bool cached = ready_->page_cache && ready_->cost == 0;
     const auto aligned = module_.OpBitwiseAnd(u64_type, address, ConstU64(~u64{3}));
@@ -698,14 +701,17 @@ Sirit::Id Builder::ReadyRead(Sirit::Id address, u32 bytes) {
     if (bytes < 4) {
         result = module_.OpBitwiseAnd(u32_type, result, ConstU32((1u << (bytes * 8u)) - 1));
     }
-    return NoteType(result, u32_type);
+    return NoteType(uniform ? ReadyUniform(result) : result, u32_type);
 }
 
-Sirit::Id Builder::ReadyReadVec(Sirit::Id address) {
+Sirit::Id Builder::ReadyReadVec(Sirit::Id address, bool uniform) {
+    if (uniform) {
+        address = ReadyUniform(address);
+    }
     return module_.OpFunctionCall(Vec(T(Basic::U32), 4), ready_read_vec_fn_, address);
 }
 
-std::array<Sirit::Id, 8> Builder::ReadyReadWide(Sirit::Id address, u32 words) {
+std::array<Sirit::Id, 8> Builder::ReadyReadWide(Sirit::Id address, u32 words, bool uniform) {
     std::array<Sirit::Id, 8> out{};
     if (ready_wide_vars_[0].value == 0) {
         return out;
@@ -714,6 +720,9 @@ std::array<Sirit::Id, 8> Builder::ReadyReadWide(Sirit::Id address, u32 words) {
     const auto u64_type = T(Basic::U64);
     const auto b1 = T(Basic::Bool);
     const auto& vars = ready_wide_vars_;
+    if (uniform) {
+        address = ReadyUniform(address);
+    }
     const auto aligned = module_.OpBitwiseAnd(u64_type, address, ConstU64(~u64{15}));
     const auto is_aligned = module_.OpIEqual(
         b1, module_.OpBitwiseAnd(u64_type, address, ConstU64(15)), ConstU64(0));
@@ -728,7 +737,11 @@ std::array<Sirit::Id, 8> Builder::ReadyReadWide(Sirit::Id address, u32 words) {
     for (u32 chunk = 0; chunk * 4 < words; ++chunk) {
         const auto vec = ReadyReadVec(module_.OpIAdd(u64_type, aligned, ConstU64(u64(chunk) * 16)));
         for (u32 k = 0; k < 4 && chunk * 4 + k < words; ++k) {
-            module_.OpStore(vars[chunk * 4 + k], module_.OpCompositeExtract(u32_type, vec, k));
+            auto word = module_.OpCompositeExtract(u32_type, vec, k);
+            if (uniform) {
+                word = ReadyUniform(word);
+            }
+            module_.OpStore(vars[chunk * 4 + k], word);
         }
     }
     module_.OpBranch(merge);
@@ -736,7 +749,8 @@ std::array<Sirit::Id, 8> Builder::ReadyReadWide(Sirit::Id address, u32 words) {
     for (u32 i = 0; i < words; ++i) {
         // The per-word reader keeps its own alignment handling and page cache: an SRT address
         // that is not 16-aligned may still not be dword-aligned.
-        module_.OpStore(vars[i], ReadyRead(module_.OpIAdd(u64_type, address, ConstU64(u64(i) * 4))));
+        module_.OpStore(vars[i], ReadyRead(module_.OpIAdd(u64_type, address, ConstU64(u64(i) * 4)),
+                                          4, uniform));
     }
     module_.OpBranch(merge);
     AddLabel(merge);
@@ -752,7 +766,7 @@ std::array<Sirit::Id, 8> Builder::ReadyReadWide(Sirit::Id address, u32 words) {
 }
 
 std::array<Sirit::Id, 8> Builder::ReadySrtWords(const Ir::Inst& inst, const Ir::MemInfo& mem,
-                                                Sirit::Id offset, u32 words) {
+                                                Sirit::Id offset, u32 words, bool uniform) {
     std::array<Sirit::Id, 8> out{};
     if (ready_read_vec_fn_.value == 0 || words < 2 || words > 8 ||
         mem.kind != Ir::MemKind::ScalarLoad || mem.resource_arg != Ir::NoArg ||
@@ -763,13 +777,16 @@ std::array<Sirit::Id, 8> Builder::ReadySrtWords(const Ir::Inst& inst, const Ir::
     const auto base = module_.OpBitwiseAnd(u64_type, AsU64(Value(inst.args[mem.address_arg])),
                                           ConstU64(0xFFFFFFFFFFFFull));
     const auto address = module_.OpIAdd(u64_type, base, module_.OpUConvert(u64_type, offset));
-    return ReadyReadWide(address, words);
+    return ReadyReadWide(address, words, uniform);
 }
 
 Sirit::Id Builder::ReadyLoad(const Ir::Inst& inst, const Ir::MemInfo& mem,
                             Sirit::Id offset, u32 bytes) {
     const auto u32_type = T(Basic::U32);
     const auto u64_type = T(Basic::U64);
+    // A GCN scalar load's address and value are wave uniform. The descriptor-driven branch
+    // below keeps the same rule: a traced V# and its soffset are scalar operands too.
+    const bool uniform = mem.kind == Ir::MemKind::ScalarLoad;
     if (mem.kind == Ir::MemKind::ScalarLoad && mem.resource_arg == Ir::NoArg) {
         if (mem.address_arg == Ir::NoArg || mem.address_arg >= inst.args.size()) {
             Fail("ready_address", "S_LOAD has no address");
@@ -777,7 +794,8 @@ Sirit::Id Builder::ReadyLoad(const Ir::Inst& inst, const Ir::MemInfo& mem,
         }
         const auto base = module_.OpBitwiseAnd(u64_type, AsU64(Value(inst.args[mem.address_arg])),
                                               ConstU64(0xFFFFFFFFFFFFull));
-        return ReadyRead(module_.OpIAdd(u64_type, base, module_.OpUConvert(u64_type, offset)), bytes);
+        return ReadyRead(module_.OpIAdd(u64_type, base, module_.OpUConvert(u64_type, offset)),
+                         bytes, uniform);
     }
     const u32 slot = plan_.node_slots[inst.imm];
     if (slot == Plan::NoSlot || slot >= plan_.resources.size()) {
@@ -804,7 +822,7 @@ Sirit::Id Builder::ReadyLoad(const Ir::Inst& inst, const Ir::MemInfo& mem,
     const auto base = ReadyPointer(d0, module_.OpBitwiseAnd(u32_type, d1, ConstU32(0xFF)));
     const auto address = module_.OpSelect(u64_type, in_range,
         module_.OpIAdd(u64_type, base, module_.OpUConvert(u64_type, offset)), ConstU64(0));
-    const auto value = ReadyRead(address, bytes);
+    const auto value = ReadyRead(address, bytes, uniform);
     return module_.OpSelect(u32_type, in_range, value, ConstU32(0));
 }
 

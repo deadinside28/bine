@@ -152,17 +152,21 @@ private:
     Sirit::Id PulledVertexComponent(u32 attribute, u32 component);
     Sirit::Id ReadyPush();
     Sirit::Id ReadyPushWord(u32 member);
-    Sirit::Id ReadyRead(Sirit::Id address, u32 bytes = 4);
+    Sirit::Id ReadyRead(Sirit::Id address, u32 bytes = 4, bool uniform = false);
     /// BB_V2_READY_SRT_DIRECT: `words` consecutive dwords at `address`, one 16-byte vector load
     /// per 16-byte chunk when the address is 16-aligned (a chunk never crosses a page), the
     /// per-dword reader otherwise. Returns the raw words; the caller applies its range check.
-    std::array<Sirit::Id, 8> ReadyReadWide(Sirit::Id address, u32 words);
+    std::array<Sirit::Id, 8> ReadyReadWide(Sirit::Id address, u32 words, bool uniform = false);
     /// One SRT load's words: the user-data table pointer plus the instruction's byte offset.
     /// Empty when the instruction has no address or the run is outside the wide reader.
     std::array<Sirit::Id, 8> ReadySrtWords(const Ir::Inst& inst, const Ir::MemInfo& mem,
-                                           Sirit::Id offset, u32 words);
+                                           Sirit::Id offset, u32 words, bool uniform = false);
     /// One 16-byte-aligned page-table read (ready_read_vec16): one walk and one uvec4 load.
-    Sirit::Id ReadyReadVec(Sirit::Id address);
+    Sirit::Id ReadyReadVec(Sirit::Id address, bool uniform = false);
+    /// BB_V2_READY_UNIFORM_READS: the subgroup's first lane's `value` (spirv_ready_uniform.cpp).
+    /// A scalar S_LOAD address and data are wave uniform; broadcasting them lets the driver use
+    /// its scalar (SGPR) path instead of one divergent load and branch per fragment.
+    Sirit::Id ReadyUniform(Sirit::Id value);
     /// One 4-byte-aligned word through the page cache (cache hit: no page-table load).
     Sirit::Id ReadyCachedWord(Sirit::Id address);
     /// Emits the if that refreshes the cache when `page` is not the cached one; returns the

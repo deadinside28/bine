@@ -62,6 +62,10 @@ struct ReadyInfo {
     /// BB_V2_READY_TSHARP_INDEX: the module reads its T#/S# bindless index from the push block
     /// and only falls back to the Set 2 hash tables when the pushed entry is ReadyNoIndex.
     bool tsharp_index = false;
+    /// BB_V2_READY_UNIFORM_READS: a scalar (S_LOAD/SRT) read's address and data are wave
+    /// uniform, so the page walk, the load and its branch are emitted through a subgroup
+    /// broadcast. A lane-varying buffer read keeps the per-lane path.
+    bool uniform_reads = false;
     /// True while the module's reads return real guest data (cost 0 or the hash-only 3).
     [[nodiscard]] bool ReadsRealData() const { return cost == 0 || cost == 3; }
 };
