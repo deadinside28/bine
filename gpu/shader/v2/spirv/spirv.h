@@ -47,6 +47,11 @@ struct ReadyInfo {
     /// BB_V2_READY_PAGE_CACHE: the reader keeps the last resolved page base in a function-local
     /// variable and loads the page-table entry as one 64-bit word.
     bool page_cache = false;
+    /// BB_V2_READY_ONE_WALK (requires page_cache): a read that stays inside one page resolves
+    /// the page once and takes both of its aligned dwords through that base; only a read that
+    /// crosses the page boundary translates the next dword again, and a read that fits in its
+    /// aligned dword skips the second load altogether.
+    bool one_walk = false;
     /// BB_V2_READY_SRT_DIRECT: a run of SRT words is fetched with one 16-byte physical load per
     /// 16-byte chunk (a 16-byte aligned chunk never crosses a page), with the per-dword reader
     /// kept for an unaligned address.

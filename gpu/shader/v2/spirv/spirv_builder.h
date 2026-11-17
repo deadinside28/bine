@@ -169,6 +169,15 @@ private:
     Sirit::Id ReadyUniform(Sirit::Id value);
     /// One 4-byte-aligned word through the page cache (cache hit: no page-table load).
     Sirit::Id ReadyCachedWord(Sirit::Id address);
+    /// BB_V2_READY_PAGE_CACHE: the resolved physical base of `address`'s page, 0 when the page is
+    /// outside the window or not mapped. The walk runs only on a cache miss.
+    Sirit::Id ReadyCachedBase(Sirit::Id address);
+    /// The dword at the 4-byte-aligned `address` through an already resolved page `base`; a zero
+    /// base (the walk found nothing) reads as zero.
+    Sirit::Id ReadyWordAt(Sirit::Id base, Sirit::Id address);
+    /// The value requested at a byte offset `shift` of two consecutive aligned dwords (the low
+    /// one at the address, the high one at address+4).
+    Sirit::Id CombineDwords(Sirit::Id low, Sirit::Id high, Sirit::Id shift);
     /// Emits the if that refreshes the cache when `page` is not the cached one; returns the
     /// physical page base for `address` (0 when the page is not mapped).
     Sirit::Id ReadyPageBase(Sirit::Id address, Sirit::Id page, Sirit::Id cached);
@@ -636,6 +645,9 @@ private:
     Sirit::Id ready_control_var_{};
     Sirit::Id ready_cache_page_var_{};
     Sirit::Id ready_cache_base_var_{};
+    /// BB_V2_READY_ONE_WALK: a read's answer while a selection chooses between one and two
+    /// aligned dwords (a Function OpVariable must be in the function's first block).
+    Sirit::Id ready_read_result_var_{};
     std::array<Sirit::Id, 8> ready_wide_vars_{};
     Sirit::Id ready_lookup_image_fn_{};
     Sirit::Id ready_lookup_sampler_fn_{};
