@@ -83,17 +83,27 @@ void Builder::DeclareReadyIndexPick() {
         const auto packed = ReadyPushWord(member);
         const auto index = module_.OpBitFieldUExtract(u32_type, packed, ConstU32(shift),
                                                       ConstU32(16));
-        const auto has_index =
+        // The hash lookup fails safe on an epoch bump (its entry epoch will not match), while a
+        // pushed index resolved before the bump could name a bindless slot the new epoch freed:
+        // only an index published under the table epoch the GPU holds now is used.
+        const auto ctrl_epoch = module_.OpLoad(
+            u32_type, module_.OpAccessChain(Ptr(storage, u32_type), ready_control_var_,
+                                            ConstU32(0), ConstU32(5)));
+        const auto epoch_ok = module_.OpIEqual(b1, ctrl_epoch, ReadyPushWord(10));
+        const auto has_value =
             module_.OpINotEqual(b1, index, ConstU32(Shader::AbiV2::ReadyNoIndex));
+        const auto has_index = module_.OpLogicalAnd(b1, epoch_ok, has_value);
         std::vector<Sirit::Id> call_args = params;
         call_args.push_back(ConstU32(spec_key));
         if (ready_->verify) {
             // Verify mode is the oracle for the CPU index: the hash lookup still runs, a
-            // disagreement lands in ReadyControlBuffer::index_mismatch (word 9), and the
-            // rendered image stays the CPU's so the frame compares against C0.
+            // disagreement lands in ReadyControlBuffer::index_mismatch (word 9), and the frame
+            // follows the CPU index whenever its epoch is current (so it compares against C0).
             const auto hashed = module_.OpFunctionCall(u32_type, lookup, call_args);
             const auto differs = module_.OpINotEqual(b1, hashed, index);
-            const auto mismatch = module_.OpLogicalAnd(b1, has_index, differs);
+            // Compare every pushed value, even one whose epoch already moved: that is exactly the
+            // stale-index draw this walk-up flag must expose. The image still follows has_index.
+            const auto mismatch = module_.OpLogicalAnd(b1, has_value, differs);
             const auto then_label = module_.OpLabel();
             const auto merge_label = module_.OpLabel();
             module_.OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
