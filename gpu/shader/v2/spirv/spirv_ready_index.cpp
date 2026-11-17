@@ -57,8 +57,8 @@ void Builder::DeclareReadyIndexPick() {
                            entry / 2u;
         const u32 shift = (entry % 2u) * 16u;
         const u32 spec_key =
-            sampler ? ReadySamplerSpecKey(resource, SamplerSpec(slot))
-                    : ReadyImageSpecKey(resource, ImageSpec(slot));
+            sampler ? ReadySamplerSpecKey(resource, SamplerSpec(resource.slot))
+                    : ReadyImageSpecKey(resource, ImageSpec(resource.slot));
         const Sirit::Id lookup =
             sampler ? ready_lookup_sampler_fn_ : ready_lookup_image_fn_;
         if (lookup.value == 0) {
@@ -75,6 +75,11 @@ void Builder::DeclareReadyIndexPick() {
             params[i] = module_.OpFunctionParameter(u32_type);
         }
         module_.AddLabel(module_.OpLabel());
+        // A function's OpVariable instructions must be the first ones in its first block.
+        Sirit::Id result_var{};
+        if (!ready_->verify) {
+            result_var = module_.AddLocalVariable(fn_u32_ptr, spv::StorageClass::Function);
+        }
         const auto packed = ReadyPushWord(member);
         const auto index = module_.OpBitFieldUExtract(u32_type, packed, ConstU32(shift),
                                                       ConstU32(16));
@@ -87,8 +92,7 @@ void Builder::DeclareReadyIndexPick() {
             // disagreement lands in ReadyControlBuffer::index_mismatch (word 9), and the
             // rendered image stays the CPU's so the frame compares against C0.
             const auto hashed = module_.OpFunctionCall(u32_type, lookup, call_args);
-            const auto differs =
-                module_.OpINotEqual(b1, hashed, index);
+            const auto differs = module_.OpINotEqual(b1, hashed, index);
             const auto mismatch = module_.OpLogicalAnd(b1, has_index, differs);
             const auto then_label = module_.OpLabel();
             const auto merge_label = module_.OpLabel();
@@ -105,8 +109,6 @@ void Builder::DeclareReadyIndexPick() {
         } else {
             // One uniform branch on the pushed word: the hash lookup (and its loop) is not
             // executed for a draw whose CPU index is present.
-            const auto result_var = module_.AddLocalVariable(fn_u32_ptr,
-                                                             spv::StorageClass::Function);
             const auto then_label = module_.OpLabel();
             const auto else_label = module_.OpLabel();
             const auto merge_label = module_.OpLabel();
@@ -127,18 +129,13 @@ void Builder::DeclareReadyIndexPick() {
 }
 
 Sirit::Id Builder::ReadyIndexPick(u32 slot, bool sampler,
-                                  const std::array<Sirit::Id, 8>& sharp) {
+                                  const std::vector<Sirit::Id>& sharp) {
     const auto& functions = sampler ? ready_pick_sampler_fn_ : ready_pick_image_fn_;
     const auto it = functions.find(slot);
     if (it == functions.end()) {
         return {};
     }
-    const auto u32_type = T(Basic::U32);
-    if (sampler) {
-        const std::array<Sirit::Id, 4> args{sharp[0], sharp[1], sharp[2], sharp[3]};
-        return module_.OpFunctionCall(u32_type, it->second, args);
-    }
-    return module_.OpFunctionCall(u32_type, it->second, sharp);
+    return module_.OpFunctionCall(T(Basic::U32), it->second, sharp);
 }
 
 } // namespace GcnV2::Spirv
