@@ -188,7 +188,20 @@ void Builder::DeclareReadyReader() {
     const auto u64_type = T(Basic::U64);
     const auto b1 = T(Basic::Bool);
     const auto storage = spv::StorageClass::StorageBuffer;
-    const auto pt = module_.AddGlobalVariable(Ptr(storage, BufferStruct()), storage);
+    // BB_V2_READY_PAGE_CACHE: the page table is one 64-bit BDA per page, so the cached reader
+    // loads an entry as one word instead of two. The binding is the same storage buffer.
+    const bool page_cache = ready_->page_cache && ready_->cost == 0;
+    Sirit::Id pt{};
+    if (page_cache) {
+        const auto array = module_.TypeRuntimeArray(u64_type);
+        module_.Decorate(array, spv::Decoration::ArrayStride, 8u);
+        const auto block = module_.TypeStruct(array);
+        module_.Decorate(block, spv::Decoration::Block);
+        module_.MemberDecorate(block, 0u, spv::Decoration::Offset, 0u);
+        pt = module_.AddGlobalVariable(Ptr(storage, block), storage);
+    } else {
+        pt = module_.AddGlobalVariable(Ptr(storage, BufferStruct()), storage);
+    }
     module_.Name(pt, "ready_page_table");
     module_.Decorate(pt, spv::Decoration::DescriptorSet, Shader::AbiV2::ReadySet);
     module_.Decorate(pt, spv::Decoration::Binding, Shader::AbiV2::ReadyPageTableBinding);
@@ -198,27 +211,78 @@ void Builder::DeclareReadyReader() {
     module_.Name(ready_read_fn_, "ready_read_aligned_u32");
     const auto address = module_.OpFunctionParameter(u64_type);
     module_.AddLabel(module_.OpLabel());
-    const auto relative = module_.OpISub(u64_type, address, ConstU64(Shader::PageTableBase));
-    // Unsigned subtraction also rejects addresses below the window. Clamp the table index
-    // before loading: OpSelect after an out-of-bounds load cannot protect the device.
-    const auto in_window = module_.OpULessThan(b1, relative, ConstU64(Shader::PageTableSpan));
-    const auto page = module_.OpSelect(u64_type, in_window,
-        module_.OpShiftRightLogical(u64_type, relative, ConstU64(ready_->page_shift)), ConstU64(0));
-    const auto index = module_.OpIMul(u32_type, module_.OpUConvert(u32_type, page), ConstU32(2));
-    const auto word = [&](Sirit::Id i) {
-        return module_.OpLoad(u32_type, module_.OpAccessChain(Ptr(storage, u32_type), pt, ConstU32(0), i));
-    };
-    const auto base = ReadyPointer(word(index), word(AddU32(index, ConstU32(1))));
-    const auto mapped = module_.OpLogicalAnd(b1, in_window,
-        module_.OpINotEqual(b1, base, ConstU64(0)));
-    const auto offset = module_.OpBitwiseAnd(u64_type, relative,
-        ConstU64(((u64{1} << ready_->page_shift) - 1) & ~u64{3}));
-    const auto zero = ReadyPointer(ReadyPushWord(8), ReadyPushWord(9));
-    const auto safe = module_.OpSelect(u64_type, mapped, module_.OpIAdd(u64_type, base, offset), zero);
-    const auto ptr = module_.OpConvertUToPtr(Ptr(spv::StorageClass::PhysicalStorageBuffer, u32_type), safe);
-    const auto loaded = module_.OpLoad(u32_type, ptr, spv::MemoryAccessMask::Aligned, 4u);
-    module_.OpReturnValue(module_.OpSelect(u32_type, mapped, loaded, ConstU32(0)));
-    module_.OpFunctionEnd();
+    if (ready_->cost == 1) {
+        // BB_V2_READY_COST=nopage: the whole guest read (walk and physical load) is gone.
+        module_.OpReturnValue(ConstU32(0));
+        module_.OpFunctionEnd();
+    } else {
+        const auto relative =
+            module_.OpISub(u64_type, address, ConstU64(Shader::PageTableBase));
+        // Unsigned subtraction also rejects addresses below the window. Clamp the table index
+        // before loading: OpSelect after an out-of-bounds load cannot protect the device.
+        const auto in_window =
+            module_.OpULessThan(b1, relative, ConstU64(Shader::PageTableSpan));
+        const auto page = module_.OpSelect(u64_type, in_window,
+            module_.OpShiftRightLogical(u64_type, relative, ConstU64(ready_->page_shift)),
+            ConstU64(0));
+        Sirit::Id base{};
+        if (page_cache) {
+            // One 64-bit load of the page's BDA (the table is a u64 array in this view).
+            base = module_.OpLoad(u64_type, module_.OpAccessChain(
+                Ptr(storage, u64_type), pt, ConstU32(0), module_.OpUConvert(u32_type, page)));
+        } else {
+            const auto index =
+                module_.OpIMul(u32_type, module_.OpUConvert(u32_type, page), ConstU32(2));
+            const auto word = [&](Sirit::Id i) {
+                return module_.OpLoad(u32_type,
+                    module_.OpAccessChain(Ptr(storage, u32_type), pt, ConstU32(0), i));
+            };
+            base = ReadyPointer(word(index), word(AddU32(index, ConstU32(1))));
+        }
+        const auto mapped = module_.OpLogicalAnd(b1, in_window,
+            module_.OpINotEqual(b1, base, ConstU64(0)));
+        const auto offset = module_.OpBitwiseAnd(u64_type, relative,
+            ConstU64(((u64{1} << ready_->page_shift) - 1) & ~u64{3}));
+        const auto zero = ReadyPointer(ReadyPushWord(8), ReadyPushWord(9));
+        const auto safe =
+            module_.OpSelect(u64_type, mapped, module_.OpIAdd(u64_type, base, offset), zero);
+        const auto ptr = module_.OpConvertUToPtr(
+            Ptr(spv::StorageClass::PhysicalStorageBuffer, u32_type), safe);
+        const auto loaded = module_.OpLoad(u32_type, ptr, spv::MemoryAccessMask::Aligned, 4u);
+        // BB_V2_READY_COST=nophys: the walk stays live (its base is the result) and the
+        // physical load has no user, so the driver drops it.
+        module_.OpReturnValue(ready_->cost == 2
+                                  ? module_.OpUConvert(u32_type, base)
+                                  : module_.OpSelect(u32_type, mapped, loaded, ConstU32(0)));
+        module_.OpFunctionEnd();
+    }
+
+    if (page_cache) {
+        // ready_page_base(address): the page's device address, 0 when the address is outside the
+        // window or the page is not mapped. The caller keeps it in the entry block's cache.
+        const auto base_type = module_.TypeFunction(u64_type, u64_type);
+        ready_page_base_fn_ =
+            module_.OpFunction(u64_type, spv::FunctionControlMask::MaskNone, base_type);
+        module_.Name(ready_page_base_fn_, "ready_page_base");
+        const auto cache_address = module_.OpFunctionParameter(u64_type);
+        module_.AddLabel(module_.OpLabel());
+        const auto cache_relative =
+            module_.OpISub(u64_type, cache_address, ConstU64(Shader::PageTableBase));
+        const auto cache_in_window =
+            module_.OpULessThan(b1, cache_relative, ConstU64(Shader::PageTableSpan));
+        const auto cache_page = module_.OpSelect(u64_type, cache_in_window,
+            module_.OpShiftRightLogical(u64_type, cache_relative,
+                                        ConstU64(ready_->page_shift)),
+            ConstU64(0));
+        const auto cache_base = module_.OpLoad(
+            u64_type, module_.OpAccessChain(Ptr(storage, u64_type), pt, ConstU32(0),
+                                            module_.OpUConvert(u32_type, cache_page)));
+        module_.OpReturnValue(module_.OpSelect(u64_type,
+            module_.OpLogicalAnd(b1, cache_in_window,
+                                 module_.OpINotEqual(b1, cache_base, ConstU64(0))),
+            cache_base, ConstU64(0)));
+        module_.OpFunctionEnd();
+    }
 
     bool has_images = false;
     bool has_samplers = false;
@@ -255,6 +319,13 @@ void Builder::DeclareReadyReader() {
         }
         const auto spec_param = module_.OpFunctionParameter(u32_type);
         module_.AddLabel(module_.OpLabel());
+        if (ready_->cost == 3) {
+            // BB_V2_READY_COST=nohash: no table load and no way loop; every lookup is index 0
+            // (the bindless null image/sampler), so the sample cost stays but its source is fixed.
+            module_.OpReturnValue(ConstU32(0));
+            module_.OpFunctionEnd();
+            return fn;
+        }
 
         const auto fn_u32_ptr = Ptr(spv::StorageClass::Function, u32_type);
         const auto fn_bool_ptr = Ptr(spv::StorageClass::Function, b1);
@@ -447,19 +518,91 @@ void Builder::DeclareReadyReader() {
     }
 }
 
+void Builder::DeclareReadyCache() {
+    if (ready_ == nullptr || !ready_->page_cache || ready_->cost != 0) {
+        return;
+    }
+    const auto u32_type = T(Basic::U32);
+    const auto u64_type = T(Basic::U64);
+    const auto fn = spv::StorageClass::Function;
+    ready_cache_page_var_ = module_.AddLocalVariable(Ptr(fn, u32_type), fn);
+    module_.Name(ready_cache_page_var_, "ready_cache_page");
+    ready_cache_base_var_ = module_.AddLocalVariable(Ptr(fn, u64_type), fn);
+    module_.Name(ready_cache_base_var_, "ready_cache_base");
+    // No in-window page id equals the sentinel (Span >> shift <= 1 << 22 for shift >= 14), so
+    // the first read always takes the walk; a hit only ever carries a mapped base.
+    module_.OpStore(ready_cache_page_var_, ConstU32(0xFFFFFFFFu));
+    module_.OpStore(ready_cache_base_var_, ConstU64(0));
+}
+
+Sirit::Id Builder::ReadyPageBase(Sirit::Id address, Sirit::Id page, Sirit::Id cached) {
+    const auto u32_type = T(Basic::U32);
+    const auto u64_type = T(Basic::U64);
+    const auto b1 = T(Basic::Bool);
+    const auto same = module_.OpIEqual(b1, page, cached);
+    const auto miss_cond = module_.OpLogicalNot(b1, same);
+    const auto miss_then = module_.OpLabel();
+    const auto miss_merge = module_.OpLabel();
+    module_.OpSelectionMerge(miss_merge, spv::SelectionControlMask::MaskNone);
+    module_.OpBranchConditional(miss_cond, miss_then, miss_merge);
+    module_.AddLabel(miss_then);
+    // The walk runs only on a miss, so a hit costs no page-table load at all.
+    const auto walk = module_.OpFunctionCall(u64_type, ready_page_base_fn_, address);
+    const auto mapped = module_.OpINotEqual(b1, walk, ConstU64(0));
+    module_.OpStore(ready_cache_page_var_,
+                    module_.OpSelect(u32_type, mapped, page, ConstU32(0xFFFFFFFFu)));
+    module_.OpStore(ready_cache_base_var_, walk);
+    module_.OpBranch(miss_merge);
+    module_.AddLabel(miss_merge);
+    // A hit leaves the cache untouched and returns its base; a miss just stored the walk's
+    // answer (0 for an unmapped page, which the caller turns into a zero read).
+    return module_.OpLoad(u64_type, ready_cache_base_var_);
+}
+
+Sirit::Id Builder::ReadyCachedWord(Sirit::Id address) {
+    const auto u32_type = T(Basic::U32);
+    const auto u64_type = T(Basic::U64);
+    const auto b1 = T(Basic::Bool);
+    const auto relative = module_.OpISub(u64_type, address, ConstU64(Shader::PageTableBase));
+    const auto in_window = module_.OpULessThan(b1, relative, ConstU64(Shader::PageTableSpan));
+    const auto page = module_.OpSelect(u32_type, in_window,
+        module_.OpUConvert(u32_type,
+                           module_.OpShiftRightLogical(u64_type, relative,
+                                                       ConstU64(ready_->page_shift))),
+        ConstU32(0xFFFFFFFFu));
+    const auto base = ReadyPageBase(address, page,
+                                    module_.OpLoad(u32_type, ready_cache_page_var_));
+    const auto mapped = module_.OpINotEqual(b1, base, ConstU64(0));
+    const auto offset = module_.OpBitwiseAnd(u64_type, relative,
+        ConstU64(((u64{1} << ready_->page_shift) - 1) & ~u64{3}));
+    const auto zero = ReadyPointer(ReadyPushWord(8), ReadyPushWord(9));
+    const auto safe = module_.OpSelect(u64_type, mapped,
+        module_.OpIAdd(u64_type, base, offset), zero);
+    const auto ptr = module_.OpConvertUToPtr(
+        Ptr(spv::StorageClass::PhysicalStorageBuffer, u32_type), safe);
+    const auto loaded = module_.OpLoad(u32_type, ptr, spv::MemoryAccessMask::Aligned, 4u);
+    return NoteType(module_.OpSelect(u32_type, mapped, loaded, ConstU32(0)), u32_type);
+}
+
 Sirit::Id Builder::ReadyRead(Sirit::Id address, u32 bytes) {
     const auto u32_type = T(Basic::U32);
     const auto u64_type = T(Basic::U64);
+    if (ready_->cost == 1) {
+        return ConstU32(0);
+    }
+    const bool cached = ready_->page_cache && ready_->cost == 0;
     const auto aligned = module_.OpBitwiseAnd(u64_type, address, ConstU64(~u64{3}));
-    const auto low = module_.OpFunctionCall(u32_type, ready_read_fn_, aligned);
+    const auto low = cached ? ReadyCachedWord(aligned)
+                            : module_.OpFunctionCall(u32_type, ready_read_fn_, aligned);
     const auto byte = module_.OpBitwiseAnd(u32_type, module_.OpUConvert(u32_type, address), ConstU32(3));
     const auto shift = MulU32(byte, ConstU32(8));
     auto result = module_.OpShiftRightLogical(u32_type, low, shift);
     if (bytes > 1) {
         // The second aligned access translates its own page, so an unaligned read crossing a
         // page boundary never assumes physically contiguous guest pages.
-        const auto high = module_.OpFunctionCall(u32_type, ready_read_fn_,
-            module_.OpIAdd(u64_type, aligned, ConstU64(4)));
+        const auto next = module_.OpIAdd(u64_type, aligned, ConstU64(4));
+        const auto high = cached ? ReadyCachedWord(next)
+                                 : module_.OpFunctionCall(u32_type, ready_read_fn_, next);
         const auto combined = module_.OpShiftRightLogical(u64_type, ReadyPointer(low, high),
                                                          module_.OpUConvert(u64_type, shift));
         result = module_.OpUConvert(u32_type, combined);

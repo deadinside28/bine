@@ -975,6 +975,9 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
     main_fn_ = module_.OpFunction(void_type, spv::FunctionControlMask::MaskNone, fn_type_);
     module_.Name(main_fn_, "main");
     AddLabel(entry_label_);
+    if (ready_ != nullptr) {
+        DeclareReadyCache();
+    }
     if (state_machine_) {
         DeclareStateMachine();
     }

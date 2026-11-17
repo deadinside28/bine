@@ -126,6 +126,9 @@ private:
     /// True if an entry SSA value flows into any non-copy/bitcast instruction or branch mask.
     [[nodiscard]] bool EntryReachesLiveInst(u32 entry_id) const;
     void DeclareReadyReader();
+    /// BB_V2_READY_PAGE_CACHE: the entry block's page cache (page id and its resolved base);
+    /// declared after the entry label, before any instruction that reads guest memory.
+    void DeclareReadyCache();
     /// BB_V2_READY_TYPED (spirv_ready_typed.cpp): the runtime data/number format and DST_SEL
     /// decoder shared by Ready typed buffer loads and BB_V2_READY_VERTEX_PULL.
     bool NeedsReadyTyped() const;
@@ -143,6 +146,11 @@ private:
     Sirit::Id ReadyPush();
     Sirit::Id ReadyPushWord(u32 member);
     Sirit::Id ReadyRead(Sirit::Id address, u32 bytes = 4);
+    /// One 4-byte-aligned word through the page cache (cache hit: no page-table load).
+    Sirit::Id ReadyCachedWord(Sirit::Id address);
+    /// Emits the if that refreshes the cache when `page` is not the cached one; returns the
+    /// physical page base for `address` (0 when the page is not mapped).
+    Sirit::Id ReadyPageBase(Sirit::Id address, Sirit::Id page, Sirit::Id cached);
     Sirit::Id ReadyLoad(const Ir::Inst& inst, const Ir::MemInfo& mem,
                         Sirit::Id offset, u32 bytes = 4);
     Sirit::Id ReadyLoadImage(const Ir::Inst& inst, const Ir::MemInfo& mem, u32 slot,
@@ -596,6 +604,7 @@ private:
     bool table_ = false;
     const ReadyInfo* ready_ = nullptr;
     Sirit::Id ready_read_fn_{};
+    Sirit::Id ready_page_base_fn_{};
     Sirit::Id ready_typed_layout_fn_{};
     Sirit::Id ready_typed_element_fn_{};
     Sirit::Id vertex_pull_fn_{};
@@ -603,6 +612,8 @@ private:
     Sirit::Id ready_image_table_var_{};
     Sirit::Id ready_sampler_table_var_{};
     Sirit::Id ready_control_var_{};
+    Sirit::Id ready_cache_page_var_{};
+    Sirit::Id ready_cache_base_var_{};
     Sirit::Id ready_lookup_image_fn_{};
     Sirit::Id ready_lookup_sampler_fn_{};
     /// BB_V2_TABLE_DRAW_ID: the row is the pushed base row plus gl_DrawID (vertex) or the flat
