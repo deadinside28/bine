@@ -977,6 +977,7 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
     AddLabel(entry_label_);
     if (ready_ != nullptr) {
         DeclareReadyCache();
+        DeclareReadyWide();
     }
     if (state_machine_) {
         DeclareStateMachine();

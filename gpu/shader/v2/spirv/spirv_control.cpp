@@ -403,13 +403,14 @@ bool Builder::CollectControl(const Cfg::Node& node) {
                     memory_guard = true;
             }
         }
-        // BB_V2_READY_PAGE_CACHE: the cached reader's check is an inline if, so a read in a
-        // loop header would move this block's OpLoopMerge into the if's merge block and leave
-        // the back edge pointing at the header label: not a loop header any more. Give such a
-        // header its body label exactly as the rendezvous and memory-guard loops take one.
-        const bool ready_page_cache =
-            ready_ != nullptr && ready_->page_cache && ready_->cost == 0;
-        if ((SplitComputeWave() || memory_guard || ready_page_cache) &&
+        // BB_V2_READY_PAGE_CACHE / BB_V2_READY_SRT_DIRECT: a cached or wide reader's check is
+        // an inline if, so a read in a loop header would move this block's OpLoopMerge into the
+        // if's merge block and leave the back edge pointing at the header label: not a loop
+        // header any more. Give such a header its body label exactly as the rendezvous and
+        // memory-guard loops take one.
+        const bool ready_inline_read =
+            ready_ != nullptr && ready_->cost == 0 && (ready_->page_cache || ready_->srt_direct);
+        if ((SplitComputeWave() || memory_guard || ready_inline_read) &&
             controls_[node.header].loop_body_label.value == 0) {
             // Rendezvous loops and memory EXEC guards need their own merge. Keep them inside
             // the guest loop without moving its OpLoopMerge off the back-edge target. An If

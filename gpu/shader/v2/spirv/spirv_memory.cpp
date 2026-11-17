@@ -376,6 +376,19 @@ bool Builder::EmitScalarLoad(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         address = AddU32(address, offset);
     }
     const std::vector<u32> results = MemResults(inst.imm);
+    // BB_V2_READY_SRT_DIRECT: a run of SRT words goes through one 16-byte load per chunk. The
+    // reader returns the raw words; the SRT path has no V# range check to apply per word.
+    if (ready_ != nullptr && ready_->srt_direct && ready_->cost == 0 && mem.words >= 2) {
+        const auto wide = ReadySrtWords(inst, mem, address, mem.words);
+        if (wide[0].value != 0) {
+            for (u32 word = 0; word < mem.words; ++word) {
+                if (word < results.size() && results[word] != Ir::NoValue) {
+                    SetValue(results[word], wide[word], T(Basic::U32));
+                }
+            }
+            return true;
+        }
+    }
     for (u32 word = 0; word < mem.words; ++word) {
         const Sirit::Id offset = word == 0 ? address : module_.OpIAdd(
                                                          T(Basic::U32), address,

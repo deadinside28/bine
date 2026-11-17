@@ -129,6 +129,9 @@ private:
     /// BB_V2_READY_PAGE_CACHE: the entry block's page cache (page id and its resolved base);
     /// declared after the entry label, before any instruction that reads guest memory.
     void DeclareReadyCache();
+    /// BB_V2_READY_SRT_DIRECT: the entry block's eight scratch dwords a wide read fills inside
+    /// its two arms (a Function OpVariable must be in the function's first block).
+    void DeclareReadyWide();
     /// BB_V2_READY_TYPED (spirv_ready_typed.cpp): the runtime data/number format and DST_SEL
     /// decoder shared by Ready typed buffer loads and BB_V2_READY_VERTEX_PULL.
     bool NeedsReadyTyped() const;
@@ -146,6 +149,16 @@ private:
     Sirit::Id ReadyPush();
     Sirit::Id ReadyPushWord(u32 member);
     Sirit::Id ReadyRead(Sirit::Id address, u32 bytes = 4);
+    /// BB_V2_READY_SRT_DIRECT: `words` consecutive dwords at `address`, one 16-byte vector load
+    /// per 16-byte chunk when the address is 16-aligned (a chunk never crosses a page), the
+    /// per-dword reader otherwise. Returns the raw words; the caller applies its range check.
+    std::array<Sirit::Id, 8> ReadyReadWide(Sirit::Id address, u32 words);
+    /// One SRT load's words: the user-data table pointer plus the instruction's byte offset.
+    /// Empty when the instruction has no address or the run is outside the wide reader.
+    std::array<Sirit::Id, 8> ReadySrtWords(const Ir::Inst& inst, const Ir::MemInfo& mem,
+                                           Sirit::Id offset, u32 words);
+    /// One 16-byte-aligned page-table read (ready_read_vec16): one walk and one uvec4 load.
+    Sirit::Id ReadyReadVec(Sirit::Id address);
     /// One 4-byte-aligned word through the page cache (cache hit: no page-table load).
     Sirit::Id ReadyCachedWord(Sirit::Id address);
     /// Emits the if that refreshes the cache when `page` is not the cached one; returns the
@@ -604,6 +617,7 @@ private:
     bool table_ = false;
     const ReadyInfo* ready_ = nullptr;
     Sirit::Id ready_read_fn_{};
+    Sirit::Id ready_read_vec_fn_{};
     Sirit::Id ready_page_base_fn_{};
     Sirit::Id ready_typed_layout_fn_{};
     Sirit::Id ready_typed_element_fn_{};
@@ -614,6 +628,7 @@ private:
     Sirit::Id ready_control_var_{};
     Sirit::Id ready_cache_page_var_{};
     Sirit::Id ready_cache_base_var_{};
+    std::array<Sirit::Id, 8> ready_wide_vars_{};
     Sirit::Id ready_lookup_image_fn_{};
     Sirit::Id ready_lookup_sampler_fn_{};
     /// BB_V2_TABLE_DRAW_ID: the row is the pushed base row plus gl_DrawID (vertex) or the flat
