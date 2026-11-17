@@ -27,8 +27,9 @@ std::string BufferUsageDetail(u32 usage) {
 }
 } // namespace
 
-// The one-walk read takes the spilled dword through the same base when the requested bytes stay
-// inside the page; that arithmetic is exact only when the window starts a page (it does: 2^35).
+// The one-walk in-page test compares offsets from PageTableBase: `aligned` (address & ~3) must
+// stay in the page `address` was translated from, so the window base may not split a dword. The
+// constant is 2^35, i.e. page aligned (stricter than the alignment the arithmetic needs).
 static_assert((Shader::PageTableBase & 0xFFF) == 0, "page cache assumes a page-aligned window");
 
 bool Builder::CheckReady() {
