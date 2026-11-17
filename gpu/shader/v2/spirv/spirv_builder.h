@@ -161,14 +161,6 @@ private:
     /// Empty when the instruction has no address or the run is outside the wide reader.
     std::array<Sirit::Id, 8> ReadySrtWords(const Ir::Inst& inst, const Ir::MemInfo& mem,
                                            Sirit::Id offset, u32 words, bool uniform = false);
-    /// BB_V2_READY_SRT_HOIST: reads every repeated SRT word once in the entry block, after the
-    /// entry values are materialized, so each later use reuses the value instead of running
-    /// another page check and physical load. Only reads whose address value is an entry value
-    /// take part; the values dominate the whole program.
-    void EmitReadySrtHoist();
-    /// The hoisted words of this load, keyed by (address value, byte offset, word count), or an
-    /// empty array when the load was not hoisted.
-    std::array<Sirit::Id, 8> ReadySrtHoisted(const Ir::Inst& inst, const Ir::MemInfo& mem);
     /// One 16-byte-aligned page-table read (ready_read_vec16): one walk and one uvec4 load.
     Sirit::Id ReadyReadVec(Sirit::Id address, bool uniform = false);
     /// BB_V2_READY_UNIFORM_READS: the subgroup's first lane's `value` (spirv_ready_uniform.cpp).
@@ -645,15 +637,6 @@ private:
     Sirit::Id ready_cache_page_var_{};
     Sirit::Id ready_cache_base_var_{};
     std::array<Sirit::Id, 8> ready_wide_vars_{};
-    /// BB_V2_READY_SRT_HOIST: the reads emitted in the entry block, by address value and offset.
-    struct ReadySrtHoistEntry {
-        u32 address = Ir::NoValue;
-        u32 offset = 0;
-        u32 words = 0;
-        std::array<Sirit::Id, 8> values{};
-    };
-    std::vector<ReadySrtHoistEntry> ready_srt_hoist_;
-    bool ready_srt_hoist_emitting_ = false;
     Sirit::Id ready_lookup_image_fn_{};
     Sirit::Id ready_lookup_sampler_fn_{};
     /// BB_V2_READY_TSHARP_INDEX: pick functions by plan slot (spec key is baked per slot).
