@@ -170,11 +170,12 @@ private:
     /// One 4-byte-aligned word through the page cache (cache hit: no page-table load).
     Sirit::Id ReadyCachedWord(Sirit::Id address);
     /// BB_V2_READY_PAGE_CACHE: the resolved physical base of `address`'s page, 0 when the page is
-    /// outside the window or not mapped. The walk runs only on a cache miss.
-    Sirit::Id ReadyCachedBase(Sirit::Id address);
+    /// outside the window or not mapped. The walk runs only on a cache miss. `relative` is the
+    /// caller's `address - PageTableBase` when it already has one (keeps the off path one OpISub).
+    Sirit::Id ReadyCachedBase(Sirit::Id address, Sirit::Id relative = {});
     /// The dword at the 4-byte-aligned `address` through an already resolved page `base`; a zero
-    /// base (the walk found nothing) reads as zero.
-    Sirit::Id ReadyWordAt(Sirit::Id base, Sirit::Id address);
+    /// base (the walk found nothing) reads as zero. `relative` as in ReadyCachedBase.
+    Sirit::Id ReadyWordAt(Sirit::Id base, Sirit::Id address, Sirit::Id relative = {});
     /// The value requested at a byte offset `shift` of two consecutive aligned dwords (the low
     /// one at the address, the high one at address+4).
     Sirit::Id CombineDwords(Sirit::Id low, Sirit::Id high, Sirit::Id shift);
