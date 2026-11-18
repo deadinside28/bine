@@ -67,6 +67,11 @@ struct ReadyInfo {
     /// BB_V2_READY_TSHARP_INDEX: the module reads its T#/S# bindless index from the push block
     /// and only falls back to the Set 2 hash tables when the pushed entry is ReadyNoIndex.
     bool tsharp_index = false;
+    /// BB_V2_READY_FLAT_ROOTS: the recording CPU resolved this draw's root SRTs and its first
+    /// dense V# slots into device addresses and pushed the ReadyFlatArgs row's BDA (members
+    /// 28..29, so tsharp_index must be on: the row sits after the index block). A root or V#
+    /// slot the CPU could not resolve is zero and that read keeps the page-table reader.
+    bool flat_roots = false;
     /// BB_V2_READY_UNIFORM_READS: a scalar (S_LOAD/SRT) read's address and data are wave
     /// uniform, so the page walk, the load and its branch are emitted through a subgroup
     /// broadcast. A lane-varying buffer read keeps the per-lane path.

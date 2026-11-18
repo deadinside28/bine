@@ -143,7 +143,8 @@ private:
     Sirit::Id ReadyTypedLayoutCall(Sirit::Id v3, Sirit::Id override_fmt);
     Sirit::Id ReadyTypedElement(const std::array<Sirit::Id, 4>& sharp, Sirit::Id offset,
                                 Sirit::Id readable, Sirit::Id override_fmt, Sirit::Id dst_sel,
-                                bool vertex_defaults);
+                                bool vertex_defaults, Sirit::Id flat_base_bda = {},
+                                Sirit::Id buffer_size = {});
     Sirit::Id ReadyTypedLoad(const Ir::Inst& inst, const Ir::MemInfo& mem,
                              const Plan::BufferFormat& format, u32 element_bytes);
     /// BB_V2_READY_VERTEX_PULL (spirv_vertex_pull.cpp): the fetch decoder function, and one
@@ -157,6 +158,30 @@ private:
     /// per 16-byte chunk when the address is 16-aligned (a chunk never crosses a page), the
     /// per-dword reader otherwise. Returns the raw words; the caller applies its range check.
     std::array<Sirit::Id, 8> ReadyReadWide(Sirit::Id address, u32 words, bool uniform = false);
+    /// BB_V2_READY_FLAT_ROOTS: the Function OpVariables the flat reads keep their answers in
+    /// (declared with the other entry-block variables, before any store).
+    void DeclareReadyFlat();
+    /// The entry-block prologue: the pushed row's BDA and, behind its non-zero guard, the
+    /// resolved root BDAs and V# slots the module reads. Run after DeclareReadyCache (its
+    /// stores must follow every OpVariable of the block).
+    void EmitReadyFlatPrologue();
+    /// The dense V# ordinal of a plan slot (the pipeline's TableBufferIndex order), or -1.
+    [[nodiscard]] int ReadyBufferOrdinal(u32 slot) const;
+    /// The root SRT pair the instruction reads, or -1 (the RootSpans admission form).
+    [[nodiscard]] int ReadyRootIndex(const Ir::Inst& inst, const Ir::MemInfo& mem) const;
+    /// The device address of the plan slot's V# range when the pushed slot is the instruction's
+    /// own sharp (d0 and the base's high byte match), 0 otherwise; `max_bytes_out` receives the
+    /// CPU-resolved byte span encoded in d1_tag.
+    Sirit::Id ReadyFlatBufferBda(u32 ordinal, Sirit::Id d0, Sirit::Id d1,
+                                 Sirit::Id* max_bytes_out = nullptr);
+    /// `words` dwords at `byte_offset` of a resolved root: the flat read behind the root's
+    /// non-zero guard, the page-table reader (and, in verify, its comparison) otherwise.
+    std::array<Sirit::Id, 8> ReadyRootWords(u32 root, u32 byte_offset, u32 words, Sirit::Id address,
+                                            bool uniform);
+    /// One dword at `byte_offset` of a resolved root (the scalar S_LOAD path).
+    Sirit::Id ReadyRootWord(u32 root, u32 byte_offset, Sirit::Id address, bool uniform);
+    /// BB_V2_READY_FLAT_ROOTS verify: atomicAdd(flat_mismatch_count) when `cond` holds.
+    void ReadyFlatMismatch(Sirit::Id cond);
     /// One SRT load's words: the user-data table pointer plus the instruction's byte offset.
     /// Empty when the instruction has no address or the run is outside the wide reader.
     std::array<Sirit::Id, 8> ReadySrtWords(const Ir::Inst& inst, const Ir::MemInfo& mem,
@@ -650,6 +675,18 @@ private:
     /// aligned dwords (a Function OpVariable must be in the function's first block).
     Sirit::Id ready_read_result_var_{};
     std::array<Sirit::Id, 8> ready_wide_vars_{};
+    /// BB_V2_READY_FLAT_ROOTS: the pushed row's BDA, the resolved root BDAs (a root the CPU did
+    /// not resolve stays 0), this stage's pushed V# slots (a slot without the filled bit stays
+    /// zero) and the scratch words a flat read's selection writes its answer into.
+    Sirit::Id ready_flat_bda_var_{};
+    std::array<Sirit::Id, 15> ready_flat_root_vars_{};
+    std::array<Sirit::Id, 8> ready_flat_vsharp_vars_{};
+    std::array<Sirit::Id, 8> ready_flat_word_vars_{};
+    Sirit::Id ready_flat_word_var_{};
+    /// The typed element decoder's own flat scratch (its Function scope): the loaded window and
+    /// whether the flat arm produced it.
+    Sirit::Id ready_flat_typed_vec_var_{};
+    Sirit::Id ready_flat_typed_hit_var_{};
     Sirit::Id ready_lookup_image_fn_{};
     Sirit::Id ready_lookup_sampler_fn_{};
     /// BB_V2_READY_TSHARP_INDEX: pick functions by plan slot (spec key is baked per slot).
