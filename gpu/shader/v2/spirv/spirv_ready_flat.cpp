@@ -100,6 +100,10 @@ void Builder::DeclareReadyFlat() {
         var = module_.AddLocalVariable(Ptr(fn, u32_type), fn);
         module_.Name(var, "ready_flat_word");
     }
+    for (auto& var : ready_flat_buf_word_vars_) {
+        var = module_.AddLocalVariable(Ptr(fn, u32_type), fn);
+        module_.Name(var, "ready_flat_buf_word");
+    }
     ready_flat_word_var_ = module_.AddLocalVariable(Ptr(fn, u32_type), fn);
     module_.Name(ready_flat_word_var_, "ready_flat_scalar");
 }
@@ -352,6 +356,170 @@ std::array<Sirit::Id, 8> Builder::ReadyRootWords(u32 root, u32 byte_offset, u32 
         const auto wide = ReadyReadWide(address, words, uniform);
         for (u32 i = 0; i < words; ++i) {
             module_.OpStore(vars[i], wide[i]);
+        }
+        module_.OpBranch(merge);
+        AddLabel(merge);
+    }
+    if (current_block_ < block_exit_labels_.size()) {
+        block_exit_labels_[current_block_] = merge;
+    }
+    for (u32 i = 0; i < words; ++i) {
+        out[i] = NoteType(module_.OpLoad(u32_type, vars[i]), u32_type);
+    }
+    return out;
+}
+
+std::array<Sirit::Id, 16> Builder::ReadyFlatBufferWords(const Ir::Inst& inst,
+                                                        const Ir::MemInfo& mem,
+                                                        Sirit::Id byte_offset, u32 words,
+                                                        bool uniform) {
+    std::array<Sirit::Id, 16> out{};
+    if (ready_ == nullptr || !ready_->flat_roots || words < 2 || words > 16 ||
+        mem.resource_arg == Ir::NoArg || mem.resource_arg + 4u > inst.args.size() ||
+        inst.imm >= plan_.node_slots.size() || ready_flat_buf_word_vars_[0].value == 0) {
+        return out;
+    }
+    const int ordinal = ReadyBufferOrdinal(plan_.node_slots[inst.imm]);
+    if (ordinal < 0) {
+        return out;
+    }
+    const auto u32_type = T(Basic::U32);
+    const auto u64_type = T(Basic::U64);
+    const auto b1 = T(Basic::Bool);
+    const auto& vars = ready_flat_buf_word_vars_;
+    // The sharp's own range, as the per-word reader computes it: records * stride (the 32-bit
+    // multiplication of Gcn::Buffer::GetSize) or records alone for a zero stride.
+    const auto d0 = AsU32(Value(inst.args[mem.resource_arg]));
+    const auto d1 = AsU32(Value(inst.args[mem.resource_arg + 1]));
+    const auto records = AsU32(Value(inst.args[mem.resource_arg + 2]));
+    const auto stride = module_.OpBitFieldUExtract(u32_type, d1, ConstU32(16), ConstU32(14));
+    const auto size = module_.OpSelect(
+        u32_type, module_.OpIEqual(b1, stride, ConstU32(0)), records,
+        module_.OpIMul(u32_type, records, stride));
+    Sirit::Id flat_max{};
+    const auto flat = ReadyFlatBufferBda(u32(ordinal), d0, d1, &flat_max);
+    // One admission bounds the whole run: it must lie inside the sharp (the per-word reader's
+    // own range check) and inside the span the CPU resolved (never read past the mapping), and
+    // its first word must be 4-byte aligned (the page-table reader's tail semantics are
+    // byte-addressed; a flat read starts at a dword).
+    const auto offset64 = module_.OpUConvert(u64_type, byte_offset);
+    const auto end_bytes = module_.OpIAdd(u64_type, offset64, ConstU64(u64(words) * 4u));
+    const auto size64 = module_.OpUConvert(u64_type, size);
+    const auto in_range = module_.OpULessThanEqual(b1, end_bytes, size64);
+    const auto within_resolved =
+        module_.OpULessThanEqual(b1, end_bytes, module_.OpUConvert(u64_type, flat_max));
+    const auto flat_address = module_.OpIAdd(u64_type, flat, offset64);
+    const auto aligned = module_.OpIEqual(
+        b1, module_.OpBitwiseAnd(u64_type, flat_address, ConstU64(3)), ConstU64(0));
+    const auto flat_ok = module_.OpLogicalAnd(
+        b1, module_.OpINotEqual(b1, flat, ConstU64(0)),
+        module_.OpLogicalAnd(b1, in_range,
+                             module_.OpLogicalAnd(b1, within_resolved, aligned)));
+    const auto base = ReadyPointer(d0, module_.OpBitwiseAnd(u32_type, d1, ConstU32(0xFF)));
+    // The per-word answer, word for word what the caller's old loop produced: a word whose end
+    // leaves the sharp reads 0, an in-range word goes through the page-table reader.
+    const auto slow_word = [&](u32 index) {
+        const auto word_offset32 =
+            index == 0 ? byte_offset
+                       : module_.OpIAdd(u32_type, byte_offset, ConstU32(index * 4u));
+        const auto word_offset = module_.OpUConvert(u64_type, word_offset32);
+        const auto word_end = module_.OpIAdd(u64_type, word_offset, ConstU64(4u));
+        const auto word_in_range = module_.OpULessThanEqual(b1, word_end, size64);
+        const auto address = module_.OpSelect(
+            u64_type, word_in_range, module_.OpIAdd(u64_type, base, word_offset),
+            ConstU64(0));
+        return module_.OpSelect(u32_type, word_in_range, ReadyRead(address, 4, uniform),
+                                ConstU32(0));
+    };
+    const auto load_flat = [&] {
+        for (u32 chunk = 0; chunk * 4 < words; ++chunk) {
+            const u32 first = chunk * 4;
+            const u32 remain = words - first;
+            const auto chunk_address =
+                module_.OpIAdd(u64_type, flat_address, ConstU64(u64(chunk) * 16u));
+            const auto store = [&](Sirit::Id value, u32 index) {
+                module_.OpStore(vars[index], uniform ? ReadyUniform(value) : value);
+            };
+            if (remain >= 4) {
+                const auto vec4 = Vec(u32_type, 4);
+                const auto vec = module_.OpLoad(
+                    vec4,
+                    module_.OpConvertUToPtr(
+                        Ptr(spv::StorageClass::PhysicalStorageBuffer, vec4), chunk_address),
+                    spv::MemoryAccessMask::Aligned, 4u);
+                for (u32 k = 0; k < 4; ++k) {
+                    store(module_.OpCompositeExtract(u32_type, vec, k), first + k);
+                }
+            } else if (remain == 2) {
+                const auto vec2 = Vec(u32_type, 2);
+                const auto vec = module_.OpLoad(
+                    vec2,
+                    module_.OpConvertUToPtr(
+                        Ptr(spv::StorageClass::PhysicalStorageBuffer, vec2), chunk_address),
+                    spv::MemoryAccessMask::Aligned, 4u);
+                for (u32 k = 0; k < 2; ++k) {
+                    store(module_.OpCompositeExtract(u32_type, vec, k), first + k);
+                }
+            } else if (remain == 3) {
+                const auto vec2 = Vec(u32_type, 2);
+                const auto vec = module_.OpLoad(
+                    vec2,
+                    module_.OpConvertUToPtr(
+                        Ptr(spv::StorageClass::PhysicalStorageBuffer, vec2), chunk_address),
+                    spv::MemoryAccessMask::Aligned, 4u);
+                store(module_.OpCompositeExtract(u32_type, vec, 0), first);
+                store(module_.OpCompositeExtract(u32_type, vec, 1), first + 1);
+                const auto last = module_.OpLoad(
+                    u32_type,
+                    module_.OpConvertUToPtr(
+                        Ptr(spv::StorageClass::PhysicalStorageBuffer, u32_type),
+                        module_.OpIAdd(u64_type, chunk_address, ConstU64(8))),
+                    spv::MemoryAccessMask::Aligned, 4u);
+                store(last, first + 2);
+            } else {
+                const auto value = module_.OpLoad(
+                    u32_type,
+                    module_.OpConvertUToPtr(
+                        Ptr(spv::StorageClass::PhysicalStorageBuffer, u32_type), chunk_address),
+                    spv::MemoryAccessMask::Aligned, 4u);
+                store(value, first);
+            }
+        }
+    };
+    Sirit::Id merge{};
+    if (ready_->verify) {
+        std::array<Sirit::Id, 16> slow{};
+        for (u32 i = 0; i < words; ++i) {
+            slow[i] = slow_word(i);
+            module_.OpStore(vars[i], slow[i]);
+        }
+        const auto fast = module_.OpLabel();
+        merge = module_.OpLabel();
+        module_.OpSelectionMerge(merge, spv::SelectionControlMask::MaskNone);
+        module_.OpBranchConditional(flat_ok, fast, merge);
+        module_.AddLabel(fast);
+        load_flat();
+        Sirit::Id mismatch{};
+        for (u32 i = 0; i < words; ++i) {
+            const auto differs =
+                module_.OpINotEqual(b1, module_.OpLoad(u32_type, vars[i]), slow[i]);
+            mismatch = i == 0 ? differs : module_.OpLogicalOr(b1, mismatch, differs);
+        }
+        ReadyFlatMismatch(mismatch);
+        module_.OpBranch(merge);
+        AddLabel(merge);
+    } else {
+        const auto fast = module_.OpLabel();
+        const auto slow = module_.OpLabel();
+        merge = module_.OpLabel();
+        module_.OpSelectionMerge(merge, spv::SelectionControlMask::MaskNone);
+        module_.OpBranchConditional(flat_ok, fast, slow);
+        module_.AddLabel(fast);
+        load_flat();
+        module_.OpBranch(merge);
+        module_.AddLabel(slow);
+        for (u32 i = 0; i < words; ++i) {
+            module_.OpStore(vars[i], slow_word(i));
         }
         module_.OpBranch(merge);
         AddLabel(merge);
