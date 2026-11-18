@@ -389,6 +389,23 @@ bool Builder::EmitScalarLoad(const Ir::Inst& inst, const Ir::MemInfo& mem) {
             return true;
         }
     }
+    // BB_V2_READY_FLAT_ROOTS: an S_BUFFER run through a CPU-resolved V# reads its words behind
+    // one guard and one wide load per chunk, instead of one range check, one page-walk branch
+    // and one scalar load per word. An untraced V# or a run the CPU did not resolve keeps the
+    // per-word path below.
+    if (ready_ != nullptr && ready_->flat_roots && ready_->ReadsRealData() && mem.words >= 2 &&
+        mem.words <= 16 && mem.resource_arg != Ir::NoArg) {
+        const auto wide = ReadyFlatBufferWords(inst, mem, address, mem.words,
+                                               mem.kind == Ir::MemKind::ScalarLoad);
+        if (wide[0].value != 0) {
+            for (u32 word = 0; word < mem.words; ++word) {
+                if (word < results.size() && results[word] != Ir::NoValue) {
+                    SetValue(results[word], wide[word], T(Basic::U32));
+                }
+            }
+            return true;
+        }
+    }
     for (u32 word = 0; word < mem.words; ++word) {
         const Sirit::Id offset = word == 0 ? address : module_.OpIAdd(
                                                          T(Basic::U32), address,
@@ -468,6 +485,21 @@ bool Builder::EmitBufferLoad(const Ir::Inst& inst, const Ir::MemInfo& mem) {
             SetValue(results[0], value, T(Basic::U32));
         }
         return true;
+    }
+    // BB_V2_READY_FLAT_ROOTS: an untyped dword run through a CPU-resolved V# reads its words
+    // behind one guard and one wide load per chunk; a run the CPU did not resolve, and every
+    // word of a run that leaves the sharp or the resolved span, keeps the per-word reader.
+    if (ready_ != nullptr && ready_->flat_roots && ready_->ReadsRealData() && mem.size == 4 &&
+        mem.words >= 2 && mem.words <= 4 && mem.resource_arg != Ir::NoArg) {
+        const auto wide = ReadyFlatBufferWords(inst, mem, address, mem.words, false);
+        if (wide[0].value != 0) {
+            for (u32 word = 0; word < mem.words; ++word) {
+                if (word < results.size() && results[word] != Ir::NoValue) {
+                    SetValue(results[word], wide[word], T(Basic::U32));
+                }
+            }
+            return true;
+        }
     }
     for (u32 word = 0; word < mem.words; ++word) {
         const Sirit::Id offset = word == 0 ? address : AddU32(address, ConstU32(word * 4));

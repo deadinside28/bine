@@ -180,6 +180,12 @@ private:
                                             bool uniform);
     /// One dword at `byte_offset` of a resolved root (the scalar S_LOAD path).
     Sirit::Id ReadyRootWord(u32 root, u32 byte_offset, Sirit::Id address, bool uniform);
+    /// `words` dwords at `byte_offset` of a resolved V#: the flat read of a whole run behind one
+    /// guard (a uvec4 load per 4-byte-aligned chunk), the per-word page-table reader otherwise
+    /// (and, in verify, as the comparison). Empty when the instruction's V# has no flat slot.
+    std::array<Sirit::Id, 16> ReadyFlatBufferWords(const Ir::Inst& inst, const Ir::MemInfo& mem,
+                                                   Sirit::Id byte_offset, u32 words,
+                                                   bool uniform);
     /// BB_V2_READY_FLAT_ROOTS verify: atomicAdd(flat_mismatch_count) when `cond` holds.
     void ReadyFlatMismatch(Sirit::Id cond);
     /// One SRT load's words: the user-data table pointer plus the instruction's byte offset.
@@ -682,6 +688,8 @@ private:
     std::array<Sirit::Id, 15> ready_flat_root_vars_{};
     std::array<Sirit::Id, 8> ready_flat_vsharp_vars_{};
     std::array<Sirit::Id, 8> ready_flat_word_vars_{};
+    /// A wide flat V# read's answer words (S_BUFFER_LOAD_DWORDX2..16, BUFFER_LOAD_DWORDX2..4).
+    std::array<Sirit::Id, 16> ready_flat_buf_word_vars_{};
     Sirit::Id ready_flat_word_var_{};
     Sirit::Id ready_lookup_image_fn_{};
     Sirit::Id ready_lookup_sampler_fn_{};
