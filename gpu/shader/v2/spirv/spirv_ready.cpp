@@ -25,6 +25,48 @@ std::string BufferUsageDetail(u32 usage) {
     if ((usage & Plan::UsageTyped) != 0) add("typed");
     return "usage=" + detail;
 }
+
+/// BB_V2_READY_LANE_OPS: the memory kinds a Ready module may carry that touch no guest memory.
+/// DS_SWIZZLE_B32 permutes lanes through subgroup shuffles; the cache operations are a no-op in
+/// the v2 emitter. LDS is not here: Vulkan forbids Workgroup storage in a graphics stage, so the
+/// lowering check would refuse it right after this one. GDS append/consume reach guest memory.
+bool LaneOnlyMemory(Ir::MemKind kind) {
+    switch (kind) {
+    case Ir::MemKind::Swizzle:
+    case Ir::MemKind::CacheOp:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/// The class the refusal names: the first flag of the detail is what a run reads to tell which
+/// relaxation would move the program (the census keys on the `ready_memory` prefix only).
+const char* MemKindLabel(Ir::MemKind kind) {
+    switch (kind) {
+    case Ir::MemKind::ScalarLoad: return "scalar-load";
+    case Ir::MemKind::BufferLoad: return "v#-load";
+    case Ir::MemKind::BufferStore: return "v#-store";
+    case Ir::MemKind::BufferAtomic: return "v#-atomic";
+    case Ir::MemKind::Swizzle: return "swizzle";
+    case Ir::MemKind::ImageSample: return "image-sample";
+    case Ir::MemKind::ImageGather: return "image-gather";
+    case Ir::MemKind::ImageLoad: return "image-load";
+    case Ir::MemKind::ImageStore: return "image-store";
+    case Ir::MemKind::ImageAtomic: return "image-atomic";
+    case Ir::MemKind::ImageQuery: return "image-query";
+    case Ir::MemKind::SharedLoad: return "lds-load";
+    case Ir::MemKind::SharedStore: return "lds-store";
+    case Ir::MemKind::SharedAtomic: return "lds-atomic";
+    case Ir::MemKind::DataAppend: return "gds-append";
+    case Ir::MemKind::DataConsume: return "gds-consume";
+    case Ir::MemKind::Export: return "export";
+    case Ir::MemKind::Interp: return "interp";
+    case Ir::MemKind::Clock: return "memtime";
+    case Ir::MemKind::CacheOp: return "cache-op";
+    }
+    return "unknown";
+}
 } // namespace
 
 // The one-walk in-page test compares offsets from PageTableBase: `aligned` (address & ~3) must
@@ -126,10 +168,13 @@ bool Builder::CheckReady() {
                                  mem.kind == Ir::MemKind::ImageGather ||
                                  mem.kind == Ir::MemKind::ImageLoad ||
                                  mem.kind == Ir::MemKind::ImageQuery;
+        const bool lane_only = ready_->lane_ops && LaneOnlyMemory(mem.kind);
         if (mem.kind != Ir::MemKind::ScalarLoad && mem.kind != Ir::MemKind::BufferLoad &&
             mem.kind != Ir::MemKind::Export && mem.kind != Ir::MemKind::Interp &&
-            !(ready_->allow_images && is_image_op)) {
-            return Fail("ready_memory", "memory operation outside the Ready read-only subset");
+            !(ready_->allow_images && is_image_op) && !lane_only) {
+            return Fail("ready_memory", std::string("memory operation outside the Ready "
+                                                    "read-only subset: ") +
+                                            MemKindLabel(mem.kind));
         }
         if ((mem.resource_arg != Ir::NoArg || is_image_op) &&
             (mem_idx >= plan_.node_slots.size() || plan_.node_slots[mem_idx] == Plan::NoSlot ||
