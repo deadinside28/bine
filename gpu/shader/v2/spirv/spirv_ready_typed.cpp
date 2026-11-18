@@ -105,8 +105,13 @@ void Builder::DeclareReadyTyped() {
     // check) gates every read, so an out-of-range element is all zero. `vertex_defaults` selects
     // the missing-W value: the vertex input's (0, 0, 0, 1) versus a typed read's zero.
     {
-        const std::vector<Sirit::Id> param_types{u32_type, u32_type, u32_type, u32_type, u64_type,
-                                                 b1,       u32_type, u32_type, b1};
+        std::vector<Sirit::Id> param_types{u32_type, u32_type, u32_type, u32_type, u64_type,
+                                           b1,       u32_type, u32_type, b1};
+        if (ready_->flat_roots) {
+            // BB_V2_READY_FLAT_ROOTS: the V#'s resolved device address and its GCN byte size.
+            param_types.push_back(u64_type);
+            param_types.push_back(u32_type);
+        }
         const auto fn_type = module_.TypeFunction(uvec4, param_types);
         ready_typed_element_fn_ =
             module_.OpFunction(uvec4, spv::FunctionControlMask::MaskNone, fn_type);
@@ -120,15 +125,34 @@ void Builder::DeclareReadyTyped() {
         const auto override_fmt = module_.OpFunctionParameter(u32_type);
         const auto dst_sel = module_.OpFunctionParameter(u32_type);
         const auto vertex_defaults = module_.OpFunctionParameter(b1);
+        Sirit::Id flat_base{};
+        Sirit::Id buffer_size{};
+        if (ready_->flat_roots) {
+            flat_base = module_.OpFunctionParameter(u64_type);
+            buffer_size = module_.OpFunctionParameter(u32_type);
+        }
         module_.AddLabel(module_.OpLabel());
 
         const auto fn_u32_ptr = Ptr(spv::StorageClass::Function, u32_type);
         const auto vec4_type = Vec(u32_type, 4);
+        const std::vector<Sirit::Id> zero_words(4, ConstU32(0));
+        const auto zero_vec = module_.ConstantComposite(vec4_type, zero_words);
+        // BB_V2_READY_FLAT_ROOTS: the flat arm's window and whether it produced one. Every
+        // Function OpVariable is declared here, before the block's first store.
+        Sirit::Id flat_vec_var{};
+        Sirit::Id flat_hit_var{};
+        if (ready_->flat_roots) {
+            flat_vec_var = module_.AddLocalVariable(Ptr(spv::StorageClass::Function, vec4_type),
+                                                    spv::StorageClass::Function);
+            flat_hit_var = module_.AddLocalVariable(Ptr(spv::StorageClass::Function, b1),
+                                                    spv::StorageClass::Function);
+        }
         // BB_V2_READY_TYPED_FAST: the element is at most 16 bytes, so one 16-byte-aligned chunk
         // holds it unless it starts late in a chunk. Read the chunk(s) once behind the caller's
         // range check and take the element's dwords from that window; the per-dword reader was
-        // up to eight dependent reads, each with its own selection.
-        const bool fast = ready_->typed_fast && ready_->ReadsRealData() &&
+        // up to eight dependent reads, each with its own selection. BB_V2_READY_FLAT_ROOTS uses
+        // the same window (its flat arm needs the chunk read in verify to compare against).
+        const bool fast = (ready_->typed_fast || ready_->flat_roots) && ready_->ReadsRealData() &&
                           ready_read_vec_fn_.value != 0;
         std::array<Sirit::Id, 4> dword_vars{};
         Sirit::Id hi_var{};
@@ -138,15 +162,20 @@ void Builder::DeclareReadyTyped() {
             const auto fn_vec_ptr = Ptr(spv::StorageClass::Function, vec4_type);
             vec0_var = module_.AddLocalVariable(fn_vec_ptr, spv::StorageClass::Function);
             vec1_var = module_.AddLocalVariable(fn_vec_ptr, spv::StorageClass::Function);
-            const std::vector<Sirit::Id> zeros(4, ConstU32(0));
-            const auto zero_vec = module_.ConstantComposite(vec4_type, zeros);
-            module_.OpStore(vec0_var, zero_vec);
-            module_.OpStore(vec1_var, zero_vec);
         } else {
             for (auto& var : dword_vars) {
                 var = module_.AddLocalVariable(fn_u32_ptr, spv::StorageClass::Function);
             }
             hi_var = module_.AddLocalVariable(fn_u32_ptr, spv::StorageClass::Function);
+        }
+        if (ready_->flat_roots) {
+            module_.OpStore(flat_vec_var, zero_vec);
+            module_.OpStore(flat_hit_var, ConstBool(false));
+        }
+        if (fast) {
+            module_.OpStore(vec0_var, zero_vec);
+            module_.OpStore(vec1_var, zero_vec);
+        } else {
             for (const auto& var : dword_vars) {
                 module_.OpStore(var, ConstU32(0));
             }
@@ -176,20 +205,19 @@ void Builder::DeclareReadyTyped() {
         // both reads, so an out-of-range element is all zero. The second read's condition is a
         // uniform branch for a typed buffer load (V# base plus the instruction's offset); a
         // pulled vertex takes the branch per vertex.
-        const auto read_window = [&] {
-            const auto chunk = module_.OpBitwiseAnd(u64_type, base, ConstU64(~u64{15}));
-            const auto low = module_.OpIMul(
-                u32_type,
-                module_.OpUConvert(u32_type,
-                                   module_.OpBitwiseAnd(u64_type, base, ConstU64(15))),
-                ConstU32(8));
-            const auto crosses = module_.OpUGreaterThan(
-                b1, module_.OpIAdd(u32_type, low, total), ConstU32(128));
-            const auto read_label = module_.OpLabel();
-            const auto guard_merge = module_.OpLabel();
-            module_.OpSelectionMerge(guard_merge, spv::SelectionControlMask::MaskNone);
-            module_.OpBranchConditional(readable, read_label, guard_merge);
-            module_.AddLabel(read_label);
+        const auto chunk = module_.OpBitwiseAnd(u64_type, base, ConstU64(~u64{15}));
+        const auto low = module_.OpIMul(
+            u32_type,
+            module_.OpUConvert(u32_type, module_.OpBitwiseAnd(u64_type, base, ConstU64(15))),
+            ConstU32(8));
+        const auto crosses = module_.OpUGreaterThan(
+            b1, module_.OpIAdd(u32_type, low, total), ConstU32(128));
+        // One 16-byte-aligned chunk of the element (two when it starts past the last 16 bytes the
+        // element needs): the window holds every dword the element can touch. `readable` gates
+        // both reads, so an out-of-range element is all zero. The second read's condition is a
+        // uniform branch for a typed buffer load (V# base plus the instruction's offset); a
+        // pulled vertex takes the branch per vertex.
+        const auto normal_window = [&] {
             module_.OpStore(vec0_var, ReadyReadVec(chunk));
             const auto next_label = module_.OpLabel();
             const auto next_merge = module_.OpLabel();
@@ -200,8 +228,8 @@ void Builder::DeclareReadyTyped() {
                                                                  ConstU64(16))));
             module_.OpBranch(next_merge);
             module_.AddLabel(next_merge);
-            module_.OpBranch(guard_merge);
-            module_.AddLabel(guard_merge);
+        };
+        const auto window_words = [&] {
             const auto low_vec = module_.OpLoad(vec4_type, vec0_var);
             const auto high_vec = module_.OpLoad(vec4_type, vec1_var);
             std::array<Sirit::Id, 8> window{};
@@ -235,6 +263,80 @@ void Builder::DeclareReadyTyped() {
                     u32_type, module_.OpShiftRightLogical(u32_type, lo, shift),
                     module_.OpShiftLeftLogical(u32_type, hi, back));
                 words[i] = select_u32(aligned, lo, joined);
+            }
+            return words;
+        };
+        const auto read_window = [&] {
+            const auto read_label = module_.OpLabel();
+            const auto guard_merge = module_.OpLabel();
+            module_.OpSelectionMerge(guard_merge, spv::SelectionControlMask::MaskNone);
+            module_.OpBranchConditional(readable, read_label, guard_merge);
+            module_.AddLabel(read_label);
+            if (ready_->flat_roots) {
+                // BB_V2_READY_FLAT_ROOTS: the element's 16 bytes straight from the V#'s resolved
+                // device address. The arm's own checks are the CPU's resolution (flat_base != 0),
+                // a 4-byte-aligned element start and 16 bytes inside the V#'s GCN size, so this
+                // load can never leave the range the CPU resolved. A pulled vertex passes a zero
+                // base and keeps the page-table chunks.
+                const auto flat_address = module_.OpIAdd(u64_type, flat_base, offset);
+                const auto flat_aligned = module_.OpIEqual(
+                    b1, module_.OpBitwiseAnd(u64_type, flat_address, ConstU64(3)),
+                    ConstU64(0));
+                const auto flat_tail = module_.OpULessThanEqual(
+                    b1, module_.OpIAdd(u64_type, offset, ConstU64(16)),
+                    module_.OpUConvert(u64_type, buffer_size));
+                const auto flat_ok = module_.OpLogicalAnd(
+                    b1, module_.OpINotEqual(b1, flat_base, ConstU64(0)),
+                    module_.OpLogicalAnd(b1, flat_aligned, flat_tail));
+                const auto flat_label = module_.OpLabel();
+                const auto chunk_label = module_.OpLabel();
+                const auto inner_merge = module_.OpLabel();
+                module_.OpSelectionMerge(inner_merge, spv::SelectionControlMask::MaskNone);
+                module_.OpBranchConditional(flat_ok, flat_label, chunk_label);
+                module_.AddLabel(flat_label);
+                module_.OpStore(
+                    flat_vec_var,
+                    module_.OpLoad(vec4_type,
+                                   module_.OpConvertUToPtr(
+                                       Ptr(spv::StorageClass::PhysicalStorageBuffer,
+                                           vec4_type),
+                                       flat_address),
+                                   spv::MemoryAccessMask::Aligned, 4u));
+                module_.OpStore(flat_hit_var, ConstBool(true));
+                if (ready_->verify) {
+                    normal_window(); // the page-table bytes the flat window is checked against
+                }
+                module_.OpBranch(inner_merge);
+                module_.AddLabel(chunk_label);
+                normal_window();
+                module_.OpBranch(inner_merge);
+                module_.AddLabel(inner_merge);
+            } else {
+                normal_window();
+            }
+            module_.OpBranch(guard_merge);
+            module_.AddLabel(guard_merge);
+            std::array<Sirit::Id, 4> words = window_words();
+            if (ready_->flat_roots) {
+                const auto hit = module_.OpLoad(b1, flat_hit_var);
+                const auto flat_vec = module_.OpLoad(vec4_type, flat_vec_var);
+                std::array<Sirit::Id, 4> selected{};
+                Sirit::Id mismatch{};
+                for (u32 i = 0; i < 4; ++i) {
+                    const auto flat_word = module_.OpCompositeExtract(u32_type, flat_vec, i);
+                    if (ready_->verify) {
+                        const auto used = module_.OpULessThan(b1, ConstU32(i), dwords);
+                        const auto differs = module_.OpLogicalAnd(
+                            b1, used, module_.OpINotEqual(b1, flat_word, words[i]));
+                        mismatch = i == 0 ? differs : module_.OpLogicalOr(b1, mismatch, differs);
+                    }
+                    selected[i] = select_u32(hit, flat_word, words[i]);
+                }
+                if (ready_->verify) {
+                    const auto differs = module_.OpLogicalAnd(b1, hit, mismatch);
+                    ReadyFlatMismatch(differs);
+                }
+                words = selected;
             }
             return words;
         };
@@ -409,14 +511,22 @@ Sirit::Id Builder::ReadyTypedLayoutCall(Sirit::Id v3, Sirit::Id override_fmt) {
 
 Sirit::Id Builder::ReadyTypedElement(const std::array<Sirit::Id, 4>& sharp, Sirit::Id offset,
                                      Sirit::Id readable, Sirit::Id override_fmt,
-                                     Sirit::Id dst_sel, bool vertex_defaults) {
+                                     Sirit::Id dst_sel, bool vertex_defaults,
+                                     Sirit::Id flat_base_bda, Sirit::Id buffer_size) {
     if (ready_typed_element_fn_.value == 0) {
         Fail("ready_typed", "typed element decoder not declared");
         return {};
     }
-    return module_.OpFunctionCall(Vec(T(Basic::U32), 4), ready_typed_element_fn_, sharp[0],
-                                  sharp[1], sharp[2], sharp[3], offset, readable, override_fmt,
-                                  dst_sel, ConstBool(vertex_defaults));
+    const auto vec4 = Vec(T(Basic::U32), 4);
+    std::vector<Sirit::Id> args{sharp[0], sharp[1], sharp[2], sharp[3], offset, readable,
+                                override_fmt, dst_sel, ConstBool(vertex_defaults)};
+    if (ready_->flat_roots) {
+        // The decoder reads its V# base and byte size only when the flat row can supply them;
+        // the flag-off module keeps the old call (and its cache bytes).
+        args.push_back(flat_base_bda.value != 0 ? flat_base_bda : ConstU64(0));
+        args.push_back(buffer_size.value != 0 ? buffer_size : ConstU32(0));
+    }
+    return module_.OpFunctionCall(vec4, ready_typed_element_fn_, args);
 }
 
 bool ReadyTypedFormatDecodable(const Plan::BufferFormat& format) {
@@ -474,8 +584,22 @@ Sirit::Id Builder::ReadyTypedLoad(const Ir::Inst& inst, const Ir::MemInfo& mem,
                         (u32(format.swizzle.array[2]) << 6) |
                         (u32(format.swizzle.array[3]) << 9);
     const auto override_fmt = ConstU32(u32(format.raw_dfmt) | (u32(format.raw_nfmt) << 8));
+    // BB_V2_READY_FLAT_ROOTS: the V#'s resolved device address, guarded by the same d0/base-high
+    // tag the untyped load checks; the size stays the instruction's own GCN bound.
+    Sirit::Id flat_base{};
+    Sirit::Id flat_size = size;
+    if (ready_->flat_roots) {
+        const int ordinal = ReadyBufferOrdinal(slot);
+        if (ordinal >= 0) {
+            Sirit::Id flat_max{};
+            flat_base = ReadyFlatBufferBda(u32(ordinal), d0, d1, &flat_max);
+            flat_size = module_.OpSelect(u32_type, module_.OpULessThan(b1, flat_max, size),
+                                         flat_max, size);
+        }
+    }
     return ReadyTypedElement({d0, d1, records, d3}, module_.OpUConvert(u64_type, offset),
-                             in_range, override_fmt, ConstU32(swizzle), false);
+                             in_range, override_fmt, ConstU32(swizzle), false, flat_base,
+                             flat_size);
 }
 
 } // namespace GcnV2::Spirv

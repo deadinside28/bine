@@ -63,6 +63,9 @@ inline constexpr u32 ReadyIndexWords = ReadyIndexEntries / 2;
 inline constexpr u32 ReadyNoIndex = 0xFFFFu;
 inline constexpr u32 ReadyFirstImageIndexMember = 12;
 inline constexpr u32 ReadyFirstSamplerIndexMember = 20;
+/// BB_V2_READY_FLAT_ROOTS: members 28..29 carry the low/high word of the ReadyFlatArgs row's
+/// BDA (the block grows to 240 bytes; the flat row always sits after the index block).
+inline constexpr u32 ReadyFirstFlatMember = 28;
 
 /// Push-constant block used by the shared Ready VkPipelineLayout (232 bytes, 240 with
 /// BB_V2_READY_FLAT_ROOTS). Both SPIR-V stages index members 0..11 directly; members 12..27
@@ -105,8 +108,9 @@ inline constexpr u32 ReadyFlatRootsPerStage = 16;
 inline constexpr u32 ReadyFlatVSharpSlots = 8;
 
 /// One dense V# slot of a stage: the resolved device address of the sharp's guest base plus the
-/// two words the module compares the instruction's own sharp against. d1_tag carries the UINT
-/// bit (bit 31) as "this slot was filled"; the module compares d0 and the low 8 address bits.
+/// two words the module compares the instruction's own sharp against. d1_tag carries the low 8
+/// address bits in bits 0..7 and the CPU-resolved span's dword count (1..0xFFFFFF, up to 64 MiB - 4)
+/// in bits 8..31 (0 = unfilled); the module clamps flat reads to that resolved byte span.
 struct ReadyFlatBufferSlot {
     u32 bda_lo = 0;
     u32 bda_hi = 0;

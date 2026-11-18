@@ -38,6 +38,11 @@ bool Builder::CheckReady() {
         ready_->page_shift > 30 || (vertex_ != nullptr && vertex_->motion_vectors)) {
         return Fail("ready_mode", "Ready requires a plain VS/PS and a valid page shift");
     }
+    // The flat row's BDA sits after the T#/S# index block in the push data; a module without
+    // that block would disagree with the pipeline layout's 240-byte range.
+    if (ready_->flat_roots && !ready_->tsharp_index) {
+        return Fail("ready_flat", "flat roots need the T#/S# index push block");
+    }
     // BB_V2_READY_TYPED: a read-only V# may be a TBUFFER_LOAD_FORMAT_* target. Its dfmt/nfmt
     // are instruction bits (not draw state), so the module decodes them at run time and the
     // Ready key stays content-independent. Writes, stores, atomics, BUFFER_*_FORMAT_* (the
@@ -167,6 +172,11 @@ Sirit::Id Builder::ReadyPush() {
         members.resize(Shader::AbiV2::ReadyFirstSamplerIndexMember +
                        Shader::AbiV2::ReadyIndexWords, u32_type);
     }
+    if (ready_->tsharp_index && ready_->flat_roots) {
+        // BB_V2_READY_FLAT_ROOTS: members 28..29 are the flat row's BDA (240 bytes, still under
+        // the 256-byte push limit the flag is admitted for).
+        members.resize(Shader::AbiV2::ReadyFirstFlatMember + 2u, u32_type);
+    }
     const auto block = module_.TypeStruct(members);
     module_.Decorate(block, spv::Decoration::Block);
     module_.Name(block, "ReadyPushData");
@@ -269,7 +279,7 @@ void Builder::DeclareReadyReader() {
     }
 
     const bool vec_reader = ready_->ReadsRealData() &&
-        (ready_->srt_direct || (ready_->typed_fast && NeedsReadyTyped()));
+        (ready_->srt_direct || ((ready_->typed_fast || ready_->flat_roots) && NeedsReadyTyped()));
     if (vec_reader) {
         // ready_read_vec16(address): one 16-byte physical read at a 16-byte-aligned guest
         // address. A 16-byte aligned chunk never crosses a page, so one walk covers the whole
@@ -361,7 +371,9 @@ void Builder::DeclareReadyReader() {
             has_samplers |= resource.kind == Plan::ResourceKind::Sampler;
         }
     }
-    if (!has_images && !has_samplers) {
+    // BB_V2_READY_FLAT_ROOTS verify still reports through the control block even without a T#/S#.
+    const bool flat_verify = ready_->flat_roots && ready_->verify;
+    if (!has_images && !has_samplers && !flat_verify) {
         return;
     }
 
@@ -863,6 +875,18 @@ std::array<Sirit::Id, 8> Builder::ReadySrtWords(const Ir::Inst& inst, const Ir::
     const auto base = module_.OpBitwiseAnd(u64_type, AsU64(Value(inst.args[mem.address_arg])),
                                           ConstU64(0xFFFFFFFFFFFFull));
     const auto address = module_.OpIAdd(u64_type, base, module_.OpUConvert(u64_type, offset));
+    // BB_V2_READY_FLAT_ROOTS: a root SRT's run comes from the CPU-resolved device address. The
+    // admission keeps the byte offset constant (RootSpans) and bounds the run by the root's
+    // resolved span, so the flat arm reads exactly bytes the CPU resolved.
+    if (ready_ != nullptr && ready_->flat_roots) {
+        u32 offset_bits = 0;
+        if (WordConstant(offset, offset_bits) && (offset_bits & 3u) == 0) {
+            const int root = ReadyRootIndex(inst, mem);
+            if (root >= 0) {
+                return ReadyRootWords(u32(root), offset_bits, words, address, uniform);
+            }
+        }
+    }
     return ReadyReadWide(address, words, uniform);
 }
 
@@ -880,8 +904,20 @@ Sirit::Id Builder::ReadyLoad(const Ir::Inst& inst, const Ir::MemInfo& mem,
         }
         const auto base = module_.OpBitwiseAnd(u64_type, AsU64(Value(inst.args[mem.address_arg])),
                                               ConstU64(0xFFFFFFFFFFFFull));
-        return ReadyRead(module_.OpIAdd(u64_type, base, module_.OpUConvert(u64_type, offset)),
-                         bytes, uniform);
+        const auto address =
+            module_.OpIAdd(u64_type, base, module_.OpUConvert(u64_type, offset));
+        // BB_V2_READY_FLAT_ROOTS: the scalar root read goes to the CPU-resolved device address
+        // when its byte offset is 4-byte aligned (constant for an admitted root read).
+        if (ready_->flat_roots && bytes == 4) {
+            u32 offset_bits = 0;
+            if (WordConstant(offset, offset_bits) && (offset_bits & 3u) == 0) {
+                const int root = ReadyRootIndex(inst, mem);
+                if (root >= 0) {
+                    return ReadyRootWord(u32(root), offset_bits, address, uniform);
+                }
+            }
+        }
+        return ReadyRead(address, bytes, uniform);
     }
     const u32 slot = plan_.node_slots[inst.imm];
     if (slot == Plan::NoSlot || slot >= plan_.resources.size()) {
@@ -908,8 +944,82 @@ Sirit::Id Builder::ReadyLoad(const Ir::Inst& inst, const Ir::MemInfo& mem,
     const auto base = ReadyPointer(d0, module_.OpBitwiseAnd(u32_type, d1, ConstU32(0xFF)));
     const auto address = module_.OpSelect(u64_type, in_range,
         module_.OpIAdd(u64_type, base, module_.OpUConvert(u64_type, offset)), ConstU64(0));
-    const auto value = ReadyRead(address, bytes, uniform);
-    return module_.OpSelect(u32_type, in_range, value, ConstU32(0));
+    const auto slow_value = [&] {
+        return module_.OpSelect(u32_type, in_range, ReadyRead(address, bytes, uniform),
+                                ConstU32(0));
+    };
+    // BB_V2_READY_FLAT_ROOTS: a dword read whose V# the CPU resolved goes straight to the
+    // device address. The flat arm runs only inside the caller's own range check and with a
+    // 4-byte-aligned address, so no load can leave the V# range.
+    if (ready_->flat_roots && bytes == 4) {
+        const u32 resource_slot = plan_.node_slots[inst.imm];
+        const int ordinal = ReadyBufferOrdinal(resource_slot);
+        if (ordinal >= 0) {
+            Sirit::Id flat_max{};
+            const auto flat = ReadyFlatBufferBda(u32(ordinal), d0, d1, &flat_max);
+            const auto flat_address =
+                module_.OpIAdd(u64_type, flat, module_.OpUConvert(u64_type, offset));
+            const auto aligned = module_.OpIEqual(
+                T(Basic::Bool), module_.OpBitwiseAnd(u64_type, flat_address, ConstU64(3)),
+                ConstU64(0));
+            const auto within_resolved = module_.OpULessThanEqual(
+                T(Basic::Bool),
+                module_.OpIAdd(u64_type, module_.OpUConvert(u64_type, offset), ConstU64(bytes)),
+                module_.OpUConvert(u64_type, flat_max));
+            const auto flat_ok = module_.OpLogicalAnd(
+                T(Basic::Bool),
+                module_.OpINotEqual(T(Basic::Bool), flat, ConstU64(0)),
+                module_.OpLogicalAnd(
+                    T(Basic::Bool), in_range,
+                    module_.OpLogicalAnd(T(Basic::Bool), aligned, within_resolved)));
+            const auto ptr = module_.OpConvertUToPtr(
+                Ptr(spv::StorageClass::PhysicalStorageBuffer, u32_type), flat_address);
+            const auto load_flat = [&] {
+                auto value =
+                    module_.OpLoad(u32_type, ptr, spv::MemoryAccessMask::Aligned, 4u);
+                if (uniform) {
+                    value = ReadyUniform(value);
+                }
+                return value;
+            };
+            if (ready_->verify) {
+                const auto expected = slow_value();
+                module_.OpStore(ready_flat_word_var_, expected);
+                const auto fast = module_.OpLabel();
+                const auto merge = module_.OpLabel();
+                module_.OpSelectionMerge(merge, spv::SelectionControlMask::MaskNone);
+                module_.OpBranchConditional(flat_ok, fast, merge);
+                module_.AddLabel(fast);
+                const auto value = load_flat();
+                module_.OpStore(ready_flat_word_var_, value);
+                ReadyFlatMismatch(
+                    module_.OpINotEqual(T(Basic::Bool), value, expected));
+                module_.OpBranch(merge);
+                AddLabel(merge);
+                if (current_block_ < block_exit_labels_.size()) {
+                    block_exit_labels_[current_block_] = merge;
+                }
+                return NoteType(module_.OpLoad(u32_type, ready_flat_word_var_), u32_type);
+            }
+            const auto fast = module_.OpLabel();
+            const auto slow = module_.OpLabel();
+            const auto merge = module_.OpLabel();
+            module_.OpSelectionMerge(merge, spv::SelectionControlMask::MaskNone);
+            module_.OpBranchConditional(flat_ok, fast, slow);
+            module_.AddLabel(fast);
+            module_.OpStore(ready_flat_word_var_, load_flat());
+            module_.OpBranch(merge);
+            module_.AddLabel(slow);
+            module_.OpStore(ready_flat_word_var_, slow_value());
+            module_.OpBranch(merge);
+            AddLabel(merge);
+            if (current_block_ < block_exit_labels_.size()) {
+                block_exit_labels_[current_block_] = merge;
+            }
+            return NoteType(module_.OpLoad(u32_type, ready_flat_word_var_), u32_type);
+        }
+    }
+    return slow_value();
 }
 
 Sirit::Id Builder::ReadyLoadImage(const Ir::Inst& inst, const Ir::MemInfo& mem, u32 slot,
