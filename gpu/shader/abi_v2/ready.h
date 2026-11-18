@@ -23,6 +23,9 @@ inline constexpr u32 ReadyPageTableBinding = 0;    ///< one BDA u64 per page; th
 inline constexpr u32 ReadyImageTableBinding = 1;   ///< readonly u32[] (ReadyImageEntry)
 inline constexpr u32 ReadySamplerTableBinding = 2; ///< readonly u32[] (ReadySamplerEntry)
 inline constexpr u32 ReadyControlBinding = 3;      ///< read-write u32[] (ReadyControlBuffer)
+/// BB_V2_GPU_FLAT_PREP: the compute prep's verify counters (ReadyGpuPrepControl); graphics
+/// modules do not declare it.
+inline constexpr u32 ReadyGpuPrepControlBinding = 4;
 
 /// Growable open-addressed 8-way associative GPU hash tables (2x growth, no eviction).
 inline constexpr u32 ReadyImageSets = 2048;

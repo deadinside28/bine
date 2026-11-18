@@ -10,6 +10,7 @@
 
 #include "shader/resource.h"
 #include "shader/v2/spirv/spirv_builder.h"
+#include "shader/abi_v2/ready_gpu_prep.h"
 
 namespace GcnV2::Spirv {
 
@@ -217,6 +218,12 @@ Sirit::Id Builder::UserDataWord(u32 index) {
         }
         if (IsAuxReadyStage()) {
             return module_.OpLoad(T(Basic::U32), ready_aux_ud_vars_[index]);
+        }
+        if (ready_->gpu_flat_prep) {
+            const u32 base = IsVertexClass(stage_)
+                                 ? Shader::AbiV2::ReadyGpuRowVsUdOffset(ready_->multistage)
+                                 : Shader::AbiV2::ReadyGpuRowPsUdOffset(ready_->multistage);
+            return ReadyRowWord(base + index * 4u);
         }
         return module_.OpLoad(T(Basic::U32), module_.OpAccessChain(
             Ptr(spv::StorageClass::PushConstant, T(Basic::U32)), PushData(),

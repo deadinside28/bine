@@ -6,6 +6,7 @@
 // through PhysicalStorageBuffer behind a non-zero root/slot guard; a root or V# the CPU could
 // not resolve is zero, and that read keeps the page-table reader (spirv_ready.cpp).
 #include "shader/abi_v2/ready.h"
+#include "shader/abi_v2/ready_gpu_prep.h"
 #include "shader/v2/spirv/spirv_builder.h"
 
 namespace GcnV2::Spirv {
@@ -87,6 +88,10 @@ void Builder::DeclareReadyFlat() {
     const auto u64_type = T(Basic::U64);
     ready_flat_bda_var_ = module_.AddLocalVariable(Ptr(fn, u64_type), fn);
     module_.Name(ready_flat_bda_var_, "ready_flat_bda");
+    if (ready_->gpu_flat_prep) {
+        ready_row_bda_var_ = module_.AddLocalVariable(Ptr(fn, u64_type), fn);
+        module_.Name(ready_row_bda_var_, "ready_row_bda");
+    }
     if (IsAuxReadyStage()) {
         for (auto& var : ready_aux_ud_vars_) {
             var = module_.AddLocalVariable(Ptr(fn, u32_type), fn);
@@ -164,9 +169,17 @@ void Builder::EmitReadyFlatPrologue() {
             }
         }
     }
-    module_.OpStore(ready_flat_bda_var_,
-                    ReadyPointer(ReadyPushWord(Shader::AbiV2::ReadyFirstFlatMember),
-                                 ReadyPushWord(Shader::AbiV2::ReadyFirstFlatMember + 1u)));
+    if (ready_->gpu_flat_prep) {
+        // The compute-prepared row: the flat block is the row's first 512/1664 bytes, so every
+        // existing flat reader keeps its offsets.
+        const auto row = ReadyRowBdaInline();
+        module_.OpStore(ready_row_bda_var_, row);
+        module_.OpStore(ready_flat_bda_var_, row);
+    } else {
+        module_.OpStore(ready_flat_bda_var_,
+                        ReadyPointer(ReadyPushWord(Shader::AbiV2::ReadyFirstFlatMember),
+                                     ReadyPushWord(Shader::AbiV2::ReadyFirstFlatMember + 1u)));
+    }
     if (aux_slot >= 0) {
         for (u32 i = 0; i < ready_aux_ud_vars_.size(); ++i) {
             module_.OpStore(ready_aux_ud_vars_[i], ConstU32(0));
