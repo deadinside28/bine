@@ -31,12 +31,14 @@ void Builder::DeclareReadyIndexPick() {
         return;
     }
     const auto u32_type = T(Basic::U32);
+    const auto u64_type = T(Basic::U64);
     const auto b1 = T(Basic::Bool);
     const auto storage = spv::StorageClass::StorageBuffer;
     const auto fn_u32_ptr = Ptr(spv::StorageClass::Function, u32_type);
-    // A stage's entries: fragment 0..7, vertex 8..15. The function is per plan slot because the
-    // spec key is compile-time content of the module (and of the GPU table key).
-    const u32 base = stage_ == Stage::Vertex ? Shader::AbiV2::ReadyIndexPerStage : 0;
+    const int aux_slot = ReadyAuxSlot();
+    // A stage's entries: fragment 0..7, vertex/local/export 8..15; HS/DS/GS read 0..7 from their
+    // aux block in ReadyMultiStageFlatArgs (flat_bda + 512 + aux_slot * 384).
+    const u32 base = IsVertexClass(stage_) ? Shader::AbiV2::ReadyIndexPerStage : 0;
     for (u32 slot = 0; slot < plan_.resources.size(); ++slot) {
         const auto& resource = plan_.resources[slot];
         const bool sampler = resource.kind == Plan::ResourceKind::Sampler;
@@ -55,7 +57,12 @@ void Builder::DeclareReadyIndexPick() {
         const u32 member = (sampler ? Shader::AbiV2::ReadyFirstSamplerIndexMember
                                     : Shader::AbiV2::ReadyFirstImageIndexMember) +
                            entry / 2u;
-        const u32 shift = (entry % 2u) * 16u;
+        const u32 shift = ((aux_slot >= 0 ? ordinal : entry) % 2u) * 16u;
+        const u32 aux_byte_offset =
+            aux_slot >= 0
+                ? (sampler ? Shader::AbiV2::ReadyAuxSamplerIndexOffset(u32(aux_slot), ordinal / 2u)
+                           : Shader::AbiV2::ReadyAuxImageIndexOffset(u32(aux_slot), ordinal / 2u))
+                : 0u;
         const u32 spec_key =
             sampler ? ReadySamplerSpecKey(resource, SamplerSpec(resource.slot),
                                           SamplerAppliesSceneMipBias(slot))
@@ -81,7 +88,30 @@ void Builder::DeclareReadyIndexPick() {
         if (!ready_->verify) {
             result_var = module_.AddLocalVariable(fn_u32_ptr, spv::StorageClass::Function);
         }
-        const auto packed = ReadyPushWord(member);
+        Sirit::Id packed{};
+        if (aux_slot >= 0) {
+            const Sirit::Id packed_var =
+                module_.AddLocalVariable(fn_u32_ptr, spv::StorageClass::Function);
+            module_.OpStore(packed_var, ConstU32(0xFFFFFFFFu));
+            const auto row = ReadyPointer(ReadyPushWord(Shader::AbiV2::ReadyFirstFlatMember),
+                                          ReadyPushWord(Shader::AbiV2::ReadyFirstFlatMember + 1u));
+            const auto row_ok = module_.OpINotEqual(b1, row, ConstU64(0));
+            const auto row_load = module_.OpLabel();
+            const auto row_merge = module_.OpLabel();
+            module_.OpSelectionMerge(row_merge, spv::SelectionControlMask::MaskNone);
+            module_.OpBranchConditional(row_ok, row_load, row_merge);
+            module_.AddLabel(row_load);
+            const auto ptr = module_.OpConvertUToPtr(
+                Ptr(spv::StorageClass::PhysicalStorageBuffer, u32_type),
+                module_.OpIAdd(u64_type, row, ConstU64(aux_byte_offset)));
+            module_.OpStore(packed_var,
+                            module_.OpLoad(u32_type, ptr, spv::MemoryAccessMask::Aligned, 4u));
+            module_.OpBranch(row_merge);
+            module_.AddLabel(row_merge);
+            packed = module_.OpLoad(u32_type, packed_var);
+        } else {
+            packed = ReadyPushWord(member);
+        }
         const auto index = module_.OpBitFieldUExtract(u32_type, packed, ConstU32(shift),
                                                       ConstU32(16));
         // The hash lookup fails safe on an epoch bump (its entry epoch will not match), while a

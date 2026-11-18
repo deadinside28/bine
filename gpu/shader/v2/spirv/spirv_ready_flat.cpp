@@ -79,7 +79,7 @@ int Builder::ReadyBufferOrdinal(u32 slot) const {
 }
 
 void Builder::DeclareReadyFlat() {
-    if (ready_ == nullptr || !ready_->flat_roots) {
+    if (ready_ == nullptr || (!ready_->flat_roots && !IsAuxReadyStage())) {
         return;
     }
     const auto fn = spv::StorageClass::Function;
@@ -87,6 +87,15 @@ void Builder::DeclareReadyFlat() {
     const auto u64_type = T(Basic::U64);
     ready_flat_bda_var_ = module_.AddLocalVariable(Ptr(fn, u64_type), fn);
     module_.Name(ready_flat_bda_var_, "ready_flat_bda");
+    if (IsAuxReadyStage()) {
+        for (auto& var : ready_aux_ud_vars_) {
+            var = module_.AddLocalVariable(Ptr(fn, u32_type), fn);
+            module_.Name(var, "ready_aux_ud");
+        }
+    }
+    if (!ready_->flat_roots) {
+        return;
+    }
     for (auto& var : ready_flat_root_vars_) {
         var = module_.AddLocalVariable(Ptr(fn, u64_type), fn);
         module_.Name(var, "ready_flat_root");
@@ -109,36 +118,48 @@ void Builder::DeclareReadyFlat() {
 }
 
 void Builder::EmitReadyFlatPrologue() {
-    if (ready_ == nullptr || !ready_->flat_roots) {
+    if (ready_ == nullptr || (!ready_->flat_roots && !IsAuxReadyStage())) {
         return;
     }
     const auto u32_type = T(Basic::U32);
     const auto u64_type = T(Basic::U64);
     const auto b1 = T(Basic::Bool);
-    const bool vertex = stage_ == Stage::Vertex;
+    const int aux_slot = ReadyAuxSlot();
+    const bool vertex = IsVertexClass(stage_);
     const u32 roots_offset =
-        vertex ? 0u : Shader::AbiV2::ReadyFlatRootsPerStage * u32(sizeof(u64));
+        aux_slot >= 0
+            ? Shader::AbiV2::ReadyAuxRootsOffset(u32(aux_slot))
+            : (vertex ? 0u : Shader::AbiV2::ReadyFlatRootsPerStage * u32(sizeof(u64)));
     const u32 vsharp_offset =
-        (vertex ? 0u : Shader::AbiV2::ReadyFlatRootsPerStage * u32(sizeof(u64))) +
-        2u * Shader::AbiV2::ReadyFlatRootsPerStage * u32(sizeof(u64));
+        aux_slot >= 0
+            ? Shader::AbiV2::ReadyAuxVsharpOffset(u32(aux_slot))
+            : ((vertex ? 0u : Shader::AbiV2::ReadyFlatRootsPerStage * u32(sizeof(u64))) +
+               2u * Shader::AbiV2::ReadyFlatRootsPerStage * u32(sizeof(u64)));
     // Only the roots and V# slots this module can read are fetched: the prologue runs per
     // invocation, and an unused slot would cost a load for nothing.
     std::array<bool, 15> roots{};
     std::array<bool, 8> buffers{};
-    for (const Ir::Block& block : program_.blocks) {
-        for (const Ir::Inst& inst : block.insts) {
-            if (!Ir::IsMemoryOp(inst.op) || inst.imm >= program_.mem.size()) {
-                continue;
-            }
-            const Ir::MemInfo& mem = program_.mem[inst.imm];
-            const int root = ReadyRootIndex(inst, mem);
-            if (root >= 0) {
-                roots[root] = true;
-            }
-            if (mem.resource_arg != Ir::NoArg && inst.imm < plan_.node_slots.size()) {
-                const int ordinal = ReadyBufferOrdinal(plan_.node_slots[inst.imm]);
-                if (ordinal >= 0) {
-                    buffers[ordinal] = true;
+    if (ready_->flat_roots) {
+        for (const Ir::Block& block : program_.blocks) {
+            for (const Ir::Inst& inst : block.insts) {
+                if (!Ir::IsMemoryOp(inst.op) || inst.imm >= program_.mem.size()) {
+                    continue;
+                }
+                const Ir::MemInfo& mem = program_.mem[inst.imm];
+                const int root = ReadyRootIndex(inst, mem);
+                if (root >= 0) {
+                    roots[root] = true;
+                }
+                if (mem.resource_arg != Ir::NoArg && inst.imm < plan_.node_slots.size()) {
+                    const u32 slot = plan_.node_slots[inst.imm];
+                    if (ready_->multistage &&
+                        IsLoweredStageBufferResource(program_, plan_, stage_, slot)) {
+                        continue;
+                    }
+                    const int ordinal = ReadyBufferOrdinal(slot);
+                    if (ordinal >= 0) {
+                        buffers[ordinal] = true;
+                    }
                 }
             }
         }
@@ -146,16 +167,23 @@ void Builder::EmitReadyFlatPrologue() {
     module_.OpStore(ready_flat_bda_var_,
                     ReadyPointer(ReadyPushWord(Shader::AbiV2::ReadyFirstFlatMember),
                                  ReadyPushWord(Shader::AbiV2::ReadyFirstFlatMember + 1u)));
-    const std::vector<Sirit::Id> zeros(4, ConstU32(0));
-    const auto zero_vec = module_.ConstantComposite(Vec(u32_type, 4), zeros);
-    for (u32 root = 0; root < roots.size(); ++root) {
-        if (roots[root]) {
-            module_.OpStore(ready_flat_root_vars_[root], ConstU64(0));
+    if (aux_slot >= 0) {
+        for (u32 i = 0; i < ready_aux_ud_vars_.size(); ++i) {
+            module_.OpStore(ready_aux_ud_vars_[i], ConstU32(0));
         }
     }
-    for (u32 ordinal = 0; ordinal < buffers.size(); ++ordinal) {
-        if (buffers[ordinal]) {
-            module_.OpStore(ready_flat_vsharp_vars_[ordinal], zero_vec);
+    if (ready_->flat_roots) {
+        const std::vector<Sirit::Id> zeros(4, ConstU32(0));
+        const auto zero_vec = module_.ConstantComposite(Vec(u32_type, 4), zeros);
+        for (u32 root = 0; root < roots.size(); ++root) {
+            if (roots[root]) {
+                module_.OpStore(ready_flat_root_vars_[root], ConstU64(0));
+            }
+        }
+        for (u32 ordinal = 0; ordinal < buffers.size(); ++ordinal) {
+            if (buffers[ordinal]) {
+                module_.OpStore(ready_flat_vsharp_vars_[ordinal], zero_vec);
+            }
         }
     }
     const auto load = module_.OpLabel();
@@ -166,26 +194,42 @@ void Builder::EmitReadyFlatPrologue() {
     module_.OpBranchConditional(flat, load, merge);
     module_.AddLabel(load);
     const auto row = module_.OpLoad(u64_type, ready_flat_bda_var_);
-    for (u32 root = 0; root < roots.size(); ++root) {
-        if (!roots[root]) {
-            continue;
+    if (aux_slot >= 0) {
+        for (u32 chunk = 0; chunk < 4u; ++chunk) {
+            const u32 byte_off = Shader::AbiV2::ReadyAuxUdOffset(u32(aux_slot), chunk * 4u);
+            const auto ptr = module_.OpConvertUToPtr(
+                Ptr(spv::StorageClass::PhysicalStorageBuffer, Vec(u32_type, 4)),
+                module_.OpIAdd(u64_type, row, ConstU64(byte_off)));
+            const auto vec =
+                module_.OpLoad(Vec(u32_type, 4), ptr, spv::MemoryAccessMask::Aligned, 16u);
+            for (u32 c = 0; c < 4u; ++c) {
+                module_.OpStore(ready_aux_ud_vars_[chunk * 4u + c],
+                                module_.OpCompositeExtract(u32_type, vec, c));
+            }
         }
-        const auto ptr = module_.OpConvertUToPtr(
-            Ptr(spv::StorageClass::PhysicalStorageBuffer, u64_type),
-            module_.OpIAdd(u64_type, row, ConstU64(roots_offset + u64(root) * 8u)));
-        module_.OpStore(ready_flat_root_vars_[root],
-                        module_.OpLoad(u64_type, ptr, spv::MemoryAccessMask::Aligned, 8u));
     }
-    for (u32 ordinal = 0; ordinal < buffers.size(); ++ordinal) {
-        if (!buffers[ordinal]) {
-            continue;
+    if (ready_->flat_roots) {
+        for (u32 root = 0; root < roots.size(); ++root) {
+            if (!roots[root]) {
+                continue;
+            }
+            const auto ptr = module_.OpConvertUToPtr(
+                Ptr(spv::StorageClass::PhysicalStorageBuffer, u64_type),
+                module_.OpIAdd(u64_type, row, ConstU64(roots_offset + u64(root) * 8u)));
+            module_.OpStore(ready_flat_root_vars_[root],
+                            module_.OpLoad(u64_type, ptr, spv::MemoryAccessMask::Aligned, 8u));
         }
-        const auto ptr = module_.OpConvertUToPtr(
-            Ptr(spv::StorageClass::PhysicalStorageBuffer, Vec(u32_type, 4)),
-            module_.OpIAdd(u64_type, row, ConstU64(vsharp_offset + u64(ordinal) * 16u)));
-        module_.OpStore(
-            ready_flat_vsharp_vars_[ordinal],
-            module_.OpLoad(Vec(u32_type, 4), ptr, spv::MemoryAccessMask::Aligned, 16u));
+        for (u32 ordinal = 0; ordinal < buffers.size(); ++ordinal) {
+            if (!buffers[ordinal]) {
+                continue;
+            }
+            const auto ptr = module_.OpConvertUToPtr(
+                Ptr(spv::StorageClass::PhysicalStorageBuffer, Vec(u32_type, 4)),
+                module_.OpIAdd(u64_type, row, ConstU64(vsharp_offset + u64(ordinal) * 16u)));
+            module_.OpStore(
+                ready_flat_vsharp_vars_[ordinal],
+                module_.OpLoad(Vec(u32_type, 4), ptr, spv::MemoryAccessMask::Aligned, 16u));
+        }
     }
     module_.OpBranch(merge);
     AddLabel(merge);

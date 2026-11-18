@@ -381,6 +381,23 @@ private:
     [[nodiscard]] bool TessFoldAddress(u32 value, u32& bits);
     /// Whether an address value is the entry SGPR the draw put VGT_TF_MEMORY_BASE in.
     [[nodiscard]] bool TessFactorBuffer(u32 value) const;
+    /// BB_V2_READY_GEOM_TESS: aux slot index in ReadyMultiStageFlatArgs (0=HS, 1=DS, 2=GS, -1=none).
+    [[nodiscard]] int ReadyAuxSlot() const noexcept {
+        switch (stage_) {
+        case Stage::Hull:
+            return 0;
+        case Stage::Domain:
+            return 1;
+        case Stage::Geometry:
+            return 2;
+        default:
+            return -1;
+        }
+    }
+    [[nodiscard]] bool IsAuxReadyStage() const noexcept {
+        return ReadyAuxSlot() >= 0;
+    }
+    [[nodiscard]] bool IsLoweredStageInst(const Ir::Inst& inst, const Ir::MemInfo& mem) const;
     Sirit::Id TessAddressValue(u32 value);
     [[nodiscard]] bool TessAddress(const Ir::Inst& inst, const Ir::MemInfo& mem,
                                    Sirit::Id& value, bool& constant, u32& bits);
@@ -693,6 +710,7 @@ private:
     /// not resolve stays 0), this stage's pushed V# slots (a slot without the filled bit stays
     /// zero) and the scratch words a flat read's selection writes its answer into.
     Sirit::Id ready_flat_bda_var_{};
+    std::array<Sirit::Id, 16> ready_aux_ud_vars_{};
     std::array<Sirit::Id, 15> ready_flat_root_vars_{};
     std::array<Sirit::Id, 8> ready_flat_vsharp_vars_{};
     std::array<Sirit::Id, 8> ready_flat_word_vars_{};
