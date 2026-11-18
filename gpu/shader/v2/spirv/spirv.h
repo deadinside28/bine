@@ -76,6 +76,12 @@ struct ReadyInfo {
     /// uniform, so the page walk, the load and its branch are emitted through a subgroup
     /// broadcast. A lane-varying buffer read keeps the per-lane path.
     bool uniform_reads = false;
+    /// BB_V2_READY_LANE_OPS: the module may also carry DS_SWIZZLE_B32 (a lane permutation
+    /// through subgroup shuffles) and the cache operations (a no-op in the v2 emitter). Neither
+    /// touches guest memory, so the read-only admission still covers every guest read. LDS stays
+    /// refused: Vulkan forbids Workgroup storage in vertex/fragment stages, so admitting it here
+    /// would only move the refusal to the lowering check.
+    bool lane_ops = false;
     /// True while the module's reads return real guest data (cost 0 or the hash-only 3).
     [[nodiscard]] bool ReadsRealData() const { return cost == 0 || cost == 3; }
 };
