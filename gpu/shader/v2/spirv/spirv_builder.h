@@ -89,7 +89,8 @@ public:
             const Inject::Program* injection = nullptr,
             const BindlessInfo* bindless = nullptr, bool table = false,
             bool table_draw_id = false, const ReadyInfo* ready = nullptr,
-            Plan::VsRole vs_role = Plan::VsRole::Unknown);
+            Plan::VsRole vs_role = Plan::VsRole::Unknown,
+            const Plan::UpscaleHints* upscale = nullptr);
 
     [[nodiscard]] bool Run(std::vector<u32>& out, Error* error);
 
@@ -499,6 +500,12 @@ private:
                                    : nullptr;
         return FindSamplerSpecialization(specs, slot);
     }
+    [[nodiscard]] bool SamplerAppliesSceneMipBias(u32 slot) const noexcept {
+        return ready_ != nullptr && slot < plan_.resources.size() &&
+               ResourceAppliesSceneMipBias(plan_.resources[slot], ready_->scene_mip_bias,
+                                           stage_ == Stage::Fragment, upscale_,
+                                           ready_->smart_mip_bias);
+    }
     /// The old frontend's ApplyForceDegamma (ir/reinterpret.h): RGB decoded from sRGB, alpha
     /// linear. The host returned the texel linear (a non-sRGB view), the program wants the
     /// decoded value (the old frontend's `force_degamma && fmt != Srgb`).
@@ -665,6 +672,7 @@ private:
     /// push constant; the module declares the set-2 table instead of the buffer descriptors.
     bool table_ = false;
     const ReadyInfo* ready_ = nullptr;
+    const Plan::UpscaleHints* upscale_ = nullptr;
     Sirit::Id ready_read_fn_{};
     Sirit::Id ready_read_vec_fn_{};
     Sirit::Id ready_page_base_fn_{};

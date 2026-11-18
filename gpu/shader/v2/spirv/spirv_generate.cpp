@@ -106,7 +106,8 @@ Builder::Builder(const Ir::Program& program, const Cfg::Program& cfg,
                  bool buffer_offsets, const VertexStageInfo* vertex,
                  const FragmentStageInfo* fragment, const FloatModes* float_modes,
                  const Inject::Program* injection, const BindlessInfo* bindless, bool table,
-                 bool table_draw_id, const ReadyInfo* ready, Plan::VsRole vs_role)
+                 bool table_draw_id, const ReadyInfo* ready, Plan::VsRole vs_role,
+                 const Plan::UpscaleHints* upscale)
     : program_{program}, cfg_{cfg}, dominators_{dominators}, tree_{tree}, plan_{plan},
       stage_{stage}, program_hash_{program_hash}, exports_{exports},
       subgroup_size_{subgroup_size}, compute_{compute}, float_modes_{float_modes},
@@ -117,7 +118,7 @@ Builder::Builder(const Ir::Program& program, const Cfg::Program& cfg,
                             vertex->scene_jitter_address != 0 && !vertex->clip_disabled &&
                             (vs_role == Plan::VsRole::Scene3D ||
                              vs_role == Plan::VsRole::Skybox)},
-      table_{table}, ready_{ready},
+      table_{table}, ready_{ready}, upscale_{upscale},
       table_draw_id_{table_draw_id && table}, user_data_binding_{user_data_binding},
       binding_slot_{BindingSlot(stage)}, user_data_mask_{user_data_mask},
       user_data_vertex_{user_data_vertex}, buffer_offsets_{buffer_offsets},
@@ -1297,11 +1298,12 @@ bool Generate(const Ir::Program& program, const Cfg::Program& cfg,
               const FragmentStageInfo* fragment, u32 user_data_mask, bool user_data_vertex,
               bool buffer_offsets, const FloatModes* float_modes,
               const Inject::Program* injection, const BindlessInfo* bindless, bool table,
-              bool table_draw_id, u64 program_hash, const ReadyInfo* ready, Plan::VsRole vs_role) {
+              bool table_draw_id, u64 program_hash, const ReadyInfo* ready, Plan::VsRole vs_role,
+              const Plan::UpscaleHints* upscale) {
     Builder builder{program, cfg, dominators, tree, plan, stage, program_hash, exports,
                     subgroup_size, compute, geometry, tess, user_data_binding, user_data_mask,
                     user_data_vertex, buffer_offsets, vertex, fragment, float_modes, injection,
-                    bindless, table, table_draw_id, ready, vs_role};
+                    bindless, table, table_draw_id, ready, vs_role, upscale};
     return builder.Run(out, error);
 }
 

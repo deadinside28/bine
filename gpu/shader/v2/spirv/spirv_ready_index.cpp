@@ -57,7 +57,8 @@ void Builder::DeclareReadyIndexPick() {
                            entry / 2u;
         const u32 shift = (entry % 2u) * 16u;
         const u32 spec_key =
-            sampler ? ReadySamplerSpecKey(resource, SamplerSpec(resource.slot))
+            sampler ? ReadySamplerSpecKey(resource, SamplerSpec(resource.slot),
+                                          SamplerAppliesSceneMipBias(slot))
                     : ReadyImageSpecKey(resource, ImageSpec(resource.slot));
         const Sirit::Id lookup =
             sampler ? ready_lookup_sampler_fn_ : ready_lookup_image_fn_;
