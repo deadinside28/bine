@@ -215,9 +215,12 @@ Sirit::Id Builder::UserDataWord(u32 index) {
             Fail("ready_ud", "user-data register outside the Ready push block");
             return ConstU32(0);
         }
+        if (IsAuxReadyStage()) {
+            return module_.OpLoad(T(Basic::U32), ready_aux_ud_vars_[index]);
+        }
         return module_.OpLoad(T(Basic::U32), module_.OpAccessChain(
             Ptr(spv::StorageClass::PushConstant, T(Basic::U32)), PushData(),
-            ConstU32(stage_ == Stage::Vertex ? 0u : 1u), ConstU32(index)));
+            ConstU32(IsVertexClass(stage_) ? 0u : 1u), ConstU32(index)));
     }
     u32 slot = 0;
     if (UserDataSlot(index, slot)) {
@@ -544,10 +547,44 @@ bool Builder::EntryReachesLiveInst(u32 entry_id) const {
             }
             for (const auto& inst : block.insts) {
                 bool hits = false;
-                for (const u32 arg : inst.args) {
-                    if (arg < visited.size() && visited[arg] != 0) {
-                        hits = true;
-                        break;
+                if (Ir::IsMemoryOp(inst.op) && inst.imm < program_.mem.size() &&
+                    IsLoweredStageInst(inst, program_.mem[inst.imm])) {
+                    // Lowered stage I/O (HS factor stores, ES/GS ring loads & stores) never
+                    // evaluates its elided V# resource or system-SGPR soffset via Value().
+                    const Ir::MemInfo& mem = program_.mem[inst.imm];
+                    if (mem.kind == Ir::MemKind::BufferStore) {
+                        for (u32 w = 0; mem.data_arg != Ir::NoArg && w < mem.data_words &&
+                                        mem.data_arg + w < inst.args.size();
+                             ++w) {
+                            const u32 arg = inst.args[mem.data_arg + w];
+                            if (arg < visited.size() && visited[arg] != 0) {
+                                hits = true;
+                                break;
+                            }
+                        }
+                        if (!hits && stage_ == Stage::Hull && mem.address_arg != Ir::NoArg &&
+                            mem.address_arg < inst.args.size()) {
+                            const u32 arg = inst.args[mem.address_arg];
+                            if (arg < visited.size() && visited[arg] != 0) {
+                                hits = true;
+                            }
+                        }
+                    } else if (mem.kind == Ir::MemKind::BufferLoad && stage_ == Stage::Geometry) {
+                        const u32 vertex_arg = (mem.flags & Ir::MemIdxen) != 0 ? mem.index_arg
+                                             : (mem.flags & Ir::MemOffen) != 0 ? mem.address_arg
+                                                                               : Ir::NoArg;
+                        if (vertex_arg != Ir::NoArg && vertex_arg < inst.args.size() &&
+                            inst.args[vertex_arg] < visited.size() &&
+                            visited[inst.args[vertex_arg]] != 0) {
+                            hits = true;
+                        }
+                    }
+                } else {
+                    for (const u32 arg : inst.args) {
+                        if (arg < visited.size() && visited[arg] != 0) {
+                            hits = true;
+                            break;
+                        }
                     }
                 }
                 if (!hits) {
@@ -604,7 +641,7 @@ void Builder::MaterializeEntry(u32 id) {
             SetValue(id, Undef(type), type);
             return;
         }
-        if (stage_ == Stage::Vertex && vertex_ != nullptr) {
+        if (IsVertexClass(stage_) && vertex_ != nullptr) {
             // The old prologue overwrites the base vertex/instance user-data registers with the
             // Vulkan draw parameters before the program runs (translate.cpp EmitPrologue): the
             // draw's user-data copy is not the value the shader reads.
