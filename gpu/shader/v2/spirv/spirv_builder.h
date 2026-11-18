@@ -683,10 +683,6 @@ private:
     std::array<Sirit::Id, 8> ready_flat_vsharp_vars_{};
     std::array<Sirit::Id, 8> ready_flat_word_vars_{};
     Sirit::Id ready_flat_word_var_{};
-    /// The typed element decoder's own flat scratch (its Function scope): the loaded window and
-    /// whether the flat arm produced it.
-    Sirit::Id ready_flat_typed_vec_var_{};
-    Sirit::Id ready_flat_typed_hit_var_{};
     Sirit::Id ready_lookup_image_fn_{};
     Sirit::Id ready_lookup_sampler_fn_{};
     /// BB_V2_READY_TSHARP_INDEX: pick functions by plan slot (spec key is baked per slot).
