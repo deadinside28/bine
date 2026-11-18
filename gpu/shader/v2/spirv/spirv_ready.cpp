@@ -74,11 +74,92 @@ const char* MemKindLabel(Ir::MemKind kind) {
 // constant is 2^35, i.e. page aligned (stricter than the alignment the arithmetic needs).
 static_assert((Shader::PageTableBase & 0xFFF) == 0, "page cache assumes a page-aligned window");
 
+bool IsLoweredStageBufferResource(const Ir::Program& program, const Plan::Plan& plan, Stage stage,
+                                  u32 slot) noexcept {
+    if (slot >= plan.resources.size() || plan.resources[slot].kind != Plan::ResourceKind::Buffer) {
+        return false;
+    }
+    if (stage != Stage::Hull && stage != Stage::Export && stage != Stage::Geometry) {
+        return false;
+    }
+    bool seen = false;
+    for (const Ir::Block& block : program.blocks) {
+        for (const Ir::Inst& inst : block.insts) {
+            if (!Ir::IsMemoryOp(inst.op) || inst.imm >= program.mem.size() ||
+                inst.imm >= plan.node_slots.size() || plan.node_slots[inst.imm] != slot) {
+                continue;
+            }
+            seen = true;
+            const Ir::MemInfo& mem = program.mem[inst.imm];
+            if ((mem.flags & (Ir::MemTyped | Ir::MemFormatted)) != 0) {
+                return false;
+            }
+            if (stage == Stage::Hull) {
+                if (mem.kind != Ir::MemKind::BufferStore) {
+                    return false;
+                }
+                continue;
+            }
+            const bool ring = (mem.flags & (Ir::MemGlc | Ir::MemSlc)) == (Ir::MemGlc | Ir::MemSlc);
+            if (!ring) {
+                return false;
+            }
+            if (stage == Stage::Export && mem.kind != Ir::MemKind::BufferStore) {
+                return false;
+            }
+            if (stage == Stage::Geometry && mem.kind != Ir::MemKind::BufferLoad &&
+                mem.kind != Ir::MemKind::BufferStore) {
+                return false;
+            }
+        }
+    }
+    return seen;
+}
+
+bool Builder::IsLoweredStageInst(const Ir::Inst& inst, const Ir::MemInfo& mem) const {
+    if ((mem.flags & (Ir::MemTyped | Ir::MemFormatted)) != 0) {
+        return false;
+    }
+    if (stage_ == Stage::Hull && mem.kind == Ir::MemKind::BufferStore) {
+        return mem.soffset_arg != Ir::NoArg && mem.soffset_arg < inst.args.size() &&
+               TessFactorBuffer(inst.args[mem.soffset_arg]) &&
+               (mem.flags & (Ir::MemIdxen | Ir::MemAddr64)) == 0;
+    }
+    if ((stage_ == Stage::Export || stage_ == Stage::Geometry) &&
+        (mem.flags & (Ir::MemGlc | Ir::MemSlc)) == (Ir::MemGlc | Ir::MemSlc)) {
+        if (stage_ == Stage::Export) {
+            return mem.kind == Ir::MemKind::BufferStore;
+        }
+        return mem.kind == Ir::MemKind::BufferLoad || mem.kind == Ir::MemKind::BufferStore;
+    }
+    return false;
+}
+
 bool Builder::CheckReady() {
-    if ((stage_ != Stage::Vertex && stage_ != Stage::Fragment) || table_ ||
-        bindless_ != nullptr || injection_ != nullptr || ready_->page_shift < 12 ||
-        ready_->page_shift > 30 || (vertex_ != nullptr && vertex_->motion_vectors)) {
-        return Fail("ready_mode", "Ready requires a plain VS/PS and a valid page shift");
+    const bool stage_ok =
+        stage_ == Stage::Vertex || stage_ == Stage::Fragment ||
+        (ready_->multistage &&
+         (stage_ == Stage::Local || stage_ == Stage::Export || stage_ == Stage::Hull ||
+          stage_ == Stage::Domain || stage_ == Stage::Geometry));
+    if (!stage_ok || table_ || bindless_ != nullptr || injection_ != nullptr ||
+        ready_->page_shift < 12 || ready_->page_shift > 30 ||
+        (vertex_ != nullptr && vertex_->motion_vectors)) {
+        return Fail("ready_mode", "Ready requires a supported graphics stage and valid page shift");
+    }
+    if (ready_->multistage && (!ready_->flat_roots || !ready_->tsharp_index)) {
+        return Fail("ready_multistage",
+                    "multistage Ready requires flat_roots and the T#/S# index push block");
+    }
+    if ((stage_ == Stage::Hull || stage_ == Stage::Domain) && tess_ == nullptr) {
+        return Fail("tess_state", "missing tessellation state");
+    }
+    if (stage_ == Stage::Geometry && geometry_ == nullptr) {
+        return Fail("geometry_state", "missing geometry state");
+    }
+    const bool tess_lds =
+        stage_ == Stage::Local || stage_ == Stage::Hull || stage_ == Stage::Domain;
+    if ((plan_.shared_uses != 0 && !tess_lds) || plan_.gds_uses != 0) {
+        return Fail("ready_memory", "shared or GDS memory outside tessellation patch I/O");
     }
     // The flat row's BDA sits after the T#/S# index block in the push data; a module without
     // that block would disagree with the pipeline layout's 240-byte range.
@@ -94,7 +175,14 @@ bool Builder::CheckReady() {
         if (resource.kind == Plan::ResourceKind::Constant) {
             continue; // S_LOAD addresses are evaluated from SSA, including nested SRT pointers.
         }
+        if (tess_lds && resource.kind == Plan::ResourceKind::Shared) {
+            continue; // LS/HS/DS patch interface lowered directly to stage I/O.
+        }
         if (resource.kind == Plan::ResourceKind::Buffer) {
+            if (ready_->multistage &&
+                IsLoweredStageBufferResource(program_, plan_, stage_, resource.slot)) {
+                continue; // Lowered Hull factor store or ES/GS ring load/store.
+            }
             if (resource.source_count != 4) {
                 return Fail("ready_resource",
                             "v#-words=" + std::to_string(resource.source_count));
@@ -146,55 +234,67 @@ bool Builder::CheckReady() {
         }
         return Fail("ready_resource", std::string("kind=") + Plan::ResourceKindName(resource.kind));
     }
-    for (u32 mem_idx = 0; mem_idx < program_.mem.size(); ++mem_idx) {
-        const auto& mem = program_.mem[mem_idx];
-        if (ready_typed && (mem.flags & Ir::MemTyped) != 0) {
-            // The typed read decodes the instruction's own format, so an unsupported dfmt/nfmt
-            // must fall back before the module is generated (the emitter would fail with
-            // buffer_form, which is not a Ready refusal and loses the old path). A TFE load's
-            // status word has no Ready lowering and would be decoded as a format component.
-            if ((mem.flags & Ir::MemTfe) != 0) {
-                return Fail("ready_resource", "v#-typed tfe");
+    for (const Ir::Block& block : program_.blocks) {
+        for (const Ir::Inst& inst : block.insts) {
+            if (!Ir::IsMemoryOp(inst.op) || inst.imm >= program_.mem.size()) {
+                continue;
             }
-            const Plan::BufferFormat format = Plan::FormatOfInstruction(mem.dfmt, mem.nfmt);
-            if (mem.kind != Ir::MemKind::BufferLoad || !format.valid ||
-                !ReadyTypedFormatDecodable(format)) {
-                return Fail("ready_resource",
-                            "v#-typed dfmt=" + std::to_string(mem.dfmt) +
-                                " nfmt=" + std::to_string(mem.nfmt));
+            const u32 mem_idx = inst.imm;
+            const auto& mem = program_.mem[mem_idx];
+            const bool lowered_stage_io = ready_->multistage && IsLoweredStageInst(inst, mem);
+            const bool tess_patch_lds =
+                ready_->multistage && tess_lds &&
+                (mem.kind == Ir::MemKind::SharedLoad || mem.kind == Ir::MemKind::SharedStore);
+            if (ready_typed && (mem.flags & Ir::MemTyped) != 0) {
+                // The typed read decodes the instruction's own format, so an unsupported dfmt/nfmt
+                // must fall back before the module is generated (the emitter would fail with
+                // buffer_form, which is not a Ready refusal and loses the old path). A TFE load's
+                // status word has no Ready lowering and would be decoded as a format component.
+                if ((mem.flags & Ir::MemTfe) != 0) {
+                    return Fail("ready_resource", "v#-typed tfe");
+                }
+                const Plan::BufferFormat format = Plan::FormatOfInstruction(mem.dfmt, mem.nfmt);
+                if (mem.kind != Ir::MemKind::BufferLoad || !format.valid ||
+                    !ReadyTypedFormatDecodable(format)) {
+                    return Fail("ready_resource",
+                                "v#-typed dfmt=" + std::to_string(mem.dfmt) +
+                                    " nfmt=" + std::to_string(mem.nfmt));
+                }
             }
-        }
-        const bool is_image_op = mem.kind == Ir::MemKind::ImageSample ||
-                                 mem.kind == Ir::MemKind::ImageGather ||
-                                 mem.kind == Ir::MemKind::ImageLoad ||
-                                 mem.kind == Ir::MemKind::ImageQuery;
-        const bool lane_only = ready_->lane_ops && LaneOnlyMemory(mem.kind);
-        if (mem.kind != Ir::MemKind::ScalarLoad && mem.kind != Ir::MemKind::BufferLoad &&
-            mem.kind != Ir::MemKind::Export && mem.kind != Ir::MemKind::Interp &&
-            !(ready_->allow_images && is_image_op) && !lane_only) {
-            return Fail("ready_memory", std::string("memory operation outside the Ready "
-                                                    "read-only subset: ") +
-                                            MemKindLabel(mem.kind));
-        }
-        if ((mem.resource_arg != Ir::NoArg || is_image_op) &&
-            (mem_idx >= plan_.node_slots.size() || plan_.node_slots[mem_idx] == Plan::NoSlot ||
-             plan_.node_slots[mem_idx] >= plan_.resources.size())) {
-            return Fail("ready_dynamic", is_image_op ? "untraced T#" : "untraced V#");
-        }
-        if (is_image_op) {
-            const std::string_view mem_name =
-                mem.name < program_.mem_names.size()
-                    ? std::string_view(program_.mem_names[mem.name])
-                    : std::string_view{};
-            const bool needs_sampler =
-                mem.kind == Ir::MemKind::ImageSample ||
-                mem.kind == Ir::MemKind::ImageGather ||
-                (mem.kind == Ir::MemKind::ImageQuery && !mem_name.starts_with("IMAGE_GET_RESINFO"));
-            if (needs_sampler &&
-                (mem.sampler_arg == Ir::NoArg || mem_idx >= plan_.node_sampler_slots.size() ||
-                 plan_.node_sampler_slots[mem_idx] == Plan::NoSlot ||
-                 plan_.node_sampler_slots[mem_idx] >= plan_.resources.size())) {
-                return Fail("ready_dynamic", "untraced S#");
+            const bool is_image_op = mem.kind == Ir::MemKind::ImageSample ||
+                                     mem.kind == Ir::MemKind::ImageGather ||
+                                     mem.kind == Ir::MemKind::ImageLoad ||
+                                     mem.kind == Ir::MemKind::ImageQuery;
+            const bool lane_only = ready_->lane_ops && LaneOnlyMemory(mem.kind);
+            if (mem.kind != Ir::MemKind::ScalarLoad && mem.kind != Ir::MemKind::BufferLoad &&
+                mem.kind != Ir::MemKind::Export && mem.kind != Ir::MemKind::Interp &&
+                !(ready_->allow_images && is_image_op) && !lane_only && !lowered_stage_io &&
+                !tess_patch_lds) {
+                return Fail("ready_memory", std::string("memory operation outside the Ready "
+                                                        "read-only subset: ") +
+                                                MemKindLabel(mem.kind));
+            }
+            if (!lowered_stage_io && (mem.resource_arg != Ir::NoArg || is_image_op) &&
+                (mem_idx >= plan_.node_slots.size() || plan_.node_slots[mem_idx] == Plan::NoSlot ||
+                 plan_.node_slots[mem_idx] >= plan_.resources.size())) {
+                return Fail("ready_dynamic", is_image_op ? "untraced T#" : "untraced V#");
+            }
+            if (is_image_op) {
+                const std::string_view mem_name =
+                    mem.name < program_.mem_names.size()
+                        ? std::string_view(program_.mem_names[mem.name])
+                        : std::string_view{};
+                const bool needs_sampler =
+                    mem.kind == Ir::MemKind::ImageSample ||
+                    mem.kind == Ir::MemKind::ImageGather ||
+                    (mem.kind == Ir::MemKind::ImageQuery &&
+                     !mem_name.starts_with("IMAGE_GET_RESINFO"));
+                if (needs_sampler &&
+                    (mem.sampler_arg == Ir::NoArg || mem_idx >= plan_.node_sampler_slots.size() ||
+                     plan_.node_sampler_slots[mem_idx] == Plan::NoSlot ||
+                     plan_.node_sampler_slots[mem_idx] >= plan_.resources.size())) {
+                    return Fail("ready_dynamic", "untraced S#");
+                }
             }
         }
     }

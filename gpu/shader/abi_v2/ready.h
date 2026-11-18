@@ -132,6 +132,58 @@ static_assert(offsetof(ReadyFlatArgs, vs_vsharp) == 256);
 static_assert(offsetof(ReadyFlatArgs, ps_vsharp) == 384);
 static_assert(sizeof(ReadyFlatArgs) == 512);
 
+/// BB_V2_READY_GEOM_TESS: auxiliary stage slots placed right after the first 512 bytes of the
+/// stream-ring row at `flat_bda`, keeping ReadyPushData at 240 bytes (<= 256-byte push limit).
+inline constexpr u32 ReadyAuxSlotHull = 0;     ///< SwStage::TessellationControl (HS)
+inline constexpr u32 ReadyAuxSlotDomain = 1;   ///< SwStage::TessellationEval (DS / hardware VS)
+inline constexpr u32 ReadyAuxSlotGeometry = 2; ///< SwStage::Geometry (GS)
+inline constexpr u32 ReadyAuxStageCount = 3;
+inline constexpr u32 ReadyAuxStageImages = 8;
+inline constexpr u32 ReadyAuxStageSamplers = 8;
+
+struct alignas(64) ReadyAuxStageArgs {
+    std::array<u32, 16> ud{};                                     ///< +0   (64 B)
+    std::array<u64, ReadyFlatRootsPerStage> root_bda{};           ///< +64  (128 B)
+    std::array<ReadyFlatBufferSlot, ReadyFlatVSharpSlots> vsharp{}; ///< +192 (128 B)
+    std::array<u32, 4> image_index{};                             ///< +320 (16 B: 8 x u16, 0xFFFF = fallback)
+    std::array<u32, 4> sampler_index{};                           ///< +336 (16 B: 8 x u16, 0xFFFF = fallback)
+    std::array<u32, 8> pad{};                                     ///< +352 (32 B -> 384 B)
+};
+static_assert(offsetof(ReadyAuxStageArgs, ud) == 0);
+static_assert(offsetof(ReadyAuxStageArgs, root_bda) == 64);
+static_assert(offsetof(ReadyAuxStageArgs, vsharp) == 192);
+static_assert(offsetof(ReadyAuxStageArgs, image_index) == 320);
+static_assert(offsetof(ReadyAuxStageArgs, sampler_index) == 336);
+static_assert(sizeof(ReadyAuxStageArgs) == 384);
+
+struct alignas(64) ReadyMultiStageFlatArgs {
+    ReadyFlatArgs base{};                                    ///< +0   (512 B: LS/ES + PS)
+    std::array<ReadyAuxStageArgs, ReadyAuxStageCount> aux{}; ///< +512 (1152 B: HS, DS, GS)
+};
+static_assert(offsetof(ReadyMultiStageFlatArgs, aux) == sizeof(ReadyFlatArgs));
+static_assert(sizeof(ReadyMultiStageFlatArgs) == 1664);
+
+[[nodiscard]] constexpr u32 ReadyAuxBaseOffset(u32 aux_slot) noexcept {
+    return u32(sizeof(ReadyFlatArgs)) + aux_slot * u32(sizeof(ReadyAuxStageArgs));
+}
+[[nodiscard]] constexpr u32 ReadyAuxUdOffset(u32 aux_slot, u32 sgpr) noexcept {
+    return ReadyAuxBaseOffset(aux_slot) + u32(offsetof(ReadyAuxStageArgs, ud)) + sgpr * 4u;
+}
+[[nodiscard]] constexpr u32 ReadyAuxRootsOffset(u32 aux_slot) noexcept {
+    return ReadyAuxBaseOffset(aux_slot) + u32(offsetof(ReadyAuxStageArgs, root_bda));
+}
+[[nodiscard]] constexpr u32 ReadyAuxVsharpOffset(u32 aux_slot) noexcept {
+    return ReadyAuxBaseOffset(aux_slot) + u32(offsetof(ReadyAuxStageArgs, vsharp));
+}
+[[nodiscard]] constexpr u32 ReadyAuxImageIndexOffset(u32 aux_slot, u32 word) noexcept {
+    return ReadyAuxBaseOffset(aux_slot) + u32(offsetof(ReadyAuxStageArgs, image_index)) +
+           word * 4u;
+}
+[[nodiscard]] constexpr u32 ReadyAuxSamplerIndexOffset(u32 aux_slot, u32 word) noexcept {
+    return ReadyAuxBaseOffset(aux_slot) + u32(offsetof(ReadyAuxStageArgs, sampler_index)) +
+           word * 4u;
+}
+
 [[nodiscard]] constexpr u32 ReadyPackTableMasks(u32 image_set_mask,
                                                 u32 sampler_set_mask) noexcept {
     return (image_set_mask & 0xFFFFu) | ((sampler_set_mask & 0xFFFFu) << 16);

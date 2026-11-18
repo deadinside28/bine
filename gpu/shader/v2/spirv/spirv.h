@@ -82,6 +82,9 @@ struct ReadyInfo {
     /// refused: Vulkan forbids Workgroup storage in vertex/fragment stages, so admitting it here
     /// would only move the refusal to the lowering check.
     bool lane_ops = false;
+    /// BB_V2_READY_GEOM_TESS: allow Local, Export, Hull, Domain and Geometry stages, reading
+    /// Hull/Domain/Geometry user data, roots, V#s and T#/S# indices from flat_bda + 512.
+    bool multistage = false;
     /// True while the module's reads return real guest data (cost 0 or the hash-only 3).
     [[nodiscard]] bool ReadsRealData() const { return cost == 0 || cost == 3; }
 };
@@ -927,6 +930,12 @@ struct BindlessInfo {
 /// the plan stays within AbiV2::TableBuffers. Images and samplers are unaffected.
 [[nodiscard]] bool TableCompatible(const Plan::Plan& plan, bool allow_writable = false,
                                    bool allow_formatted = false);
+
+/// BB_V2_READY_GEOM_TESS: true when every memory instruction referencing `slot` in `program` is
+/// lowered directly onto stage I/O (Hull tess-factor stores, Export ring stores, Geometry ring
+/// loads/stores) and never reads or writes guest memory at run time.
+[[nodiscard]] bool IsLoweredStageBufferResource(const Ir::Program& program, const Plan::Plan& plan,
+                                                Stage stage, u32 slot) noexcept;
 
 /// `program_hash` is the GCN program identity the caller caches the module under. A non-zero
 /// hash is written into the debug section as the OpSource file name
