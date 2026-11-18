@@ -77,7 +77,8 @@ static_assert((Shader::PageTableBase & 0xFFF) == 0, "page cache assumes a page-a
 bool Builder::CheckReady() {
     if ((stage_ != Stage::Vertex && stage_ != Stage::Fragment) || table_ ||
         bindless_ != nullptr || injection_ != nullptr || ready_->page_shift < 12 ||
-        ready_->page_shift > 30 || (vertex_ != nullptr && vertex_->motion_vectors)) {
+        ready_->page_shift > 30 ||
+        (vertex_ != nullptr && vertex_->motion_vectors && !ready_->allow_motion)) {
         return Fail("ready_mode", "Ready requires a plain VS/PS and a valid page shift");
     }
     // The flat row's BDA sits after the T#/S# index block in the push data; a module without
@@ -1121,7 +1122,8 @@ Sirit::Id Builder::ReadyLoadSampler(const Ir::Inst& inst, const Ir::MemInfo& mem
     for (u32 i = 0; i < 4; ++i) {
         args[i] = AsU32(Value(inst.args[mem.sampler_arg + i]));
     }
-    args[4] = ConstU32(ReadySamplerSpecKey(resource, SamplerSpec(resource.slot)));
+    args[4] = ConstU32(
+        ReadySamplerSpecKey(resource, SamplerSpec(resource.slot), SamplerAppliesSceneMipBias(slot)));
     Sirit::Id index{};
     if (ready_->tsharp_index) {
         const std::vector<Sirit::Id> sharp{args[0], args[1], args[2], args[3]};

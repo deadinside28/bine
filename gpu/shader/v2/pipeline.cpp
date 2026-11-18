@@ -146,7 +146,7 @@ Translation Translate(std::span<const u32> code, Spirv::Stage stage,
                          user_data_binding, vertex, fragment, user_data_mask, user_data_vertex,
                          buffer_offsets, float_modes, injection,
                          out.bindless ? &bindless_info : nullptr, out.table, out.table_draw_id,
-                         program_hash, ready, out.upscale.vs_role)) {
+                         program_hash, ready, out.upscale.vs_role, &out.upscale)) {
         // If a writable V2Table module fails table guard/bounds lowering (for instance, a store
         // or atomic inside a loop header or past table row bounds), fall back to set-0
         // StorageBuffer descriptors for this program rather than refusing v2 translation.
@@ -160,7 +160,7 @@ Translation Translate(std::span<const u32> code, Spirv::Stage stage,
                                 user_data_binding, vertex, fragment, user_data_mask,
                                 user_data_vertex, buffer_offsets, float_modes, injection,
                                 out.bindless ? &bindless_info : nullptr, false, false,
-                                program_hash, ready, out.upscale.vs_role)) {
+                                program_hash, ready, out.upscale.vs_role, &out.upscale)) {
                 out.uses_flat_ud = error.uses_flat_ud;
                 out.ok = true;
                 return out;

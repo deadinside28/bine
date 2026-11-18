@@ -28,12 +28,17 @@ bool Builder::EmitVertexMotion() {
     };
     const Sirit::Id u32x4_ptr = Ptr(spv::StorageClass::PhysicalStorageBuffer, Vec(u32_type, 4));
     const Sirit::Id f32x4_ptr = Ptr(spv::StorageClass::PhysicalStorageBuffer, vec4);
+    const u64 params_base = vertex_->motion_params_address != 0
+                                ? vertex_->motion_params_address
+                                : ::Shader::MotionVectors::params_address;
+    const u64 positions_base = vertex_->motion_positions_address != 0
+                                   ? vertex_->motion_positions_address
+                                   : ::Shader::MotionVectors::positions_address;
     // Per-draw parameters (u32x4 store base, load base, vertices per instance, flags) and the
     // draw's vertex offsets, at MotionVectors::params_address + index * 32.
     const Sirit::Id params = module_.OpLoad(
         Vec(u32_type, 4),
-        module_.OpConvertUToPtr(u32x4_ptr, address(::Shader::MotionVectors::params_address,
-                                                   param_index, 32)),
+        module_.OpConvertUToPtr(u32x4_ptr, address(params_base, param_index, 32)),
         spv::MemoryAccessMask::Aligned, 16u);
     const Sirit::Id store_base = module_.OpCompositeExtract(u32_type, params, 0u);
     const Sirit::Id load_base = module_.OpCompositeExtract(u32_type, params, 1u);
@@ -41,9 +46,7 @@ bool Builder::EmitVertexMotion() {
     const Sirit::Id flags = module_.OpCompositeExtract(u32_type, params, 3u);
     const Sirit::Id offsets = module_.OpLoad(
         Vec(u32_type, 4),
-        module_.OpConvertUToPtr(
-            u32x4_ptr,
-            address(::Shader::MotionVectors::params_address + 16, param_index, 32)),
+        module_.OpConvertUToPtr(u32x4_ptr, address(params_base + 16, param_index, 32)),
         spv::MemoryAccessMask::Aligned, 16u);
     const Sirit::Id first_vertex = module_.OpCompositeExtract(u32_type, offsets, 0u);
     const Sirit::Id first_instance = module_.OpCompositeExtract(u32_type, offsets, 1u);
@@ -72,8 +75,7 @@ bool Builder::EmitVertexMotion() {
     const Sirit::Id use_table = flag(::Shader::MotionVectors::FlagInstanceTable);
     const Sirit::Id table_index = module_.OpIAdd(
         u32_type, module_.OpCompositeExtract(u32_type, offsets, 3u), instance);
-    const u64 table_base = ::Shader::MotionVectors::params_address +
-                           ::Shader::MotionVectors::TableOffset;
+    const u64 table_base = params_base + ::Shader::MotionVectors::TableOffset;
     const Sirit::Id table_address = module_.OpSelect(
         u64_type, use_table, address(table_base, table_index, 4), ConstU64(table_base));
     const Sirit::Id entry = module_.OpSelect(
@@ -104,9 +106,8 @@ bool Builder::EmitVertexMotion() {
     module_.OpSelectionMerge(store_merge, spv::SelectionControlMask::MaskNone);
     module_.OpBranchConditional(do_store, store_label, store_merge);
     AddLabel(store_label);
-    const Sirit::Id store_address = address(
-        ::Shader::MotionVectors::positions_address,
-        module_.OpIAdd(u32_type, store_base, slot), 16);
+    const Sirit::Id store_address =
+        address(positions_base, module_.OpIAdd(u32_type, store_base, slot), 16);
     // Indexed draws may invoke the same vertex more than once. Atomic component stores avoid
     // write/write races; all these invocations store the same clip position.
     const Sirit::Id scalar_ptr = Ptr(spv::StorageClass::PhysicalStorageBuffer, u32_type);
@@ -131,7 +132,7 @@ bool Builder::EmitVertexMotion() {
         vec4,
         module_.OpConvertUToPtr(
             f32x4_ptr,
-            address(::Shader::MotionVectors::positions_address,
+            address(positions_base,
                     module_.OpIAdd(u32_type, load_base, load_slot), 16)),
         spv::MemoryAccessMask::Aligned, 16u);
     module_.OpBranch(load_merge);

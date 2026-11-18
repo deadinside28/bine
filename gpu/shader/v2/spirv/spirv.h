@@ -82,6 +82,14 @@ struct ReadyInfo {
     /// refused: Vulkan forbids Workgroup storage in vertex/fragment stages, so admitting it here
     /// would only move the refusal to the lowering check.
     bool lane_ops = false;
+    /// BB_V2_READY_MIP_BIAS: this stage runs in a G-buffer pass while the temporal upscaler's
+    /// scene LOD bias is active, so eligible samplers carry bit 8 (apply_scene_mip_bias).
+    bool scene_mip_bias = false;
+    /// BB_V2_SMART_MIP_BIAS (default true): only fragment samplers with interpolated surface UVs
+    /// receive `scene_mip_bias`.
+    bool smart_mip_bias = true;
+    /// BB_V2_READY_MOTION: allow `VertexStageInfo::motion_vectors` on Ready vertex modules.
+    bool allow_motion = false;
     /// True while the module's reads return real guest data (cost 0 or the hash-only 3).
     [[nodiscard]] bool ReadsRealData() const { return cost == 0 || cost == 3; }
 };
@@ -570,6 +578,19 @@ struct SamplerSpecialization {
                                               u32(num_conversion), is_srgb);
 }
 
+[[nodiscard]] constexpr bool ResourceAppliesSceneMipBias(
+    const Plan::Resource& resource, bool stage_scene_mip_bias, bool fragment_class,
+    const Plan::UpscaleHints* upscale, bool smart_mip_bias) noexcept {
+    if (!stage_scene_mip_bias ||
+        (resource.usage & (Plan::UsageCompare | Plan::UsageGatherLevelZero)) != 0) {
+        return false;
+    }
+    if (!fragment_class || !smart_mip_bias) {
+        return true;
+    }
+    return upscale == nullptr || upscale->SurfaceSampler(resource.slot);
+}
+
 [[nodiscard]] constexpr u32 ReadySamplerSpecKey(const Plan::Resource& resource,
                                               const SamplerSpecialization* spec,
                                               bool apply_scene_mip_bias = false) noexcept {
@@ -950,6 +971,7 @@ struct BindlessInfo {
                             const BindlessInfo* bindless = nullptr, bool table = false,
                             bool table_draw_id = false, u64 program_hash = 0,
                             const ReadyInfo* ready = nullptr,
-                            Plan::VsRole vs_role = Plan::VsRole::Unknown);
+                            Plan::VsRole vs_role = Plan::VsRole::Unknown,
+                            const Plan::UpscaleHints* upscale = nullptr);
 
 } // namespace GcnV2::Spirv
