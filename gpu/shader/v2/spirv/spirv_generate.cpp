@@ -967,7 +967,7 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
         if (NeedsReadyTyped()) {
             DeclareReadyTyped();
         }
-        if (stage_ == Stage::Vertex && vertex_ != nullptr && !vertex_->pulled.empty()) {
+        if (IsVertexClass(stage_) && vertex_ != nullptr && !vertex_->pulled.empty()) {
             DeclareVertexPull();
         }
     } else if (vertex_ != nullptr && !vertex_->pulled.empty()) {
@@ -977,6 +977,9 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
     main_fn_ = module_.OpFunction(void_type, spv::FunctionControlMask::MaskNone, fn_type_);
     module_.Name(main_fn_, "main");
     AddLabel(entry_label_);
+    if (state_machine_) {
+        DeclareStateMachine();
+    }
     if (ready_ != nullptr) {
         // Function OpVariables must be the first instructions of the first block: declare the
         // wide reader's and the flat prologue's scratch before the page cache's stores land in
@@ -986,9 +989,6 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
         DeclareReadyCache();
         // The flat row's loads are stores/branches, so they follow every declaration.
         EmitReadyFlatPrologue();
-    }
-    if (state_machine_) {
-        DeclareStateMachine();
     }
     if (SplitComputeWave()) {
         InitWaveSync();
