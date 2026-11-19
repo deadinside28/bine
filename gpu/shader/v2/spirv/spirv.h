@@ -98,19 +98,22 @@ struct ReadyInfo {
     /// at rows_base + draw_id * row stride, prepared by the ready_flat_prep compute shader.
     bool gpu_flat_prep = false;
     /// BB_V2_READY_FORMATTED: a read-only V# may be a BUFFER_LOAD_FORMAT_* target. Its dfmt,
-    /// nfmt and DST_SEL are the draw's V# words 3, so the module decodes them at run time and
-    /// the Ready key stays independent of the draw's format. Writes, stores, atomics and TFE
-    /// stay refusals.
+    /// nfmt and DST_SEL are decoded from the draw's V# words 3 at run time, so the emitted
+    /// values follow the descriptor even when it changes after selection. The selection key
+    /// (ModuleStageState) still hashes BufferFormatsState/TableFormatsState for compatibility
+    /// with the non-Ready path and its admission, so a different V# format still selects a
+    /// different module. Writes, stores, atomics and TFE stay refusals.
     bool allow_formatted = false;
     /// True while the module's reads return real guest data (cost 0 or the hash-only 3).
     [[nodiscard]] bool ReadsRealData() const { return cost == 0 || cost == 3; }
 };
 
 /// BB_V2_READY_TYPED: the shared runtime typed-buffer decoder (spirv_ready_typed.cpp) lowers
-/// every format the translation-time formatted-load path lowers except SnormNz and Ubnorm.
-/// The values match the old path; the only differences are the 2_10_10_10 SNORM saturation at
-/// -1 (UnpackSnorm's rule, which the vertex pull also uses) and an unobservable ufloat NaN
-/// payload.
+/// every format the translation-time formatted-load path lowers except Ubnorm; SnormNz is
+/// decoded for the formatted path's 8/16-bit components, while the typed admission keeps
+/// refusing it (ReadyTypedFormatDecodable). The values match the old path; the only differences
+/// are the 2_10_10_10 SNORM saturation at -1 (UnpackSnorm's rule, which the vertex pull also
+/// uses) and an unobservable ufloat NaN payload.
 [[nodiscard]] bool ReadyTypedFormatDecodable(const Plan::BufferFormat& format);
 
 enum class Stage : u8 {
