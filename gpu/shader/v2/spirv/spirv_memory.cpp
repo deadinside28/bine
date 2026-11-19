@@ -440,6 +440,11 @@ bool Builder::EmitBufferLoad(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     // lowerings match the untyped BufferLoad/Store the old frontend's RingAccessElimination
     // also matches, so the format wins when both flags are present.
     if ((mem.flags & (Ir::MemTyped | Ir::MemFormatted)) != 0) {
+        // BB_V2_READY_FORMATTED: a BUFFER_LOAD_FORMAT_* read has no translation-time format;
+        // the descriptor's own dfmt/nfmt/DST_SEL are decoded at run time.
+        if (ready_ != nullptr && ready_->allow_formatted && (mem.flags & Ir::MemTyped) == 0) {
+            return EmitReadyFormattedLoad(inst, mem);
+        }
         Plan::BufferFormat format;
         std::string detail;
         if (!FormatOfMem(inst, mem, format, detail)) {

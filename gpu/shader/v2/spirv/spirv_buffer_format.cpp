@@ -498,6 +498,30 @@ Sirit::Id Builder::F32ToUfloat(u32 mantissa_bits, Sirit::Id value) {
         T(Basic::U32));
 }
 
+bool Builder::EmitReadyFormattedLoad(const Ir::Inst& inst, const Ir::MemInfo& mem) {
+    // BB_V2_READY_FORMATTED: the V# the draw binds carries the format, so the module decodes
+    // dfmt/nfmt and DST_SEL at run time and the lowering needs no translation-time format.
+    if (mem.kind != Ir::MemKind::BufferLoad || (mem.flags & Ir::MemTyped) != 0 ||
+        (mem.flags & Ir::MemTfe) != 0) {
+        return Fail("ready_typed", "formatted load outside the Ready subset");
+    }
+    if (mem.words > 4) {
+        return Fail("ready_typed", "formatted load with " + std::to_string(mem.words) + " words");
+    }
+    const Sirit::Id decoded = ReadyFormattedLoad(inst, mem);
+    if (decoded.value == 0) {
+        return false;
+    }
+    const std::vector<u32> results = MemResults(inst.imm);
+    for (u32 word = 0; word < mem.words && word < 4; ++word) {
+        if (word < results.size() && results[word] != Ir::NoValue) {
+            SetValue(results[word], module_.OpCompositeExtract(T(Basic::U32), decoded, word),
+                     T(Basic::U32));
+        }
+    }
+    return true;
+}
+
 bool Builder::EmitFormattedBufferLoad(const Ir::Inst& inst, const Ir::MemInfo& mem,
                                       const Plan::BufferFormat& format) {
     if (format.data_format == Gcn::DataFormat::FormatInvalid) {
