@@ -47,7 +47,16 @@ bool Builder::NeedsReadyTyped() const {
         return true;
     }
     for (const auto& mem : program_.mem) {
-        if ((mem.flags & Ir::MemTyped) != 0 && mem.kind == Ir::MemKind::BufferLoad) {
+        if (mem.kind != Ir::MemKind::BufferLoad) {
+            continue;
+        }
+        if ((mem.flags & Ir::MemTyped) != 0) {
+            return true;
+        }
+        // BB_V2_READY_FORMATTED: a BUFFER_LOAD_FORMAT_* read has no instruction format, so the
+        // decoder is emitted only when the flag lets the module take that read at all.
+        if ((mem.flags & Ir::MemFormatted) != 0 && ready_ != nullptr &&
+            ready_->allow_formatted) {
             return true;
         }
     }
@@ -601,6 +610,115 @@ Sirit::Id Builder::ReadyTypedLoad(const Ir::Inst& inst, const Ir::MemInfo& mem,
     return ReadyTypedElement({d0, d1, records, d3}, module_.OpUConvert(u64_type, offset),
                              in_range, override_fmt, ConstU32(swizzle), false, flat_base,
                              flat_size);
+}
+
+Sirit::Id Builder::ReadyFormattedLoad(const Ir::Inst& inst, const Ir::MemInfo& mem) {
+    const auto u32_type = T(Basic::U32);
+    const auto u64_type = T(Basic::U64);
+    const auto b1 = T(Basic::Bool);
+    const u32 slot = plan_.node_slots[inst.imm];
+    if (slot == Plan::NoSlot || slot >= plan_.resources.size()) {
+        Fail("ready_dynamic", "formatted load has no V# plan slot");
+        return {};
+    }
+    const auto args = program_.Args(inst);
+    if (mem.resource_arg == Ir::NoArg || mem.resource_arg + 4u > args.size()) {
+        Fail("ready_descriptor", "formatted load has no four-word V# operand");
+        return {};
+    }
+    // As ReadyTypedLoad: the V# operands are the SSA values the instruction carries, the 40-bit
+    // base, STRIDE and the GCN size. The format is not in the plan here: dfmt, nfmt and DST_SEL
+    // are the descriptor's own word 3 (bits 15..18, 12..14 and 0..11), decoded per invocation.
+    const auto d0 = AsU32(Value(args[mem.resource_arg]));
+    const auto d1 = AsU32(Value(args[mem.resource_arg + 1]));
+    const auto records = AsU32(Value(args[mem.resource_arg + 2]));
+    const auto d3 = AsU32(Value(args[mem.resource_arg + 3]));
+    const auto stride = module_.OpBitFieldUExtract(u32_type, d1, ConstU32(16), ConstU32(14));
+    const auto size = module_.OpSelect(u32_type, module_.OpIEqual(b1, stride, ConstU32(0)),
+                                       records,
+                                       module_.OpIMul(u32_type, records, stride));
+    const auto dfmt = module_.OpBitFieldUExtract(u32_type, d3, ConstU32(15), ConstU32(4));
+    const auto nfmt = module_.OpBitFieldUExtract(u32_type, d3, ConstU32(12), ConstU32(3));
+    // The element's own format decides its size: the decoder's component widths, summed.
+    const auto widths = ReadyTypedLayoutCall(d3, ConstU32(0));
+    Sirit::Id total_bits = ConstU32(0);
+    for (u32 c = 0; c < 4; ++c) {
+        total_bits = module_.OpIAdd(u32_type, total_bits,
+                                    module_.OpCompositeExtract(u32_type, widths, c));
+    }
+    const auto element_bytes = module_.OpShiftRightLogical(u32_type, total_bits, ConstU32(3));
+    const auto select_u32 = [&](Sirit::Id cond, Sirit::Id a, Sirit::Id b) {
+        return module_.OpSelect(u32_type, cond, a, b);
+    };
+    const auto eq_u32 = [&](Sirit::Id value, u32 constant) {
+        return module_.OpIEqual(b1, value, ConstU32(constant));
+    };
+    const auto bits = [&](Sirit::Id value, u32 offset, u32 count) {
+        return module_.OpBitFieldUExtract(u32_type, value, ConstU32(offset), ConstU32(count));
+    };
+    const auto pack_sel = [&](const std::array<Sirit::Id, 4>& field) {
+        return module_.OpBitwiseOr(
+            u32_type,
+            module_.OpBitwiseOr(u32_type, field[0],
+                                module_.OpShiftLeftLogical(u32_type, field[1], ConstU32(3))),
+            module_.OpBitwiseOr(u32_type,
+                                module_.OpShiftLeftLogical(u32_type, field[2], ConstU32(6)),
+                                module_.OpShiftLeftLogical(u32_type, field[3], ConstU32(9))));
+    };
+    std::array<Sirit::Id, 4> in{};
+    for (u32 k = 0; k < 4; ++k) {
+        in[k] = bits(module_.OpBitwiseAnd(u32_type, d3, ConstU32(0xFFFu)), 3 * k, 3);
+    }
+    // DST_SEL: the component order the old path's RemapSwizzle (gcn/formats.h) applies to the
+    // raw descriptor. 11_11_10 and the 16-bit formats it shares a case with swap x and z,
+    // 10_10_10_2 reverses all four, 4_4_4_4 rotates, and a single-channel format's Alpha select
+    // names its one component (Alpha -> Red). Formats the v2 buffer path does not lower have
+    // zero widths and read as zero, so their part of the table changes nothing.
+    Sirit::Id dst_sel = pack_sel(in);
+    dst_sel = select_u32(eq_u32(dfmt, 8u), pack_sel({in[3], in[2], in[1], in[0]}), dst_sel);
+    dst_sel = select_u32(
+        module_.OpLogicalOr(b1, eq_u32(dfmt, 7u),
+                            module_.OpLogicalOr(b1, eq_u32(dfmt, 16u), eq_u32(dfmt, 17u))),
+        pack_sel({in[2], in[1], in[0], in[3]}), dst_sel);
+    dst_sel = select_u32(eq_u32(dfmt, 19u), pack_sel({in[1], in[2], in[3], in[0]}), dst_sel);
+    std::array<Sirit::Id, 4> alpha_to_red{};
+    for (u32 k = 0; k < 4; ++k) {
+        alpha_to_red[k] = select_u32(eq_u32(in[k], 7u), ConstU32(4), in[k]);
+    }
+    dst_sel = select_u32(
+        module_.OpLogicalOr(b1, eq_u32(dfmt, 1u),
+                            module_.OpLogicalOr(b1, eq_u32(dfmt, 2u), eq_u32(dfmt, 4u))),
+        pack_sel(alpha_to_red), dst_sel);
+    // The byte address is the one the formatted path forms: the instruction offset, soffset,
+    // offen/addr64 and index*stride over the V# base (BufferAddress).
+    const auto offset = BufferAddress(inst, mem);
+    // An undecoded format (dfmt 0 or one outside the width table) reads as zero, and SnormNz
+    // (nfmt 6) has no conversion in the decoder, exactly as BB_V2_READY_TYPED refuses it.
+    const auto format_ok = module_.OpLogicalAnd(
+        b1, module_.OpINotEqual(b1, total_bits, ConstU32(0)),
+        module_.OpINotEqual(b1, nfmt, ConstU32(6)));
+    const auto in_range = module_.OpLogicalAnd(
+        b1, format_ok,
+        module_.OpULessThanEqual(
+            b1, module_.OpIAdd(u64_type, module_.OpUConvert(u64_type, offset),
+                               module_.OpUConvert(u64_type, element_bytes)),
+            module_.OpUConvert(u64_type, size)));
+    // BB_V2_READY_FLAT_ROOTS: the V#'s resolved device address, guarded by the same d0/base-high
+    // tag the typed load checks; the size stays the instruction's own GCN bound.
+    Sirit::Id flat_base{};
+    Sirit::Id flat_size = size;
+    if (ready_->flat_roots) {
+        const int ordinal = ReadyBufferOrdinal(slot);
+        if (ordinal >= 0) {
+            Sirit::Id flat_max{};
+            flat_base = ReadyFlatBufferBda(u32(ordinal), d0, d1, &flat_max);
+            flat_size = module_.OpSelect(u32_type, module_.OpULessThan(b1, flat_max, size),
+                                         flat_max, size);
+        }
+    }
+    return ReadyTypedElement({d0, d1, records, d3},
+                             module_.OpUConvert(u64_type, offset), in_range, ConstU32(0),
+                             dst_sel, false, flat_base, flat_size);
 }
 
 } // namespace GcnV2::Spirv

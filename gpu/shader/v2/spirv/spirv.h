@@ -97,6 +97,11 @@ struct ReadyInfo {
     /// user data, T#/S# indices and the flat row's BDA come from a device-local ReadyGpuDrawRow
     /// at rows_base + draw_id * row stride, prepared by the ready_flat_prep compute shader.
     bool gpu_flat_prep = false;
+    /// BB_V2_READY_FORMATTED: a read-only V# may be a BUFFER_LOAD_FORMAT_* target. Its dfmt,
+    /// nfmt and DST_SEL are the draw's V# words 3, so the module decodes them at run time and
+    /// the Ready key stays independent of the draw's format. Writes, stores, atomics and TFE
+    /// stay refusals.
+    bool allow_formatted = false;
     /// True while the module's reads return real guest data (cost 0 or the hash-only 3).
     [[nodiscard]] bool ReadsRealData() const { return cost == 0 || cost == 3; }
 };

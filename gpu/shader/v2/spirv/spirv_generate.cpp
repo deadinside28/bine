@@ -202,6 +202,13 @@ bool Builder::MemorySupported(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         // V# the draw binds and reach the plan through ResolveBufferFormats. Both lower to the
         // same unpack/pack path, so the gate is the format, not the opcode.
         if ((mem.flags & (Ir::MemTyped | Ir::MemFormatted)) != 0) {
+            // BB_V2_READY_FORMATTED: a BUFFER_LOAD_FORMAT_* read decodes the descriptor's format
+            // at run time, so there is no translation-time format to check here. The Ready gate
+            // has already refused its writes, stores, atomics and TFE.
+            if (ready_ != nullptr && ready_->allow_formatted &&
+                (mem.flags & Ir::MemTyped) == 0 && mem.kind == Ir::MemKind::BufferLoad) {
+                return true;
+            }
             Plan::BufferFormat format;
             std::string detail;
             if (!FormatOfMem(inst, mem, format, detail)) {
