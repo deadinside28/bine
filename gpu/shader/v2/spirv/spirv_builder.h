@@ -154,6 +154,11 @@ private:
     Sirit::Id PulledVertexComponent(u32 attribute, u32 component);
     Sirit::Id ReadyPush();
     Sirit::Id ReadyPushWord(u32 member);
+    /// BB_V2_GPU_FLAT_PREP: one word of the compact pass block (0..3 are floats, 4..12 u32),
+    /// the row BDA computed from the pushed base and draw id, and a word of that row.
+    Sirit::Id ReadyCompactWord(u32 member);
+    Sirit::Id ReadyRowBdaInline();
+    Sirit::Id ReadyRowWord(u32 byte_offset);
     Sirit::Id ReadyRead(Sirit::Id address, u32 bytes = 4, bool uniform = false);
     /// BB_V2_READY_SRT_DIRECT: `words` consecutive dwords at `address`, one 16-byte vector load
     /// per 16-byte chunk when the address is 16-aligned (a chunk never crosses a page), the
@@ -710,6 +715,9 @@ private:
     /// not resolve stays 0), this stage's pushed V# slots (a slot without the filled bit stays
     /// zero) and the scratch words a flat read's selection writes its answer into.
     Sirit::Id ready_flat_bda_var_{};
+    /// BB_V2_GPU_FLAT_PREP: the entry function's cached row BDA (computed once in the flat
+    /// prologue); helper functions recompute it from the pass constants.
+    Sirit::Id ready_row_bda_var_{};
     std::array<Sirit::Id, 16> ready_aux_ud_vars_{};
     std::array<Sirit::Id, 15> ready_flat_root_vars_{};
     std::array<Sirit::Id, 8> ready_flat_vsharp_vars_{};

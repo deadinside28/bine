@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "shader/abi_v2/ready.h"
+#include "shader/abi_v2/ready_gpu_prep.h"
 #include "shader/profile.h"
 #include "shader/v2/spirv/spirv_builder.h"
 
@@ -166,6 +167,11 @@ bool Builder::CheckReady() {
     if (ready_->flat_roots && !ready_->tsharp_index) {
         return Fail("ready_flat", "flat roots need the T#/S# index push block");
     }
+    // BB_V2_GPU_FLAT_PREP: the compact block carries pass constants and a row id only; every
+    // per-draw field comes from the row, so the row features must be on.
+    if (ready_->gpu_flat_prep && (!ready_->flat_roots || !ready_->tsharp_index)) {
+        return Fail("ready_gpu_prep", "GPU flat prep needs the flat row and index block");
+    }
     // BB_V2_READY_TYPED: a read-only V# may be a TBUFFER_LOAD_FORMAT_* target. Its dfmt/nfmt
     // are instruction bits (not draw state), so the module decodes them at run time and the
     // Ready key stays content-independent. Writes, stores, atomics, BUFFER_*_FORMAT_* (the
@@ -307,6 +313,22 @@ Sirit::Id Builder::ReadyPush() {
     }
     const auto u32_type = T(Basic::U32);
     const auto f32 = T(Basic::F32);
+    if (ready_ != nullptr && ready_->gpu_flat_prep) {
+        // BB_V2_GPU_FLAT_PREP: 48 bytes of pass constants and the 4-byte draw row id. Members 0..3
+        // are the viewport scale/offset pair the modules already read through ReadyPushWord(2..5).
+        std::vector<Sirit::Id> members{f32, f32, f32, f32, u32_type, u32_type, u32_type,
+                                       u32_type, u32_type, u32_type, u32_type, u32_type,
+                                       u32_type};
+        const auto block = module_.TypeStruct(members);
+        module_.Decorate(block, spv::Decoration::Block);
+        module_.Name(block, "ReadyCompactPassPush");
+        for (u32 i = 0; i < members.size(); ++i) {
+            module_.MemberDecorate(block, i, spv::Decoration::Offset, i * 4u);
+        }
+        push_data_var_ = module_.AddGlobalVariable(Ptr(spv::StorageClass::PushConstant, block),
+                                                   spv::StorageClass::PushConstant);
+        return push_data_var_;
+    }
     const auto ud = module_.TypeArray(u32_type, ConstU32(16));
     module_.Decorate(ud, spv::Decoration::ArrayStride, 4u);
     std::vector<Sirit::Id> members{ud, ud, f32, f32, f32, f32, u32_type, u32_type, u32_type,
@@ -334,11 +356,73 @@ Sirit::Id Builder::ReadyPush() {
     return push_data_var_;
 }
 
+Sirit::Id Builder::ReadyCompactWord(u32 member) {
+    const auto type = T(member <= 3 ? Basic::F32 : Basic::U32);
+    const auto value = module_.OpLoad(type, module_.OpAccessChain(
+        Ptr(spv::StorageClass::PushConstant, type), ReadyPush(), ConstU32(member)));
+    return AsU32(NoteType(value, type));
+}
+
 Sirit::Id Builder::ReadyPushWord(u32 member) {
+    if (ready_ != nullptr && ready_->gpu_flat_prep) {
+        // The compact block renumbers the fields: viewports keep 0..3 (logical 2..5), the pass
+        // words move to 4..9, and the row base replaces the pushed flat BDA.
+        switch (member) {
+        case 2: return ReadyCompactWord(0);
+        case 3: return ReadyCompactWord(1);
+        case 4: return ReadyCompactWord(2);
+        case 5: return ReadyCompactWord(3);
+        case 6: return ReadyCompactWord(4);
+        case 7: return ReadyCompactWord(5);
+        case 8: return ReadyCompactWord(6);
+        case 9: return ReadyCompactWord(7);
+        case 10: return ReadyCompactWord(8);
+        case 11: return ReadyCompactWord(9);
+        case 28: return ReadyCompactWord(10);
+        case 29: return ReadyCompactWord(11);
+        default: return ConstU32(0);
+        }
+    }
     const auto type = T(member >= 2 && member <= 5 ? Basic::F32 : Basic::U32);
     const auto value = module_.OpLoad(type, module_.OpAccessChain(
         Ptr(spv::StorageClass::PushConstant, type), ReadyPush(), ConstU32(member)));
     return AsU32(NoteType(value, type));
+}
+
+Sirit::Id Builder::ReadyRowBdaInline() {
+    // rows_base + draw_id * row_stride: the pass block names the row buffer and the draw's id is
+    // the only per-draw value. A zero base (the flag's fallback) yields zero, so a row read stays
+    // behind the caller's non-zero guard.
+    const auto u64_type = T(Basic::U64);
+    const auto b1 = T(Basic::Bool);
+    const auto base = ReadyPointer(ReadyCompactWord(10), ReadyCompactWord(11));
+    const auto draw_word = ReadyCompactWord(12);
+    const auto draw = module_.OpUConvert(u64_type, draw_word);
+    const auto stride = ConstU64(Shader::AbiV2::ReadyGpuRowBytes(
+        ready_ != nullptr && ready_->multistage));
+    const auto offset = module_.OpIMul(u64_type, draw, stride);
+    const auto row = module_.OpIAdd(u64_type, base, offset);
+    // ReadyCompactNoRow names no row, and a zero base means no row buffer was pushed: every
+    // caller's non-zero guard then keeps the fallback instead of loading from address 0+offset.
+    const auto has_base = module_.OpINotEqual(b1, base, ConstU64(0));
+    const auto has_draw = module_.OpINotEqual(b1, draw_word,
+                                              ConstU32(Shader::AbiV2::ReadyCompactNoRow));
+    return module_.OpSelect(u64_type, module_.OpLogicalAnd(b1, has_base, has_draw),
+                            row, ConstU64(0));
+}
+
+Sirit::Id Builder::ReadyRowWord(u32 byte_offset) {
+    const auto u32_type = T(Basic::U32);
+    const auto b1 = T(Basic::Bool);
+    const auto u64_type = T(Basic::U64);
+    const auto row = module_.OpLoad(u64_type, ready_row_bda_var_);
+    const auto zero = ReadyPointer(ReadyPushWord(8), ReadyPushWord(9));
+    const auto valid = module_.OpINotEqual(b1, row, ConstU64(0));
+    const auto address = module_.OpSelect(
+        u64_type, valid, module_.OpIAdd(u64_type, row, ConstU64(byte_offset)), zero);
+    const auto ptr = module_.OpConvertUToPtr(
+        Ptr(spv::StorageClass::PhysicalStorageBuffer, u32_type), address);
+    return module_.OpLoad(u32_type, ptr, spv::MemoryAccessMask::Aligned, 4u);
 }
 
 Sirit::Id Builder::ReadyPointer(Sirit::Id low, Sirit::Id high) {
