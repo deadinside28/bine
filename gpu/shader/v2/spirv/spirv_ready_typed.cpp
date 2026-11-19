@@ -559,16 +559,17 @@ Sirit::Id Builder::ReadyTypedLoad(const Ir::Inst& inst, const Ir::MemInfo& mem,
         Fail("ready_dynamic", "typed load has no V# plan slot");
         return {};
     }
-    if (mem.resource_arg == Ir::NoArg || mem.resource_arg + 4u > inst.args.size()) {
+    const auto args = program_.Args(inst);
+    if (mem.resource_arg == Ir::NoArg || mem.resource_arg + 4u > args.size()) {
         Fail("ready_descriptor", "typed load has no four-word V# operand");
         return {};
     }
     // As ReadyLoad: the V# operands are the SSA values the instruction carries (a nested SRT
     // chain is already dereferenced), the 40-bit base, STRIDE and the GCN size.
-    const auto d0 = AsU32(Value(inst.args[mem.resource_arg]));
-    const auto d1 = AsU32(Value(inst.args[mem.resource_arg + 1]));
-    const auto records = AsU32(Value(inst.args[mem.resource_arg + 2]));
-    const auto d3 = AsU32(Value(inst.args[mem.resource_arg + 3]));
+    const auto d0 = AsU32(Value(args[mem.resource_arg]));
+    const auto d1 = AsU32(Value(args[mem.resource_arg + 1]));
+    const auto records = AsU32(Value(args[mem.resource_arg + 2]));
+    const auto d3 = AsU32(Value(args[mem.resource_arg + 3]));
     const auto stride = module_.OpBitFieldUExtract(u32_type, d1, ConstU32(16), ConstU32(14));
     const auto size = module_.OpSelect(u32_type, module_.OpIEqual(b1, stride, ConstU32(0)),
                                        records,

@@ -96,7 +96,7 @@ public:
     /// Traces `count` consecutive arguments making one descriptor. `ok` is false when any dword
     /// is dynamic or missing; `details` (optional) receives the origin of every dword, because a
     /// descriptor assembled from separate S_LOADs has no single contiguous range.
-    [[nodiscard]] Origin TraceDwords(const std::vector<u32>& args, u32 first, u32 count, bool& ok,
+    [[nodiscard]] Origin TraceDwords(std::span<const u32> args, u32 first, u32 count, bool& ok,
                                      std::vector<Origin>* details = nullptr);
 
 private:

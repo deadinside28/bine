@@ -50,19 +50,20 @@ bool ConstantBits(const Ir::Program& program, u32 value, u32& bits, u32 depth = 
         bits = inst.imm;
         return true;
     }
+    const auto args = program.Args(inst);
     if (inst.op == Ir::Op::IAdd || inst.op == Ir::Op::ISub || inst.op == Ir::Op::IMul ||
         inst.op == Ir::Op::And || inst.op == Ir::Op::Or || inst.op == Ir::Op::Shl) {
         // The IR keeps the machine instruction's arithmetic: shift counts like `7 & 0x1f` and
         // the masks a program computes are ordinary And/Or/Shl nodes, not literals, and a patch
         // slot is reached with IMul/IAdd. Folding them here is exact; without it a local
         // stage's address looks dynamic and the patch offset cannot be recovered.
-        if (inst.args.size() < 2) {
+        if (args.size() < 2) {
             return false;
         }
         u32 left = 0;
         u32 right = 0;
-        if (!ConstantBits(program, inst.args[0], left, depth + 1, patch_base_zero) ||
-            !ConstantBits(program, inst.args[1], right, depth + 1, patch_base_zero)) {
+        if (!ConstantBits(program, args[0], left, depth + 1, patch_base_zero) ||
+            !ConstantBits(program, args[1], right, depth + 1, patch_base_zero)) {
             return false;
         }
         if (inst.op == Ir::Op::And) {
@@ -80,10 +81,10 @@ bool ConstantBits(const Ir::Program& program, u32 value, u32& bits, u32 depth = 
         }
         return true;
     }
-    if ((inst.op != Ir::Op::Copy && inst.op != Ir::Op::Bitcast) || inst.args.empty()) {
+    if ((inst.op != Ir::Op::Copy && inst.op != Ir::Op::Bitcast) || args.empty()) {
         return false;
     }
-    return ConstantBits(program, inst.args[0], bits, depth + 1, patch_base_zero);
+    return ConstantBits(program, args[0], bits, depth + 1, patch_base_zero);
 }
 
 } // namespace
@@ -151,27 +152,28 @@ Sirit::Id Builder::BufferStride(u32 slot) {
 
 Sirit::Id Builder::BufferAddress(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     Sirit::Id address = ConstU32(mem.offset);
+    const auto args = program_.Args(inst);
     const auto add = [&](Sirit::Id value) { address = AddU32(address, AsU32(value)); };
     if (mem.soffset_arg != Ir::NoArg) {
-        add(Value(inst.args[mem.soffset_arg]));
+        add(Value(args[mem.soffset_arg]));
     }
     if ((mem.flags & Ir::MemOffen) != 0 && mem.address_arg != Ir::NoArg) {
-        add(Value(inst.args[mem.address_arg]));
+        add(Value(args[mem.address_arg]));
     }
     if ((mem.flags & Ir::MemAddr64) != 0 && mem.address_arg != Ir::NoArg) {
-        add(module_.OpUConvert(T(Basic::U32), AsU64(Value(inst.args[mem.address_arg]))));
+        add(module_.OpUConvert(T(Basic::U32), AsU64(Value(args[mem.address_arg]))));
     }
     if ((mem.flags & Ir::MemIdxen) != 0 && mem.index_arg != Ir::NoArg) {
-        const Sirit::Id index = AsU32(Value(inst.args[mem.index_arg]));
+        const Sirit::Id index = AsU32(Value(args[mem.index_arg]));
         const u32 slot = plan_.node_slots[inst.imm];
         const Sirit::Id stride = ready_ != nullptr
             ? module_.OpBitFieldUExtract(T(Basic::U32),
-                AsU32(Value(inst.args[mem.resource_arg + 1])), ConstU32(16), ConstU32(14))
+                AsU32(Value(args[mem.resource_arg + 1])), ConstU32(16), ConstU32(14))
             : BufferStride(slot);
         add(MulU32(index, stride));
     }
     if (mem.offset_arg != Ir::NoArg) {
-        add(Value(inst.args[mem.offset_arg]));
+        add(Value(args[mem.offset_arg]));
     }
     if (const Sirit::Id offset = NodeBufferOffset(inst); offset.value != 0) {
         add(offset);
@@ -339,9 +341,10 @@ Sirit::Id Builder::LoadWord(const Ir::Inst& inst, const Ir::MemInfo& mem,
     } else if (mem.kind == Ir::MemKind::ScalarLoad && mem.resource_arg == Ir::NoArg) {
         // An untraced constant table still has a user-data pointer; the temporary ABI binds it
         // at 16384 + root so a runtime table offset can be read. Not a plan slot.
+        const auto args = program_.Args(inst);
         const u32 address =
-            mem.address_arg != Ir::NoArg && mem.address_arg < inst.args.size()
-                ? inst.args[mem.address_arg]
+            mem.address_arg != Ir::NoArg && mem.address_arg < args.size()
+                ? args[mem.address_arg]
                 : Ir::NoValue;
         buffer = ConstantVar(ConstantRoot(address));
     } else {
@@ -368,7 +371,7 @@ Sirit::Id Builder::LoadWord(const Ir::Inst& inst, const Ir::MemInfo& mem,
 bool Builder::EmitScalarLoad(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     Sirit::Id address = ConstU32(mem.offset);
     if (mem.offset_arg != Ir::NoArg) {
-        address = AddU32(address, AsU32(Value(inst.args[mem.offset_arg])));
+        address = AddU32(address, AsU32(Value(program_.Args(inst)[mem.offset_arg])));
     }
     // An S_LOAD through a traced read V# reads the same descriptor as a vector load, so it needs
     // the same sub-alignment bytes; the constant-table fallback binds at its own start (zero).
@@ -512,8 +515,9 @@ bool Builder::EmitBufferLoad(const Ir::Inst& inst, const Ir::MemInfo& mem) {
 }
 
 bool Builder::EmitBufferStore(const Ir::Inst& inst, const Ir::MemInfo& mem) {
+    const auto args = program_.Args(inst);
     if (stage_ == Stage::Hull && (mem.flags & (Ir::MemTyped | Ir::MemFormatted)) == 0 &&
-        mem.soffset_arg != Ir::NoArg && TessFactorBuffer(inst.args[mem.soffset_arg])) {
+        mem.soffset_arg != Ir::NoArg && TessFactorBuffer(args[mem.soffset_arg])) {
         return EmitHullFactorStore(inst, mem);
     }
     if (stage_ == Stage::Hull) {
@@ -562,16 +566,16 @@ bool Builder::EmitBufferStore(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         // BUFFER_STORE_BYTE/SHORT write that element, not the containing dword: a dword store
         // would clobber the neighbour bytes with the source VGPR's upper bits.
         if (mem.data_words != 1 || mem.data_arg == Ir::NoArg ||
-            mem.data_arg >= inst.args.size()) {
+            mem.data_arg >= args.size()) {
             return Fail("buffer_store_size", std::to_string(mem.size));
         }
-        return StoreSubDword(inst, mem, address, mem.size, Value(inst.args[mem.data_arg]));
+        return StoreSubDword(inst, mem, address, mem.size, Value(args[mem.data_arg]));
     }
     if (UsesTableBuffer(MemSlot(inst))) {
         const u32 slot = MemSlot(inst);
         std::vector<Sirit::Id> values(mem.data_words);
         for (u32 word = 0; word < mem.data_words; ++word) {
-            values[word] = AsU32(Value(inst.args[mem.data_arg + word]));
+            values[word] = AsU32(Value(args[mem.data_arg + word]));
         }
         for (u32 word = 0; word < mem.data_words; ++word) {
             const Sirit::Id offset =
@@ -600,7 +604,7 @@ bool Builder::EmitBufferStore(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     for (u32 word = 0; word < mem.data_words; ++word) {
         const Sirit::Id offset = word == 0 ? address : AddU32(address, ConstU32(word * 4));
         if (paged) {
-            PagedStoreWord(paged_slot, offset, Value(inst.args[mem.data_arg + word]),
+            PagedStoreWord(paged_slot, offset, Value(args[mem.data_arg + word]),
                            guest_write);
             continue;
         }
@@ -611,7 +615,7 @@ bool Builder::EmitBufferStore(const Ir::Inst& inst, const Ir::MemInfo& mem) {
                                                                   ConstU32(2));
         const Sirit::Id pointer = module_.OpAccessChain(
             Ptr(spv::StorageClass::StorageBuffer, T(Basic::U32)), buffer, ConstU32(0), index);
-        module_.OpStore(pointer, AsU32(Value(inst.args[mem.data_arg + word])));
+        module_.OpStore(pointer, AsU32(Value(args[mem.data_arg + word])));
     }
     EndExecGuard(merge);
     return true;
@@ -623,12 +627,13 @@ bool Builder::EmitRingStore(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     // RingAccessElimination makes the same distinction). The per-vertex address is the ring
     // slot, which Vulkan's per-vertex output semantics replace; the instruction offset is the
     // attribute the geometry shader reads.
+    const auto args = program_.Args(inst);
     for (u32 word = 0; word < mem.data_words; ++word) {
         const u32 offset = mem.offset + word * 4;
         if (offset % 4 != 0) {
             return Fail("export_target", "ES ring offset " + std::to_string(offset));
         }
-        const Sirit::Id value = Value(inst.args[mem.data_arg + word]);
+        const Sirit::Id value = Value(args[mem.data_arg + word]);
         if (offset < 16) {
             WriteComponent(PositionOutput(), offset / 4, value);
             continue;
@@ -657,9 +662,10 @@ bool Builder::EmitGeometryLoad(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     if (mem.offset != 0) {
         return Fail("geometry_ring", "ring load offset " + std::to_string(mem.offset));
     }
+    const auto args = program_.Args(inst);
     u32 soffset = 0;
     if (mem.soffset_arg == Ir::NoArg ||
-        !ConstantBits(program_, inst.args[mem.soffset_arg], soffset)) {
+        !ConstantBits(program_, args[mem.soffset_arg], soffset)) {
         // Without the bucket the attribute number is a runtime value and there is no location to
         // declare; guessing a fixed one would alias two inputs.
         return Fail("geometry_ring", "ring load without a constant bucket");
@@ -671,11 +677,11 @@ bool Builder::EmitGeometryLoad(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     } else if ((mem.flags & Ir::MemOffen) != 0) {
         vertex_arg = mem.address_arg;
     }
-    if (vertex_arg == Ir::NoArg || vertex_arg >= inst.args.size()) {
+    if (vertex_arg == Ir::NoArg || vertex_arg >= args.size()) {
         return Fail("geometry_ring", "ring load without a vertex index");
     }
     const Sirit::Id vertex = module_.OpShiftRightLogical(
-        T(Basic::U32), AsU32(Value(inst.args[vertex_arg])), ConstU32(2));
+        T(Basic::U32), AsU32(Value(args[vertex_arg])), ConstU32(2));
     const u32 component = bucket % 4;
     Sirit::Id value{};
     if (bucket < 4) {
@@ -701,6 +707,7 @@ bool Builder::EmitGeometryStore(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     if (mem.size != 0 && mem.size != 4) {
         return Fail("geometry_ring", "store size " + std::to_string(mem.size));
     }
+    const auto args = program_.Args(inst);
     const u32 component_stride = geometry_->ring_vertices * 4;
     const u32 output_size = geometry_->output_vertices * geometry_->dwords_per_vertex * 4;
     for (u32 word = 0; word < mem.data_words; ++word) {
@@ -718,7 +725,7 @@ bool Builder::EmitGeometryStore(const Ir::Inst& inst, const Ir::MemInfo& mem) {
             // Dropping the store would lose an output silently; the map is the caller's contract.
             return Fail("geometry_ring", "ring offset " + std::to_string(ring_offset));
         }
-        const Sirit::Id value = Value(inst.args[mem.data_arg + word]);
+        const Sirit::Id value = Value(args[mem.data_arg + word]);
         if (output->position) {
             WriteComponent(PositionOutput(), output->component, value);
         } else {
@@ -742,9 +749,10 @@ bool Builder::EmitLocalStore(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     if (mem.kind != Ir::MemKind::SharedStore || mem.data_arg == Ir::NoArg) {
         return Fail("shared_or_atomic", "local stage memory form");
     }
+    const auto args = program_.Args(inst);
     u32 address = 0;
     const u32 address_value =
-        mem.address_arg != Ir::NoArg ? inst.args[mem.address_arg] : Ir::NoValue;
+        mem.address_arg != Ir::NoArg ? args[mem.address_arg] : Ir::NoValue;
     if (!ConstantBits(program_, address_value, address, 0, true)) {
         const std::string_view name =
             mem.name < program_.mem_names.size()
@@ -759,7 +767,7 @@ bool Builder::EmitLocalStore(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     const u32 scale = bytes * ((mem.flags & Ir::MemStride) != 0 ? 64u : 1u);
     u32 data = mem.data_arg;
     for (u32 lane = 0; lane < (dual ? 2u : 1u); ++lane) {
-        if (data + element_words > inst.args.size()) {
+        if (data + element_words > args.size()) {
             return Fail("shared_or_atomic", "local store data operands");
         }
         const u32 offset = address + (dual ? u32(lane == 0 ? mem.ds_offset0 : mem.ds_offset1) *
@@ -779,7 +787,7 @@ bool Builder::EmitLocalStore(const Ir::Inst& inst, const Ir::MemInfo& mem) {
             if (var.value == 0) {
                 return false;
             }
-            WriteComponent(var, (component / 4) % 4, Value(inst.args[data + word]));
+            WriteComponent(var, (component / 4) % 4, Value(args[data + word]));
         }
         data += element_words;
     }
@@ -795,10 +803,11 @@ Sirit::Id Builder::ImageCoordinate(const Ir::Inst& inst, const Ir::MemInfo& mem,
     const u32 count = spec != nullptr ? ImageCoordinateCount(spec) : (arrayed ? 3u : 2u);
     const u32 layer_index = spec != nullptr && spec->dim == ImageDim::Dim1D ? 1u : 2u;
     const bool has_layer = arrayed && (spec == nullptr || spec->dim != ImageDim::Dim3D);
+    const auto args = program_.Args(inst);
     std::vector<Sirit::Id> components;
     components.reserve(count);
     for (u32 i = 0; i < count; ++i) {
-        const Sirit::Id raw = Value(inst.args[mem.address_arg + base + i]);
+        const Sirit::Id raw = Value(args[mem.address_arg + base + i]);
         if (integer) {
             // OpImageFetch/OpImageWrite take integer coordinates. The vaddr already holds
             // integers; do not reinterpret or convert those bits to float.
@@ -843,7 +852,7 @@ Sirit::Id Builder::LodValue(const Ir::Inst& inst, const Ir::MemInfo& mem, bool a
     const u32 coordinates = spec != nullptr ? ImageCoordinateCount(spec) : (arrayed ? 3u : 2u);
     const u32 index =
         mem.address_arg + ImageModifierWords(mem.image_mods, spec) + coordinates;
-    return AsF32(Value(inst.args[index]));
+    return AsF32(Value(program_.Args(inst)[index]));
 }
 
 Sirit::Id Builder::UnpackHalf(Sirit::Id bits, bool high) {
@@ -974,7 +983,8 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     const u32 bias_index = has_offset ? 1u : 0u;
     const u32 compare_index = (has_offset ? 1u : 0u) + (has_bias ? 1u : 0u);
     const u32 derivative_index = compare_index + (has_pcf ? 1u : 0u);
-    const auto argument = [&](u32 index) { return Value(inst.args[mem.address_arg + index]); };
+    const auto args = program_.Args(inst);
+    const auto argument = [&](u32 index) { return Value(args[mem.address_arg + index]); };
     const auto extract_dmask = [&](Sirit::Id vec, const ImageSpecialization* word_spec) {
         const std::vector<u32> results = MemResults(inst.imm);
         u32 word = 0;
@@ -997,11 +1007,11 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         bool constant = false;
     };
     const auto offset_value = [&]() -> ImageOffset {
-        if (mem.address_arg + offset_index >= inst.args.size()) {
+        if (mem.address_arg + offset_index >= args.size()) {
             Fail("image_offset", "offset operand is missing");
             return {};
         }
-        const u32 word = inst.args[mem.address_arg + offset_index];
+        const u32 word = args[mem.address_arg + offset_index];
         u32 bits = 0;
         // The offset has the spatial dimensions only: a 2-D array sample takes vec3
         // coordinates but a 2-component offset; a 1-D image takes a scalar.
@@ -1096,8 +1106,8 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
             }
         } else if (sampler_slot == Plan::NoSlot) {
             const u32 sampler_root =
-                mem.sampler_arg != Ir::NoArg && mem.sampler_arg < inst.args.size()
-                    ? ConstantRoot(inst.args[mem.sampler_arg])
+                mem.sampler_arg != Ir::NoArg && mem.sampler_arg < args.size()
+                    ? ConstantRoot(args[mem.sampler_arg])
                     : 0xFFFFFFFFu;
             sampler = module_.OpLoad(module_.TypeSampler(), FallbackSampler(sampler_root));
         } else {
@@ -1139,8 +1149,8 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
             }
         } else if (sampler_slot == Plan::NoSlot) {
             const u32 sampler_root =
-                mem.sampler_arg != Ir::NoArg && mem.sampler_arg < inst.args.size()
-                    ? ConstantRoot(inst.args[mem.sampler_arg])
+                mem.sampler_arg != Ir::NoArg && mem.sampler_arg < args.size()
+                    ? ConstantRoot(args[mem.sampler_arg])
                     : 0xFFFFFFFFu;
             sampler = module_.OpLoad(module_.TypeSampler(), FallbackSampler(sampler_root));
         } else {
@@ -1544,7 +1554,7 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         u32 word = 0;
         for (u32 component = 0; component < 4; ++component) {
             if ((mem.dmask & (1u << component)) != 0 && word < mem.data_words) {
-                components.push_back(store_component(Value(inst.args[mem.data_arg + word])));
+                components.push_back(store_component(Value(args[mem.data_arg + word])));
                 ++word;
             } else {
                 components.push_back(zero);
@@ -1640,8 +1650,9 @@ bool Builder::EmitImageAtomic(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     }
     const bool implicit = op == Op::Inc || op == Op::Dec;
     const u32 data_words = op == Op::CmpSwap ? 2u : implicit ? 0u : 1u;
+    const auto args = program_.Args(inst);
     if (data_words != 0 &&
-        (mem.data_arg == Ir::NoArg || mem.data_arg + data_words > inst.args.size())) {
+        (mem.data_arg == Ir::NoArg || mem.data_arg + data_words > args.size())) {
         return Fail("memory_payload", std::string(name));
     }
     const bool arrayed = (resource.usage & Plan::UsageArray) != 0;
@@ -1661,7 +1672,7 @@ bool Builder::EmitImageAtomic(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     const Sirit::Id semantics = ConstU32(0u);
     const bool sint = spec->format == ImageFormatClass::R32Sint;
     const auto value = [&](u32 arg) {
-        const Sirit::Id raw = Value(inst.args[mem.data_arg + arg]);
+        const Sirit::Id raw = Value(args[mem.data_arg + arg]);
         return sint ? AsI32(raw) : AsU32(raw);
     };
     Sirit::Id merge{}, body{}, from{};
@@ -1763,7 +1774,8 @@ bool Builder::EmitBarrier() {
 }
 
 bool Builder::EmitSwizzle(const Ir::Inst& inst, const Ir::MemInfo& mem) {
-    if (inst.args.empty()) {
+    const auto args = program_.Args(inst);
+    if (args.empty()) {
         return Fail("swizzle", "missing source operand");
     }
     const u32 offset0 = mem.ds_offset0;
@@ -1796,7 +1808,7 @@ bool Builder::EmitSwizzle(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     }
     module_.AddCapability(spv::Capability::GroupNonUniform);
     module_.AddCapability(spv::Capability::GroupNonUniformShuffle);
-    const Sirit::Id source = AsU32(Value(inst.args[0]));
+    const Sirit::Id source = AsU32(Value(args[0]));
     const Sirit::Id result = SplitComputeWave() ? WaveShuffle(source, index)
         : module_.OpGroupNonUniformShuffle(T(Basic::U32), ConstU32(3), source, index);
     SetValue(inst.result, result, T(Basic::U32));
@@ -1811,6 +1823,7 @@ bool Builder::EmitShared(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     if (mem.space != Ir::MemSpace::Shared || (mem.flags & Ir::MemGds) != 0) {
         return Fail("shared_or_atomic", std::string(name));
     }
+    const auto args = program_.Args(inst);
     const u32 bytes = mem.size != 0 ? mem.size : 4;
     const u32 element_words = (bytes + 3) / 4;
     const bool dual = (mem.flags & Ir::MemDual) != 0;
@@ -1823,7 +1836,7 @@ bool Builder::EmitShared(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         const bool sign = (mem.flags & Ir::MemSigned) != 0;
         const Sirit::Id lds = LdsVar();
         const Sirit::Id addr =
-            module_.OpIAdd(T(Basic::U32), AsU32(Value(inst.args[mem.address_arg])),
+            module_.OpIAdd(T(Basic::U32), AsU32(Value(args[mem.address_arg])),
                            ConstU32(dual ? u32(mem.ds_offset0) : u32(mem.ds_offset)));
         const Sirit::Id index =
             module_.OpShiftRightLogical(T(Basic::U32), addr, ConstU32(2));
@@ -1855,7 +1868,7 @@ bool Builder::EmitShared(const Ir::Inst& inst, const Ir::MemInfo& mem) {
                                      index);
     };
     const Sirit::Id base =
-        module_.OpIAdd(T(Basic::U32), AsU32(Value(inst.args[mem.address_arg])),
+        module_.OpIAdd(T(Basic::U32), AsU32(Value(args[mem.address_arg])),
                        ConstU32(dual ? 0u : u32(mem.ds_offset)));
     const u32 lanes = dual ? 2 : 1;
     // DS_READ2/WRITE2 offsets are in elements; ST64 scales them by another 64.
@@ -1875,12 +1888,12 @@ bool Builder::EmitShared(const Ir::Inst& inst, const Ir::MemInfo& mem) {
                 offset == 0 ? base : module_.OpIAdd(T(Basic::U32), base, ConstU32(offset));
             for (u32 word = 0; word < lane_words; ++word) {
                 const u32 arg = data + word;
-                if (arg >= inst.args.size() || word >= mem.data_words) {
+                if (arg >= args.size() || word >= mem.data_words) {
                     break;
                 }
                 module_.OpStore(word_pointer(module_.OpIAdd(T(Basic::U32), address,
                                                              ConstU32(word * 4))),
-                                AsU32(Value(inst.args[arg])));
+                                AsU32(Value(args[arg])));
             }
             data += lane_words;
         }
@@ -1952,6 +1965,7 @@ Sirit::Id Builder::SourcePresent(u32 mrt, u32 source, u32 exp_mask, bool compres
 
 bool Builder::EmitExport(const Ir::Block& block, const Ir::Inst& inst, const Ir::MemInfo& mem) {
     const u32 target = mem.exp_target;
+    const auto args = program_.Args(inst);
     if (stage_ == Stage::Fragment && (mem.flags & Ir::MemVm) != 0 && block.divergent) {
         // "Valid mask": a lane outside EXEC at the export writes nothing. The old frontend puts
         // a discard before the stores for exactly this flag (frontend/translate/export.cpp:211);
@@ -1962,12 +1976,12 @@ bool Builder::EmitExport(const Ir::Block& block, const Ir::Inst& inst, const Ir:
         // result (its GetExec folds to the prologue's all-ones SetExec and the discard is
         // dropped). A demote in a shader whose EXEC is always full disables RADV's early depth
         // test for the whole pipeline and costs overdraw; that is not the GCN semantics.
-        if (mem.exec_arg == Ir::NoArg || mem.exec_arg >= inst.args.size()) {
+        if (mem.exec_arg == Ir::NoArg || mem.exec_arg >= args.size()) {
             return Fail("export_vm", "missing EXEC mask");
         }
         module_.AddExtension("SPV_EXT_demote_to_helper_invocation");
         module_.AddCapability(spv::Capability::DemoteToHelperInvocation);
-        const Sirit::Id exec = AsU64(Value(inst.args[mem.exec_arg]));
+        const Sirit::Id exec = AsU64(Value(args[mem.exec_arg]));
         const Sirit::Id lane = module_.OpUConvert(T(Basic::U64), SubgroupLane());
         const Sirit::Id bit = module_.OpBitwiseAnd(
             T(Basic::U64), module_.OpShiftRightLogical(T(Basic::U64), exec, lane), ConstU64(1));
@@ -1989,7 +2003,7 @@ bool Builder::EmitExport(const Ir::Block& block, const Ir::Inst& inst, const Ir:
     }
     u32 data = mem.data_arg;
     const auto component = [&](u32 index) -> Sirit::Id {
-        return Value(inst.args[data + index]);
+        return Value(args[data + index]);
     };
     const auto write = [&](Sirit::Id var, u32 component_index, Sirit::Id value) {
         if (var.value != 0) {
@@ -2248,26 +2262,27 @@ bool Builder::EmitInterp(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         return true;
     }
     if (mem.interp_mode == 0) {
+        const auto args = program_.Args(inst);
         if (!manual) {
             // The host interpolates P2; the old translator's V_INTERP_P1_F32 returns without
             // writing VDST (vector_interpolation.cpp), so the destination keeps its previous
             // value.
-            if (inst.args.size() < 2) {
+            if (args.size() < 2) {
                 return Fail("interp_args", "P1 without the previous destination");
             }
             // The destination keeps its previous bits; `Value` may be a natural F32 id, so
             // record an id whose SPIR-V type is the U32 the IR value is typed as.
-            SetValue(inst.result, AsU32(Value(inst.args[1])), T(Basic::U32));
+            SetValue(inst.result, AsU32(Value(args[1])), T(Basic::U32));
             return true;
         }
-        if (inst.args.size() < 2) {
+        if (args.size() < 2) {
             return Fail("interp_args", "P1 without the previous destination");
         }
         // VDST = (P1 - P0) * I + P0, the old translator's manual V_INTERP_P1_F32.
         const Sirit::Id f32 = T(Basic::F32);
         const Sirit::Id p0 = PerVertexInputF32(mem.attr, mem.chan, 0u);
         const Sirit::Id p1 = PerVertexInputF32(mem.attr, mem.chan, 1u);
-        const Sirit::Id i = AsF32(Value(inst.args[0]));
+        const Sirit::Id i = AsF32(Value(args[0]));
         const Sirit::Id value =
             module_.OpFma(f32, module_.OpFSub(f32, p1, p0), i, p0);
         SetValue(inst.result, AsU32(NoteType(value, f32)), T(Basic::U32));
@@ -2290,14 +2305,15 @@ bool Builder::EmitInterp(const Ir::Inst& inst, const Ir::MemInfo& mem) {
                                  module_.OpCompositeExtract(T(Basic::F32), value, mem.chan));
     } else if (manual) {
         // VDST = (P2 - P0) * J + VDST, accumulated into the P1 result the instruction carries.
-        if (inst.args.size() < 2) {
+        const auto args = program_.Args(inst);
+        if (args.size() < 2) {
             return Fail("interp_args", "P2 without the accumulated destination");
         }
         const Sirit::Id f32 = T(Basic::F32);
         const Sirit::Id p0 = PerVertexInputF32(mem.attr, mem.chan, 0u);
         const Sirit::Id p2 = PerVertexInputF32(mem.attr, mem.chan, 2u);
-        const Sirit::Id j = AsF32(Value(inst.args[0]));
-        const Sirit::Id accumulated = AsF32(Value(inst.args[1]));
+        const Sirit::Id j = AsF32(Value(args[0]));
+        const Sirit::Id accumulated = AsF32(Value(args[1]));
         const Sirit::Id value =
             module_.OpFma(f32, module_.OpFSub(f32, p2, p0), j, accumulated);
         bits = AsU32(NoteType(value, f32));

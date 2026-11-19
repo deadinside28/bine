@@ -150,7 +150,8 @@ bool Builder::BeginStoreGuard(const Ir::Inst& inst, const Ir::MemInfo& mem, Siri
     if (!has_exec && !has_extra) {
         return true;
     }
-    if (has_exec && mem.exec_arg >= inst.args.size()) {
+    const auto args = program_.Args(inst);
+    if (has_exec && mem.exec_arg >= args.size()) {
         return Fail("exec_mask", "buffer store without an EXEC operand");
     }
     if (current_block_ == Ir::NoBlock) {
@@ -169,7 +170,7 @@ bool Builder::BeginStoreGuard(const Ir::Inst& inst, const Ir::MemInfo& mem, Siri
     }
     Sirit::Id cond = extra_cond;
     if (has_exec) {
-        const Sirit::Id exec = AsU64(Value(inst.args[mem.exec_arg]));
+        const Sirit::Id exec = AsU64(Value(args[mem.exec_arg]));
         const Sirit::Id lane = module_.OpUConvert(T(Basic::U64), SubgroupLane());
         const Sirit::Id bit = module_.OpBitwiseAnd(
             T(Basic::U64),
@@ -750,8 +751,9 @@ bool Builder::EmitFormattedBufferStore(const Ir::Inst& inst, const Ir::MemInfo& 
     // The instruction's data words, padded with zero as the old path's vec4 is.
     std::array<Sirit::Id, 4> data{ConstF32(0.0f), ConstF32(0.0f), ConstF32(0.0f),
                                   ConstF32(0.0f)};
+    const auto args = program_.Args(inst);
     for (u32 i = 0; i < 4 && i < mem.data_words; ++i) {
-        data[i] = AsF32(Value(inst.args[mem.data_arg + i]));
+        data[i] = AsF32(Value(args[mem.data_arg + i]));
     }
     // Undo the destination select, then convert and pack the format's own components.
     const Gcn::CompMapping inverse = format.swizzle.Inverse();

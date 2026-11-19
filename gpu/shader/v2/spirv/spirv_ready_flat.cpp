@@ -27,10 +27,10 @@ u32 StripValue(const Ir::Program& program, u32 value) {
     for (u32 depth = 0; depth < 32; ++depth) {
         const Ir::Inst* inst = DefInst(program, value);
         if (inst == nullptr || (inst->op != Ir::Op::Copy && inst->op != Ir::Op::Bitcast) ||
-            inst->args.empty()) {
+            program.Args(*inst).empty()) {
             break;
         }
-        value = inst->args[0];
+        value = program.Args(*inst)[0];
     }
     return value;
 }
@@ -50,16 +50,18 @@ u32 SgprOf(const Ir::Program& program, u32 value) {
 } // namespace
 
 int Builder::ReadyRootIndex(const Ir::Inst& inst, const Ir::MemInfo& mem) const {
+    const auto args = program_.Args(inst);
     if (mem.kind != Ir::MemKind::ScalarLoad || mem.resource_arg != Ir::NoArg ||
-        mem.address_arg == Ir::NoArg || mem.address_arg >= inst.args.size()) {
+        mem.address_arg == Ir::NoArg || mem.address_arg >= args.size()) {
         return -1;
     }
-    const Ir::Inst* pointer = DefInst(program_, StripValue(program_, inst.args[mem.address_arg]));
-    if (pointer == nullptr || pointer->op != Ir::Op::Make64 || pointer->args.size() != 2) {
+    const Ir::Inst* pointer = DefInst(program_, StripValue(program_, args[mem.address_arg]));
+    if (pointer == nullptr || pointer->op != Ir::Op::Make64 || program_.Args(*pointer).size() != 2) {
         return -1;
     }
-    const u32 root = SgprOf(program_, pointer->args[0]);
-    if (root >= 15 || SgprOf(program_, pointer->args[1]) != root + 1) {
+    const auto ptr_args = program_.Args(*pointer);
+    const u32 root = SgprOf(program_, ptr_args[0]);
+    if (root >= 15 || SgprOf(program_, ptr_args[1]) != root + 1) {
         return -1;
     }
     return int(root);
@@ -431,8 +433,9 @@ std::array<Sirit::Id, 16> Builder::ReadyFlatBufferWords(const Ir::Inst& inst,
                                                         Sirit::Id byte_offset, u32 words,
                                                         bool uniform) {
     std::array<Sirit::Id, 16> out{};
+    const auto args = program_.Args(inst);
     if (ready_ == nullptr || !ready_->flat_roots || words < 2 || words > 16 ||
-        mem.resource_arg == Ir::NoArg || mem.resource_arg + 4u > inst.args.size() ||
+        mem.resource_arg == Ir::NoArg || mem.resource_arg + 4u > args.size() ||
         inst.imm >= plan_.node_slots.size() || ready_flat_buf_word_vars_[0].value == 0) {
         return out;
     }
@@ -446,9 +449,9 @@ std::array<Sirit::Id, 16> Builder::ReadyFlatBufferWords(const Ir::Inst& inst,
     const auto& vars = ready_flat_buf_word_vars_;
     // The sharp's own range, as the per-word reader computes it: records * stride (the 32-bit
     // multiplication of Gcn::Buffer::GetSize) or records alone for a zero stride.
-    const auto d0 = AsU32(Value(inst.args[mem.resource_arg]));
-    const auto d1 = AsU32(Value(inst.args[mem.resource_arg + 1]));
-    const auto records = AsU32(Value(inst.args[mem.resource_arg + 2]));
+    const auto d0 = AsU32(Value(args[mem.resource_arg]));
+    const auto d1 = AsU32(Value(args[mem.resource_arg + 1]));
+    const auto records = AsU32(Value(args[mem.resource_arg + 2]));
     const auto stride = module_.OpBitFieldUExtract(u32_type, d1, ConstU32(16), ConstU32(14));
     const auto size = module_.OpSelect(
         u32_type, module_.OpIEqual(b1, stride, ConstU32(0)), records,

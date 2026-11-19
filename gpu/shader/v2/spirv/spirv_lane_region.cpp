@@ -22,10 +22,11 @@ bool Builder::EmitLaneRegion(const Ir::Inst& inst) {
         return true; // the flagged merges stay selects there
     }
     if (inst.op == Ir::Op::LaneRegionBegin) {
-        if (inst.args.empty()) {
+        const auto args = program_.Args(inst);
+        if (args.empty()) {
             return Fail("lane_region", "no mask");
         }
-        const Sirit::Id mask = AsU64(Value(inst.args[0]));
+        const Sirit::Id mask = AsU64(Value(args[0]));
         const Sirit::Id lane = module_.OpUConvert(T(Basic::U64), SubgroupLane());
         const Sirit::Id bit = module_.OpBitwiseAnd(
             T(Basic::U64), module_.OpShiftRightLogical(T(Basic::U64), mask, lane), ConstU64(1));

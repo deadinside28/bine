@@ -114,8 +114,9 @@ bool Builder::EmitBufferAtomic(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     }
     const bool implicit = op == AtomicOp::Inc || op == AtomicOp::Dec;
     const u32 data_words = op == AtomicOp::CmpSwap ? 2u : implicit ? 0u : 1u;
+    const auto args = program_.Args(inst);
     if (data_words != 0 && (mem.data_arg == Ir::NoArg ||
-                            mem.data_arg + data_words > inst.args.size())) {
+                            mem.data_arg + data_words > args.size())) {
         return Fail("memory_payload", std::string(name));
     }
     const Sirit::Id address = BufferAddress(inst, mem);
@@ -144,7 +145,7 @@ bool Builder::EmitBufferAtomic(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     // level and needs no SPIR-V operand without the Vulkan memory model.
     const Sirit::Id scope = ConstU32(u32(spv::Scope::Device));
     const Sirit::Id semantics = ConstU32(0);
-    const auto value = [&](u32 arg) { return AsU32(Value(inst.args[mem.data_arg + arg])); };
+    const auto value = [&](u32 arg) { return AsU32(Value(args[mem.data_arg + arg])); };
     // A lane outside the wave's EXEC must not touch the buffer: its payload is the old
     // (undefined) register value, and an unguarded atomic adds that garbage to the counter.
     const std::vector<u32> results = MemResults(inst.imm);
@@ -214,20 +215,21 @@ bool Builder::EmitSharedAtomic(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         mem.name < program_.mem_names.size() ? std::string_view(program_.mem_names[mem.name])
                                              : std::string_view("?");
     AtomicOp op{};
+    const auto args = program_.Args(inst);
     if (stage_ != Stage::Compute || mem.size != 4 || (mem.flags & Ir::MemDual) != 0 ||
-        mem.address_arg == Ir::NoArg || mem.address_arg >= inst.args.size() ||
+        mem.address_arg == Ir::NoArg || mem.address_arg >= args.size() ||
         !ParseSharedAtomic(name, op)) {
         return Fail("shared_atomic", std::string(name));
     }
     const bool implicit = op == AtomicOp::Inc || op == AtomicOp::Dec;
     const u32 data_words = op == AtomicOp::CmpSwap ? 2u : implicit ? 0u : 1u;
     if (data_words != 0 && (mem.data_arg == Ir::NoArg ||
-                            mem.data_arg + data_words > inst.args.size())) {
+                            mem.data_arg + data_words > args.size())) {
         return Fail("memory_payload", std::string(name));
     }
     const Sirit::Id lds = LdsVar();
     const Sirit::Id address = module_.OpIAdd(
-        T(Basic::U32), AsU32(Value(inst.args[mem.address_arg])), ConstU32(mem.ds_offset));
+        T(Basic::U32), AsU32(Value(args[mem.address_arg])), ConstU32(mem.ds_offset));
     const Sirit::Id index =
         module_.OpShiftRightLogical(T(Basic::U32), address, ConstU32(2));
     const Sirit::Id pointer = module_.OpAccessChain(
@@ -236,7 +238,7 @@ bool Builder::EmitSharedAtomic(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     // S_BARRIER as the only cross-wave ordering the hardware offers.
     const Sirit::Id scope = ConstU32(u32(spv::Scope::Workgroup));
     const Sirit::Id semantics = ConstU32(0);
-    const auto value = [&](u32 arg) { return AsU32(Value(inst.args[mem.data_arg + arg])); };
+    const auto value = [&](u32 arg) { return AsU32(Value(args[mem.data_arg + arg])); };
     // A lane outside EXEC must not update LDS: the v2 register writeback leaves its payload at
     // the old (possibly undefined) value, which an unguarded atomic would write into the array.
     const std::vector<u32> results = MemResults(inst.imm);

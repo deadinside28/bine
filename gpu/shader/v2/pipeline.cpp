@@ -2,14 +2,20 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "shader/v2/pipeline.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <list>
+#include <mutex>
+#include <unordered_map>
 
+#include "common/hash.h"
 #include "shader/v2/cfg/cfg.h"
 #include "shader/v2/decode/decode.h"
 #include "shader/v2/ir/build.h"
 #include "shader/v2/ir/integer_interpolation.h"
+#include "shim/bb_env.h"
 
 namespace GcnV2 {
 
@@ -21,10 +27,25 @@ std::string Trim(std::string message, size_t limit = 120) {
     return message;
 }
 
+u64 HashCode64(std::span<const u32> code) noexcept {
+    u64 h = 0xcbf29ce484222325ull ^ u64(code.size());
+    for (const u32 w : code) {
+        h ^= u64(w);
+        h *= 0x100000001b3ull;
+    }
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ull;
+    h ^= h >> 27;
+    h *= 0x94d049bb133111ebull;
+    h ^= h >> 31;
+    return h;
+}
+
 /// Decode, CFG, IR and the plan: everything Translate needs before the draw's stage info can
 /// name the module's image types. Both Translate and BuildProgramPlan run this one sequence, so
 /// the plan the stage adapter resolved its T#s from is the plan the module is generated from.
-bool BuildFrontEnd(std::span<const u32> code, Translation& out) {
+bool BuildFrontEnd(std::span<const u32> code, FrontEnd& out) {
+    out.code.assign(code.begin(), code.end());
     const auto bytes =
         std::span<const u8>{reinterpret_cast<const u8*>(code.data()), code.size() * sizeof(u32)};
     std::vector<Inst> insts;
@@ -67,51 +88,161 @@ bool BuildFrontEnd(std::span<const u32> code, Translation& out) {
         return false;
     }
     out.plan = Plan::BuildPlan(out.ir);
+    out.ok = true;
     return true;
 }
+
+struct FrontEndKey {
+    u64 hash = 0;
+    size_t size = 0;
+
+    bool operator==(const FrontEndKey&) const noexcept = default;
+};
+
+struct FrontEndKeyHash {
+    size_t operator()(const FrontEndKey& key) const noexcept {
+        return size_t(HashCombine(key.hash, u64(key.size)));
+    }
+};
+
+struct FrontEndCache {
+    static constexpr size_t MaxEntries = 4096;
+    using List = std::list<std::shared_ptr<const FrontEnd>>;
+
+    std::mutex mutex;
+    List lru;
+    std::unordered_multimap<FrontEndKey, List::iterator, FrontEndKeyHash> index;
+    std::atomic<u64> hits{0};
+    std::atomic<u64> misses{0};
+};
+
+FrontEndCache& Cache() {
+    static FrontEndCache cache;
+    return cache;
+}
+
 } // namespace
+
+bool FrontEndCacheEnabled() {
+    return !bb_env_off("BB_V2_FRONTEND_CACHE");
+}
+
+std::shared_ptr<const FrontEnd> AcquireFrontEnd(std::span<const u32> code) {
+    FrontEndCache& cache = Cache();
+    if (!FrontEndCacheEnabled()) {
+        cache.misses.fetch_add(1, std::memory_order_relaxed);
+        auto fe = std::make_shared<FrontEnd>();
+        BuildFrontEnd(code, *fe);
+        return fe;
+    }
+
+    const FrontEndKey key{HashCode64(code), code.size()};
+    {
+        std::scoped_lock lock{cache.mutex};
+        const auto [first, last] = cache.index.equal_range(key);
+        for (auto it = first; it != last; ++it) {
+            const auto& entry = *it->second;
+            if (entry->code.size() == code.size() &&
+                std::equal(code.begin(), code.end(), entry->code.begin())) {
+                cache.lru.splice(cache.lru.begin(), cache.lru, it->second);
+                cache.hits.fetch_add(1, std::memory_order_relaxed);
+                return entry;
+            }
+        }
+    }
+
+    cache.misses.fetch_add(1, std::memory_order_relaxed);
+    auto built = std::make_shared<FrontEnd>();
+    BuildFrontEnd(code, *built);
+    std::shared_ptr<const FrontEnd> result = std::move(built);
+
+    {
+        std::scoped_lock lock{cache.mutex};
+        const auto [first, last] = cache.index.equal_range(key);
+        for (auto it = first; it != last; ++it) {
+            const auto& entry = *it->second;
+            if (entry->code.size() == code.size() &&
+                std::equal(code.begin(), code.end(), entry->code.begin())) {
+                cache.lru.splice(cache.lru.begin(), cache.lru, it->second);
+                return entry;
+            }
+        }
+        if (cache.lru.size() >= FrontEndCache::MaxEntries) {
+            const auto& victim = cache.lru.back();
+            const FrontEndKey victim_key{HashCode64(victim->code), victim->code.size()};
+            const auto [v_first, v_last] = cache.index.equal_range(victim_key);
+            auto victim_it = std::prev(cache.lru.end());
+            for (auto it = v_first; it != v_last; ++it) {
+                if (it->second == victim_it) {
+                    cache.index.erase(it);
+                    break;
+                }
+            }
+            cache.lru.pop_back();
+        }
+        cache.lru.push_front(result);
+        cache.index.emplace(key, cache.lru.begin());
+    }
+    return result;
+}
+
+FrontEndCacheStats GetFrontEndCacheStats() {
+    FrontEndCache& cache = Cache();
+    std::scoped_lock lock{cache.mutex};
+    return FrontEndCacheStats{
+        .hits = cache.hits.load(std::memory_order_relaxed),
+        .misses = cache.misses.load(std::memory_order_relaxed),
+        .entries = cache.lru.size(),
+    };
+}
+
+void ResetFrontEndCache() {
+    FrontEndCache& cache = Cache();
+    std::scoped_lock lock{cache.mutex};
+    cache.index.clear();
+    cache.lru.clear();
+    cache.hits.store(0, std::memory_order_relaxed);
+    cache.misses.store(0, std::memory_order_relaxed);
+}
 
 bool BuildProgramPlan(std::span<const u32> code, Plan::Plan& plan, std::string& reason,
                       std::string& detail, Spirv::Stage stage, bool* requires_wave64) {
-    Translation out;
-    if (!BuildFrontEnd(code, out)) {
+    const std::shared_ptr<const FrontEnd> fe = AcquireFrontEnd(code);
+    if (!fe->ok) {
         if (requires_wave64 != nullptr) {
             *requires_wave64 = true;
         }
-        reason = std::move(out.reason);
-        detail = std::move(out.detail);
+        reason = fe->reason;
+        detail = fe->detail;
         return false;
     }
     if (requires_wave64 != nullptr) {
-        *requires_wave64 = Plan::RequiresWave64(out.ir, out.plan, stage);
+        *requires_wave64 = Plan::RequiresWave64(fe->ir, fe->plan, stage);
     }
-    plan = std::move(out.plan);
+    plan = fe->plan;
     return true;
 }
 
 Translation Translate(std::span<const u32> code, Spirv::Stage stage,
-                      const Spirv::VertexExportMap* exports, u32 subgroup_size,
-                      const Spirv::ComputeInfo* compute, u32 user_data_binding,
-                      const Plan::BufferFormatFetcher* formats,
-                      const Spirv::GeometryInfo* geometry,
-                      const Spirv::VertexStageInfo* vertex,
-                      const Spirv::FragmentStageInfo* fragment, u32 user_data_mask,
-                      bool user_data_vertex, bool buffer_offsets,
-                      const Spirv::FloatModes* float_modes, const Inject::Program* injection,
-                      bool bindless, bool table, bool table_draw_id,
-                      const Spirv::TessellationInfo* tess, u64 program_hash,
-                      bool table_writable, bool table_fmt_null,
-                      const Spirv::ReadyInfo* ready) {
+                      const TranslateOptions& options) {
+    const std::shared_ptr<const FrontEnd> fe = AcquireFrontEnd(code);
     Translation out;
-    if (!BuildFrontEnd(code, out)) {
+    out.cfg = fe->cfg;
+    out.dominators = fe->dominators;
+    out.tree = fe->tree;
+    out.ir = fe->ir;
+    out.plan = fe->plan;
+    if (!fe->ok) {
+        out.reason = fe->reason;
+        out.detail = fe->detail;
         return out;
     }
     out.requires_wave64 = Plan::RequiresWave64(out.ir, out.plan, stage);
     // The Pascal integer-interpolation fix: before the plan analyses see the program, a truncation
     // of an interpolated fragment input gets the 1 + 2^-16 scale the old backend applies on hosts
     // without barycentrics. A stage that does not need it keeps its IR unchanged (and its hash).
-    if (stage == Spirv::Stage::Fragment && fragment != nullptr &&
-        fragment->integer_interpolation_fix) {
+    if (stage == Spirv::Stage::Fragment && options.fragment != nullptr &&
+        options.fragment->integer_interpolation_fix) {
         const u32 patched = Ir::ApplyIntegerInterpolationFix(out.ir);
         // The old backend's pass printed the same line for its first programs; it names the
         // program a scaled module belongs to when a run is read afterwards.
@@ -119,15 +250,15 @@ Translation Translate(std::span<const u32> code, Spirv::Stage stage,
             static std::atomic<u32> logged{0};
             if (logged.fetch_add(1) < 32) {
                 std::printf("Shader: v2 integer interpolation fix, %u truncations in %016llx\n",
-                            patched, static_cast<unsigned long long>(program_hash));
+                            patched, static_cast<unsigned long long>(options.program_hash));
             }
         }
     }
     out.motion = Plan::AnalyzeMotionPlan(out.ir, out.plan);
-    out.upscale = Plan::AnalyzeUpscale(out.ir, out.plan, stage, vertex, fragment);
-    if (formats != nullptr) {
+    out.upscale = Plan::AnalyzeUpscale(out.ir, out.plan, stage, options.vertex, options.fragment);
+    if (options.formats != nullptr) {
         std::string format_error;
-        if (!Plan::ResolveBufferFormats(out.plan, *formats, &format_error)) {
+        if (!Plan::ResolveBufferFormats(out.plan, *options.formats, &format_error)) {
             out.reason = "buffer_form";
             out.detail = Trim(format_error);
             return out;
@@ -137,37 +268,42 @@ Translation Translate(std::span<const u32> code, Spirv::Stage stage,
     // whose images are all plain 2D samples. The plan decides; the caller only asks for the mode.
     // The stage's specializations say which images keep their set-0 descriptor.
     out.bindless =
-        bindless && Spirv::BindlessCompatible(out.plan, stage,
-                                              fragment != nullptr ? &fragment->images : nullptr,
-                                              fragment != nullptr && fragment->bindless_all);
+        options.bindless &&
+        Spirv::BindlessCompatible(out.plan, stage,
+                                  options.fragment != nullptr ? &options.fragment->images : nullptr,
+                                  options.fragment != nullptr && options.fragment->bindless_all);
     // BB_V2_TABLE: the row replaces the push block and the V# descriptors. A mod injection owns
     // push offset 128 and is refused earlier; a compute module keeps its descriptors.
-    out.table = table && injection == nullptr && (stage == Spirv::Stage::Vertex ||
-                                                  stage == Spirv::Stage::Fragment) &&
-                Spirv::TableCompatible(out.plan, table_writable, table_fmt_null);
-    out.table_draw_id = out.table && table_draw_id;
+    out.table = options.table && options.injection == nullptr &&
+                (stage == Spirv::Stage::Vertex || stage == Spirv::Stage::Fragment) &&
+                Spirv::TableCompatible(out.plan, options.table_writable, options.table_fmt_null);
+    out.table_draw_id = out.table && options.table_draw_id;
     Spirv::BindlessInfo bindless_info = Spirv::BindlessInfoFor(out.plan);
     Spirv::Error error;
     if (!Spirv::Generate(out.ir, out.cfg, out.dominators, out.tree, out.plan, stage, out.spirv,
-                         &error, exports, subgroup_size, compute, geometry, tess,
-                         user_data_binding, vertex, fragment, user_data_mask, user_data_vertex,
-                         buffer_offsets, float_modes, injection,
+                         &error, options.exports, options.subgroup_size, options.compute,
+                         options.geometry, options.tess, options.user_data_binding, options.vertex,
+                         options.fragment, options.user_data_mask, options.user_data_vertex,
+                         options.buffer_offsets, options.float_modes, options.injection,
                          out.bindless ? &bindless_info : nullptr, out.table, out.table_draw_id,
-                         program_hash, ready, out.upscale.vs_role, &out.upscale)) {
+                         options.program_hash, options.ready, out.upscale.vs_role, &out.upscale)) {
         // If a writable V2Table module fails table guard/bounds lowering (for instance, a store
         // or atomic inside a loop header or past table row bounds), fall back to set-0
         // StorageBuffer descriptors for this program rather than refusing v2 translation.
-        if (out.table && (table_writable || error.reason == "table_loop_store")) {
+        if (out.table && (options.table_writable || error.reason == "table_loop_store")) {
             out.table = false;
             out.table_draw_id = false;
             out.spirv.clear();
             error = {};
             if (Spirv::Generate(out.ir, out.cfg, out.dominators, out.tree, out.plan, stage,
-                                out.spirv, &error, exports, subgroup_size, compute, geometry, tess,
-                                user_data_binding, vertex, fragment, user_data_mask,
-                                user_data_vertex, buffer_offsets, float_modes, injection,
+                                out.spirv, &error, options.exports, options.subgroup_size,
+                                options.compute, options.geometry, options.tess,
+                                options.user_data_binding, options.vertex, options.fragment,
+                                options.user_data_mask, options.user_data_vertex,
+                                options.buffer_offsets, options.float_modes, options.injection,
                                 out.bindless ? &bindless_info : nullptr, false, false,
-                                program_hash, ready, out.upscale.vs_role, &out.upscale)) {
+                                options.program_hash, options.ready, out.upscale.vs_role,
+                                &out.upscale)) {
                 out.uses_flat_ud = error.uses_flat_ud;
                 out.ok = true;
                 return out;

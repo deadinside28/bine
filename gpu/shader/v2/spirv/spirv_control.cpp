@@ -656,8 +656,8 @@ void Builder::PatchPhis() {
             if (it != split_values_.end() && record.phi_index < it->second.size()) {
                 value = it->second[record.phi_index];
             }
-        } else if (key < phi.incoming.size()) {
-            value = Value(phi.incoming[key]);
+        } else if (key < program_.Incoming(phi).size()) {
+            value = Value(program_.Incoming(phi)[key]);
         }
         if (value.value == 0) {
             value = Undef(TypeOf(phi.type));

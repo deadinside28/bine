@@ -382,7 +382,7 @@ bool Builder::MemorySupported(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     }
     case Ir::MemKind::Swizzle:
         // DS_SWIZZLE_B32 permutes lanes inside a 32-lane group; it touches no shared memory.
-        if (inst.args.empty()) {
+        if (program_.Args(inst).empty()) {
             return Fail("swizzle", "missing source operand");
         }
         return true;
@@ -709,8 +709,9 @@ bool Builder::CheckSupported() {
             }
             if (stage_ != Stage::Compute && subgroup_size_ == 32 && inst.op == Ir::Op::ReadLane) {
                 bool local = false;
-                if (inst.args.size() >= 2 && inst.args[1] < program_.values.size()) {
-                    const auto& value = program_.Value(inst.args[1]);
+                const auto args = program_.Args(inst);
+                if (args.size() >= 2 && args[1] < program_.values.size()) {
+                    const auto& value = program_.Value(args[1]);
                     if (value.kind == Ir::ValueKind::Inst && value.block < program_.blocks.size()) {
                         const auto& def = program_.blocks[value.block].insts[value.index];
                         local = def.op == Ir::Op::Const && (def.imm & 63u) < 32;

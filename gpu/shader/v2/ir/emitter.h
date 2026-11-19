@@ -45,7 +45,7 @@ public:
     [[nodiscard]] u32 ExtendValue(u32 value, Type want, bool sign);
 
     // --- node creation ------------------------------------------------------------------
-    u32 Emit(Op op, Type type, bool uniform, std::vector<u32> args, u32 imm = 0, u32 flags = 0,
+    u32 Emit(Op op, Type type, bool uniform, ArgList args, u32 imm = 0, u32 flags = 0,
              u32 pc = 0);
     u32 Const32(u32 bits, bool uniform = true);
     u32 Const64(u64 bits, bool uniform = true);
@@ -70,13 +70,13 @@ public:
     void EmitExportInst(const GcnV2::Inst& inst);
     void EmitInterpInst(const GcnV2::Inst& inst);
     /// Appends a typed node with its payload and returns the result value.
-    u32 AddMemory(const GcnV2::Inst& inst, MemInfo info, std::vector<u32> args, Type type,
+    u32 AddMemory(const GcnV2::Inst& inst, MemInfo info, ArgList args, Type type,
                   bool uniform);
     /// Appends a typed node without a result (stores, exports, cache operations).
-    void AddMemoryVoid(const GcnV2::Inst& inst, MemInfo info, std::vector<u32> args);
+    void AddMemoryVoid(const GcnV2::Inst& inst, MemInfo info, ArgList args);
     /// Defines `words` consecutive destination registers, one node per word.
     void DefineMemoryWords(const GcnV2::Inst& inst, const GcnV2::InstOperand& dst, MemInfo info,
-                           const std::vector<u32>& args, u32 words);
+                           ArgList args, u32 words);
 
     /// Unknown or deliberately unsupported ALU instruction: one opaque node per destination.
     void EmitFallback(const GcnV2::Inst& inst, const char* reason);

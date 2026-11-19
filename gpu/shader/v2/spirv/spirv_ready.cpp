@@ -122,8 +122,9 @@ bool Builder::IsLoweredStageInst(const Ir::Inst& inst, const Ir::MemInfo& mem) c
         return false;
     }
     if (stage_ == Stage::Hull && mem.kind == Ir::MemKind::BufferStore) {
-        return mem.soffset_arg != Ir::NoArg && mem.soffset_arg < inst.args.size() &&
-               TessFactorBuffer(inst.args[mem.soffset_arg]) &&
+        const auto args = program_.Args(inst);
+        return mem.soffset_arg != Ir::NoArg && mem.soffset_arg < args.size() &&
+               TessFactorBuffer(args[mem.soffset_arg]) &&
                (mem.flags & (Ir::MemIdxen | Ir::MemAddr64)) == 0;
     }
     if ((stage_ == Stage::Export || stage_ == Stage::Geometry) &&
@@ -1095,13 +1096,14 @@ std::array<Sirit::Id, 8> Builder::ReadyReadWide(Sirit::Id address, u32 words, bo
 std::array<Sirit::Id, 8> Builder::ReadySrtWords(const Ir::Inst& inst, const Ir::MemInfo& mem,
                                                 Sirit::Id offset, u32 words, bool uniform) {
     std::array<Sirit::Id, 8> out{};
+    const auto inst_args = program_.Args(inst);
     if (ready_read_vec_fn_.value == 0 || words < 2 || words > 8 ||
         mem.kind != Ir::MemKind::ScalarLoad || mem.resource_arg != Ir::NoArg ||
-        mem.address_arg == Ir::NoArg || mem.address_arg >= inst.args.size()) {
+        mem.address_arg == Ir::NoArg || mem.address_arg >= inst_args.size()) {
         return out;
     }
     const auto u64_type = T(Basic::U64);
-    const auto base = module_.OpBitwiseAnd(u64_type, AsU64(Value(inst.args[mem.address_arg])),
+    const auto base = module_.OpBitwiseAnd(u64_type, AsU64(Value(inst_args[mem.address_arg])),
                                           ConstU64(0xFFFFFFFFFFFFull));
     const auto address = module_.OpIAdd(u64_type, base, module_.OpUConvert(u64_type, offset));
     // BB_V2_READY_FLAT_ROOTS: a root SRT's run comes from the CPU-resolved device address. The
@@ -1123,15 +1125,16 @@ Sirit::Id Builder::ReadyLoad(const Ir::Inst& inst, const Ir::MemInfo& mem,
                             Sirit::Id offset, u32 bytes) {
     const auto u32_type = T(Basic::U32);
     const auto u64_type = T(Basic::U64);
+    const auto inst_args = program_.Args(inst);
     // A GCN scalar load's address and value are wave uniform. The descriptor-driven branch
     // below keeps the same rule: a traced V# and its soffset are scalar operands too.
     const bool uniform = mem.kind == Ir::MemKind::ScalarLoad;
     if (mem.kind == Ir::MemKind::ScalarLoad && mem.resource_arg == Ir::NoArg) {
-        if (mem.address_arg == Ir::NoArg || mem.address_arg >= inst.args.size()) {
+        if (mem.address_arg == Ir::NoArg || mem.address_arg >= inst_args.size()) {
             Fail("ready_address", "S_LOAD has no address");
             return ConstU32(0);
         }
-        const auto base = module_.OpBitwiseAnd(u64_type, AsU64(Value(inst.args[mem.address_arg])),
+        const auto base = module_.OpBitwiseAnd(u64_type, AsU64(Value(inst_args[mem.address_arg])),
                                               ConstU64(0xFFFFFFFFFFFFull));
         const auto address =
             module_.OpIAdd(u64_type, base, module_.OpUConvert(u64_type, offset));
@@ -1153,15 +1156,15 @@ Sirit::Id Builder::ReadyLoad(const Ir::Inst& inst, const Ir::MemInfo& mem,
         Fail("ready_dynamic", "load has no V# plan slot");
         return ConstU32(0);
     }
-    if (mem.resource_arg == Ir::NoArg || mem.resource_arg + 4u > inst.args.size()) {
+    if (mem.resource_arg == Ir::NoArg || mem.resource_arg + 4u > inst_args.size()) {
         Fail("ready_descriptor", "load has no four-word V# operand");
         return ConstU32(0);
     }
     // The plan identifies a resource, but its flattened provenance cannot represent a nested
     // SRT chain. The actual GCN descriptor operands already contain all SSA dereferences.
-    const auto d0 = AsU32(Value(inst.args[mem.resource_arg]));
-    const auto d1 = AsU32(Value(inst.args[mem.resource_arg + 1]));
-    const auto records = AsU32(Value(inst.args[mem.resource_arg + 2]));
+    const auto d0 = AsU32(Value(inst_args[mem.resource_arg]));
+    const auto d1 = AsU32(Value(inst_args[mem.resource_arg + 1]));
+    const auto records = AsU32(Value(inst_args[mem.resource_arg + 2]));
     const auto stride = module_.OpBitFieldUExtract(u32_type, d1, ConstU32(16), ConstU32(14));
     // Match Gcn::Buffer::GetSize, including its 32-bit multiplication semantics.
     const auto size = module_.OpSelect(u32_type,
@@ -1257,14 +1260,15 @@ Sirit::Id Builder::ReadyLoadImage(const Ir::Inst& inst, const Ir::MemInfo& mem, 
         Fail("ready_dynamic", "missing Ready T# table");
         return {};
     }
-    if (mem.resource_arg == Ir::NoArg || mem.resource_arg + 8u > inst.args.size()) {
+    const auto inst_args = program_.Args(inst);
+    if (mem.resource_arg == Ir::NoArg || mem.resource_arg + 8u > inst_args.size()) {
         Fail("ready_descriptor", "image op lacks 8-word T# operand");
         return {};
     }
     const Plan::Resource& resource = plan_.resources[slot];
     std::array<Sirit::Id, 9> args{};
     for (u32 i = 0; i < 8; ++i) {
-        args[i] = AsU32(Value(inst.args[mem.resource_arg + i]));
+        args[i] = AsU32(Value(inst_args[mem.resource_arg + i]));
     }
     const ImageSpecialization* spec = ImageSpec(resource.slot);
     args[8] = ConstU32(ReadyImageSpecKey(resource, spec));
@@ -1296,14 +1300,15 @@ Sirit::Id Builder::ReadyLoadSampler(const Ir::Inst& inst, const Ir::MemInfo& mem
         Fail("ready_dynamic", "missing Ready S# table");
         return {};
     }
-    if (mem.sampler_arg == Ir::NoArg || mem.sampler_arg + 4u > inst.args.size()) {
+    const auto inst_args = program_.Args(inst);
+    if (mem.sampler_arg == Ir::NoArg || mem.sampler_arg + 4u > inst_args.size()) {
         Fail("ready_descriptor", "sampler op lacks 4-word S# operand");
         return {};
     }
     const Plan::Resource& resource = plan_.resources[slot];
     std::array<Sirit::Id, 5> args{};
     for (u32 i = 0; i < 4; ++i) {
-        args[i] = AsU32(Value(inst.args[mem.sampler_arg + i]));
+        args[i] = AsU32(Value(inst_args[mem.sampler_arg + i]));
     }
     args[4] = ConstU32(
         ReadySamplerSpecKey(resource, SamplerSpec(resource.slot), SamplerAppliesSceneMipBias(slot)));

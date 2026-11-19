@@ -212,9 +212,10 @@ Sirit::Id Builder::LaneBit(u32 mask_value) {
 bool Builder::EmitAlu(const Ir::Block& block, const Ir::Inst& inst) {
     phase_ = "alu";
     const Sirit::Id type = TypeOf(inst.type);
-    const auto arg = [&](u32 index) { return Value(inst.args[index]); };
+    const auto args = program_.Args(inst);
+    const auto arg = [&](u32 index) { return Value(args[index]); };
     const auto need = [&](u32 count) {
-        if (inst.args.size() < count) {
+        if (args.size() < count) {
             return Fail("bad_operands", std::string(Ir::OpName(inst.op)));
         }
         return true;
@@ -252,7 +253,7 @@ bool Builder::EmitAlu(const Ir::Block& block, const Ir::Inst& inst) {
     };
     const auto float_arg = [&](u32 index) -> Sirit::Id {
         const Sirit::Id value = arg(index);
-        const Ir::Type source = program_.Value(inst.args[index]).type;
+        const Ir::Type source = program_.Value(args[index]).type;
         if (source == inst.type) {
             return value;
         }
@@ -349,8 +350,8 @@ bool Builder::EmitAlu(const Ir::Block& block, const Ir::Inst& inst) {
             return set(value);
         }
         if (inst.type == Ir::Type::B32) {
-            return set(IsLogical(program_.Value(inst.args[0]).type) ? BoolToU32(arg(0))
-                                                                   : AsU32(arg(0)));
+            return set(IsLogical(program_.Value(args[0]).type) ? BoolToU32(arg(0))
+                                                               : AsU32(arg(0)));
         }
         return Fail("extend_type", Ir::TypeName(inst.type));
     }
@@ -513,7 +514,7 @@ bool Builder::EmitAlu(const Ir::Block& block, const Ir::Inst& inst) {
         // V_CMP_CLASS_F32's class operand is a 10-bit mask: sNaN, qNaN, -inf, -normal,
         // -subnormal, -0, +0, +subnormal, +normal, +inf. There is no SPIR-V OpClass, so the
         // mask is rebuilt from the IEEE fields of the source bits, exactly as ir/interp.cpp does.
-        if (program_.Value(inst.args[0]).type == Ir::Type::F64) {
+        if (program_.Value(args[0]).type == Ir::Type::F64) {
             return Fail("alu_op", "FPClass F64");
         }
         const Sirit::Id word_type = T(Basic::U32);
@@ -583,8 +584,8 @@ bool Builder::EmitAlu(const Ir::Block& block, const Ir::Inst& inst) {
     case Ir::Op::ICmp: {
         if (!need(2)) return false;
         const bool signed_op = (inst.flags & Ir::FlagSigned) != 0;
-        const bool wide = program_.Value(inst.args[0]).type == Ir::Type::B64 ||
-                          program_.Value(inst.args[1]).type == Ir::Type::B64;
+        const bool wide = program_.Value(args[0]).type == Ir::Type::B64 ||
+                          program_.Value(args[1]).type == Ir::Type::B64;
         Sirit::Id component{};
         if (wide) {
             component = signed_op ? T(Basic::I64) : T(Basic::U64);
@@ -614,13 +615,13 @@ bool Builder::EmitAlu(const Ir::Block& block, const Ir::Inst& inst) {
             };
             u64 bits = 1;
             u32 width = 0;
-            if (inst.args[0] < wave_masks_.size() && wave_masks_[inst.args[0]] &&
+            if (args[0] < wave_masks_.size() && wave_masks_[args[0]] &&
                 ConstantOf(b, bits, width) && bits == 0) {
-                a = clip(inst.args[0], a);
+                a = clip(args[0], a);
             }
-            if (inst.args[1] < wave_masks_.size() && wave_masks_[inst.args[1]] &&
+            if (args[1] < wave_masks_.size() && wave_masks_[args[1]] &&
                 ConstantOf(a, bits, width) && bits == 0) {
-                b = clip(inst.args[1], b);
+                b = clip(args[1], b);
             }
         }
         Sirit::Id result{};
@@ -729,7 +730,7 @@ bool Builder::EmitAlu(const Ir::Block& block, const Ir::Inst& inst) {
         return set(module_.OpBitReverse(type, arg(0)));
     case Ir::Op::BitCount: {
         if (!need(1)) return false;
-        if (program_.Value(inst.args[0]).type == Ir::Type::B64) {
+        if (program_.Value(args[0]).type == Ir::Type::B64) {
             const Sirit::Id count = module_.OpBitCount(T(Basic::U64), AsU64(arg(0)));
             return set(module_.OpUConvert(T(Basic::U32), count));
         }
@@ -737,7 +738,7 @@ bool Builder::EmitAlu(const Ir::Block& block, const Ir::Inst& inst) {
     }
     case Ir::Op::FindLsb: {
         if (!need(1)) return false;
-        if (program_.Value(inst.args[0]).type == Ir::Type::B64) {
+        if (program_.Value(args[0]).type == Ir::Type::B64) {
             const Sirit::Id found = module_.OpFindILsb(T(Basic::U64), AsU64(arg(0)));
             return set(module_.OpUConvert(T(Basic::U32), found));
         }
@@ -745,7 +746,7 @@ bool Builder::EmitAlu(const Ir::Block& block, const Ir::Inst& inst) {
     }
     case Ir::Op::FindMsb: {
         if (!need(1)) return false;
-        if (program_.Value(inst.args[0]).type == Ir::Type::B64) {
+        if (program_.Value(args[0]).type == Ir::Type::B64) {
             const Sirit::Id found = module_.OpFindUMsb(T(Basic::U64), AsU64(arg(0)));
             return set(module_.OpUConvert(T(Basic::U32), found));
         }
@@ -753,7 +754,7 @@ bool Builder::EmitAlu(const Ir::Block& block, const Ir::Inst& inst) {
     }
     case Ir::Op::FindSMsb: {
         if (!need(1)) return false;
-        if (program_.Value(inst.args[0]).type == Ir::Type::B64) {
+        if (program_.Value(args[0]).type == Ir::Type::B64) {
             const Sirit::Id found = module_.OpFindSMsb(T(Basic::U64), AsU64(arg(0)));
             return set(module_.OpUConvert(T(Basic::U32), found));
         }
@@ -825,7 +826,7 @@ bool Builder::EmitAlu(const Ir::Block& block, const Ir::Inst& inst) {
             // before it (spirv_lane_region.cpp).
             return set(module_.OpPhi(type, arg(1), region_tail_, arg(2), region_header_));
         }
-        const Sirit::Id condition = LaneBit(inst.args[0]);
+        const Sirit::Id condition = LaneBit(args[0]);
         if (inst.op == Ir::Op::LaneMask) {
             return set(condition);
         }
@@ -907,7 +908,7 @@ bool Builder::EmitAlu(const Ir::Block& block, const Ir::Inst& inst) {
         // pick lane 0: a waterfall loop (one tile or material per pass) would then process the
         // first lane's value for every pass. The lane comes from EXEC and the shuffle reads it;
         // the ballot of the running invocations keeps it inside the wave the host launched.
-        const bool first_from_exec = inst.op == Ir::Op::ReadFirstLane && inst.args.size() >= 2;
+        const bool first_from_exec = inst.op == Ir::Op::ReadFirstLane && args.size() >= 2;
         if (first_from_exec) {
             module_.AddCapability(spv::Capability::GroupNonUniformShuffle);
         }

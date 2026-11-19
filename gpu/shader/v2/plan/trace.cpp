@@ -22,16 +22,17 @@ bool ConstBits(const Ir::Program& program, u32 value, u64& bits) {
         return false;
     }
     const Ir::Inst& inst = program.blocks[info.block].insts[info.index];
+    const auto args = program.Args(inst);
     switch (inst.op) {
     case Op::Const:
         bits = inst.imm;
         return true;
     case Op::Copy:
     case Op::Bitcast:
-        return !inst.args.empty() && ConstBits(program, inst.args[0], bits);
+        return !args.empty() && ConstBits(program, args[0], bits);
     case Op::Lo32: {
         u64 wide = 0;
-        if (!inst.args.empty() && ConstBits(program, inst.args[0], wide)) {
+        if (!args.empty() && ConstBits(program, args[0], wide)) {
             bits = u32(wide);
             return true;
         }
@@ -39,7 +40,7 @@ bool ConstBits(const Ir::Program& program, u32 value, u64& bits) {
     }
     case Op::Hi32: {
         u64 wide = 0;
-        if (!inst.args.empty() && ConstBits(program, inst.args[0], wide)) {
+        if (!args.empty() && ConstBits(program, args[0], wide)) {
             bits = wide >> 32;
             return true;
         }
@@ -48,8 +49,8 @@ bool ConstBits(const Ir::Program& program, u32 value, u64& bits) {
     case Op::Make64: {
         u64 lo = 0;
         u64 hi = 0;
-        if (inst.args.size() == 2 && ConstBits(program, inst.args[0], lo) &&
-            ConstBits(program, inst.args[1], hi)) {
+        if (args.size() == 2 && ConstBits(program, args[0], lo) &&
+            ConstBits(program, args[1], hi)) {
             bits = lo | (hi << 32);
             return true;
         }
@@ -152,7 +153,7 @@ Origin Tracer::Combine(const Origin& first, const Origin& next, bool& ok) const 
     return result;
 }
 
-Origin Tracer::TraceDwords(const std::vector<u32>& args, u32 first, u32 count, bool& ok,
+Origin Tracer::TraceDwords(std::span<const u32> args, u32 first, u32 count, bool& ok,
                            std::vector<Origin>* details) {
     ok = true;
     if (count == 0 || first == Ir::NoArg || first >= args.size() ||
@@ -214,23 +215,24 @@ Origin Tracer::TraceLane(u32 value, u32 lane, u32 depth) {
         return Dynamic(DynamicReason::Vgpr);
     }
     const Ir::Inst& inst = program.blocks[info.block].insts[info.index];
+    const auto args = program.Args(inst);
     if (inst.op == Op::Copy || inst.op == Op::Bitcast) {
-        return inst.args.empty() ? Dynamic(DynamicReason::Vgpr)
-                                 : TraceLane(inst.args[0], lane, depth + 1);
+        return args.empty() ? Dynamic(DynamicReason::Vgpr)
+                            : TraceLane(args[0], lane, depth + 1);
     }
-    if (inst.op != Op::WriteLane || inst.args.size() < 3) {
+    if (inst.op != Op::WriteLane || args.size() < 3) {
         return Dynamic(DynamicReason::Vgpr);
     }
     u64 index = 0;
-    if (!ConstBits(program, inst.args[2], index)) {
+    if (!ConstBits(program, args[2], index)) {
         return Dynamic(DynamicReason::Vgpr); // a dynamic write may overwrite any lane
     }
     // V_WRITELANE_B32 and V_READLANE_B32 use the low six bits of the lane index (see
     // ir/interp.cpp and spirv_alu.cpp), so 64 writes lane 0, not another lane.
     if ((u32(index) & 63) == lane) {
-        return Trace(inst.args[1]);
+        return Trace(args[1]);
     }
-    return TraceLane(inst.args[0], lane, depth + 1);
+    return TraceLane(args[0], lane, depth + 1);
 }
 
 Origin Tracer::TraceImpl(u32 value) {
@@ -250,13 +252,14 @@ Origin Tracer::TraceImpl(u32 value) {
     }
     if (info.kind == ValueKind::Phi) {
         const Ir::Phi& phi = program.blocks[info.block].phis[info.index];
+        const auto phi_incoming = program.Incoming(phi);
         Origin result = Dynamic(DynamicReason::Missing);
         bool have = false;
         for (const u32 cfg_pred : predecessors[info.block]) {
-            if (cfg_pred >= phi.incoming.size()) {
+            if (cfg_pred >= phi_incoming.size()) {
                 continue;
             }
-            const u32 incoming = phi.incoming[cfg_pred];
+            const u32 incoming = phi_incoming[cfg_pred];
             if (incoming == Ir::NoValue) {
                 continue;
             }
@@ -290,8 +293,9 @@ Origin Tracer::TraceImpl(u32 value) {
     }
 
     const Ir::Inst& inst = program.blocks[info.block].insts[info.index];
-    const auto arg = [&inst](u32 i) {
-        return i < inst.args.size() ? inst.args[i] : Ir::NoValue;
+    const auto args = program.Args(inst);
+    const auto arg = [args](u32 i) {
+        return i < args.size() ? args[i] : Ir::NoValue;
     };
     switch (inst.op) {
     case Op::Copy:

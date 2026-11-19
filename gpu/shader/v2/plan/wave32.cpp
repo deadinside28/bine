@@ -92,8 +92,9 @@ bool RequiresWave64(const Ir::Program& program, const Plan& plan,
                 return true;
             }
             const Ir::MemInfo* mem = is_mem ? &program.mem[inst.imm] : nullptr;
-            for (u32 arg_idx = 0; arg_idx < inst.args.size(); ++arg_idx) {
-                const u32 arg_id = inst.args[arg_idx];
+            const auto args = program.Args(inst);
+            for (u32 arg_idx = 0; arg_idx < args.size(); ++arg_idx) {
+                const u32 arg_id = args[arg_idx];
                 if (arg_id >= program.values.size()) {
                     continue;
                 }

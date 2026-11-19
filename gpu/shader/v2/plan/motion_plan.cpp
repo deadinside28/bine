@@ -28,16 +28,17 @@ bool ConstBits(const Ir::Program& program, u32 value, u64& bits, u32 depth = 0) 
         return false;
     }
     const Ir::Inst& inst = program.blocks[info.block].insts[info.index];
+    const auto args = program.Args(inst);
     switch (inst.op) {
     case Op::Const:
         bits = inst.imm;
         return true;
     case Op::Copy:
     case Op::Bitcast:
-        return !inst.args.empty() && ConstBits(program, inst.args[0], bits, depth + 1);
+        return !args.empty() && ConstBits(program, args[0], bits, depth + 1);
     case Op::Lo32: {
         u64 wide = 0;
-        if (!inst.args.empty() && ConstBits(program, inst.args[0], wide, depth + 1)) {
+        if (!args.empty() && ConstBits(program, args[0], wide, depth + 1)) {
             bits = u32(wide);
             return true;
         }
@@ -45,7 +46,7 @@ bool ConstBits(const Ir::Program& program, u32 value, u64& bits, u32 depth = 0) 
     }
     case Op::Hi32: {
         u64 wide = 0;
-        if (!inst.args.empty() && ConstBits(program, inst.args[0], wide, depth + 1)) {
+        if (!args.empty() && ConstBits(program, args[0], wide, depth + 1)) {
             bits = wide >> 32;
             return true;
         }
@@ -55,10 +56,10 @@ bool ConstBits(const Ir::Program& program, u32 value, u64& bits, u32 depth = 0) 
         // V_MUL_U32_U24 and friends take the low 24 bits of both operands: a record stride
         // multiplied through them is still a constant.
         u64 source = 0, offset = 0, width = 0;
-        if (inst.args.size() == 3 && (inst.flags & Ir::FlagSigned) == 0 &&
-            ConstBits(program, inst.args[0], source, depth + 1) &&
-            ConstBits(program, inst.args[1], offset, depth + 1) &&
-            ConstBits(program, inst.args[2], width, depth + 1) && offset < 32 && width <= 32) {
+        if (args.size() == 3 && (inst.flags & Ir::FlagSigned) == 0 &&
+            ConstBits(program, args[0], source, depth + 1) &&
+            ConstBits(program, args[1], offset, depth + 1) &&
+            ConstBits(program, args[2], width, depth + 1) && offset < 32 && width <= 32) {
             bits = width == 0 ? 0 : (u32(source) >> offset) & u32(0xFFFFFFFFull >> (32 - width));
             return true;
         }
@@ -67,8 +68,8 @@ bool ConstBits(const Ir::Program& program, u32 value, u64& bits, u32 depth = 0) 
     case Op::Make64: {
         u64 lo = 0;
         u64 hi = 0;
-        if (inst.args.size() == 2 && ConstBits(program, inst.args[0], lo, depth + 1) &&
-            ConstBits(program, inst.args[1], hi, depth + 1)) {
+        if (args.size() == 2 && ConstBits(program, args[0], lo, depth + 1) &&
+            ConstBits(program, args[1], hi, depth + 1)) {
             bits = lo | (hi << 32);
             return true;
         }
@@ -132,10 +133,11 @@ std::vector<u32> PositionDistances(const Ir::Program& program) {
             if (mem.kind != MemKind::Export || mem.exp_target != 12 || mem.exp_en == 0) {
                 continue;
             }
+            const auto args = program.Args(inst);
             for (u32 i = 0; i < mem.data_words; ++i) {
                 const u32 arg = mem.data_arg + i;
-                if (arg < inst.args.size() && inst.args[arg] != Ir::NoValue) {
-                    const u32 value = inst.args[arg];
+                if (arg < args.size() && args[arg] != Ir::NoValue) {
+                    const u32 value = args[arg];
                     if (distance[value] != 0) {
                         distance[value] = 0;
                         queue.push_back(value);
@@ -154,11 +156,11 @@ std::vector<u32> PositionDistances(const Ir::Program& program) {
             }
         };
         if (const Ir::Inst* inst = Producer(program, value)) {
-            for (const u32 arg : inst->args) {
+            for (const u32 arg : program.Args(*inst)) {
                 push(arg);
             }
         } else if (const Ir::Phi* phi = PhiOf(program, value)) {
-            for (const u32 incoming : phi->incoming) {
+            for (const u32 incoming : program.Incoming(*phi)) {
                 push(incoming);
             }
         }
@@ -206,7 +208,7 @@ IndexTrace TraceIndexImpl(const Ir::Program& program, u32 value, u32 depth) {
             return {};
         }
         IndexTrace first;
-        for (const u32 incoming : phi->incoming) {
+        for (const u32 incoming : program.Incoming(*phi)) {
             if (incoming == Ir::NoValue) {
                 continue;
             }
@@ -227,6 +229,7 @@ IndexTrace TraceIndexImpl(const Ir::Program& program, u32 value, u32 depth) {
         return {};
     }
     const Ir::Inst& inst = program.blocks[info.block].insts[info.index];
+    const auto args = program.Args(inst);
     switch (inst.op) {
     case Op::Copy:
     case Op::Bitcast:
@@ -236,10 +239,10 @@ IndexTrace TraceIndexImpl(const Ir::Program& program, u32 value, u32 depth) {
     case Op::Bfe:
     case Op::Bfi:
     case Op::And:
-        return inst.args.empty() ? IndexTrace{} : TraceIndexImpl(program, inst.args[0], depth + 1);
+        return args.empty() ? IndexTrace{} : TraceIndexImpl(program, args[0], depth + 1);
     case Op::Make64: {
         IndexTrace trace;
-        for (const u32 arg : inst.args) {
+        for (const u32 arg : args) {
             const IndexTrace part = TraceIndexImpl(program, arg, depth + 1);
             if (part.origin != IndexOrigin::None) {
                 trace = part;
@@ -248,15 +251,15 @@ IndexTrace TraceIndexImpl(const Ir::Program& program, u32 value, u32 depth) {
         return trace;
     }
     case Op::IMul: {
-        if (inst.args.size() != 2) {
+        if (args.size() != 2) {
             return {};
         }
         u32 constant = 0;
         u32 other = Ir::NoValue;
-        if (ConstU32(program, inst.args[0], constant)) {
-            other = inst.args[1];
-        } else if (ConstU32(program, inst.args[1], constant)) {
-            other = inst.args[0];
+        if (ConstU32(program, args[0], constant)) {
+            other = args[1];
+        } else if (ConstU32(program, args[1], constant)) {
+            other = args[0];
         } else {
             return {IndexOrigin::Unknown, 0};
         }
@@ -271,14 +274,14 @@ IndexTrace TraceIndexImpl(const Ir::Program& program, u32 value, u32 depth) {
         return trace;
     }
     case Op::Shl: {
-        if (inst.args.size() != 2) {
+        if (args.size() != 2) {
             return {};
         }
         u32 shift = 0;
-        if (!ConstU32(program, inst.args[1], shift)) {
+        if (!ConstU32(program, args[1], shift)) {
             return {IndexOrigin::Unknown, 0};
         }
-        IndexTrace trace = TraceIndexImpl(program, inst.args[0], depth + 1);
+        IndexTrace trace = TraceIndexImpl(program, args[0], depth + 1);
         if (shift == 6) {
             trace.stride = 64;
         }
@@ -287,7 +290,7 @@ IndexTrace TraceIndexImpl(const Ir::Program& program, u32 value, u32 depth) {
     case Op::IAdd:
     case Op::ISub: {
         IndexTrace trace;
-        for (const u32 arg : inst.args) {
+        for (const u32 arg : args) {
             trace = TraceIndexImpl(program, arg, depth + 1);
             if (trace.origin == IndexOrigin::Instance || trace.origin == IndexOrigin::Attribute ||
                 trace.origin == IndexOrigin::Vertex) {
@@ -410,17 +413,18 @@ MotionPlan AnalyzeMotionPlan(const Ir::Program& program, const Plan& plan) {
             if (constant && resource.kind != ResourceKind::Constant) {
                 continue;
             }
+            const auto args = program.Args(inst);
             // An indexed access is a palette/instance lookup, not a matrix row at a fixed
             // offset. It is classified below; the fixed matrix coverage ignores it. A dynamic
             // scalar offset without an index cannot be classified and is left out.
             if ((mem.flags & (Ir::MemIdxen | Ir::MemOffen | Ir::MemAddr64)) != 0) {
                 IndexedSite site{&inst, &mem, slot, {}, distance[inst.result]};
                 if ((mem.flags & Ir::MemIdxen) != 0 && mem.index_arg != Ir::NoArg &&
-                    mem.index_arg < inst.args.size()) {
-                    site.index = TraceIndex(program, inst.args[mem.index_arg]);
+                    mem.index_arg < args.size()) {
+                    site.index = TraceIndex(program, args[mem.index_arg]);
                 } else if ((mem.flags & Ir::MemOffen) != 0 && mem.address_arg != Ir::NoArg &&
-                           mem.address_arg < inst.args.size()) {
-                    site.index = TraceIndex(program, inst.args[mem.address_arg]);
+                           mem.address_arg < args.size()) {
+                    site.index = TraceIndex(program, args[mem.address_arg]);
                 }
                 indexed.push_back(site);
                 continue;
@@ -428,11 +432,11 @@ MotionPlan AnalyzeMotionPlan(const Ir::Program& program, const Plan& plan) {
             u64 offset = mem.offset;
             bool foldable = true;
             const auto add = [&](u8 arg_index) {
-                if (arg_index == Ir::NoArg || arg_index >= inst.args.size()) {
+                if (arg_index == Ir::NoArg || arg_index >= args.size()) {
                     return;
                 }
                 u64 value = 0;
-                if (!ConstBits(program, inst.args[arg_index], value)) {
+                if (!ConstBits(program, args[arg_index], value)) {
                     foldable = false;
                     return;
                 }
