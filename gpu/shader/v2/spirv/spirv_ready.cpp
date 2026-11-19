@@ -177,7 +177,10 @@ bool Builder::CheckReady() {
     // are instruction bits (not draw state), so the module decodes them at run time and the
     // Ready key stays content-independent. Writes, stores, atomics, BUFFER_*_FORMAT_* (the
     // format comes from the draw's V#) and formats the decoder does not lower stay refusals.
+    // BB_V2_READY_FORMATTED lifts the BUFFER_*_FORMAT_* read: the module decodes the draw's
+    // V#[3] at run time too, so the read is admitted with every write/store/atomic still out.
     const bool ready_typed = bb_env_on("BB_V2_READY_TYPED") != 0;
+    const bool ready_formatted = ready_->allow_formatted;
     for (const auto& resource : plan_.resources) {
         if (resource.kind == Plan::ResourceKind::Constant) {
             continue; // S_LOAD addresses are evaluated from SSA, including nested SRT pointers.
@@ -195,8 +198,9 @@ bool Builder::CheckReady() {
                             "v#-words=" + std::to_string(resource.source_count));
             }
             const u32 typed_mask = ready_typed ? 0u : u32(Plan::UsageTyped);
+            const u32 formatted_mask = ready_formatted ? 0u : u32(Plan::UsageFormatted);
             const u32 bad_usage = resource.usage & (Plan::UsageWrite | Plan::UsageStore |
-                                                    Plan::UsageAtomic | Plan::UsageFormatted |
+                                                    Plan::UsageAtomic | formatted_mask |
                                                     typed_mask);
             if (bad_usage != 0) {
                 const char* const cls =
@@ -266,6 +270,26 @@ bool Builder::CheckReady() {
                     return Fail("ready_resource",
                                 "v#-typed dfmt=" + std::to_string(mem.dfmt) +
                                     " nfmt=" + std::to_string(mem.nfmt));
+                }
+            }
+            if (ready_formatted && (mem.flags & Ir::MemTyped) == 0 &&
+                (mem.flags & Ir::MemFormatted) != 0) {
+                // The descriptor's format is only known at draw time, so the module carries the
+                // runtime decoder; there is no per-format admission to make here. A TFE status
+                // word has no Ready lowering, and the emitter would reach it as a format
+                // component: refuse the program instead of failing mid-module with buffer_form.
+                // A formatted store/atomic was already refused by the resource's usage.
+                if ((mem.flags & Ir::MemTfe) != 0) {
+                    return Fail("ready_resource", "v#-formatted tfe");
+                }
+                // An LDS MUBUF has no guest address; the emitter would only refuse it later as
+                // buffer_form, which is not a Ready refusal class.
+                if ((mem.flags & Ir::MemLds) != 0) {
+                    return Fail("ready_resource", "v#-formatted lds");
+                }
+                if (mem.kind != Ir::MemKind::BufferLoad) {
+                    return Fail("ready_resource",
+                                std::string("v#-formatted ") + MemKindLabel(mem.kind));
                 }
             }
             const bool is_image_op = mem.kind == Ir::MemKind::ImageSample ||
