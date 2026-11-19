@@ -67,7 +67,6 @@ bool BuildFrontEnd(std::span<const u32> code, Translation& out) {
         return false;
     }
     out.plan = Plan::BuildPlan(out.ir);
-    out.requires_wave64 = Plan::RequiresWave64(out.ir, out.plan);
     return true;
 }
 } // namespace

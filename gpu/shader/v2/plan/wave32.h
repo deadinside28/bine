@@ -17,7 +17,7 @@ namespace GcnV2::Plan {
 /// wavefront, and false only when every operation in the program is provably independent of the
 /// subgroup width (safe to compile and execute with requiredSubgroupSize = 32).
 [[nodiscard]] bool RequiresWave64(const Ir::Program& program, const Plan& plan,
-                                  Spirv::Stage stage = Spirv::Stage::Fragment) noexcept;
+                                  Spirv::Stage stage) noexcept;
 
 } // namespace GcnV2::Plan
 
