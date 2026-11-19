@@ -7,7 +7,7 @@
 
 namespace GcnV2::Ir {
 
-u32 Emitter::AddMemory(const GcnV2::Inst& inst, MemInfo info, std::vector<u32> args, Type type,
+u32 Emitter::AddMemory(const GcnV2::Inst& inst, MemInfo info, ArgList args, Type type,
                        bool uniform) {
     info.name = u16(program.mem_names.size());
     program.mem_names.emplace_back(inst.name);
@@ -16,21 +16,21 @@ u32 Emitter::AddMemory(const GcnV2::Inst& inst, MemInfo info, std::vector<u32> a
     // A node without sibling result words is a group of one; DefineMemoryWords overwrites this
     // with the first word's payload index for the nodes of a multi-word instruction.
     program.mem[payload].group = payload;
-    return program.AddInst(*block, MemOpcode(info.kind), type, uniform, std::move(args), payload,
+    return program.AddInst(*block, MemOpcode(info.kind), type, uniform, args, payload,
                            0, current_pc);
 }
 
-void Emitter::AddMemoryVoid(const GcnV2::Inst& inst, MemInfo info, std::vector<u32> args) {
+void Emitter::AddMemoryVoid(const GcnV2::Inst& inst, MemInfo info, ArgList args) {
     info.name = u16(program.mem_names.size());
     program.mem_names.emplace_back(inst.name);
     program.mem.push_back(info);
     const u32 payload = u32(program.mem.size() - 1);
     program.mem[payload].group = payload;
-    program.AddVoid(*block, MemOpcode(info.kind), std::move(args), payload, 0, current_pc);
+    program.AddVoid(*block, MemOpcode(info.kind), args, payload, 0, current_pc);
 }
 
 void Emitter::DefineMemoryWords(const GcnV2::Inst& inst, const GcnV2::InstOperand& dst,
-                                MemInfo info, const std::vector<u32>& args, u32 words) {
+                                MemInfo info, ArgList args, u32 words) {
     if (words == 0) {
         // A legal zero-result access (e.g. MIMG with dmask 0) still has to appear as a typed
         // node, otherwise ir-check's decoded/typed accounting reports it as unrouted.

@@ -323,7 +323,7 @@ void Emitter::RenameBlock(u32 cfg_block) {
             continue;
         }
         for (Phi& phi : program.blocks[target].phis) {
-            phi.incoming[cfg_block] = EnsureType(ValueOfVar(phi.var), phi.type);
+            program.MutableIncoming(phi)[cfg_block] = EnsureType(ValueOfVar(phi.var), phi.type);
         }
     }
 
@@ -342,7 +342,7 @@ void Emitter::RenameBlock(u32 cfg_block) {
 void Emitter::FinishPhis() {
     for (Block& ir_block : program.blocks) {
         for (Phi& phi : ir_block.phis) {
-            for (u32& incoming : phi.incoming) {
+            for (u32& incoming : program.MutableIncoming(phi)) {
                 if (incoming == NoValue) {
                     incoming = program.Undef(phi.type, phi.uniform);
                 }

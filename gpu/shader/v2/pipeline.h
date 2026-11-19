@@ -5,6 +5,7 @@
 // program the shadow validated is not the program the game would bind.
 #pragma once
 
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
@@ -26,6 +27,63 @@ namespace GcnV2 {
 namespace Inject {
 struct Program;
 }
+
+/// Stage- and specialization-independent front-end output of one guest GCN program:
+/// decode, CFG, dominator tree, structured control-flow tree, SSA IR, and resource plan.
+struct FrontEnd {
+    bool ok = false;
+    std::string reason;
+    std::string detail;
+    std::vector<u32> code;
+    Cfg::Program cfg;
+    Cfg::Dominators dominators;
+    Cfg::Tree tree;
+    Ir::Program ir;
+    Plan::Plan plan;
+};
+
+struct FrontEndCacheStats {
+    u64 hits = 0;
+    u64 misses = 0;
+    size_t entries = 0;
+};
+
+/// True when BB_V2_FRONTEND_CACHE is enabled (default 1; =0 disables caching).
+[[nodiscard]] bool FrontEndCacheEnabled();
+
+/// Acquires the FrontEnd for `code` (from the bounded thread-safe cache when enabled, or freshly
+/// built when BB_V2_FRONTEND_CACHE=0).
+[[nodiscard]] std::shared_ptr<const FrontEnd> AcquireFrontEnd(std::span<const u32> code);
+
+/// Current hit/miss counters and live entry count of the FrontEnd cache.
+[[nodiscard]] FrontEndCacheStats GetFrontEndCacheStats();
+
+/// Clears all entries and resets the hit/miss counters of the FrontEnd cache.
+void ResetFrontEndCache();
+
+struct TranslateOptions {
+    const Spirv::VertexExportMap* exports = nullptr;
+    u32 subgroup_size = 0;
+    const Spirv::ComputeInfo* compute = nullptr;
+    u32 user_data_binding = 65535;
+    const Plan::BufferFormatFetcher* formats = nullptr;
+    const Spirv::GeometryInfo* geometry = nullptr;
+    const Spirv::VertexStageInfo* vertex = nullptr;
+    const Spirv::FragmentStageInfo* fragment = nullptr;
+    u32 user_data_mask = 0;
+    bool user_data_vertex = false;
+    bool buffer_offsets = true;
+    const Spirv::FloatModes* float_modes = nullptr;
+    const Inject::Program* injection = nullptr;
+    bool bindless = false;
+    bool table = false;
+    bool table_draw_id = false;
+    const Spirv::TessellationInfo* tess = nullptr;
+    u64 program_hash = 0;
+    bool table_writable = false;
+    bool table_fmt_null = false;
+    const Spirv::ReadyInfo* ready = nullptr;
+};
 
 struct Translation {
     bool ok = false;
@@ -85,24 +143,45 @@ struct Translation {
 /// `program_hash` (non-zero) is written into the module's OpSource as the stable program name
 /// `GCN_<stage>_<16 hex>`; it names a mod target independently of the module revision.
 [[nodiscard]] Translation Translate(std::span<const u32> code, Spirv::Stage stage,
-                                    const Spirv::VertexExportMap* exports = nullptr,
-                                    u32 subgroup_size = 0,
-                                    const Spirv::ComputeInfo* compute = nullptr,
-                                    u32 user_data_binding = 65535,
-                                    const Plan::BufferFormatFetcher* formats = nullptr,
-                                    const Spirv::GeometryInfo* geometry = nullptr,
-                                    const Spirv::VertexStageInfo* vertex = nullptr,
-                                    const Spirv::FragmentStageInfo* fragment = nullptr,
-                                    u32 user_data_mask = 0, bool user_data_vertex = false,
-                                    bool buffer_offsets = true,
-                                    const Spirv::FloatModes* float_modes = nullptr,
-                                    const Inject::Program* injection = nullptr,
-                                    bool bindless = false, bool table = false,
-                                    bool table_draw_id = false,
-                                    const Spirv::TessellationInfo* tess = nullptr,
-                                    u64 program_hash = 0,
-                                    bool table_writable = false,
-                                    bool table_fmt_null = false,
-                                    const Spirv::ReadyInfo* ready = nullptr);
+                                    const TranslateOptions& options);
+
+[[nodiscard]] inline Translation
+Translate(std::span<const u32> code, Spirv::Stage stage,
+          const Spirv::VertexExportMap* exports = nullptr, u32 subgroup_size = 0,
+          const Spirv::ComputeInfo* compute = nullptr, u32 user_data_binding = 65535,
+          const Plan::BufferFormatFetcher* formats = nullptr,
+          const Spirv::GeometryInfo* geometry = nullptr,
+          const Spirv::VertexStageInfo* vertex = nullptr,
+          const Spirv::FragmentStageInfo* fragment = nullptr, u32 user_data_mask = 0,
+          bool user_data_vertex = false, bool buffer_offsets = true,
+          const Spirv::FloatModes* float_modes = nullptr,
+          const Inject::Program* injection = nullptr, bool bindless = false, bool table = false,
+          bool table_draw_id = false, const Spirv::TessellationInfo* tess = nullptr,
+          u64 program_hash = 0, bool table_writable = false, bool table_fmt_null = false,
+          const Spirv::ReadyInfo* ready = nullptr) {
+    TranslateOptions options{};
+    options.exports = exports;
+    options.subgroup_size = subgroup_size;
+    options.compute = compute;
+    options.user_data_binding = user_data_binding;
+    options.formats = formats;
+    options.geometry = geometry;
+    options.vertex = vertex;
+    options.fragment = fragment;
+    options.user_data_mask = user_data_mask;
+    options.user_data_vertex = user_data_vertex;
+    options.buffer_offsets = buffer_offsets;
+    options.float_modes = float_modes;
+    options.injection = injection;
+    options.bindless = bindless;
+    options.table = table;
+    options.table_draw_id = table_draw_id;
+    options.tess = tess;
+    options.program_hash = program_hash;
+    options.table_writable = table_writable;
+    options.table_fmt_null = table_fmt_null;
+    options.ready = ready;
+    return Translate(code, stage, options);
+}
 
 } // namespace GcnV2

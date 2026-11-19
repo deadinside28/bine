@@ -534,7 +534,7 @@ bool Builder::EntryReachesLiveInst(u32 entry_id) const {
         for (const auto& block : program_.blocks) {
             for (const auto& phi : block.phis) {
                 bool hits = false;
-                for (const u32 inc : phi.incoming) {
+                for (const u32 inc : program_.Incoming(phi)) {
                     if (inc < visited.size() && visited[inc] != 0) {
                         hits = true;
                         break;
@@ -554,6 +554,7 @@ bool Builder::EntryReachesLiveInst(u32 entry_id) const {
             }
             for (const auto& inst : block.insts) {
                 bool hits = false;
+                const auto args = program_.Args(inst);
                 if (Ir::IsMemoryOp(inst.op) && inst.imm < program_.mem.size() &&
                     IsLoweredStageInst(inst, program_.mem[inst.imm])) {
                     // Lowered stage I/O (HS factor stores, ES/GS ring loads & stores) never
@@ -561,17 +562,17 @@ bool Builder::EntryReachesLiveInst(u32 entry_id) const {
                     const Ir::MemInfo& mem = program_.mem[inst.imm];
                     if (mem.kind == Ir::MemKind::BufferStore) {
                         for (u32 w = 0; mem.data_arg != Ir::NoArg && w < mem.data_words &&
-                                        mem.data_arg + w < inst.args.size();
+                                        mem.data_arg + w < args.size();
                              ++w) {
-                            const u32 arg = inst.args[mem.data_arg + w];
+                            const u32 arg = args[mem.data_arg + w];
                             if (arg < visited.size() && visited[arg] != 0) {
                                 hits = true;
                                 break;
                             }
                         }
                         if (!hits && stage_ == Stage::Hull && mem.address_arg != Ir::NoArg &&
-                            mem.address_arg < inst.args.size()) {
-                            const u32 arg = inst.args[mem.address_arg];
+                            mem.address_arg < args.size()) {
+                            const u32 arg = args[mem.address_arg];
                             if (arg < visited.size() && visited[arg] != 0) {
                                 hits = true;
                             }
@@ -580,14 +581,14 @@ bool Builder::EntryReachesLiveInst(u32 entry_id) const {
                         const u32 vertex_arg = (mem.flags & Ir::MemIdxen) != 0 ? mem.index_arg
                                              : (mem.flags & Ir::MemOffen) != 0 ? mem.address_arg
                                                                                : Ir::NoArg;
-                        if (vertex_arg != Ir::NoArg && vertex_arg < inst.args.size() &&
-                            inst.args[vertex_arg] < visited.size() &&
-                            visited[inst.args[vertex_arg]] != 0) {
+                        if (vertex_arg != Ir::NoArg && vertex_arg < args.size() &&
+                            args[vertex_arg] < visited.size() &&
+                            visited[args[vertex_arg]] != 0) {
                             hits = true;
                         }
                     }
                 } else {
-                    for (const u32 arg : inst.args) {
+                    for (const u32 arg : args) {
                         if (arg < visited.size() && visited[arg] != 0) {
                             hits = true;
                             break;

@@ -42,8 +42,9 @@ bool Builder::EmitDataShareCounter(const Ir::Inst& inst, const Ir::MemInfo& mem,
         // A different physical size needs an explicit logical-wave implementation.
         return Fail("wave_size", std::string(name));
     }
-    if (mem.address_arg == Ir::NoArg || mem.address_arg >= inst.args.size() ||
-        mem.exec_arg == Ir::NoArg || mem.exec_arg >= inst.args.size()) {
+    const auto args = program_.Args(inst);
+    if (mem.address_arg == Ir::NoArg || mem.address_arg >= args.size() ||
+        mem.exec_arg == Ir::NoArg || mem.exec_arg >= args.size()) {
         return Fail("gds_counter", std::string(name) + " missing address or EXEC");
     }
     if (inst.imm >= plan_.node_slots.size()) {
@@ -62,7 +63,7 @@ bool Builder::EmitDataShareCounter(const Ir::Inst& inst, const Ir::MemInfo& mem,
     // The GDS counter address is M0[31:16] plus the DS immediate. Both are byte quantities;
     // shifting the sum right by two yields the dword index in the GDS buffer. Unlike every
     // other DS access, append/consume do not read VADDR.
-    const Sirit::Id m0 = AsU32(Value(inst.args[mem.address_arg]));
+    const Sirit::Id m0 = AsU32(Value(args[mem.address_arg]));
     const Sirit::Id base =
         module_.OpBitFieldUExtract(T(Basic::U32), m0, ConstU32(16), ConstU32(16));
     const Sirit::Id byte_address =
@@ -80,7 +81,7 @@ bool Builder::EmitDataShareCounter(const Ir::Inst& inst, const Ir::MemInfo& mem,
     // The active-lane mask is EXEC at this point. It masks out lanes that the game disabled,
     // and the ballot additionally drops invocations the hardware does not run (a workgroup
     // smaller than one subgroup).
-    const Sirit::Id exec = AsU64(Value(inst.args[mem.exec_arg]));
+    const Sirit::Id exec = AsU64(Value(args[mem.exec_arg]));
     const Sirit::Id shift = module_.OpUConvert(T(Basic::U64), lane);
     const Sirit::Id bit =
         module_.OpBitwiseAnd(T(Basic::U64),

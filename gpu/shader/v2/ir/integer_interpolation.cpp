@@ -46,10 +46,11 @@ u32 InterpolatedSource(const Program& program, u32 value) {
                                       program.mem[inst.imm].interp_mode != 0;
             return interpolated ? value : NoValue;
         }
-        if ((inst.op != Op::Bitcast && inst.op != Op::Copy) || inst.args.empty()) {
+        const auto args = program.Args(inst);
+        if ((inst.op != Op::Bitcast && inst.op != Op::Copy) || args.empty()) {
             return NoValue;
         }
-        value = inst.args[0];
+        value = args[0];
     }
     return NoValue;
 }
@@ -75,16 +76,18 @@ u32 ApplyIntegerInterpolationFix(Program& program) {
         std::vector<Insertion> insertions;
         for (u32 index = 0; index < block.insts.size(); ++index) {
             const Inst& inst = block.insts[index];
+            const auto args = program.Args(inst);
             // Only a 32-bit interpolant exists (VINTRP writes one dword), and the FMul and the
             // conversion that follows are emitted with the operand's own type: a wider
             // conversion (V_CVT_I32_F64) is not this pattern and must not receive an F32 scale.
             // InterpolatedSource also rejects NoValue and out-of-range ids, so the type lookup
             // after it is in bounds.
-            if (!IsTruncation(inst.op) || inst.args.empty() ||
-                InterpolatedSource(program, inst.args[0]) == NoValue ||
-                program.Value(inst.args[0]).type != Type::F32) {
+            if (!IsTruncation(inst.op) || args.empty() ||
+                InterpolatedSource(program, args[0]) == NoValue ||
+                program.Value(args[0]).type != Type::F32) {
                 continue;
             }
+            const u32 arg0 = args[0];
             Insertion insertion;
             insertion.at = index;
             insertion.nudge.op = Op::Const;
@@ -93,10 +96,11 @@ u32 ApplyIntegerInterpolationFix(Program& program) {
             insertion.nudge.imm = NudgeBits;
             insertion.nudge.pc = inst.pc;
             insertion.nudge.result = program.AddValue(Type::F32, true, ValueKind::Inst);
+            program.SetArgs(insertion.nudge, {});
             insertion.scaled.op = Op::FMul;
             insertion.scaled.type = Type::F32;
-            insertion.scaled.uniform = program.Value(inst.args[0]).uniform;
-            insertion.scaled.args = {inst.args[0], insertion.nudge.result};
+            insertion.scaled.uniform = program.Value(arg0).uniform;
+            program.SetArgs(insertion.scaled, {arg0, insertion.nudge.result});
             insertion.scaled.pc = inst.pc;
             insertion.scaled.result =
                 program.AddValue(Type::F32, insertion.scaled.uniform, ValueKind::Inst);
@@ -115,7 +119,7 @@ u32 ApplyIntegerInterpolationFix(Program& program) {
             if (patch) {
                 rewritten.push_back(std::move(insertions[next].nudge));
                 rewritten.push_back(std::move(insertions[next].scaled));
-                inst.args[0] = insertions[next].result;
+                program.MutableArgs(inst)[0] = insertions[next].result;
                 ++next;
                 ++patched;
             }

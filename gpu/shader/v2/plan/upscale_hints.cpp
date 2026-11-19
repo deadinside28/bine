@@ -60,7 +60,7 @@ struct Analysis {
             for (const auto& block : program.blocks) {
                 for (const auto& phi : block.phis) {
                     u8 bits = 0;
-                    for (const u32 in : phi.incoming) {
+                    for (const u32 in : program.Incoming(phi)) {
                         bits |= in != Ir::NoValue ? origin[in] : u8(0);
                     }
                     merge(phi.result, bits);
@@ -76,7 +76,7 @@ struct Analysis {
                         continue;
                     }
                     u8 bits = 0;
-                    for (const u32 arg : inst.args) {
+                    for (const u32 arg : program.Args(inst)) {
                         bits |= arg != Ir::NoValue ? origin[arg] : u8(0);
                     }
                     merge(inst.result, bits);
@@ -89,8 +89,8 @@ struct Analysis {
     [[nodiscard]] u32 Canonical(u32 value) const {
         while (value != Ir::NoValue && defs[value] != nullptr &&
                (defs[value]->op == Ir::Op::Copy || defs[value]->op == Ir::Op::Bitcast) &&
-               !defs[value]->args.empty()) {
-            value = defs[value]->args[0];
+               !program.Args(*defs[value]).empty()) {
+            value = program.Args(*defs[value])[0];
         }
         return value;
     }
@@ -107,7 +107,7 @@ struct Analysis {
         if (info.kind == Ir::ValueKind::Phi) {
             const Ir::Phi* phi = FindPhi(value);
             u32 common = Ir::NoValue;
-            for (const u32 in : phi != nullptr ? phi->incoming : std::vector<u32>{}) {
+            for (const u32 in : phi != nullptr ? program.Incoming(*phi) : std::span<const u32>{}) {
                 if (in == Ir::NoValue || in == value) {
                     continue;
                 }
@@ -120,40 +120,45 @@ struct Analysis {
             return common != Ir::NoValue ? common : value;
         }
         const Ir::Inst* def = defs[value];
-        if (def != nullptr && def->op == Ir::Op::QuadMask && def->args.size() == 1) {
+        if (def == nullptr) {
+            return value;
+        }
+        const auto def_args = program.Args(*def);
+        if (def->op == Ir::Op::QuadMask && def_args.size() == 1) {
             // The pixel program prologue (`s_wqm_b64 exec, exec`) widens the mask to whole quads
             // for the derivatives; no lane is dropped by it.
-            return CanonicalMask(def->args[0], depth + 1);
+            return CanonicalMask(def_args[0], depth + 1);
         }
-        if (def != nullptr && def->op == Ir::Op::Make64 && def->args.size() == 2) {
+        if (def->op == Ir::Op::Make64 && def_args.size() == 2) {
             // A mask split into its 32-bit halves and joined again.
-            const u32 lo_id = Canonical(def->args[0]);
-            const u32 hi_id = Canonical(def->args[1]);
+            const u32 lo_id = Canonical(def_args[0]);
+            const u32 hi_id = Canonical(def_args[1]);
             const Ir::Inst* lo = lo_id != Ir::NoValue ? defs[lo_id] : nullptr;
             const Ir::Inst* hi = hi_id != Ir::NoValue ? defs[hi_id] : nullptr;
             if (lo != nullptr && hi != nullptr && lo->op == Ir::Op::Lo32 &&
-                hi->op == Ir::Op::Hi32 && lo->args.size() == 1 && hi->args.size() == 1) {
-                const u32 whole = CanonicalMask(lo->args[0], depth + 1);
-                if (whole == CanonicalMask(hi->args[0], depth + 1)) {
+                hi->op == Ir::Op::Hi32 && program.Args(*lo).size() == 1 &&
+                program.Args(*hi).size() == 1) {
+                const u32 whole = CanonicalMask(program.Args(*lo)[0], depth + 1);
+                if (whole == CanonicalMask(program.Args(*hi)[0], depth + 1)) {
                     return whole;
                 }
             }
         }
-        if (def != nullptr && def->op == Ir::Op::And && def->args.size() == 2) {
+        if (def->op == Ir::Op::And && def_args.size() == 2) {
             // `s_and exec, exec, saved` after the quad widening puts the original mask back.
-            const u32 a = CanonicalMask(def->args[0], depth + 1);
-            if (a == CanonicalMask(def->args[1], depth + 1)) {
+            const u32 a = CanonicalMask(def_args[0], depth + 1);
+            if (a == CanonicalMask(def_args[1], depth + 1)) {
                 return a;
             }
         }
-        if (def != nullptr && def->op == Ir::Op::Or && def->args.size() == 2) {
-            const u32 a = CanonicalMask(def->args[0], depth + 1);
-            const u32 b = CanonicalMask(def->args[1], depth + 1);
+        if (def->op == Ir::Op::Or && def_args.size() == 2) {
+            const u32 a = CanonicalMask(def_args[0], depth + 1);
+            const u32 b = CanonicalMask(def_args[1], depth + 1);
             const auto narrowed_from = [&](u32 narrow, u32 whole) {
                 const Ir::Inst* n = narrow != Ir::NoValue ? defs[narrow] : nullptr;
-                return n != nullptr && n->op == Ir::Op::And && n->args.size() == 2 &&
-                       (CanonicalMask(n->args[0], depth + 1) == whole ||
-                        CanonicalMask(n->args[1], depth + 1) == whole);
+                return n != nullptr && n->op == Ir::Op::And && program.Args(*n).size() == 2 &&
+                       (CanonicalMask(program.Args(*n)[0], depth + 1) == whole ||
+                        CanonicalMask(program.Args(*n)[1], depth + 1) == whole);
             };
             if (a == b || narrowed_from(a, b)) {
                 return b;
@@ -187,12 +192,14 @@ struct Analysis {
 };
 
 // The value of component `comp` of an uncompressed export, or NoValue when it is not enabled.
-u32 ExportComponent(const Ir::Inst& inst, const Ir::MemInfo& info, u32 comp) {
+u32 ExportComponent(const Ir::Program& program, const Ir::Inst& inst, const Ir::MemInfo& info,
+                    u32 comp) {
     if ((info.flags & Ir::MemCompr) != 0 || ((info.exp_en >> comp) & 1) == 0) {
         return Ir::NoValue;
     }
+    const auto args = program.Args(inst);
     const u32 index = u32(std::popcount(u32(info.exp_en) & ((1u << comp) - 1)));
-    return index < inst.args.size() ? inst.args[index] : Ir::NoValue;
+    return index < args.size() ? args[index] : Ir::NoValue;
 }
 
 void SetBit(std::array<u64, 2>& mask, u32 slot) {
@@ -212,12 +219,12 @@ void AnalyzeVertex(const Ir::Program& program, const Analysis& a, UpscaleHints& 
             if (info.exp_target != Pos0Target && info.exp_target < FirstParamTarget) {
                 continue;
             }
-            for (const u32 arg : inst.args) {
+            for (const u32 arg : program.Args(inst)) {
                 reach |= arg != Ir::NoValue ? a.origin[arg] : u8(0);
             }
             if (info.exp_target == Pos0Target) {
-                z = ExportComponent(inst, info, 2);
-                w = ExportComponent(inst, info, 3);
+                z = ExportComponent(program, inst, info, 2);
+                w = ExportComponent(program, inst, info, 3);
             }
         }
     }
@@ -267,6 +274,7 @@ void AnalyzeFragment(const Ir::Program& program, const Plan& plan, const Analysi
                 continue;
             }
             const auto& info = program.mem[inst.imm];
+            const auto args = program.Args(inst);
             switch (inst.op) {
             case Ir::Op::Export: {
                 // VM is set on the exports of nearly every pixel program; only an EXEC that was
@@ -274,8 +282,8 @@ void AnalyzeFragment(const Ir::Program& program, const Plan& plan, const Analysi
                 if (info.exp_target == NullTarget) {
                     killed = true;
                 } else if ((info.flags & Ir::MemVm) != 0 && info.exec_arg != Ir::NoArg &&
-                           info.exec_arg < inst.args.size()) {
-                    const u32 mask = a.CanonicalMask(inst.args[info.exec_arg]);
+                           info.exec_arg < args.size()) {
+                    const u32 mask = a.CanonicalMask(args[info.exec_arg]);
                     killed |= mask != Ir::NoValue &&
                               program.values[mask].kind != Ir::ValueKind::Entry;
                 }
@@ -283,7 +291,7 @@ void AnalyzeFragment(const Ir::Program& program, const Plan& plan, const Analysi
                     color_targets |= 1u << info.exp_target;
                     if (info.exp_target == 0) {
                         u32 bits = 0;
-                        const u32 alpha = ExportComponent(inst, info, 3);
+                        const u32 alpha = ExportComponent(program, inst, info, 3);
                         if ((info.flags & Ir::MemCompr) != 0 ? (info.exp_en & 0xC) != 0
                                                              : (alpha != Ir::NoValue &&
                                                                 !(a.ConstBits(alpha, bits) &&
@@ -305,9 +313,9 @@ void AnalyzeFragment(const Ir::Program& program, const Plan& plan, const Analysi
                 u8 reach = 0;
                 if (info.address_arg != Ir::NoArg) {
                     for (u32 i = 0; i < info.address_words &&
-                                    u32(info.address_arg) + i < inst.args.size();
+                                    u32(info.address_arg) + i < args.size();
                          ++i) {
-                        const u32 arg = inst.args[info.address_arg + i];
+                        const u32 arg = args[info.address_arg + i];
                         reach |= arg != Ir::NoValue ? a.origin[arg] : u8(0);
                     }
                 }

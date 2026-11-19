@@ -26,19 +26,20 @@ void Builder::CollectWaveMasks() {
         const auto role = [&](u32 id) -> u8 { return id < wave_masks_.size() ? wave_masks_[id] : 0; };
         for (const auto& block : program_.blocks) {
             for (const auto& phi : block.phis) {
-                for (const auto arg : phi.incoming) mark(phi.result, role(arg));
+                for (const auto arg : program_.Incoming(phi)) mark(phi.result, role(arg));
             }
             for (const auto& inst : block.insts) {
+                const auto args = program_.Args(inst);
                 if (inst.op == Ir::Op::Ballot) mark(inst.result, 1);
                 if (inst.op == Ir::Op::Lo32 || inst.op == Ir::Op::Hi32) {
-                    if (!inst.args.empty() && role(inst.args[0]))
+                    if (!args.empty() && role(args[0]))
                         mark(inst.result, inst.op == Ir::Op::Lo32 ? 2 : 4);
                 } else if (inst.op == Ir::Op::Make64) {
-                    for (const auto arg : inst.args) if (role(arg)) mark(inst.result, 1);
+                    for (const auto arg : args) if (role(arg)) mark(inst.result, 1);
                 } else if (inst.op == Ir::Op::Copy || inst.op == Ir::Op::Bitcast ||
                            inst.op == Ir::Op::And || inst.op == Ir::Op::Or || inst.op == Ir::Op::Xor ||
                            inst.op == Ir::Op::Not || inst.op == Ir::Op::QuadMask || inst.op == Ir::Op::Select) {
-                    for (const auto arg : inst.args) mark(inst.result, role(arg));
+                    for (const auto arg : args) mark(inst.result, role(arg));
                 }
             }
         }

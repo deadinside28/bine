@@ -132,10 +132,11 @@ u32 Builder::ConstantRoot(u32 value) {
             inst.op != Ir::Op::Bitcast && inst.op != Ir::Op::Lo32) {
             break;
         }
-        if (inst.args.empty()) {
+        const auto args = program_.Args(inst);
+        if (args.empty()) {
             break;
         }
-        value = inst.args[0];
+        value = args[0];
     }
     return 0xFFFFFFFFu;
 }
@@ -189,10 +190,11 @@ Sirit::Id Builder::FallbackSampler(u32 root) {
 }
 
 u32 Builder::DescriptorRoot(const Ir::Inst& inst, const Ir::MemInfo& mem) {
-    if (mem.resource_arg == Ir::NoArg || mem.resource_arg >= inst.args.size()) {
+    const auto args = program_.Args(inst);
+    if (mem.resource_arg == Ir::NoArg || mem.resource_arg >= args.size()) {
         return 0xFFFFFFFFu;
     }
-    return ConstantRoot(inst.args[mem.resource_arg]);
+    return ConstantRoot(args[mem.resource_arg]);
 }
 
 Sirit::Id Builder::BufferForMem(const Ir::Inst& inst, const Ir::MemInfo& mem) {
