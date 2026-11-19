@@ -93,6 +93,10 @@ struct ReadyInfo {
     /// BB_V2_READY_GEOM_TESS: allow Local, Export, Hull, Domain and Geometry stages, reading
     /// Hull/Domain/Geometry user data, roots, V#s and T#/S# indices from flat_bda + 512.
     bool multistage = false;
+    /// BB_V2_GPU_FLAT_PREP: the push block is 52 bytes (48 pass constants + the draw's row id);
+    /// user data, T#/S# indices and the flat row's BDA come from a device-local ReadyGpuDrawRow
+    /// at rows_base + draw_id * row stride, prepared by the ready_flat_prep compute shader.
+    bool gpu_flat_prep = false;
     /// True while the module's reads return real guest data (cost 0 or the hash-only 3).
     [[nodiscard]] bool ReadsRealData() const { return cost == 0 || cost == 3; }
 };

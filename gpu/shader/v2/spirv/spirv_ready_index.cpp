@@ -7,6 +7,7 @@
 // A 0xFFFF entry (and any ordinal past the eight per stage) keeps the old hash lookup: the
 // index block is an optimization, never the only way to resolve a descriptor.
 #include "shader/abi_v2/ready.h"
+#include "shader/abi_v2/ready_gpu_prep.h"
 #include "shader/v2/spirv/spirv_builder.h"
 
 namespace GcnV2::Spirv {
@@ -93,8 +94,13 @@ void Builder::DeclareReadyIndexPick() {
             const Sirit::Id packed_var =
                 module_.AddLocalVariable(fn_u32_ptr, spv::StorageClass::Function);
             module_.OpStore(packed_var, ConstU32(0xFFFFFFFFu));
-            const auto row = ReadyPointer(ReadyPushWord(Shader::AbiV2::ReadyFirstFlatMember),
-                                          ReadyPushWord(Shader::AbiV2::ReadyFirstFlatMember + 1u));
+            // BB_V2_GPU_FLAT_PREP: the aux block follows the row (base + draw id * stride); the
+            // old compact push has no flat BDA member, so the row is recomputed here.
+            const auto row = ready_->gpu_flat_prep
+                                 ? ReadyRowBdaInline()
+                                 : ReadyPointer(ReadyPushWord(Shader::AbiV2::ReadyFirstFlatMember),
+                                                ReadyPushWord(Shader::AbiV2::ReadyFirstFlatMember +
+                                                              1u));
             const auto row_ok = module_.OpINotEqual(b1, row, ConstU64(0));
             const auto row_load = module_.OpLabel();
             const auto row_merge = module_.OpLabel();
@@ -109,6 +115,26 @@ void Builder::DeclareReadyIndexPick() {
             module_.OpBranch(row_merge);
             module_.AddLabel(row_merge);
             packed = module_.OpLoad(u32_type, packed_var);
+        } else if (ready_->gpu_flat_prep) {
+            // BB_V2_GPU_FLAT_PREP: the packed half lives in the compute-prepared row. A draw
+            // without a row (the fallback) reads the zero page and keeps ReadyNoIndex, the same
+            // value a host row the CPU could not fill would carry.
+            const u32 base = sampler
+                                 ? Shader::AbiV2::ReadyGpuRowSamplerIndexOffset(ready_->multistage)
+                                 : Shader::AbiV2::ReadyGpuRowImageIndexOffset(ready_->multistage);
+            const u32 word = member - (sampler ? Shader::AbiV2::ReadyFirstSamplerIndexMember
+                                               : Shader::AbiV2::ReadyFirstImageIndexMember);
+            const auto row = ReadyRowBdaInline();
+            const auto row_ok = module_.OpINotEqual(b1, row, ConstU64(0));
+            const auto zero = ReadyPointer(ReadyPushWord(8), ReadyPushWord(9));
+            const auto address = module_.OpSelect(
+                u64_type, row_ok,
+                module_.OpIAdd(u64_type, row, ConstU64(base + word * 4u)), zero);
+            const auto ptr = module_.OpConvertUToPtr(
+                Ptr(spv::StorageClass::PhysicalStorageBuffer, u32_type), address);
+            const auto loaded =
+                module_.OpLoad(u32_type, ptr, spv::MemoryAccessMask::Aligned, 4u);
+            packed = module_.OpSelect(u32_type, row_ok, loaded, ConstU32(0xFFFFFFFFu));
         } else {
             packed = ReadyPushWord(member);
         }
