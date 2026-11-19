@@ -207,6 +207,10 @@ bool Builder::MemorySupported(const Ir::Inst& inst, const Ir::MemInfo& mem) {
             // has already refused its writes, stores, atomics and TFE.
             if (ready_ != nullptr && ready_->allow_formatted &&
                 (mem.flags & Ir::MemTyped) == 0 && mem.kind == Ir::MemKind::BufferLoad) {
+                if (mem.words < 1 || mem.words > 4) {
+                    return Fail("buffer_form",
+                                "formatted load with " + std::to_string(mem.words) + " words");
+                }
                 return true;
             }
             Plan::BufferFormat format;

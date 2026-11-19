@@ -282,6 +282,11 @@ bool Builder::CheckReady() {
                 if ((mem.flags & Ir::MemTfe) != 0) {
                     return Fail("ready_resource", "v#-formatted tfe");
                 }
+                // An LDS MUBUF has no guest address; the emitter would only refuse it later as
+                // buffer_form, which is not a Ready refusal class.
+                if ((mem.flags & Ir::MemLds) != 0) {
+                    return Fail("ready_resource", "v#-formatted lds");
+                }
                 if (mem.kind != Ir::MemKind::BufferLoad) {
                     return Fail("ready_resource",
                                 std::string("v#-formatted ") + MemKindLabel(mem.kind));

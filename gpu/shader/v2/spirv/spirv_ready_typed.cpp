@@ -10,8 +10,10 @@
 //
 // The formats are the ones the v2 formatted-load path lowers: 8, 16, 8_8, 32, 16_16, 10_11_11,
 // 11_11_10, 10_10_10_2, 2_10_10_10, 8_8_8_8, 32_32, 16_16_16_16, 32_32_32, 32_32_32_32, with
-// the number formats unorm, snorm, uscaled, sscaled, uint, sint and (where the data format has
-// one) float. The component values are the packed bits a GCN typed read writes to its VGPRs.
+// the number formats unorm, snorm, uscaled, sscaled, uint, sint, SnormNz for the 8- and 16-bit
+// component widths GCN defines it for (gcn/formats.h MapNumberConversion; a wider descriptor
+// reads as sint, which is what the old path's remap did) and, where the data format has one,
+// float. The component values are the packed bits a GCN typed read writes to its VGPRs.
 #include "shader/v2/spirv/spirv_builder.h"
 
 namespace GcnV2::Spirv {
@@ -469,6 +471,15 @@ void Builder::DeclareReadyTyped() {
                 f32_type, module_.OpShiftRightLogical(u32_type, mask, ConstU32(1)));
             const auto snorm = as_bits(module_.OpFMax(
                 f32_type, module_.OpFDiv(f32_type, sext_f, snorm_max), ConstF32(-1.0f)));
+            // SnormNz: (2 * sext + 1) / max, the old path's Sint8ToSnormNz/Sint16ToSnormNz
+            // (spirv_buffer_format.cpp). max is 2^w - 1, which is exactly the component mask
+            // converted here; only 8- and 16-bit components have that conversion.
+            const auto snorm_nz_odd = module_.OpIAdd(
+                i32_type, module_.OpIMul(i32_type, sext_i, ConstInt(i32_type, 2)),
+                ConstInt(i32_type, 1));
+            const auto snorm_nz = as_bits(module_.OpFDiv(
+                f32_type, module_.OpConvertSToF(f32_type, snorm_nz_odd),
+                module_.OpConvertUToF(f32_type, mask)));
             const auto half = as_bits(module_.OpCompositeExtract(
                 f32_type, module_.OpUnpackHalf2x16(Vec(f32_type, 2), raw), 0));
             const auto float_value =
@@ -481,6 +492,14 @@ void Builder::DeclareReadyTyped() {
             value = select_u32(eq(nfmt, 2), as_bits(raw_f), value);
             value = select_u32(eq(nfmt, 3), as_bits(sext_f), value);
             value = select_u32(eq(nfmt, 5), sext, value);
+            // A wider SnormNz descriptor was a signed integer in the old path's remap; the
+            // 8/16-bit one takes the SnormNz conversion on top of it.
+            value = select_u32(eq(nfmt, 6), sext, value);
+            value = select_u32(
+                module_.OpLogicalAnd(
+                    b1, eq(nfmt, 6),
+                    module_.OpLogicalOr(b1, eq(w, 8), eq(w, 16))),
+                snorm_nz, value);
             value = select_u32(
                 module_.OpLogicalAnd(b1, eq(nfmt, 7),
                                      module_.OpINotEqual(b1, w, ConstU32(8))),
@@ -542,8 +561,9 @@ bool ReadyTypedFormatDecodable(const Plan::BufferFormat& format) {
     if (!Plan::FormatSupported(format)) {
         return false;
     }
-    // MTBUF's nfmt field is three bits, so only 0..7 occur. 6 (SnormNz) is remapped to Sint by
-    // FormatSupported but the runtime decoder does not sign-extend it; it stays on the old path.
+    // MTBUF's nfmt field is three bits, so only 0..7 occur. 6 (SnormNz) stays on the old path
+    // for a typed instruction even though the shared decoder now lowers it for the formatted
+    // MUBUF path: the typed admission is kept conservative until a run covers its values.
     if (format.raw_nfmt == 6) {
         return false;
     }
@@ -638,7 +658,6 @@ Sirit::Id Builder::ReadyFormattedLoad(const Ir::Inst& inst, const Ir::MemInfo& m
                                        records,
                                        module_.OpIMul(u32_type, records, stride));
     const auto dfmt = module_.OpBitFieldUExtract(u32_type, d3, ConstU32(15), ConstU32(4));
-    const auto nfmt = module_.OpBitFieldUExtract(u32_type, d3, ConstU32(12), ConstU32(3));
     // The element's own format decides its size: the decoder's component widths, summed.
     const auto widths = ReadyTypedLayoutCall(d3, ConstU32(0));
     Sirit::Id total_bits = ConstU32(0);
@@ -692,11 +711,13 @@ Sirit::Id Builder::ReadyFormattedLoad(const Ir::Inst& inst, const Ir::MemInfo& m
     // The byte address is the one the formatted path forms: the instruction offset, soffset,
     // offen/addr64 and index*stride over the V# base (BufferAddress).
     const auto offset = BufferAddress(inst, mem);
-    // An undecoded format (dfmt 0 or one outside the width table) reads as zero, and SnormNz
-    // (nfmt 6) has no conversion in the decoder, exactly as BB_V2_READY_TYPED refuses it.
+    // An undecoded format (dfmt 0 or one outside the width table) reads as zero; SnormNz
+    // (nfmt 6) is decoded for the 8/16-bit widths where GCN defines it, and a sharp whose type
+    // bits are not a buffer (gcn/sharps.h, bits 30..31) is the old frontend's null sharp: zero,
+    // with no guest read.
     const auto format_ok = module_.OpLogicalAnd(
         b1, module_.OpINotEqual(b1, total_bits, ConstU32(0)),
-        module_.OpINotEqual(b1, nfmt, ConstU32(6)));
+        module_.OpIEqual(b1, bits(d3, 30, 2), ConstU32(0)));
     const auto in_range = module_.OpLogicalAnd(
         b1, format_ok,
         module_.OpULessThanEqual(
