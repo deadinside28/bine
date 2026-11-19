@@ -18,6 +18,7 @@
 #include "shader/v2/plan/motion_plan.h"
 #include "shader/v2/plan/plan.h"
 #include "shader/v2/plan/upscale_hints.h"
+#include "shader/v2/plan/wave32.h"
 #include "shader/v2/spirv/spirv.h"
 
 namespace GcnV2 {
@@ -54,6 +55,10 @@ struct Translation {
     /// What the program says about its role in a frame (stage Vertex and Fragment only); read by
     /// the temporal upscaler and the smart mip bias. Set whether or not SPIR-V generation succeeds.
     Plan::UpscaleHints upscale;
+    /// True when the program or its plan uses any 64-lane wave feature (ballots, EXEC/VCC masks,
+    /// cross-lane ops, swizzles, GDS, state-machine fallback or compute shared/barriers); false
+    /// when it is safe to run in Wave32 (BB_V2_AUTO_WAVE32).
+    bool requires_wave64 = true;
 };
 
 /// The plan-producing half of Translate: decode, CFG, IR and BuildPlan, without SPIR-V. The
@@ -62,7 +67,9 @@ struct Translation {
 /// info the caller has to supply to Translate itself. Returns false with `reason`/`detail` on the
 /// same refusals Translate would report.
 [[nodiscard]] bool BuildProgramPlan(std::span<const u32> code, Plan::Plan& plan,
-                                    std::string& reason, std::string& detail);
+                                    std::string& reason, std::string& detail,
+                                    Spirv::Stage stage = Spirv::Stage::Fragment,
+                                    bool* requires_wave64 = nullptr);
 
 /// Runs the v2 chain on one guest program. `exports` is the draw's POS1..3 map (nullptr keeps the
 /// explicit export_target refusal); `compute` is required for Stage::Compute; `geometry` is the
