@@ -72,12 +72,18 @@ bool BuildFrontEnd(std::span<const u32> code, Translation& out) {
 } // namespace
 
 bool BuildProgramPlan(std::span<const u32> code, Plan::Plan& plan, std::string& reason,
-                      std::string& detail) {
+                      std::string& detail, Spirv::Stage stage, bool* requires_wave64) {
     Translation out;
     if (!BuildFrontEnd(code, out)) {
+        if (requires_wave64 != nullptr) {
+            *requires_wave64 = true;
+        }
         reason = std::move(out.reason);
         detail = std::move(out.detail);
         return false;
+    }
+    if (requires_wave64 != nullptr) {
+        *requires_wave64 = Plan::RequiresWave64(out.ir, out.plan, stage);
     }
     plan = std::move(out.plan);
     return true;
@@ -100,6 +106,7 @@ Translation Translate(std::span<const u32> code, Spirv::Stage stage,
     if (!BuildFrontEnd(code, out)) {
         return out;
     }
+    out.requires_wave64 = Plan::RequiresWave64(out.ir, out.plan, stage);
     // The Pascal integer-interpolation fix: before the plan analyses see the program, a truncation
     // of an interpolated fragment input gets the 1 + 2^-16 scale the old backend applies on hosts
     // without barycentrics. A stage that does not need it keeps its IR unchanged (and its hash).
