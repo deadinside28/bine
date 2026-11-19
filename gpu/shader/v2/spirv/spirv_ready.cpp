@@ -402,10 +402,12 @@ Sirit::Id Builder::ReadyRowBdaInline() {
         ready_ != nullptr && ready_->multistage));
     const auto offset = module_.OpIMul(u64_type, draw, stride);
     const auto row = module_.OpIAdd(u64_type, base, offset);
-    // ReadyCompactNoRow names no row: every caller's non-zero guard then keeps the fallback.
-    return module_.OpSelect(u64_type,
-                            module_.OpINotEqual(b1, draw_word,
-                                                ConstU32(Shader::AbiV2::ReadyCompactNoRow)),
+    // ReadyCompactNoRow names no row, and a zero base means no row buffer was pushed: every
+    // caller's non-zero guard then keeps the fallback instead of loading from address 0+offset.
+    const auto has_base = module_.OpINotEqual(b1, base, ConstU64(0));
+    const auto has_draw = module_.OpINotEqual(b1, draw_word,
+                                              ConstU32(Shader::AbiV2::ReadyCompactNoRow));
+    return module_.OpSelect(u64_type, module_.OpLogicalAnd(b1, has_base, has_draw),
                             row, ConstU64(0));
 }
 

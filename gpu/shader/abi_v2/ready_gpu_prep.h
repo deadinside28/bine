@@ -225,7 +225,7 @@ struct ReadyGpuPrepControl {
     u32 last_word = 0;      ///< word 3: first disagreeing dword
     u32 expected = 0;       ///< word 4
     u32 actual = 0;         ///< word 5
-    u32 reserved[2]{};
+    u32 reserved[2]{}; ///< word 6: verify-flagged invocations, word 7: those with a reference
 };
 static_assert(sizeof(ReadyGpuPrepControl) == ReadyGpuPrepControlDwords * sizeof(u32));
 
