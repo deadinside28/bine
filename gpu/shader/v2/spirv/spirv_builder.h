@@ -148,6 +148,9 @@ private:
                                 Sirit::Id buffer_size = {});
     Sirit::Id ReadyTypedLoad(const Ir::Inst& inst, const Ir::MemInfo& mem,
                              const Plan::BufferFormat& format, u32 element_bytes);
+    /// BB_V2_READY_FORMATTED: a BUFFER_LOAD_FORMAT_* read whose dfmt/nfmt and DST_SEL are the
+    /// draw's V#[3] (decoded at run time, no translation-time format).
+    Sirit::Id ReadyFormattedLoad(const Ir::Inst& inst, const Ir::MemInfo& mem);
     /// BB_V2_READY_VERTEX_PULL (spirv_vertex_pull.cpp): the fetch decoder function, and one
     /// pulled attribute's component (the V# read and the call cached per attribute).
     void DeclareVertexPull();
@@ -318,6 +321,9 @@ private:
                                    Plan::BufferFormat& format, std::string& detail);
     [[nodiscard]] bool EmitFormattedBufferLoad(const Ir::Inst& inst, const Ir::MemInfo& mem,
                                                const Plan::BufferFormat& format);
+    /// BB_V2_READY_FORMATTED: the same load without a translation-time format, through the
+    /// shared runtime decoder.
+    [[nodiscard]] bool EmitReadyFormattedLoad(const Ir::Inst& inst, const Ir::MemInfo& mem);
     [[nodiscard]] bool EmitFormattedBufferStore(const Ir::Inst& inst, const Ir::MemInfo& mem,
                                                 const Plan::BufferFormat& format);
     [[nodiscard]] bool EmitGeometryLoad(const Ir::Inst& inst, const Ir::MemInfo& mem);
