@@ -3,9 +3,31 @@
 #include "shader/v2/ir/program.h"
 
 #include <algorithm>
+#include <cstring>
+#include <functional>
 #include <utility>
 
 namespace GcnV2::Ir {
+
+namespace {
+constexpr size_t NotInPool = size_t(-1);
+
+/// Offset of a caller's slice that is backed by `pool` itself, or `NotInPool`. Only a slice taken
+/// from the same Program (`SetArgs(dst, Args(src))`) can alias it; a range of an unrelated
+/// allocation cannot overlap. `std::less` gives the defined strict total order on pointers.
+size_t PoolOffset(const std::vector<u32>& pool, const u32* data, size_t count) noexcept {
+    if (data == nullptr || count == 0 || pool.empty()) {
+        return NotInPool;
+    }
+    const u32* begin = pool.data();
+    const u32* end = begin + pool.size();
+    const std::less<const u32*> less;
+    if (!less(data, begin) && !less(end, data + count)) {
+        return size_t(data - begin);
+    }
+    return NotInPool;
+}
+} // namespace
 
 Program::Program(const Program& other)
     : values{other.values}, blocks{other.blocks}, block_of_cfg{other.block_of_cfg},
@@ -102,14 +124,26 @@ void Program::SetArgs(Inst& inst, ArgList new_args) {
     }
     if (count <= inst.arg_count &&
         static_cast<size_t>(inst.arg_begin) + count <= arg_pool.size()) {
-        std::copy_n(new_args.data(), count, arg_pool.data() + inst.arg_begin);
+        // new_args may be a slice of this pool (SetArgs(dst, Args(src))) and may overlap the
+        // destination; std::copy_n is not defined for overlapping ranges.
+        std::memmove(arg_pool.data() + inst.arg_begin, new_args.data(),
+                     size_t(count) * sizeof(u32));
         inst.arg_count = count;
         inst.args = ArgView{&arg_pool, inst.arg_begin, inst.arg_count};
         return;
     }
+    const size_t offset = PoolOffset(arg_pool, new_args.data(), count);
     inst.arg_begin = u32(arg_pool.size());
     inst.arg_count = count;
-    arg_pool.insert(arg_pool.end(), new_args.begin(), new_args.end());
+    if (offset != NotInPool) {
+        // Resize first: it may reallocate and invalidate the caller's slice, while the offset
+        // stays valid against the new buffer.
+        arg_pool.resize(arg_pool.size() + count);
+        std::memcpy(arg_pool.data() + inst.arg_begin, arg_pool.data() + offset,
+                    size_t(count) * sizeof(u32));
+    } else {
+        arg_pool.insert(arg_pool.end(), new_args.begin(), new_args.end());
+    }
     inst.args = ArgView{&arg_pool, inst.arg_begin, inst.arg_count};
 }
 
@@ -144,14 +178,23 @@ void Program::SetIncoming(Phi& phi, ArgList new_incoming) {
     }
     if (count <= phi.arg_count &&
         static_cast<size_t>(phi.arg_begin) + count <= arg_pool.size()) {
-        std::copy_n(new_incoming.data(), count, arg_pool.data() + phi.arg_begin);
+        // See SetArgs: the caller's slice can alias this pool and overlap the destination.
+        std::memmove(arg_pool.data() + phi.arg_begin, new_incoming.data(),
+                     size_t(count) * sizeof(u32));
         phi.arg_count = count;
         phi.incoming = ArgView{&arg_pool, phi.arg_begin, phi.arg_count};
         return;
     }
+    const size_t offset = PoolOffset(arg_pool, new_incoming.data(), count);
     phi.arg_begin = u32(arg_pool.size());
     phi.arg_count = count;
-    arg_pool.insert(arg_pool.end(), new_incoming.begin(), new_incoming.end());
+    if (offset != NotInPool) {
+        arg_pool.resize(arg_pool.size() + count);
+        std::memcpy(arg_pool.data() + phi.arg_begin, arg_pool.data() + offset,
+                    size_t(count) * sizeof(u32));
+    } else {
+        arg_pool.insert(arg_pool.end(), new_incoming.begin(), new_incoming.end());
+    }
     phi.incoming = ArgView{&arg_pool, phi.arg_begin, phi.arg_count};
 }
 

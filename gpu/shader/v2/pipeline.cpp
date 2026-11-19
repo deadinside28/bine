@@ -117,8 +117,12 @@ struct FrontEndCache {
 };
 
 FrontEndCache& Cache() {
-    static FrontEndCache cache;
-    return cache;
+    // Never destroyed on purpose: gpu/render/shader_v2.cpp registers std::atexit(PrintAtExit)
+    // before the first AcquireFrontEnd, and the handler reads the stats through this mutex. A
+    // function-local static would be destroyed before the handler (LIFO), which then locks a
+    // dead mutex and walks a dead list.
+    static FrontEndCache* cache = new FrontEndCache();
+    return *cache;
 }
 
 } // namespace
@@ -155,6 +159,9 @@ std::shared_ptr<const FrontEnd> AcquireFrontEnd(std::span<const u32> code) {
     auto built = std::make_shared<FrontEnd>();
     BuildFrontEnd(code, *built);
     std::shared_ptr<const FrontEnd> result = std::move(built);
+    // The evicted entry is released after the lock: ~FrontEnd frees the CFG/IR/plan vectors,
+    // which must not run under the cache mutex.
+    std::shared_ptr<const FrontEnd> evicted;
 
     {
         std::scoped_lock lock{cache.mutex};
@@ -168,16 +175,17 @@ std::shared_ptr<const FrontEnd> AcquireFrontEnd(std::span<const u32> code) {
             }
         }
         if (cache.lru.size() >= FrontEndCache::MaxEntries) {
-            const auto& victim = cache.lru.back();
+            const auto victim_it = std::prev(cache.lru.end());
+            const auto& victim = *victim_it;
             const FrontEndKey victim_key{HashCode64(victim->code), victim->code.size()};
             const auto [v_first, v_last] = cache.index.equal_range(victim_key);
-            auto victim_it = std::prev(cache.lru.end());
             for (auto it = v_first; it != v_last; ++it) {
                 if (it->second == victim_it) {
                     cache.index.erase(it);
                     break;
                 }
             }
+            evicted = std::move(cache.lru.back());
             cache.lru.pop_back();
         }
         cache.lru.push_front(result);
