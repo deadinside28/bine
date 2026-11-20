@@ -202,7 +202,9 @@ static_assert(sizeof(ReadyGpuPrepInput) == 384);
 static_assert((sizeof(ReadyGpuPrepInput) % 64) == 0);
 
 /// The compute pipeline's push block: the three base addresses of the rings/plans/rows and the
-/// number of invocations the caller dispatched.
+/// number of invocations the caller dispatched. A non-zero `slot_list_bda` names a packed list of
+/// slot indices: invocation `gid` reads `slot_list_bda[gid]` instead of `first_input + gid`, so a
+/// wave with gaps between its runs still costs one dispatch.
 struct ReadyGpuPrepDispatchPush {
     u32 input_bda_lo = 0;
     u32 input_bda_hi = 0;
@@ -212,8 +214,10 @@ struct ReadyGpuPrepDispatchPush {
     u32 rows_bda_hi = 0;
     u32 num_draws = 0;
     u32 first_input = 0;
+    u32 slot_list_bda_lo = 0;
+    u32 slot_list_bda_hi = 0;
 };
-static_assert(sizeof(ReadyGpuPrepDispatchPush) == 32);
+static_assert(sizeof(ReadyGpuPrepDispatchPush) == 40);
 
 /// The verify control buffer (host-cached): the compute shader counts rows that disagree with
 /// the CPU reference row, and the last mismatch's draw id.
