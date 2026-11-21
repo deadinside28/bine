@@ -48,13 +48,17 @@ struct alignas(64) ReadyGpuDrawRow {
     std::array<u32, 16> ps_ud{};
     std::array<u32, ReadyIndexWords> image_index{};
     std::array<u32, ReadyIndexWords> sampler_index{};
+    /// BB_V2_READY_TYPED_HW: the pulled vertex attributes' V#s and resolved base addresses.
+    std::array<ReadyFlatPullAttr, ReadyFlatPullAttrCount> pull{};
 };
 static_assert(offsetof(ReadyGpuDrawRow, vs_ud) == sizeof(ReadyFlatArgs));
 static_assert(offsetof(ReadyGpuDrawRow, ps_ud) == sizeof(ReadyFlatArgs) + 64);
 static_assert(offsetof(ReadyGpuDrawRow, image_index) == sizeof(ReadyFlatArgs) + 128);
 static_assert(offsetof(ReadyGpuDrawRow, sampler_index) == sizeof(ReadyFlatArgs) + 160);
-static_assert(sizeof(ReadyGpuDrawRow) == 704);
+static_assert(offsetof(ReadyGpuDrawRow, pull) == 704);
+static_assert(sizeof(ReadyGpuDrawRow) == 960);
 static_assert((sizeof(ReadyGpuDrawRow) % 64) == 0);
+inline constexpr u32 ReadyFlatPullAttrRowOffsetSingle = offsetof(ReadyGpuDrawRow, pull);
 
 /// The same row for BB_V2_READY_GEOM_TESS: ReadyMultiStageFlatArgs (base 512 B + HS/DS/GS aux
 /// blocks at +512) stays the module's address space, and the main stages' user data and indices
@@ -65,11 +69,20 @@ struct alignas(64) ReadyGpuMultiDrawRow {
     std::array<u32, 16> ps_ud{};
     std::array<u32, ReadyIndexWords> image_index{};
     std::array<u32, ReadyIndexWords> sampler_index{};
+    /// BB_V2_READY_TYPED_HW: unused by a multistage (never pulled) pair; kept so one row stride
+    /// covers both forms and the prep shader can write the array unconditionally.
+    std::array<ReadyFlatPullAttr, ReadyFlatPullAttrCount> pull{};
 };
 static_assert(offsetof(ReadyGpuMultiDrawRow, vs_ud) == sizeof(ReadyMultiStageFlatArgs));
 static_assert(offsetof(ReadyGpuMultiDrawRow, image_index) == sizeof(ReadyMultiStageFlatArgs) + 128);
-static_assert(sizeof(ReadyGpuMultiDrawRow) == 1856);
+static_assert(offsetof(ReadyGpuMultiDrawRow, pull) == 1856);
+static_assert(sizeof(ReadyGpuMultiDrawRow) == 2112);
 static_assert((sizeof(ReadyGpuMultiDrawRow) % 64) == 0);
+inline constexpr u32 ReadyFlatPullAttrRowOffsetMulti = offsetof(ReadyGpuMultiDrawRow, pull);
+
+[[nodiscard]] constexpr u32 ReadyFlatPullAttrRowOffset(bool multistage) noexcept {
+    return multistage ? ReadyFlatPullAttrRowOffsetMulti : ReadyFlatPullAttrRowOffsetSingle;
+}
 
 [[nodiscard]] constexpr u32 ReadyGpuRowBytes(bool multistage) noexcept {
     return multistage ? u32(sizeof(ReadyGpuMultiDrawRow)) : u32(sizeof(ReadyGpuDrawRow));
@@ -125,11 +138,27 @@ struct ReadyGpuPrepIndexSlot {
 };
 static_assert(sizeof(ReadyGpuPrepIndexSlot) == 4 * sizeof(u32) + sizeof(ReadyGpuPrepResolve));
 
-inline constexpr u32 ReadyGpuPrepPlanVersion = 1;
+inline constexpr u32 ReadyGpuPrepPlanVersion = 2;
 inline constexpr u32 ReadyGpuPrepPlanMultistage = 1u << 0;
+/// BB_V2_READY_TYPED_HW: the prep resolves the VS's pulled attributes (ReadyGpuPrepPull) and
+/// keeps V# element spans to a bounded prefix instead of refusing a large or non-contiguous V#.
+inline constexpr u32 ReadyGpuPrepPlanTypedHw = 1u << 1;
+/// The contiguous prefix the prep (and the CPU row) resolves for one V# / pulled attribute.
+/// Reads past it keep the page-table reader; a small window keeps the prep's page walk bounded.
+inline constexpr u32 ReadyGpuPrepTypedHwPrefixBytes = 1u << 20;
 inline constexpr u32 ReadyGpuPrepMaxStages = 5; ///< VS, FS, HS, DS, GS
 inline constexpr u32 ReadyGpuPrepMaxVSharp = 8;
 inline constexpr u32 ReadyGpuPrepMaxIndices = 8;
+inline constexpr u32 ReadyGpuPrepMaxPulled = ReadyFlatPullAttrCount;
+
+/// BB_V2_READY_TYPED_HW: one pulled attribute's V# source. The compute shader reads the V#
+/// words through the page table at vs_ud[sgpr_base] + dword_offset * 4 for the draw's vertex
+/// stage and writes the ReadyFlatPullAttr entry.
+struct ReadyGpuPrepPullAttr {
+    u32 sgpr_base = 0;
+    u32 dword_offset = 0;
+};
+static_assert(sizeof(ReadyGpuPrepPullAttr) == 8);
 
 /// One stage's immutable slice of the plan. `aux_slot` is ReadyAuxSlot* for HS/DS/GS (their
 /// arguments live in ReadyMultiStageFlatArgs) and 0xFFFFFFFF for the VS/FS main stages.
@@ -150,6 +179,15 @@ static_assert(offsetof(ReadyGpuPrepStage, vsharp) == 76);
 static_assert(offsetof(ReadyGpuPrepStage, images) == 76 + ReadyGpuPrepMaxVSharp * sizeof(ReadyGpuPrepVSharp) + 4);
 static_assert(sizeof(ReadyGpuPrepStage) < 4096);
 
+/// BB_V2_READY_TYPED_HW: the vertex stage's pulled attributes, already resolved to the V#'s
+/// table location by the CPU (the plan is immutable per pipeline).
+struct ReadyGpuPrepPull {
+    u32 count = 0;
+    u32 stage = 0xFFFFFFFFu; ///< u32(Shader::SwStage::Vertex) when the pair is pulled
+    std::array<ReadyGpuPrepPullAttr, ReadyGpuPrepMaxPulled> attr{};
+};
+static_assert(sizeof(ReadyGpuPrepPull) == 2 * sizeof(u32) + ReadyGpuPrepMaxPulled * 2 * sizeof(u32));
+
 /// The whole plan. Plans live in one persistent host-visible buffer at a fixed 16 KiB stride so
 /// a plan id is an array index the compute shader can scale without a table.
 struct alignas(64) ReadyGpuPrepPlan {
@@ -158,6 +196,7 @@ struct alignas(64) ReadyGpuPrepPlan {
     u32 row_stride = sizeof(ReadyGpuDrawRow);
     u32 stage_mask = 0; ///< bits u32(Shader::SwStage) of the stages the plan fills
     std::array<ReadyGpuPrepStage, ReadyGpuPrepMaxStages> stages{};
+    ReadyGpuPrepPull pull{};
 };
 static_assert(sizeof(ReadyGpuPrepPlan) <= 16384);
 inline constexpr u32 ReadyGpuPrepPlanStride = 16384;
@@ -177,6 +216,12 @@ static_assert(ReadyGpuPrepStagesOffset == 16);
 static_assert(offsetof(ReadyGpuPrepStage, vsharp) == 76);
 static_assert(offsetof(ReadyGpuPrepStage, images) == 944);
 static_assert(offsetof(ReadyGpuPrepStage, samplers) == 1908);
+/// The pull block follows the five stage slices the compute shader mirrors word by word.
+inline constexpr u32 ReadyGpuPrepPullOffset =
+    ReadyGpuPrepStagesOffset + ReadyGpuPrepMaxStages * ReadyGpuPrepStageStride;
+inline constexpr u32 ReadyGpuPrepPullStride = sizeof(ReadyGpuPrepPullAttr);
+static_assert(ReadyGpuPrepPullOffset == 14356);
+static_assert(ReadyGpuPrepPullOffset % sizeof(u32) == 0);
 
 /// One draw's compute input, written to a host-visible ring. The row id is the index into the
 /// pass's row buffer; the plan id is the pipeline's immutable plan.

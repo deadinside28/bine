@@ -159,6 +159,25 @@ static_assert(offsetof(ReadyAuxStageArgs, image_index) == 320);
 static_assert(offsetof(ReadyAuxStageArgs, sampler_index) == 336);
 static_assert(sizeof(ReadyAuxStageArgs) == 384);
 
+/// BB_V2_READY_TYPED_HW: one pulled vertex attribute resolved on the recording CPU or the GPU
+/// flat prep. The first four words are the attribute's V# (so the module forms the same range
+/// check without reading the guest table per vertex), the last four are the resolved device
+/// address of the V#'s base and its verified byte span. `valid` is 0 when the V# could not be
+/// read; `resolved_dwords` is 0 when the range did not resolve contiguously (the element then
+/// keeps the page-table reader).
+struct ReadyFlatPullAttr {
+    u32 d0 = 0;              ///< V# word 0
+    u32 d1 = 0;              ///< V# word 1 (base high 8 bits, STRIDE in 16..29)
+    u32 d2 = 0;              ///< V# word 2 (NUM_RECORDS)
+    u32 d3 = 0;              ///< V# word 3 (format, DST_SEL)
+    u32 bda_lo = 0;          ///< resolved base device address
+    u32 bda_hi = 0;
+    u32 resolved_dwords = 0; ///< contiguous span from bda_lo in dwords (0 = unresolved)
+    u32 valid = 0;           ///< 1: the four V# words above were read for this draw
+};
+static_assert(sizeof(ReadyFlatPullAttr) == 32);
+inline constexpr u32 ReadyFlatPullAttrCount = 8;
+
 struct alignas(64) ReadyMultiStageFlatArgs {
     ReadyFlatArgs base{};                                    ///< +0   (512 B: LS/ES + PS)
     std::array<ReadyAuxStageArgs, ReadyAuxStageCount> aux{}; ///< +512 (1152 B: HS, DS, GS)

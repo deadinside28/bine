@@ -60,6 +60,14 @@ struct ReadyInfo {
     /// when the element straddles a chunk boundary) behind one readable guard, instead of one
     /// guarded 4-byte read per dword with a second read for the unaligned tail.
     bool typed_fast = false;
+    /// BB_V2_READY_TYPED_SPEC: a typed/formatted element whose dfmt/nfmt/DST_SEL the module key
+    /// already names (MTBUF instruction, a formatted V# through BufferFormatsState, a pulled
+    /// attribute through VertexStageHash) is decoded by a per-format ready_typed_element with the
+    /// widths, number conversion and selects folded in.
+    bool typed_spec = false;
+    /// BB_V2_READY_TYPED_HW: a pulled vertex attribute reads its V# words and the resolved base
+    /// prefix from the draw's flat row (ReadyFlatPullAttr) instead of the guest page table.
+    bool typed_hw = false;
     /// BB_V2_READY_COST (diagnostic): 0 off, 1 no page-table read, 2 no physical load, 3 no
     /// T#/S# hash lookup. Changes the module, so it is part of the stage state. 1 and 2 replace
     /// the reads' values and therefore disable the wide readers too; 3 does not touch them.
