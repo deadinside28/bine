@@ -8,6 +8,15 @@
 // paths differ only in how they bound the element and form its address, never in what a format
 // means. Formats outside PackedWidths read as zero (the callers refuse them at admission).
 //
+// BB_V2_READY_TYPED_SPEC: the format is translation-time state for a typed MTBUF load (the
+// instruction carries it), a formatted V# (ModuleStageState hashes BufferFormatsState/
+// TableFormatsState) and a typed pulled attribute (VertexStageHash carries data_format/nfmt).
+// A module may then carry one ready_typed_element per such format with the widths, number
+// conversion and DST_SEL folded in, instead of the generic runtime decoder: the format selects
+// vanish, the element's dword count is a constant and only the conversion the format names is
+// emitted. The generic decoder stays for a V# or pulled attribute whose format is only known at
+// draw time.
+//
 // The formats are the ones the v2 formatted-load path lowers: 8, 16, 8_8, 32, 16_16, 10_11_11,
 // 11_11_10, 10_10_10_2, 2_10_10_10, 8_8_8_8, 32_32, 16_16_16_16, 32_32_32, 32_32_32_32, with
 // the number formats unorm, snorm, uscaled, sscaled, uint, sint, SnormNz for the 8- and 16-bit
@@ -19,28 +28,10 @@
 namespace GcnV2::Spirv {
 
 namespace {
-/// Component bit widths per GCN buffer data format, X in the low byte (X at the low bits of the
-/// element, as LayoutOf in spirv_buffer_format.cpp). 0 for formats outside the decoded set.
-/// raw 11_11_10 and 10_10_10_2 keep the widths of their Vulkan remaps; the caller passes the
-/// remapped DST_SEL the old path applies to them.
-constexpr u32 PackedWidths(u32 dfmt) {
-    switch (dfmt) {
-    case 1: return 0x00000008u;  // 8
-    case 2: return 0x00000010u;  // 16
-    case 3: return 0x00000808u;  // 8_8
-    case 4: return 0x00000020u;  // 32
-    case 5: return 0x00001010u;  // 16_16
-    case 6: return 0x000A0B0Bu;  // 10_11_11: x 11, y 11, z 10
-    case 7: return 0x000A0B0Bu;  // 11_11_10 (Vulkan 10_11_11's reversed order)
-    case 8: return 0x020A0A0Au;  // 10_10_10_2 (Vulkan 2_10_10_10's reversed order)
-    case 9: return 0x020A0A0Au;  // 2_10_10_10: x 10, y 10, z 10, w 2
-    case 10: return 0x08080808u; // 8_8_8_8
-    case 11: return 0x00002020u; // 32_32
-    case 12: return 0x10101010u; // 16_16_16_16
-    case 13: return 0x00202020u; // 32_32_32
-    case 14: return 0x20202020u; // 32_32_32_32
-    default: return 0;
-    }
+/// The raw descriptor's DST_SEL bits as the decoder reads them (3 bits per component).
+constexpr u32 PackSwizzle(const Gcn::CompMapping& mapping) {
+    return u32(mapping.array[0]) | (u32(mapping.array[1]) << 3) |
+           (u32(mapping.array[2]) << 6) | (u32(mapping.array[3]) << 9);
 }
 } // namespace
 
@@ -65,7 +56,147 @@ bool Builder::NeedsReadyTyped() const {
     return false;
 }
 
+bool Builder::ReadyTypedFormatForMem(u32 mem_index, ReadyTypedFormat& out) const {
+    if (mem_index >= program_.mem.size()) {
+        return false;
+    }
+    const Ir::MemInfo& mem = program_.mem[mem_index];
+    if (mem.kind != Ir::MemKind::BufferLoad || (mem.flags & Ir::MemTfe) != 0) {
+        return false;
+    }
+    Plan::BufferFormat format;
+    if ((mem.flags & Ir::MemTyped) != 0) {
+        format = Plan::FormatOfInstruction(mem.dfmt, mem.nfmt);
+        if (!format.valid || !ReadyTypedFormatDecodable(format)) {
+            return false;
+        }
+    } else if ((mem.flags & Ir::MemFormatted) != 0 && ready_ != nullptr &&
+               ready_->allow_formatted) {
+        // The V#'s format reached the plan through ResolveBufferFormats and the stage key
+        // (BufferFormatsState/TableFormatsState), so this module is selected only while the
+        // draw's descriptor carries the same format.
+        if (mem_index >= plan_.node_slots.size()) {
+            return false;
+        }
+        const u32 slot = plan_.node_slots[mem_index];
+        if (slot == Plan::NoSlot || slot >= plan_.resources.size()) {
+            return false;
+        }
+        format = plan_.resources[slot].format;
+        if (!format.valid || !Plan::FormatSupported(format)) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    out.dfmt = format.raw_dfmt;
+    out.nfmt = format.raw_nfmt;
+    out.dst_sel = PackSwizzle(format.swizzle);
+    out.vertex_defaults = false;
+    return true;
+}
+
+bool Builder::ReadyTypedPulledFormat(const PulledVertexAttribute& attr,
+                                     ReadyTypedFormat& out) const {
+    if (attr.data_format == 0) {
+        // A fetch shader's untyped load takes its format from the V# at draw time; the pull
+        // path deliberately shares one module across vertex formats, so only the generic
+        // decoder can read it.
+        return false;
+    }
+    const Plan::BufferFormat format =
+        Plan::FormatOfInstruction(attr.data_format, attr.num_format);
+    if (!format.valid || !ReadyTypedFormatDecodable(format)) {
+        return false;
+    }
+    out.dfmt = format.raw_dfmt;
+    out.nfmt = format.raw_nfmt;
+    out.dst_sel = PackSwizzle(format.swizzle);
+    out.vertex_defaults = true;
+    // The fetch shader applies the V#'s DST_SEL even to a typed load, and the V# is draw state
+    // the stage hash does not carry: keep those selects on the runtime argument.
+    out.dynamic_dst_sel = true;
+    return true;
+}
+
 void Builder::DeclareReadyTyped() {
+    const auto u32_type = T(Basic::U32);
+    const auto u64_type = T(Basic::U64);
+    const auto b1 = T(Basic::Bool);
+    const auto uvec4 = Vec(u32_type, 4);
+    const auto bits = [&](Sirit::Id value, u32 offset, u32 count) {
+        return module_.OpBitFieldUExtract(u32_type, value, ConstU32(offset), ConstU32(count));
+    };
+    const auto select_u32 = [&](Sirit::Id cond, Sirit::Id a, Sirit::Id b) {
+        return module_.OpSelect(u32_type, cond, a, b);
+    };
+    const auto eq = [&](Sirit::Id a, u32 c) { return module_.OpIEqual(b1, a, ConstU32(c)); };
+
+    // uvec4 ready_typed_layout(v3, override_fmt): the component bit widths of the effective
+    // format. `override_fmt` is a typed instruction's dfmt/nfmt (low/high byte); zero means the
+    // format is the V#'s own word 3. BB_V2_READY_TYPED_SPEC keeps it for the generic element.
+    {
+        const auto fn_type = module_.TypeFunction(uvec4, u32_type, u32_type);
+        ready_typed_layout_fn_ =
+            module_.OpFunction(uvec4, spv::FunctionControlMask::MaskNone, fn_type);
+        module_.Name(ready_typed_layout_fn_, "ready_typed_layout");
+        const auto v3 = module_.OpFunctionParameter(u32_type);
+        const auto override_fmt = module_.OpFunctionParameter(u32_type);
+        module_.AddLabel(module_.OpLabel());
+        const auto has_override = module_.OpINotEqual(b1, override_fmt, ConstU32(0));
+        const auto dfmt =
+            select_u32(has_override, bits(override_fmt, 0, 8), bits(v3, 15, 4));
+        Sirit::Id widths = ConstU32(0);
+        for (u32 format = 1; format < 16; ++format) {
+            if (const u32 packed = ReadyTypedPackedWidths(format); packed != 0) {
+                widths = select_u32(eq(dfmt, format), ConstU32(packed), widths);
+            }
+        }
+        std::array<Sirit::Id, 4> width{};
+        for (u32 c = 0; c < 4; ++c) {
+            width[c] = bits(widths, c * 8, 8);
+        }
+        module_.OpReturnValue(module_.OpCompositeConstruct(uvec4, width[0], width[1], width[2],
+                                                           width[3]));
+        module_.OpFunctionEnd();
+    }
+
+    // The generic element decoder: the format (dfmt/nfmt/DST_SEL) arrives from the call site's
+    // descriptor word, so one function serves every draw a module may see.
+    EmitReadyTypedElement(nullptr);
+    if (!ready_->typed_spec) {
+        return;
+    }
+    // BB_V2_READY_TYPED_SPEC: one decoder per format the module can name at translation time.
+    std::vector<ReadyTypedFormat> formats;
+    const auto add = [&](const ReadyTypedFormat& format) {
+        for (const auto& existing : formats) {
+            if (existing.Key() == format.Key()) {
+                return;
+            }
+        }
+        formats.push_back(format);
+    };
+    for (u32 i = 0; i < program_.mem.size(); ++i) {
+        ReadyTypedFormat format;
+        if (ReadyTypedFormatForMem(i, format)) {
+            add(format);
+        }
+    }
+    if (IsVertexClass(stage_) && vertex_ != nullptr) {
+        for (const auto& attr : vertex_->pulled) {
+            ReadyTypedFormat format;
+            if (ReadyTypedPulledFormat(attr, format)) {
+                add(format);
+            }
+        }
+    }
+    for (const auto& format : formats) {
+        EmitReadyTypedElement(&format);
+    }
+}
+
+void Builder::EmitReadyTypedElement(const ReadyTypedFormat* spec) {
     const auto u32_type = T(Basic::U32);
     const auto u64_type = T(Basic::U64);
     const auto i32_type = T(Basic::I32);
@@ -80,41 +211,13 @@ void Builder::DeclareReadyTyped() {
     };
     const auto eq = [&](Sirit::Id a, u32 c) { return module_.OpIEqual(b1, a, ConstU32(c)); };
 
-    // uvec4 ready_typed_layout(v3, override_fmt): the component bit widths of the effective
-    // format. `override_fmt` is a typed instruction's dfmt/nfmt (low/high byte); zero means the
-    // format is the V#'s own word 3.
-    {
-        const auto fn_type = module_.TypeFunction(uvec4, u32_type, u32_type);
-        ready_typed_layout_fn_ =
-            module_.OpFunction(uvec4, spv::FunctionControlMask::MaskNone, fn_type);
-        module_.Name(ready_typed_layout_fn_, "ready_typed_layout");
-        const auto v3 = module_.OpFunctionParameter(u32_type);
-        const auto override_fmt = module_.OpFunctionParameter(u32_type);
-        module_.AddLabel(module_.OpLabel());
-        const auto has_override = module_.OpINotEqual(b1, override_fmt, ConstU32(0));
-        const auto dfmt =
-            select_u32(has_override, bits(override_fmt, 0, 8), bits(v3, 15, 4));
-        Sirit::Id widths = ConstU32(0);
-        for (u32 format = 1; format < 16; ++format) {
-            if (const u32 packed = PackedWidths(format); packed != 0) {
-                widths = select_u32(eq(dfmt, format), ConstU32(packed), widths);
-            }
-        }
-        std::array<Sirit::Id, 4> width{};
-        for (u32 c = 0; c < 4; ++c) {
-            width[c] = bits(widths, c * 8, 8);
-        }
-        module_.OpReturnValue(module_.OpCompositeConstruct(uvec4, width[0], width[1], width[2],
-                                                           width[3]));
-        module_.OpFunctionEnd();
-    }
-
     // uvec4 ready_typed_element(v0, v1, v2, v3, byte_offset, readable, override_fmt, dst_sel,
     //                           vertex_defaults)
     // Reads the format's element at the V# base + byte_offset through the page table and decodes
     // it: the number format per component, then DST_SEL. `readable` (the caller's GCN bounds
     // check) gates every read, so an out-of-range element is all zero. `vertex_defaults` selects
     // the missing-W value: the vertex input's (0, 0, 0, 1) versus a typed read's zero.
+    // A specialized body ignores the override_fmt and dst_sel arguments: the format is folded in.
     {
         std::vector<Sirit::Id> param_types{u32_type, u32_type, u32_type, u32_type, u64_type,
                                            b1,       u32_type, u32_type, b1};
@@ -124,9 +227,15 @@ void Builder::DeclareReadyTyped() {
             param_types.push_back(u32_type);
         }
         const auto fn_type = module_.TypeFunction(uvec4, param_types);
-        ready_typed_element_fn_ =
+        const auto function =
             module_.OpFunction(uvec4, spv::FunctionControlMask::MaskNone, fn_type);
-        module_.Name(ready_typed_element_fn_, "ready_typed_element");
+        module_.Name(function, spec != nullptr ? "ready_typed_element_spec"
+                                               : "ready_typed_element");
+        if (spec == nullptr) {
+            ready_typed_element_fn_ = function;
+        } else {
+            ready_typed_spec_fns_.emplace_back(spec->Key(), function);
+        }
         std::array<Sirit::Id, 4> v{};
         for (auto& word : v) {
             word = module_.OpFunctionParameter(u32_type);
@@ -134,8 +243,9 @@ void Builder::DeclareReadyTyped() {
         const auto offset = module_.OpFunctionParameter(u64_type);
         const auto readable = module_.OpFunctionParameter(b1);
         const auto override_fmt = module_.OpFunctionParameter(u32_type);
-        const auto dst_sel = module_.OpFunctionParameter(u32_type);
-        const auto vertex_defaults = module_.OpFunctionParameter(b1);
+        const auto dst_sel_arg = module_.OpFunctionParameter(u32_type);
+        const auto vertex_defaults_arg = module_.OpFunctionParameter(b1);
+        (void)vertex_defaults_arg;
         Sirit::Id flat_base{};
         Sirit::Id buffer_size{};
         if (ready_->flat_roots) {
@@ -193,22 +303,45 @@ void Builder::DeclareReadyTyped() {
             module_.OpStore(hi_var, ConstU32(0));
         }
 
-        const auto has_override = module_.OpINotEqual(b1, override_fmt, ConstU32(0));
-        const auto dfmt = select_u32(has_override, bits(override_fmt, 0, 8), bits(v[3], 15, 4));
-        const auto nfmt = select_u32(has_override, bits(override_fmt, 8, 8), bits(v[3], 12, 3));
+        Sirit::Id dfmt{};
+        Sirit::Id nfmt{};
+        if (spec != nullptr) {
+            dfmt = ConstU32(spec->dfmt);
+            nfmt = ConstU32(spec->nfmt);
+        } else {
+            const auto has_override =
+                module_.OpINotEqual(b1, override_fmt, ConstU32(0));
+            dfmt = select_u32(has_override, bits(override_fmt, 0, 8), bits(v[3], 15, 4));
+            nfmt = select_u32(has_override, bits(override_fmt, 8, 8), bits(v[3], 12, 3));
+        }
 
-        const auto layout = module_.OpFunctionCall(uvec4, ready_typed_layout_fn_, v[3],
-                                                   override_fmt);
         std::array<Sirit::Id, 4> width{};
         std::array<Sirit::Id, 4> component_offset{};
-        Sirit::Id total = ConstU32(0);
-        for (u32 c = 0; c < 4; ++c) {
-            width[c] = module_.OpCompositeExtract(u32_type, layout, c);
-            component_offset[c] = total;
-            total = module_.OpIAdd(u32_type, total, width[c]);
+        Sirit::Id total{};
+        Sirit::Id dwords{};
+        if (spec != nullptr) {
+            u32 sum = 0;
+            for (u32 c = 0; c < 4; ++c) {
+                const u32 w = ReadyTypedWidth(spec->dfmt, c);
+                width[c] = ConstU32(w);
+                component_offset[c] = ConstU32(sum);
+                sum += w;
+            }
+            total = ConstU32(sum);
+            dwords = ConstU32((sum + 31u) / 32u);
+        } else {
+            const auto layout = module_.OpFunctionCall(uvec4, ready_typed_layout_fn_, v[3],
+                                                       override_fmt);
+            Sirit::Id sum = ConstU32(0);
+            for (u32 c = 0; c < 4; ++c) {
+                width[c] = module_.OpCompositeExtract(u32_type, layout, c);
+                component_offset[c] = sum;
+                sum = module_.OpIAdd(u32_type, sum, width[c]);
+            }
+            total = sum;
+            dwords = module_.OpShiftRightLogical(
+                u32_type, module_.OpIAdd(u32_type, total, ConstU32(31)), ConstU32(5));
         }
-        const auto dwords = module_.OpShiftRightLogical(
-            u32_type, module_.OpIAdd(u32_type, total, ConstU32(31)), ConstU32(5));
         const auto base = module_.OpIAdd(u64_type, ReadyPointer(v[0], bits(v[1], 0, 8)), offset);
 
         // One 16-byte-aligned chunk of the element (two when it starts past the last 16 bytes the
@@ -223,11 +356,6 @@ void Builder::DeclareReadyTyped() {
             ConstU32(8));
         const auto crosses = module_.OpUGreaterThan(
             b1, module_.OpIAdd(u32_type, low, total), ConstU32(128));
-        // One 16-byte-aligned chunk of the element (two when it starts past the last 16 bytes the
-        // element needs): the window holds every dword the element can touch. `readable` gates
-        // both reads, so an out-of-range element is all zero. The second read's condition is a
-        // uniform branch for a typed buffer load (V# base plus the instruction's offset); a
-        // pulled vertex takes the branch per vertex.
         const auto normal_window = [&] {
             module_.OpStore(vec0_var, ReadyReadVec(chunk));
             const auto next_label = module_.OpLabel();
@@ -429,14 +557,27 @@ void Builder::DeclareReadyTyped() {
             return select_u32(eq(e, 0), denormal,
                               select_u32(eq(e, 31), special, normal));
         };
-        const auto int_class = module_.OpLogicalOr(
-            b1, eq(nfmt, 4),
-            module_.OpLogicalOr(b1, eq(nfmt, 5),
-                                module_.OpLogicalAnd(b1, eq(nfmt, 7), eq(dfmt, 1))));
+        const auto sext_bits = [&](Sirit::Id raw, u32 w) {
+            const u32 pad = 32 - w;
+            return module_.OpShiftRightArithmetic(
+                i32_type,
+                module_.OpBitcast(i32_type,
+                                  module_.OpShiftLeftLogical(u32_type, raw, ConstU32(pad))),
+                ConstU32(pad));
+        };
+        const auto sext_f = [&](Sirit::Id sext_i) { return module_.OpConvertSToF(f32_type, sext_i); };
+        const bool spec_int_class =
+            spec != nullptr && (spec->nfmt == 4 || spec->nfmt == 5 ||
+                                (spec->nfmt == 7 && spec->dfmt == 1));
+        const auto int_class = spec != nullptr
+            ? ConstBool(spec_int_class)
+            : module_.OpLogicalOr(
+                  b1, eq(nfmt, 4),
+                  module_.OpLogicalOr(b1, eq(nfmt, 5),
+                                      module_.OpLogicalAnd(b1, eq(nfmt, 7), eq(dfmt, 1))));
 
         std::array<Sirit::Id, 4> comp{};
         for (u32 c = 0; c < 4; ++c) {
-            const auto w = width[c];
             const auto dword_index =
                 module_.OpShiftRightLogical(u32_type, component_offset[c], ConstU32(5));
             const auto shift =
@@ -445,6 +586,81 @@ void Builder::DeclareReadyTyped() {
             for (u32 i = 1; i < 4; ++i) {
                 source = select_u32(eq(dword_index, i), d[i], source);
             }
+            if (spec != nullptr) {
+                const u32 w = ReadyTypedWidth(spec->dfmt, c);
+                if (w == 0) {
+                    const auto absent_w = spec->vertex_defaults
+                        ? (spec_int_class ? ConstU32(1) : ConstU32(0x3F800000u))
+                        : ConstU32(0);
+                    comp[c] = c == 3 ? absent_w : ConstU32(0);
+                    continue;
+                }
+                const u32 mask = w >= 32 ? ~0u : ((1u << w) - 1u);
+                const auto raw = module_.OpBitwiseAnd(
+                    u32_type,
+                    module_.OpShiftRightLogical(u32_type, source, shift),
+                    ConstU32(mask));
+                Sirit::Id value = raw;
+                switch (spec->nfmt) {
+                case 0: // Unorm: raw / (2^w - 1)
+                    value = as_bits(module_.OpFDiv(
+                        f32_type, module_.OpConvertUToF(f32_type, raw),
+                        module_.OpConvertUToF(f32_type, ConstU32(mask))));
+                    break;
+                case 1: { // Snorm: max(sext / (2^(w-1) - 1), -1)
+                    const auto sext_i = sext_bits(raw, w);
+                    value = as_bits(module_.OpFMax(
+                        f32_type,
+                        module_.OpFDiv(f32_type, sext_f(sext_i),
+                                       module_.OpConvertUToF(
+                                           f32_type, ConstU32(mask >> 1))),
+                        ConstF32(-1.0f)));
+                    break;
+                }
+                case 2: // Uscaled: the numeric value as float (the Vulkan remap reads uint)
+                    value = as_bits(module_.OpConvertUToF(f32_type, raw));
+                    break;
+                case 3: // Sscaled: the signed numeric value as float (the remap reads sint)
+                    value = as_bits(sext_f(sext_bits(raw, w)));
+                    break;
+                case 4: // Uint
+                    break;
+                case 5: // Sint
+                    value = module_.OpBitcast(u32_type, sext_bits(raw, w));
+                    break;
+                case 6: { // SnormNz: (2 * sext + 1) / (2^w - 1); wider descriptors read sint
+                    const auto sext_i = sext_bits(raw, w);
+                    if (w == 8 || w == 16) {
+                        const auto odd = module_.OpIAdd(
+                            i32_type,
+                            module_.OpIMul(i32_type, sext_i, ConstInt(i32_type, 2)),
+                            ConstInt(i32_type, 1));
+                        value = as_bits(module_.OpFDiv(
+                            f32_type, sext_f(odd),
+                            module_.OpConvertUToF(f32_type, ConstU32(mask))));
+                    } else {
+                        value = module_.OpBitcast(u32_type, sext_i);
+                    }
+                    break;
+                }
+                case 7: // Float: a half, the packed 10/11-bit form, or the raw dword bits
+                    if (w == 16) {
+                        value = as_bits(module_.OpCompositeExtract(
+                            f32_type,
+                            module_.OpUnpackHalf2x16(Vec(f32_type, 2), raw), 0));
+                    } else if (w == 11) {
+                        value = small_float(raw, 6);
+                    } else if (w == 10) {
+                        value = small_float(raw, 5);
+                    }
+                    break;
+                default:
+                    break;
+                }
+                comp[c] = value;
+                continue;
+            }
+            const auto w = width[c];
             const auto full = module_.OpUGreaterThanEqual(b1, w, ConstU32(32));
             const auto safe_w =
                 select_u32(full, ConstU32(31), select_u32(eq(w, 0), ConstU32(1), w));
@@ -464,13 +680,12 @@ void Builder::DeclareReadyTyped() {
                 pad);
             const auto sext = module_.OpBitcast(u32_type, sext_i);
             const auto raw_f = module_.OpConvertUToF(f32_type, raw);
-            const auto sext_f = module_.OpConvertSToF(f32_type, sext_i);
-            const auto unorm = as_bits(module_.OpFDiv(
-                f32_type, raw_f, module_.OpConvertUToF(f32_type, mask)));
             const auto snorm_max = module_.OpConvertUToF(
                 f32_type, module_.OpShiftRightLogical(u32_type, mask, ConstU32(1)));
+            const auto unorm = as_bits(module_.OpFDiv(
+                f32_type, raw_f, module_.OpConvertUToF(f32_type, mask)));
             const auto snorm = as_bits(module_.OpFMax(
-                f32_type, module_.OpFDiv(f32_type, sext_f, snorm_max), ConstF32(-1.0f)));
+                f32_type, module_.OpFDiv(f32_type, sext_f(sext_i), snorm_max), ConstF32(-1.0f)));
             // SnormNz: (2 * sext + 1) / max, the old path's Sint8ToSnormNz/Sint16ToSnormNz
             // (spirv_buffer_format.cpp). max is 2^w - 1, which is exactly the component mask
             // converted here; only 8- and 16-bit components have that conversion.
@@ -478,7 +693,7 @@ void Builder::DeclareReadyTyped() {
                 i32_type, module_.OpIMul(i32_type, sext_i, ConstInt(i32_type, 2)),
                 ConstInt(i32_type, 1));
             const auto snorm_nz = as_bits(module_.OpFDiv(
-                f32_type, module_.OpConvertSToF(f32_type, snorm_nz_odd),
+                f32_type, sext_f(snorm_nz_odd),
                 module_.OpConvertUToF(f32_type, mask)));
             const auto half = as_bits(module_.OpCompositeExtract(
                 f32_type, module_.OpUnpackHalf2x16(Vec(f32_type, 2), raw), 0));
@@ -490,7 +705,7 @@ void Builder::DeclareReadyTyped() {
             value = select_u32(eq(nfmt, 0), unorm, value);
             value = select_u32(eq(nfmt, 1), snorm, value);
             value = select_u32(eq(nfmt, 2), as_bits(raw_f), value);
-            value = select_u32(eq(nfmt, 3), as_bits(sext_f), value);
+            value = select_u32(eq(nfmt, 3), as_bits(sext_f(sext_i)), value);
             value = select_u32(eq(nfmt, 5), sext, value);
             // A wider SnormNz descriptor was a signed integer in the old path's remap; the
             // 8/16-bit one takes the SnormNz conversion on top of it.
@@ -507,15 +722,23 @@ void Builder::DeclareReadyTyped() {
             // A component the format lacks reads as zero for a typed read; the vertex input's
             // default is (0, 0, 0, 1) (an integer 1 for the integer classes).
             const auto absent_w = select_u32(
-                vertex_defaults,
+                vertex_defaults_arg,
                 select_u32(int_class, ConstU32(1), ConstU32(0x3F800000u)), ConstU32(0));
             const auto absent = c == 3 ? absent_w : ConstU32(0);
             comp[c] = select_u32(eq(w, 0), absent, value);
         }
-        // DST_SEL: 0/2/3 zero, 1 the float one, 4..7 a component.
+        // DST_SEL: 0/2/3 zero, 1 the float one, 4..7 a component. A specialized element folds
+        // the selects into direct component references and constants.
         std::array<Sirit::Id, 4> out{};
         for (u32 k = 0; k < 4; ++k) {
-            const auto sel = bits(dst_sel, 3 * k, 3);
+            if (spec != nullptr && !spec->dynamic_dst_sel) {
+                const u32 sel = (spec->dst_sel >> (3 * k)) & 7u;
+                out[k] = sel == 1 ? ConstU32(0x3F800000u)
+                         : sel >= 4 ? comp[sel - 4]
+                                    : ConstU32(0);
+                continue;
+            }
+            const auto sel = bits(dst_sel_arg, 3 * k, 3);
             Sirit::Id value = ConstU32(0);
             value = select_u32(eq(sel, 1), ConstU32(0x3F800000u), value);
             for (u32 c = 0; c < 4; ++c) {
@@ -523,6 +746,7 @@ void Builder::DeclareReadyTyped() {
             }
             out[k] = value;
         }
+        (void)vertex_defaults_arg;
         module_.OpReturnValue(module_.OpCompositeConstruct(uvec4, out[0], out[1], out[2], out[3]));
         module_.OpFunctionEnd();
     }
@@ -540,8 +764,21 @@ Sirit::Id Builder::ReadyTypedLayoutCall(Sirit::Id v3, Sirit::Id override_fmt) {
 Sirit::Id Builder::ReadyTypedElement(const std::array<Sirit::Id, 4>& sharp, Sirit::Id offset,
                                      Sirit::Id readable, Sirit::Id override_fmt,
                                      Sirit::Id dst_sel, bool vertex_defaults,
-                                     Sirit::Id flat_base_bda, Sirit::Id buffer_size) {
-    if (ready_typed_element_fn_.value == 0) {
+                                     Sirit::Id flat_base_bda, Sirit::Id buffer_size,
+                                     const ReadyTypedFormat* spec) {
+    Sirit::Id function{};
+    if (spec != nullptr && ready_ != nullptr && ready_->typed_spec) {
+        for (const auto& entry : ready_typed_spec_fns_) {
+            if (entry.first == spec->Key()) {
+                function = entry.second;
+                break;
+            }
+        }
+    }
+    if (function.value == 0) {
+        function = ready_typed_element_fn_;
+    }
+    if (function.value == 0) {
         Fail("ready_typed", "typed element decoder not declared");
         return {};
     }
@@ -554,7 +791,7 @@ Sirit::Id Builder::ReadyTypedElement(const std::array<Sirit::Id, 4>& sharp, Siri
         args.push_back(flat_base_bda.value != 0 ? flat_base_bda : ConstU64(0));
         args.push_back(buffer_size.value != 0 ? buffer_size : ConstU32(0));
     }
-    return module_.OpFunctionCall(vec4, ready_typed_element_fn_, args);
+    return module_.OpFunctionCall(vec4, function, args);
 }
 
 bool ReadyTypedFormatDecodable(const Plan::BufferFormat& format) {
@@ -611,9 +848,12 @@ Sirit::Id Builder::ReadyTypedLoad(const Ir::Inst& inst, const Ir::MemInfo& mem,
         module_.OpIAdd(u64_type, module_.OpUConvert(u64_type, offset), ConstU64(element_bytes)),
         module_.OpUConvert(u64_type, size));
     const u32 swizzle = u32(format.swizzle.array[0]) | (u32(format.swizzle.array[1]) << 3) |
-                        (u32(format.swizzle.array[2]) << 6) |
-                        (u32(format.swizzle.array[3]) << 9);
+                        (u32(format.swizzle.array[2]) << 6) | (u32(format.swizzle.array[3]) << 9);
     const auto override_fmt = ConstU32(u32(format.raw_dfmt) | (u32(format.raw_nfmt) << 8));
+    // BB_V2_READY_TYPED_SPEC: the instruction's format is translation-time state, so the
+    // element decoder can be the module's specialized one.
+    ReadyTypedFormat spec;
+    const bool spec_ok = ready_->typed_spec && ReadyTypedFormatForMem(inst.imm, spec);
     // BB_V2_READY_FLAT_ROOTS: the V#'s resolved device address, guarded by the same d0/base-high
     // tag the untyped load checks; the size stays the instruction's own GCN bound.
     Sirit::Id flat_base{};
@@ -629,7 +869,7 @@ Sirit::Id Builder::ReadyTypedLoad(const Ir::Inst& inst, const Ir::MemInfo& mem,
     }
     return ReadyTypedElement({d0, d1, records, d3}, module_.OpUConvert(u64_type, offset),
                              in_range, override_fmt, ConstU32(swizzle), false, flat_base,
-                             flat_size);
+                             flat_size, spec_ok ? &spec : nullptr);
 }
 
 Sirit::Id Builder::ReadyFormattedLoad(const Ir::Inst& inst, const Ir::MemInfo& mem) {
@@ -658,14 +898,11 @@ Sirit::Id Builder::ReadyFormattedLoad(const Ir::Inst& inst, const Ir::MemInfo& m
                                        records,
                                        module_.OpIMul(u32_type, records, stride));
     const auto dfmt = module_.OpBitFieldUExtract(u32_type, d3, ConstU32(15), ConstU32(4));
-    // The element's own format decides its size: the decoder's component widths, summed.
-    const auto widths = ReadyTypedLayoutCall(d3, ConstU32(0));
-    Sirit::Id total_bits = ConstU32(0);
-    for (u32 c = 0; c < 4; ++c) {
-        total_bits = module_.OpIAdd(u32_type, total_bits,
-                                    module_.OpCompositeExtract(u32_type, widths, c));
-    }
-    const auto element_bytes = module_.OpShiftRightLogical(u32_type, total_bits, ConstU32(3));
+    // BB_V2_READY_TYPED_SPEC: the V#'s format reached the plan and the stage key, so a module
+    // selected for this draw can decode with constants; the generic decoder stays for a
+    // dynamic resource or a format the plan did not resolve.
+    ReadyTypedFormat spec;
+    const bool spec_ok = ready_->typed_spec && ReadyTypedFormatForMem(inst.imm, spec);
     const auto select_u32 = [&](Sirit::Id cond, Sirit::Id a, Sirit::Id b) {
         return module_.OpSelect(u32_type, cond, a, b);
     };
@@ -684,30 +921,53 @@ Sirit::Id Builder::ReadyFormattedLoad(const Ir::Inst& inst, const Ir::MemInfo& m
                                 module_.OpShiftLeftLogical(u32_type, field[2], ConstU32(6)),
                                 module_.OpShiftLeftLogical(u32_type, field[3], ConstU32(9))));
     };
-    std::array<Sirit::Id, 4> in{};
-    for (u32 k = 0; k < 4; ++k) {
-        in[k] = bits(module_.OpBitwiseAnd(u32_type, d3, ConstU32(0xFFFu)), 3 * k, 3);
+    // The element's own format decides its size: the decoder's component widths, summed.
+    Sirit::Id element_bytes{};
+    Sirit::Id dst_sel{};
+    Sirit::Id total_bits{};
+    bool spec_format_ok = false;
+    if (spec_ok) {
+        u32 total = 0;
+        for (u32 c = 0; c < 4; ++c) {
+            total += ReadyTypedWidth(spec.dfmt, c);
+        }
+        spec_format_ok = total != 0;
+        element_bytes = ConstU32((total + 7u) / 8u);
+        dst_sel = ConstU32(spec.dst_sel);
+    } else {
+        const auto widths = ReadyTypedLayoutCall(d3, ConstU32(0));
+        Sirit::Id sum = ConstU32(0);
+        for (u32 c = 0; c < 4; ++c) {
+            sum = module_.OpIAdd(u32_type, sum,
+                                 module_.OpCompositeExtract(u32_type, widths, c));
+        }
+        total_bits = sum;
+        element_bytes = module_.OpShiftRightLogical(u32_type, total_bits, ConstU32(3));
+        std::array<Sirit::Id, 4> in{};
+        for (u32 k = 0; k < 4; ++k) {
+            in[k] = bits(module_.OpBitwiseAnd(u32_type, d3, ConstU32(0xFFFu)), 3 * k, 3);
+        }
+        // DST_SEL: the component order the old path's RemapSwizzle (gcn/formats.h) applies to the
+        // raw descriptor. 11_11_10 and the 16-bit formats it shares a case with swap x and z,
+        // 10_10_10_2 reverses all four, 4_4_4_4 rotates, and a single-channel format's Alpha select
+        // names its one component (Alpha -> Red). Formats the v2 buffer path does not lower have
+        // zero widths and read as zero, so their part of the table changes nothing.
+        dst_sel = pack_sel(in);
+        dst_sel = select_u32(eq_u32(dfmt, 8u), pack_sel({in[3], in[2], in[1], in[0]}), dst_sel);
+        dst_sel = select_u32(
+            module_.OpLogicalOr(b1, eq_u32(dfmt, 7u),
+                                module_.OpLogicalOr(b1, eq_u32(dfmt, 16u), eq_u32(dfmt, 17u))),
+            pack_sel({in[2], in[1], in[0], in[3]}), dst_sel);
+        dst_sel = select_u32(eq_u32(dfmt, 19u), pack_sel({in[1], in[2], in[3], in[0]}), dst_sel);
+        std::array<Sirit::Id, 4> alpha_to_red{};
+        for (u32 k = 0; k < 4; ++k) {
+            alpha_to_red[k] = select_u32(eq_u32(in[k], 7u), ConstU32(4), in[k]);
+        }
+        dst_sel = select_u32(
+            module_.OpLogicalOr(b1, eq_u32(dfmt, 1u),
+                                module_.OpLogicalOr(b1, eq_u32(dfmt, 2u), eq_u32(dfmt, 4u))),
+            pack_sel(alpha_to_red), dst_sel);
     }
-    // DST_SEL: the component order the old path's RemapSwizzle (gcn/formats.h) applies to the
-    // raw descriptor. 11_11_10 and the 16-bit formats it shares a case with swap x and z,
-    // 10_10_10_2 reverses all four, 4_4_4_4 rotates, and a single-channel format's Alpha select
-    // names its one component (Alpha -> Red). Formats the v2 buffer path does not lower have
-    // zero widths and read as zero, so their part of the table changes nothing.
-    Sirit::Id dst_sel = pack_sel(in);
-    dst_sel = select_u32(eq_u32(dfmt, 8u), pack_sel({in[3], in[2], in[1], in[0]}), dst_sel);
-    dst_sel = select_u32(
-        module_.OpLogicalOr(b1, eq_u32(dfmt, 7u),
-                            module_.OpLogicalOr(b1, eq_u32(dfmt, 16u), eq_u32(dfmt, 17u))),
-        pack_sel({in[2], in[1], in[0], in[3]}), dst_sel);
-    dst_sel = select_u32(eq_u32(dfmt, 19u), pack_sel({in[1], in[2], in[3], in[0]}), dst_sel);
-    std::array<Sirit::Id, 4> alpha_to_red{};
-    for (u32 k = 0; k < 4; ++k) {
-        alpha_to_red[k] = select_u32(eq_u32(in[k], 7u), ConstU32(4), in[k]);
-    }
-    dst_sel = select_u32(
-        module_.OpLogicalOr(b1, eq_u32(dfmt, 1u),
-                            module_.OpLogicalOr(b1, eq_u32(dfmt, 2u), eq_u32(dfmt, 4u))),
-        pack_sel(alpha_to_red), dst_sel);
     // The byte address is the one the formatted path forms: the instruction offset, soffset,
     // offen/addr64 and index*stride over the V# base (BufferAddress).
     const auto offset = BufferAddress(inst, mem);
@@ -715,9 +975,11 @@ Sirit::Id Builder::ReadyFormattedLoad(const Ir::Inst& inst, const Ir::MemInfo& m
     // (nfmt 6) is decoded for the 8/16-bit widths where GCN defines it, and a sharp whose type
     // bits are not a buffer (gcn/sharps.h, bits 30..31) is the old frontend's null sharp: zero,
     // with no guest read.
-    const auto format_ok = module_.OpLogicalAnd(
-        b1, module_.OpINotEqual(b1, total_bits, ConstU32(0)),
-        module_.OpIEqual(b1, bits(d3, 30, 2), ConstU32(0)));
+    const auto format_ok = spec_ok
+        ? module_.OpLogicalAnd(b1, ConstBool(spec_format_ok),
+                               module_.OpIEqual(b1, bits(d3, 30, 2), ConstU32(0)))
+        : module_.OpLogicalAnd(b1, module_.OpINotEqual(b1, total_bits, ConstU32(0)),
+                               module_.OpIEqual(b1, bits(d3, 30, 2), ConstU32(0)));
     const auto in_range = module_.OpLogicalAnd(
         b1, format_ok,
         module_.OpULessThanEqual(
@@ -739,7 +1001,7 @@ Sirit::Id Builder::ReadyFormattedLoad(const Ir::Inst& inst, const Ir::MemInfo& m
     }
     return ReadyTypedElement({d0, d1, records, d3},
                              module_.OpUConvert(u64_type, offset), in_range, ConstU32(0),
-                             dst_sel, false, flat_base, flat_size);
+                             dst_sel, false, flat_base, flat_size, spec_ok ? &spec : nullptr);
 }
 
 } // namespace GcnV2::Spirv

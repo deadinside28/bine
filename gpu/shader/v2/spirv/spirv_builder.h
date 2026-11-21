@@ -34,6 +34,57 @@ inline constexpr u32 SplitKeyBase = 0xFFFF0000u;
 /// with this size and zero-initializes them, so unwritten elements cannot cull by garbage.
 inline constexpr u32 MaxDistanceOutputs = 8;
 
+/// BB_V2_READY_TYPED_SPEC: the translation-time format of one typed or formatted element. The
+/// module key already names it (BufferFormatsState/TableFormatsState for a V#'s format, the
+/// instruction for MTBUF, VertexStageHash for a pulled attribute's), so a decoder built from
+/// these constants yields the same values as the runtime decoder. dfmt/nfmt are the raw GCN
+/// bits (PackedWidths and the number conversion switch on them); dst_sel is the packed DST_SEL
+/// the old path applies.
+struct ReadyTypedFormat {
+    u32 dfmt = 0;
+    u32 nfmt = 0;
+    u32 dst_sel = 0;
+    bool vertex_defaults = false;
+    /// A pulled vertex attribute's DST_SEL is the draw's V# word 3, which VertexStageHash does
+    /// not name: the folded decoder keeps that one select chain dynamic.
+    bool dynamic_dst_sel = false;
+
+    [[nodiscard]] u64 Key() const noexcept {
+        return u64(dfmt) | (u64(nfmt) << 8) | (u64(dst_sel) << 16) |
+               (u64(vertex_defaults) << 28) | (u64(dynamic_dst_sel) << 29);
+    }
+    bool operator==(const ReadyTypedFormat&) const noexcept = default;
+};
+
+/// Component bit widths per raw GCN buffer data format, X in the low byte (X at the low bits of
+/// the element, as LayoutOf in spirv_buffer_format.cpp). 0 for formats outside the decoded set.
+/// raw 11_11_10 and 10_10_10_2 keep the widths of their Vulkan remaps; the caller passes the
+/// remapped DST_SEL the old path applies to them.
+[[nodiscard]] constexpr u32 ReadyTypedPackedWidths(u32 dfmt) noexcept {
+    switch (dfmt) {
+    case 1: return 0x00000008u;  // 8
+    case 2: return 0x00000010u;  // 16
+    case 3: return 0x00000808u;  // 8_8
+    case 4: return 0x00000020u;  // 32
+    case 5: return 0x00001010u;  // 16_16
+    case 6: return 0x000A0B0Bu;  // 10_11_11: x 11, y 11, z 10
+    case 7: return 0x000A0B0Bu;  // 11_11_10 (Vulkan 10_11_11's reversed order)
+    case 8: return 0x020A0A0Au;  // 10_10_10_2 (Vulkan 2_10_10_10's reversed order)
+    case 9: return 0x020A0A0Au;  // 2_10_10_10: x 10, y 10, z 10, w 2
+    case 10: return 0x08080808u; // 8_8_8_8
+    case 11: return 0x00002020u; // 32_32
+    case 12: return 0x10101010u; // 16_16_16_16
+    case 13: return 0x00202020u; // 32_32_32
+    case 14: return 0x20202020u; // 32_32_32_32
+    default: return 0;
+    }
+}
+
+/// The component bit width of a raw data format (X in the low byte of ReadyTypedPackedWidths).
+[[nodiscard]] constexpr u32 ReadyTypedWidth(u32 dfmt, u32 component) noexcept {
+    return (ReadyTypedPackedWidths(dfmt) >> (component * 8)) & 0xFFu;
+}
+
 enum class Basic : u8 {
     Bool,
     U8,
@@ -145,7 +196,16 @@ private:
     Sirit::Id ReadyTypedElement(const std::array<Sirit::Id, 4>& sharp, Sirit::Id offset,
                                 Sirit::Id readable, Sirit::Id override_fmt, Sirit::Id dst_sel,
                                 bool vertex_defaults, Sirit::Id flat_base_bda = {},
-                                Sirit::Id buffer_size = {});
+                                Sirit::Id buffer_size = {},
+                                const ReadyTypedFormat* spec = nullptr);
+    /// BB_V2_READY_TYPED_SPEC: the translation-time format of one typed/formatted element, or
+    /// false when only the descriptor/draw time knows it (the generic decoder then runs).
+    [[nodiscard]] bool ReadyTypedFormatForMem(u32 mem_index, ReadyTypedFormat& out) const;
+    [[nodiscard]] bool ReadyTypedPulledFormat(const PulledVertexAttribute& attr,
+                                              ReadyTypedFormat& out) const;
+    /// Emits one ready_typed_element: a format-specialized body when `spec` is set, the generic
+    /// runtime decoder otherwise.
+    void EmitReadyTypedElement(const ReadyTypedFormat* spec);
     Sirit::Id ReadyTypedLoad(const Ir::Inst& inst, const Ir::MemInfo& mem,
                              const Plan::BufferFormat& format, u32 element_bytes);
     /// BB_V2_READY_FORMATTED: a BUFFER_LOAD_FORMAT_* read whose dfmt/nfmt and DST_SEL are the
@@ -154,7 +214,10 @@ private:
     /// BB_V2_READY_VERTEX_PULL (spirv_vertex_pull.cpp): the fetch decoder function, and one
     /// pulled attribute's component (the V# read and the call cached per attribute).
     void DeclareVertexPull();
-    Sirit::Id PulledVertexComponent(u32 attribute, u32 component);
+    /// BB_V2_READY_TYPED_SPEC: one pulled-vertex decoder for a known attribute format (`spec`
+    /// null: the generic runtime decoder).
+    void EmitVertexPull(const ReadyTypedFormat* spec);
+    [[nodiscard]] Sirit::Id ReadyVertexPullFn(const ReadyTypedFormat* spec) const;    Sirit::Id PulledVertexComponent(u32 attribute, u32 component);
     Sirit::Id ReadyPush();
     Sirit::Id ReadyPushWord(u32 member);
     /// BB_V2_GPU_FLAT_PREP: one word of the compact pass block (0..3 are floats, 4..12 u32),
@@ -707,6 +770,10 @@ private:
     Sirit::Id ready_typed_layout_fn_{};
     Sirit::Id ready_typed_element_fn_{};
     Sirit::Id vertex_pull_fn_{};
+    /// BB_V2_READY_TYPED_SPEC: the per-format decoder functions (ReadyTypedFormat::Key) and the
+    /// pulled-vertex functions built around them.
+    std::vector<std::pair<u64, Sirit::Id>> ready_typed_spec_fns_;
+    std::vector<std::pair<u64, Sirit::Id>> vertex_pull_spec_fns_;
     std::unordered_map<u32, Sirit::Id> pulled_values_; ///< by VertexStageInfo::pulled index
     Sirit::Id ready_image_table_var_{};
     Sirit::Id ready_sampler_table_var_{};
