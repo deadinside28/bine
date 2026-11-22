@@ -8,6 +8,7 @@
 // index block is an optimization, never the only way to resolve a descriptor.
 #include "shader/abi_v2/ready.h"
 #include "shader/abi_v2/ready_gpu_prep.h"
+#include "shader/v2/ir/uses.h"
 #include "shader/v2/spirv/spirv_builder.h"
 
 namespace GcnV2::Spirv {
@@ -25,7 +26,170 @@ u32 OrdinalOf(const Plan::Plan& plan, u32 slot, Plan::ResourceKind kind) {
     return ordinal;
 }
 
+/// The image kinds whose T#/S# operands ReadyLoadImage/ReadyLoadSampler resolve. A store or an
+/// atomic reads its descriptor the same way, but the Ready admission keeps those off this path,
+/// so they never become a lazy target.
+bool ReadyImageKind(Ir::MemKind kind) {
+    return kind == Ir::MemKind::ImageSample || kind == Ir::MemKind::ImageGather ||
+           kind == Ir::MemKind::ImageLoad || kind == Ir::MemKind::ImageQuery;
+}
+
 } // namespace
+
+void Builder::DeclareReadyIndexScratch() {
+    if (ready_ == nullptr || !ready_->tsharp_index || !ready_->lazy_sharp || ready_->verify) {
+        return;
+    }
+    const auto u32_ptr = Ptr(spv::StorageClass::Function, T(Basic::U32));
+    ready_picked_index_var_ = module_.AddLocalVariable(u32_ptr, spv::StorageClass::Function);
+    module_.Name(ready_picked_index_var_, "ready_picked_index");
+}
+
+void Builder::PrepareLazySharpLoads() {
+    lazy_sharp_state_.assign(program_.values.size(), 0);
+    lazy_sharp_loads_.clear();
+    if (ready_ == nullptr || !ready_->lazy_sharp || !ready_->tsharp_index || ready_->verify ||
+        !ready_->allow_images) {
+        return;
+    }
+    // A descriptor S_LOAD may be moved into one image's fallback branch only when every word it
+    // produces is used by that single image operation and only as its T#/S# operand. A multi-word
+    // image is several IR nodes of one group that all carry the instruction's args, so the users
+    // are compared by group rather than by instruction. A load shared by two images, read
+    // anywhere else, or built from a lane-varying value keeps its guest position: moving it would
+    // break dominance or make a per-lane value depend on a uniform branch.
+    const Ir::UseIndex uses = Ir::BuildUses(program_);
+    for (const Ir::Block& block : program_.blocks) {
+        for (u32 index = 0; index < block.insts.size(); ++index) {
+            const Ir::Inst& inst = block.insts[index];
+            if (!Ir::IsMemoryOp(inst.op) || inst.imm >= program_.mem.size()) {
+                continue;
+            }
+            const Ir::MemInfo& mem = program_.mem[inst.imm];
+            // Only the group leader emits; a word > 0 is a no-op in EmitMemory.
+            if (mem.kind != Ir::MemKind::ScalarLoad || mem.word != 0 || mem.words == 0) {
+                continue;
+            }
+            const std::vector<u32> results = MemResults(inst.imm);
+            if (results.empty()) {
+                continue;
+            }
+            u32 user_group = Ir::NoValue;
+            bool any = false;
+            bool ok = true;
+            for (const u32 id : results) {
+                if (id == Ir::NoValue) {
+                    continue;
+                }
+                if (!program_.Value(id).uniform) {
+                    ok = false;
+                    break;
+                }
+                for (const Ir::Use& use : uses.UsesOf(id)) {
+                    if (use.kind != Ir::UseKind::Inst || use.block != block.order ||
+                        use.block >= program_.blocks.size() ||
+                        use.index >= program_.blocks[use.block].insts.size()) {
+                        ok = false;
+                        break;
+                    }
+                    const Ir::Inst& user = program_.blocks[use.block].insts[use.index];
+                    if (!Ir::IsMemoryOp(user.op) || user.imm >= program_.mem.size()) {
+                        ok = false;
+                        break;
+                    }
+                    const Ir::MemInfo& image = program_.mem[user.imm];
+                    if (!ReadyImageKind(image.kind)) {
+                        ok = false;
+                        break;
+                    }
+                    // A multi-word image is one group of IR nodes that all carry the same
+                    // instruction args; the users must all be that one image operation.
+                    if (user_group == Ir::NoValue) {
+                        user_group = image.group;
+                    } else if (image.group != user_group) {
+                        ok = false;
+                        break;
+                    }
+                    const auto args = program_.Args(user);
+                    const bool tsharp = image.resource_arg != Ir::NoArg &&
+                                        use.arg >= image.resource_arg &&
+                                        use.arg < image.resource_arg + 8u &&
+                                        args.size() >= image.resource_arg + 8u;
+                    const bool ssharp = image.sampler_arg != Ir::NoArg &&
+                                        use.arg >= image.sampler_arg &&
+                                        use.arg < image.sampler_arg + 4u &&
+                                        args.size() >= image.sampler_arg + 4u;
+                    if (!tsharp && !ssharp) {
+                        ok = false;
+                        break;
+                    }
+                    const u32 slot = user.imm < plan_.node_slots.size()
+                                         ? plan_.node_slots[user.imm]
+                                         : Plan::NoSlot;
+                    if (slot == Plan::NoSlot || slot >= plan_.resources.size() ||
+                        plan_.resources[slot].kind != Plan::ResourceKind::Image) {
+                        ok = false;
+                        break;
+                    }
+                    any = true;
+                }
+                if (!ok) {
+                    break;
+                }
+            }
+            if (!ok || !any) {
+                continue;
+            }
+            for (const u32 id : results) {
+                if (id == Ir::NoValue || id >= lazy_sharp_state_.size()) {
+                    continue;
+                }
+                lazy_sharp_state_[id] = 1;
+                lazy_sharp_loads_.emplace(id, std::pair<u32, u32>{block.order, index});
+            }
+        }
+    }
+}
+
+void Builder::EmitLazySharpValue(u32 id) {
+    if (id >= lazy_sharp_state_.size() || lazy_sharp_state_[id] != 1 ||
+        value_ready_[id] != 0) {
+        return;
+    }
+    const auto it = lazy_sharp_loads_.find(id);
+    if (it == lazy_sharp_loads_.end()) {
+        return;
+    }
+    const u32 block = it->second.first;
+    const u32 index = it->second.second;
+    if (block >= program_.blocks.size() || index >= program_.blocks[block].insts.size()) {
+        return;
+    }
+    const Ir::Inst& inst = program_.blocks[block].insts[index];
+    if (inst.imm >= program_.mem.size()) {
+        return;
+    }
+    const Ir::MemInfo& mem = program_.mem[inst.imm];
+    const std::vector<u32> results = MemResults(inst.imm);
+    // Mark the whole group in progress first: translating the load reads its address operands,
+    // which may themselves be lazy loads (a nested SRT root), and must not re-enter this one.
+    for (const u32 word : results) {
+        if (word != Ir::NoValue && word < lazy_sharp_state_.size()) {
+            lazy_sharp_state_[word] = 2;
+        }
+    }
+    if (!EmitScalarLoad(inst, mem)) {
+        // Keep the words "in progress" (2) so the failed load is not retried: Value() then
+        // reports the missing definition and Generate fails with its reason, not stale output.
+        return;
+    }
+    for (const u32 word : results) {
+        if (word == Ir::NoValue || word >= lazy_sharp_state_.size()) {
+            continue;
+        }
+        lazy_sharp_state_[word] = value_ready_[word] != 0 ? 0 : 1;
+    }
+}
 
 void Builder::DeclareReadyIndexPick() {
     if (ready_ == nullptr || !ready_->tsharp_index) {
@@ -73,7 +237,8 @@ void Builder::DeclareReadyIndexPick() {
         if (lookup.value == 0) {
             return; // the control/lookup block was not declared: not a Ready image module
         }
-        const u32 sharp_words = sampler ? 4u : 8u;
+        const bool lazy = ReadyIndexPickLazy();
+        const u32 sharp_words = lazy ? 0u : (sampler ? 4u : 8u);
         std::vector<Sirit::Id> param_types(sharp_words, u32_type);
         const auto fn_type = module_.TypeFunction(u32_type, param_types);
         const auto fn = module_.OpFunction(u32_type, spv::FunctionControlMask::MaskNone, fn_type);
@@ -86,7 +251,7 @@ void Builder::DeclareReadyIndexPick() {
         module_.AddLabel(module_.OpLabel());
         // A function's OpVariable instructions must be the first ones in its first block.
         Sirit::Id result_var{};
-        if (!ready_->verify) {
+        if (!ready_->verify && !lazy) {
             result_var = module_.AddLocalVariable(fn_u32_ptr, spv::StorageClass::Function);
         }
         Sirit::Id packed{};
@@ -150,6 +315,17 @@ void Builder::DeclareReadyIndexPick() {
         const auto has_value =
             module_.OpINotEqual(b1, index, ConstU32(Shader::AbiV2::ReadyNoIndex));
         const auto has_index = module_.OpLogicalAnd(b1, epoch_ok, has_value);
+        if (lazy) {
+            // BB_V2_READY_LAZY_SHARP: the picker only answers "is a current CPU index here".
+            // Its caller branches and runs the hash lookup (with the descriptor words) in the
+            // fallback arm, so a draw with an index never loads T#/S# at all.
+            module_.OpReturnValue(
+                module_.OpSelect(u32_type, has_index, index,
+                                 ConstU32(Shader::AbiV2::ReadyNoIndex)));
+            module_.OpFunctionEnd();
+            (sampler ? ready_pick_sampler_fn_ : ready_pick_image_fn_).emplace(slot, fn);
+            continue;
+        }
         std::vector<Sirit::Id> call_args = params;
         call_args.push_back(ConstU32(spec_key));
         if (ready_->verify) {

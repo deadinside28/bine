@@ -1120,7 +1120,12 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         }
         const Sirit::Id sampled = module_.OpSampledImage(
             module_.TypeSampledImage(image_type), image, sampler);
-        if (ready_ != nullptr) {
+        // BB_V2_READY_UNIFORM_INDEX: with both descriptors from wave-uniform sharp operands the
+        // sampled image is uniform too; the NonUniform decoration would only force the driver's
+        // waterfall around the sample. A non-uniform sharp keeps the old decoration.
+        if (ready_ != nullptr &&
+            !(ready_->uniform_index && ReadySharpUniform(inst, mem, false) &&
+              ReadySharpUniform(inst, mem, true))) {
             module_.Decorate(sampled, spv::Decoration::NonUniform);
         }
         const Sirit::Id coordinate =
@@ -1215,7 +1220,12 @@ bool Builder::EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         const bool no_conversion = (force_degamma && float_samples) || has_pcf;
         const Sirit::Id sampled = module_.OpSampledImage(
             module_.TypeSampledImage(image_type), image, sampler);
-        if (ready_ != nullptr) {
+        // BB_V2_READY_UNIFORM_INDEX: with both descriptors from wave-uniform sharp operands the
+        // sampled image is uniform too; the NonUniform decoration would only force the driver's
+        // waterfall around the sample. A non-uniform sharp keeps the old decoration.
+        if (ready_ != nullptr &&
+            !(ready_->uniform_index && ReadySharpUniform(inst, mem, false) &&
+              ReadySharpUniform(inst, mem, true))) {
             module_.Decorate(sampled, spv::Decoration::NonUniform);
         }
         // The operand order is the bit order of the ImageOperands mask: Bias, Lod, Grad,
@@ -2343,6 +2353,22 @@ bool Builder::EmitMemory(const Ir::Block& block, const Ir::Inst& inst, const Ir:
     phase_ = "memory";
     if (mem.word != 0) {
         return true;
+    }
+    if (mem.kind == Ir::MemKind::ScalarLoad && !lazy_sharp_state_.empty()) {
+        // BB_V2_READY_LAZY_SHARP: this load feeds one image's T#/S# operands and nothing else.
+        // Its guest position is before that image, so leaving it out here lets the first use
+        // (the image's hash-fallback arm) emit it; a draw with a CPU index never reads it.
+        bool deferred = false;
+        for (const u32 id : MemResults(inst.imm)) {
+            if (id != Ir::NoValue && id < lazy_sharp_state_.size() &&
+                lazy_sharp_state_[id] != 0 && value_ready_[id] == 0) {
+                deferred = true;
+                break;
+            }
+        }
+        if (deferred) {
+            return true;
+        }
     }
     switch (mem.kind) {
     case Ir::MemKind::ScalarLoad:

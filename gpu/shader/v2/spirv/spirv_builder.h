@@ -188,6 +188,22 @@ private:
     /// the other Ready helpers, because SPIR-V function definitions cannot nest.
     void DeclareReadyIndexPick();
     Sirit::Id ReadyIndexPick(u32 slot, bool sampler, const std::vector<Sirit::Id>& sharp);
+    /// The lazy picker (BB_V2_READY_LAZY_SHARP): no sharp parameters, the pushed index or
+    /// ReadyNoIndex. The caller branches to the hash lookup with the descriptor words only on
+    /// the fallback path.
+    [[nodiscard]] bool ReadyIndexPickLazy() const noexcept {
+        return ready_ != nullptr && ready_->lazy_sharp && ready_->tsharp_index && !ready_->verify;
+    }
+    /// BB_V2_READY_LAZY_SHARP: result ids of descriptor S_LOADs that no use outside one image's
+    /// T#/S# operands reads; deferred to the first use (the image's fallback branch).
+    void PrepareLazySharpLoads();
+    void EmitLazySharpValue(u32 id);
+    /// The uniform-index check: every sharp operand is statically wave uniform (SGPR-derived).
+    [[nodiscard]] bool ReadySharpUniform(const Ir::Inst& inst, const Ir::MemInfo& mem,
+                                         bool sampler) const;
+    /// BB_V2_READY_UNIFORM_INDEX: the picked T#/S# index through the subgroup's first lane.
+    Sirit::Id ReadyIndexUniform(Sirit::Id index);
+    void DeclareReadyIndexScratch();
     /// BB_V2_READY_TYPED (spirv_ready_typed.cpp): the runtime data/number format and DST_SEL
     /// decoder shared by Ready typed buffer loads and BB_V2_READY_VERTEX_PULL.
     bool NeedsReadyTyped() const;
@@ -803,6 +819,12 @@ private:
     /// BB_V2_READY_TSHARP_INDEX: pick functions by plan slot (spec key is baked per slot).
     std::unordered_map<u32, Sirit::Id> ready_pick_image_fn_;
     std::unordered_map<u32, Sirit::Id> ready_pick_sampler_fn_;
+    /// BB_V2_READY_LAZY_SHARP: state of one scalar-load result (1 deferred, 2 being emitted),
+    /// and the leader instruction (block, index) that emits the whole load group.
+    std::vector<u8> lazy_sharp_state_;
+    std::unordered_map<u32, std::pair<u32, u32>> lazy_sharp_loads_;
+    /// The main function's scratch word for a lazily picked T#/S# index (declared in entry).
+    Sirit::Id ready_picked_index_var_{};
     /// BB_V2_TABLE_DRAW_ID: the row is the pushed base row plus gl_DrawID (vertex) or the flat
     /// varying the vertex stage wrote (fragment).
     bool table_draw_id_ = false;

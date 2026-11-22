@@ -938,6 +938,9 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
     }
 
     block_exit_labels_.assign(program_.blocks.size(), Sirit::Id{});
+    if (ready_ != nullptr) {
+        PrepareLazySharpLoads();
+    }
     for (u32 i = 0; i < program_.blocks.size(); ++i) {
         block_labels_[i] = module_.OpLabel();
         module_.Name(block_labels_[i], "block_" + std::to_string(i));
@@ -989,6 +992,11 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
     main_fn_ = module_.OpFunction(void_type, spv::FunctionControlMask::MaskNone, fn_type_);
     module_.Name(main_fn_, "main");
     AddLabel(entry_label_);
+    if (ready_ != nullptr) {
+        // BB_V2_READY_LAZY_SHARP: the picked index the two arms merge into. Declared before
+        // every other function variable, as the entry block's variables must come first.
+        DeclareReadyIndexScratch();
+    }
     if (state_machine_) {
         DeclareStateMachine();
     }

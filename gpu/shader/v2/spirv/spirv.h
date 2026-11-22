@@ -84,6 +84,18 @@ struct ReadyInfo {
     /// uniform, so the page walk, the load and its branch are emitted through a subgroup
     /// broadcast. A lane-varying buffer read keeps the per-lane path.
     bool uniform_reads = false;
+    /// BB_V2_READY_UNIFORM_INDEX: a Ready T#/S# bindless index built from wave-uniform sharp
+    /// operands (GCN descriptors are SGPRs) is not decorated NonUniform; it is broadcast
+    /// through the subgroup's first lane instead, so the driver keeps the descriptor access on
+    /// its scalar path and does not wrap every sample in a waterfall loop. A sharp operand
+    /// that is not statically uniform keeps the old NonUniform decoration.
+    bool uniform_index = false;
+    /// BB_V2_READY_LAZY_SHARP: with BB_V2_READY_TSHARP_INDEX, the descriptor S_LOADs that feed
+    /// one image's T#/S# operands are emitted only in that image's hash-fallback branch. A
+    /// draw whose CPU index is present (the normal case) then never reads the descriptors,
+    /// while a missing/stale index still runs the old lookup. Off keeps the loads where the
+    /// guest program put them.
+    bool lazy_sharp = false;
     /// BB_V2_READY_LANE_OPS: the module may also carry DS_SWIZZLE_B32 (a lane permutation
     /// through subgroup shuffles) and the cache operations (a no-op in the v2 emitter). Neither
     /// touches guest memory, so the read-only admission still covers every guest read. LDS stays
