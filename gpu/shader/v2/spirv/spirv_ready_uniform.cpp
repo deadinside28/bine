@@ -27,6 +27,21 @@ Sirit::Id Builder::ReadyUniform(Sirit::Id value) {
     return NoteType(module_.OpGroupNonUniformBroadcastFirst(type, scope, value), type);
 }
 
+Sirit::Id Builder::ReadyBroadcast(Sirit::Id value) {
+    if (ready_ == nullptr || !ready_->uniform_flat || ready_->cost != 0 ||
+        value.value == 0) {
+        return value;
+    }
+    const Sirit::Id type = SpvTypeOf(value);
+    if (type.value == 0) {
+        return value;
+    }
+    module_.AddCapability(spv::Capability::GroupNonUniform);
+    module_.AddCapability(spv::Capability::GroupNonUniformBallot);
+    const Sirit::Id scope = ConstU32(u32(spv::Scope::Subgroup));
+    return NoteType(module_.OpGroupNonUniformBroadcastFirst(type, scope, value), type);
+}
+
 Sirit::Id Builder::ReadyIndexUniform(Sirit::Id index) {
     // BB_V2_READY_UNIFORM_INDEX: a GCN T#/S# is an SGPR pair, so the bindless index the Ready
     // path picks from it is the same for every lane. Saying so with a broadcast (and without

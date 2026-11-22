@@ -212,22 +212,24 @@ void Builder::EmitReadyFlatPrologue() {
             }
         }
     }
+    const auto uniform_value = [&](Sirit::Id value, Sirit::Id type) {
+        const Sirit::Id typed = NoteType(value, type);
+        return ready_->uniform_flat ? ReadyBroadcast(typed) : typed;
+    };
     const auto load = module_.OpLabel();
     const auto merge = module_.OpLabel();
-    const auto flat = module_.OpINotEqual(b1, module_.OpLoad(u64_type, ready_flat_bda_var_),
-                                          ConstU64(0));
+    const auto flat = module_.OpINotEqual(
+        b1, uniform_value(module_.OpLoad(u64_type, ready_flat_bda_var_), u64_type),
+        ConstU64(0));
     module_.OpSelectionMerge(merge, spv::SelectionControlMask::MaskNone);
     module_.OpBranchConditional(flat, load, merge);
     module_.AddLabel(load);
-    const auto row = module_.OpLoad(u64_type, ready_flat_bda_var_);
+    const auto row = uniform_value(module_.OpLoad(u64_type, ready_flat_bda_var_), u64_type);
     if (aux_slot >= 0) {
         for (u32 chunk = 0; chunk < 4u; ++chunk) {
             const u32 byte_off = Shader::AbiV2::ReadyAuxUdOffset(u32(aux_slot), chunk * 4u);
-            const auto ptr = module_.OpConvertUToPtr(
-                Ptr(spv::StorageClass::PhysicalStorageBuffer, Vec(u32_type, 4)),
-                module_.OpIAdd(u64_type, row, ConstU64(byte_off)));
-            const auto vec =
-                module_.OpLoad(Vec(u32_type, 4), ptr, spv::MemoryAccessMask::Aligned, 16u);
+            const auto vec = ReadyBdaLoad(
+                Vec(u32_type, 4), module_.OpIAdd(u64_type, row, ConstU64(byte_off)), 16u);
             for (u32 c = 0; c < 4u; ++c) {
                 module_.OpStore(ready_aux_ud_vars_[chunk * 4u + c],
                                 module_.OpCompositeExtract(u32_type, vec, c));
@@ -239,22 +241,19 @@ void Builder::EmitReadyFlatPrologue() {
             if (!roots[root]) {
                 continue;
             }
-            const auto ptr = module_.OpConvertUToPtr(
-                Ptr(spv::StorageClass::PhysicalStorageBuffer, u64_type),
-                module_.OpIAdd(u64_type, row, ConstU64(roots_offset + u64(root) * 8u)));
-            module_.OpStore(ready_flat_root_vars_[root],
-                            module_.OpLoad(u64_type, ptr, spv::MemoryAccessMask::Aligned, 8u));
+            const auto ptr = module_.OpIAdd(u64_type, row, ConstU64(roots_offset + u64(root) * 8u));
+            module_.OpStore(
+                ready_flat_root_vars_[root],
+                uniform_value(ReadyBdaLoad(u64_type, ptr, 8u), u64_type));
         }
         for (u32 ordinal = 0; ordinal < buffers.size(); ++ordinal) {
             if (!buffers[ordinal]) {
                 continue;
             }
-            const auto ptr = module_.OpConvertUToPtr(
-                Ptr(spv::StorageClass::PhysicalStorageBuffer, Vec(u32_type, 4)),
-                module_.OpIAdd(u64_type, row, ConstU64(vsharp_offset + u64(ordinal) * 16u)));
+            const auto ptr = module_.OpIAdd(u64_type, row, ConstU64(vsharp_offset + u64(ordinal) * 16u));
             module_.OpStore(
                 ready_flat_vsharp_vars_[ordinal],
-                module_.OpLoad(Vec(u32_type, 4), ptr, spv::MemoryAccessMask::Aligned, 16u));
+                uniform_value(ReadyBdaLoad(Vec(u32_type, 4), ptr, 16u), Vec(u32_type, 4)));
         }
     }
     module_.OpBranch(merge);
@@ -337,63 +336,51 @@ std::array<Sirit::Id, 8> Builder::ReadyRootWords(u32 root, u32 byte_offset, u32 
         b1, module_.OpBitwiseAnd(u64_type, root_bda, ConstU64(3)), ConstU64(0));
     const auto flat = module_.OpLogicalAnd(
         b1, module_.OpINotEqual(b1, root_bda, ConstU64(0)), aligned);
-    const auto load_flat = [&] {
+    const auto zero = ready_->flat_only
+                          ? ReadyPointer(ReadyPushWord(8), ReadyPushWord(9))
+                          : Sirit::Id{};
+    const auto load_flat = [&](Sirit::Id base, Sirit::Id valid) {
         for (u32 chunk = 0; chunk * 4 < words; ++chunk) {
             const u32 first = chunk * 4;
             const u32 remain = words - first;
-            const auto chunk_address =
-                module_.OpIAdd(u64_type, root_bda, ConstU64(byte_offset + chunk * 16u));
+            auto chunk_address =
+                module_.OpIAdd(u64_type, base, ConstU64(byte_offset + chunk * 16u));
+            if (valid.value != 0) {
+                chunk_address = module_.OpSelect(u64_type, valid, chunk_address, zero);
+            }
             const auto store = [&](Sirit::Id value, u32 index) {
                 module_.OpStore(vars[index], uniform ? ReadyUniform(value) : value);
             };
             if (remain >= 4) {
                 const auto vec4 = Vec(u32_type, 4);
-                const auto vec = module_.OpLoad(
-                    vec4,
-                    module_.OpConvertUToPtr(
-                        Ptr(spv::StorageClass::PhysicalStorageBuffer, vec4), chunk_address),
-                    spv::MemoryAccessMask::Aligned, 4u);
+                const auto vec = ReadyBdaLoad(vec4, chunk_address, 4u);
                 for (u32 k = 0; k < 4; ++k) {
                     store(module_.OpCompositeExtract(u32_type, vec, k), first + k);
                 }
             } else if (remain == 2) {
                 const auto vec2 = Vec(u32_type, 2);
-                const auto vec = module_.OpLoad(
-                    vec2,
-                    module_.OpConvertUToPtr(
-                        Ptr(spv::StorageClass::PhysicalStorageBuffer, vec2), chunk_address),
-                    spv::MemoryAccessMask::Aligned, 4u);
+                const auto vec = ReadyBdaLoad(vec2, chunk_address, 4u);
                 for (u32 k = 0; k < 2; ++k) {
                     store(module_.OpCompositeExtract(u32_type, vec, k), first + k);
                 }
             } else if (remain == 3) {
                 const auto vec2 = Vec(u32_type, 2);
-                const auto vec = module_.OpLoad(
-                    vec2,
-                    module_.OpConvertUToPtr(
-                        Ptr(spv::StorageClass::PhysicalStorageBuffer, vec2), chunk_address),
-                    spv::MemoryAccessMask::Aligned, 4u);
+                const auto vec = ReadyBdaLoad(vec2, chunk_address, 4u);
                 store(module_.OpCompositeExtract(u32_type, vec, 0), first);
                 store(module_.OpCompositeExtract(u32_type, vec, 1), first + 1);
-                const auto last = module_.OpLoad(
-                    u32_type,
-                    module_.OpConvertUToPtr(
-                        Ptr(spv::StorageClass::PhysicalStorageBuffer, u32_type),
-                        module_.OpIAdd(u64_type, chunk_address, ConstU64(8))),
-                    spv::MemoryAccessMask::Aligned, 4u);
+                const auto last = ReadyBdaLoad(
+                    u32_type, module_.OpIAdd(u64_type, chunk_address, ConstU64(8)), 4u);
                 store(last, first + 2);
             } else {
-                const auto value = module_.OpLoad(
-                    u32_type,
-                    module_.OpConvertUToPtr(
-                        Ptr(spv::StorageClass::PhysicalStorageBuffer, u32_type), chunk_address),
-                    spv::MemoryAccessMask::Aligned, 4u);
+                const auto value = ReadyBdaLoad(u32_type, chunk_address, 4u);
                 store(value, first);
             }
         }
     };
     Sirit::Id merge{};
-    if (ready_->verify) {
+    if (ready_->flat_only) {
+        load_flat(root_bda, flat);
+    } else if (ready_->verify) {
         const auto slow = ReadyReadWide(address, words, uniform);
         for (u32 i = 0; i < words; ++i) {
             module_.OpStore(vars[i], slow[i]);
@@ -403,7 +390,7 @@ std::array<Sirit::Id, 8> Builder::ReadyRootWords(u32 root, u32 byte_offset, u32 
         module_.OpSelectionMerge(merge, spv::SelectionControlMask::MaskNone);
         module_.OpBranchConditional(flat, fast, merge);
         module_.AddLabel(fast);
-        load_flat();
+        load_flat(root_bda, {});
         Sirit::Id mismatch{};
         for (u32 i = 0; i < words; ++i) {
             const auto differs =
@@ -420,7 +407,7 @@ std::array<Sirit::Id, 8> Builder::ReadyRootWords(u32 root, u32 byte_offset, u32 
         module_.OpSelectionMerge(merge, spv::SelectionControlMask::MaskNone);
         module_.OpBranchConditional(flat, fast, slow);
         module_.AddLabel(fast);
-        load_flat();
+        load_flat(root_bda, {});
         module_.OpBranch(merge);
         module_.AddLabel(slow);
         const auto wide = ReadyReadWide(address, words, uniform);
@@ -430,7 +417,7 @@ std::array<Sirit::Id, 8> Builder::ReadyRootWords(u32 root, u32 byte_offset, u32 
         module_.OpBranch(merge);
         AddLabel(merge);
     }
-    if (current_block_ < block_exit_labels_.size()) {
+    if (merge.value != 0 && current_block_ < block_exit_labels_.size()) {
         block_exit_labels_[current_block_] = merge;
     }
     for (u32 i = 0; i < words; ++i) {
@@ -502,63 +489,53 @@ std::array<Sirit::Id, 16> Builder::ReadyFlatBufferWords(const Ir::Inst& inst,
         return module_.OpSelect(u32_type, word_in_range, ReadyRead(address, 4, uniform),
                                 ConstU32(0));
     };
-    const auto load_flat = [&] {
+    const auto zero = ready_->flat_only
+                          ? ReadyPointer(ReadyPushWord(8), ReadyPushWord(9))
+                          : Sirit::Id{};
+    const auto load_flat = [&](Sirit::Id address, Sirit::Id valid) {
         for (u32 chunk = 0; chunk * 4 < words; ++chunk) {
             const u32 first = chunk * 4;
             const u32 remain = words - first;
-            const auto chunk_address =
-                module_.OpIAdd(u64_type, flat_address, ConstU64(u64(chunk) * 16u));
+            auto chunk_address =
+                module_.OpIAdd(u64_type, address, ConstU64(u64(chunk) * 16u));
+            if (valid.value != 0) {
+                chunk_address = module_.OpSelect(u64_type, valid, chunk_address, zero);
+            }
             const auto store = [&](Sirit::Id value, u32 index) {
                 module_.OpStore(vars[index], uniform ? ReadyUniform(value) : value);
             };
             if (remain >= 4) {
                 const auto vec4 = Vec(u32_type, 4);
-                const auto vec = module_.OpLoad(
-                    vec4,
-                    module_.OpConvertUToPtr(
-                        Ptr(spv::StorageClass::PhysicalStorageBuffer, vec4), chunk_address),
-                    spv::MemoryAccessMask::Aligned, 4u);
+                const auto vec = ReadyBdaLoad(vec4, chunk_address, 4u);
                 for (u32 k = 0; k < 4; ++k) {
                     store(module_.OpCompositeExtract(u32_type, vec, k), first + k);
                 }
             } else if (remain == 2) {
                 const auto vec2 = Vec(u32_type, 2);
-                const auto vec = module_.OpLoad(
-                    vec2,
-                    module_.OpConvertUToPtr(
-                        Ptr(spv::StorageClass::PhysicalStorageBuffer, vec2), chunk_address),
-                    spv::MemoryAccessMask::Aligned, 4u);
+                const auto vec = ReadyBdaLoad(vec2, chunk_address, 4u);
                 for (u32 k = 0; k < 2; ++k) {
                     store(module_.OpCompositeExtract(u32_type, vec, k), first + k);
                 }
             } else if (remain == 3) {
                 const auto vec2 = Vec(u32_type, 2);
-                const auto vec = module_.OpLoad(
-                    vec2,
-                    module_.OpConvertUToPtr(
-                        Ptr(spv::StorageClass::PhysicalStorageBuffer, vec2), chunk_address),
-                    spv::MemoryAccessMask::Aligned, 4u);
+                const auto vec = ReadyBdaLoad(vec2, chunk_address, 4u);
                 store(module_.OpCompositeExtract(u32_type, vec, 0), first);
                 store(module_.OpCompositeExtract(u32_type, vec, 1), first + 1);
-                const auto last = module_.OpLoad(
-                    u32_type,
-                    module_.OpConvertUToPtr(
-                        Ptr(spv::StorageClass::PhysicalStorageBuffer, u32_type),
-                        module_.OpIAdd(u64_type, chunk_address, ConstU64(8))),
-                    spv::MemoryAccessMask::Aligned, 4u);
+                const auto last = ReadyBdaLoad(
+                    u32_type, module_.OpIAdd(u64_type, chunk_address, ConstU64(8)), 4u);
                 store(last, first + 2);
             } else {
-                const auto value = module_.OpLoad(
-                    u32_type,
-                    module_.OpConvertUToPtr(
-                        Ptr(spv::StorageClass::PhysicalStorageBuffer, u32_type), chunk_address),
-                    spv::MemoryAccessMask::Aligned, 4u);
+                const auto value = ReadyBdaLoad(u32_type, chunk_address, 4u);
                 store(value, first);
             }
         }
     };
     Sirit::Id merge{};
-    if (ready_->verify) {
+    if (ready_->flat_only) {
+        // flat_ok already carries the sharp's range, the CPU-resolved span and 4-byte
+        // alignment; a failed check reads the zero page at offset 0.
+        load_flat(flat_address, flat_ok);
+    } else if (ready_->verify) {
         std::array<Sirit::Id, 16> slow{};
         for (u32 i = 0; i < words; ++i) {
             slow[i] = slow_word(i);
@@ -569,7 +546,7 @@ std::array<Sirit::Id, 16> Builder::ReadyFlatBufferWords(const Ir::Inst& inst,
         module_.OpSelectionMerge(merge, spv::SelectionControlMask::MaskNone);
         module_.OpBranchConditional(flat_ok, fast, merge);
         module_.AddLabel(fast);
-        load_flat();
+        load_flat(flat_address, {});
         Sirit::Id mismatch{};
         for (u32 i = 0; i < words; ++i) {
             const auto differs =
@@ -586,7 +563,7 @@ std::array<Sirit::Id, 16> Builder::ReadyFlatBufferWords(const Ir::Inst& inst,
         module_.OpSelectionMerge(merge, spv::SelectionControlMask::MaskNone);
         module_.OpBranchConditional(flat_ok, fast, slow);
         module_.AddLabel(fast);
-        load_flat();
+        load_flat(flat_address, {});
         module_.OpBranch(merge);
         module_.AddLabel(slow);
         for (u32 i = 0; i < words; ++i) {
@@ -595,7 +572,7 @@ std::array<Sirit::Id, 16> Builder::ReadyFlatBufferWords(const Ir::Inst& inst,
         module_.OpBranch(merge);
         AddLabel(merge);
     }
-    if (current_block_ < block_exit_labels_.size()) {
+    if (merge.value != 0 && current_block_ < block_exit_labels_.size()) {
         block_exit_labels_[current_block_] = merge;
     }
     for (u32 i = 0; i < words; ++i) {
@@ -613,15 +590,29 @@ Sirit::Id Builder::ReadyRootWord(u32 root, u32 byte_offset, Sirit::Id address, b
     const auto u64_type = T(Basic::U64);
     const auto b1 = T(Basic::Bool);
     const auto root_bda = module_.OpLoad(u64_type, ready_flat_root_vars_[root]);
+    if (ready_->flat_only) {
+        // One direct load; an unresolved or unaligned root falls back to the zero page at
+        // offset 0, never to an address the CPU did not resolve.
+        const auto aligned = module_.OpIEqual(
+            b1, module_.OpBitwiseAnd(u64_type, root_bda, ConstU64(3)), ConstU64(0));
+        const auto valid = module_.OpLogicalAnd(
+            b1, module_.OpINotEqual(b1, root_bda, ConstU64(0)), aligned);
+        const auto zero = ReadyPointer(ReadyPushWord(8), ReadyPushWord(9));
+        const auto safe = module_.OpSelect(
+            u64_type, valid, module_.OpIAdd(u64_type, root_bda, ConstU64(byte_offset)), zero);
+        auto value = ReadyBdaLoad(u32_type, safe, 4u);
+        if (uniform) {
+            value = ReadyUniform(value);
+        }
+        return NoteType(value, u32_type);
+    }
     const auto aligned = module_.OpIEqual(
         b1, module_.OpBitwiseAnd(u64_type, root_bda, ConstU64(3)), ConstU64(0));
     const auto flat = module_.OpLogicalAnd(
         b1, module_.OpINotEqual(b1, root_bda, ConstU64(0)), aligned);
     const auto load_flat = [&] {
-        const auto ptr = module_.OpConvertUToPtr(
-            Ptr(spv::StorageClass::PhysicalStorageBuffer, u32_type),
-            module_.OpIAdd(u64_type, root_bda, ConstU64(byte_offset)));
-        auto value = module_.OpLoad(u32_type, ptr, spv::MemoryAccessMask::Aligned, 4u);
+        auto value = ReadyBdaLoad(
+            u32_type, module_.OpIAdd(u64_type, root_bda, ConstU64(byte_offset)), 4u);
         return uniform ? ReadyUniform(value) : value;
     };
     Sirit::Id result{};

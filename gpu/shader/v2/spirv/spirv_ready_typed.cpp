@@ -277,10 +277,16 @@ void Builder::EmitReadyTypedElement(const ReadyTypedFormat* spec) {
         // the same window (its flat arm needs the chunk read in verify to compare against).
         const bool fast = (ready_->typed_fast || ready_->flat_roots) && ready_->ReadsRealData() &&
                           ready_read_vec_fn_.value != 0;
+        // BB_V2_READY_TYPED_LAZY_WINDOW: a flat hit never reads the page-table window, so the
+        // window's ~70 VALU may move into the window arm. Verify keeps the eager form: its
+        // comparison needs the window on the flat arm too.
+        const bool lazy_window = fast && ready_->flat_roots && ready_->typed_lazy_window &&
+                                 !ready_->verify && ready_->cost == 0;
         std::array<Sirit::Id, 4> dword_vars{};
         Sirit::Id hi_var{};
         Sirit::Id vec0_var{};
         Sirit::Id vec1_var{};
+        std::array<Sirit::Id, 4> window_vars{};
         if (fast) {
             const auto fn_vec_ptr = Ptr(spv::StorageClass::Function, vec4_type);
             vec0_var = module_.AddLocalVariable(fn_vec_ptr, spv::StorageClass::Function);
@@ -290,6 +296,11 @@ void Builder::EmitReadyTypedElement(const ReadyTypedFormat* spec) {
                 var = module_.AddLocalVariable(fn_u32_ptr, spv::StorageClass::Function);
             }
             hi_var = module_.AddLocalVariable(fn_u32_ptr, spv::StorageClass::Function);
+        }
+        if (lazy_window) {
+            for (auto& var : window_vars) {
+                var = module_.AddLocalVariable(fn_u32_ptr, spv::StorageClass::Function);
+            }
         }
         if (ready_->flat_roots) {
             module_.OpStore(flat_vec_var, zero_vec);
@@ -303,6 +314,11 @@ void Builder::EmitReadyTypedElement(const ReadyTypedFormat* spec) {
                 module_.OpStore(var, ConstU32(0));
             }
             module_.OpStore(hi_var, ConstU32(0));
+        }
+        if (lazy_window) {
+            for (const auto& var : window_vars) {
+                module_.OpStore(var, ConstU32(0));
+            }
         }
 
         Sirit::Id dfmt{};
@@ -407,6 +423,12 @@ void Builder::EmitReadyTypedElement(const ReadyTypedFormat* spec) {
             }
             return words;
         };
+        const auto store_window = [&] {
+            const auto words = window_words();
+            for (u32 i = 0; i < 4; ++i) {
+                module_.OpStore(window_vars[i], words[i]);
+            }
+        };
         const auto read_window = [&] {
             const auto read_label = module_.OpLabel();
             const auto guard_merge = module_.OpLabel();
@@ -437,12 +459,7 @@ void Builder::EmitReadyTypedElement(const ReadyTypedFormat* spec) {
                 module_.AddLabel(flat_label);
                 module_.OpStore(
                     flat_vec_var,
-                    module_.OpLoad(vec4_type,
-                                   module_.OpConvertUToPtr(
-                                       Ptr(spv::StorageClass::PhysicalStorageBuffer,
-                                           vec4_type),
-                                       flat_address),
-                                   spv::MemoryAccessMask::Aligned, 4u));
+                    ReadyBdaLoad(vec4_type, flat_address, 4u));
                 module_.OpStore(flat_hit_var, ConstBool(true));
                 if (ready_->verify) {
                     normal_window(); // the page-table bytes the flat window is checked against
@@ -450,14 +467,27 @@ void Builder::EmitReadyTypedElement(const ReadyTypedFormat* spec) {
                 module_.OpBranch(inner_merge);
                 module_.AddLabel(chunk_label);
                 normal_window();
+                if (lazy_window) {
+                    store_window();
+                }
                 module_.OpBranch(inner_merge);
                 module_.AddLabel(inner_merge);
             } else {
                 normal_window();
+                if (lazy_window) {
+                    store_window();
+                }
             }
             module_.OpBranch(guard_merge);
             module_.AddLabel(guard_merge);
-            std::array<Sirit::Id, 4> words = window_words();
+            std::array<Sirit::Id, 4> words{};
+            if (lazy_window) {
+                for (u32 i = 0; i < 4; ++i) {
+                    words[i] = module_.OpLoad(u32_type, window_vars[i]);
+                }
+            } else {
+                words = window_words();
+            }
             if (ready_->flat_roots) {
                 const auto hit = module_.OpLoad(b1, flat_hit_var);
                 const auto flat_vec = module_.OpLoad(vec4_type, flat_vec_var);

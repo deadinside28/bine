@@ -445,15 +445,44 @@ Sirit::Id Builder::ReadyRowWord(u32 byte_offset) {
     const auto valid = module_.OpINotEqual(b1, row, ConstU64(0));
     const auto address = module_.OpSelect(
         u64_type, valid, module_.OpIAdd(u64_type, row, ConstU64(byte_offset)), zero);
-    const auto ptr = module_.OpConvertUToPtr(
-        Ptr(spv::StorageClass::PhysicalStorageBuffer, u32_type), address);
-    return module_.OpLoad(u32_type, ptr, spv::MemoryAccessMask::Aligned, 4u);
+    auto value = ReadyBdaLoad(u32_type, address, 4u);
+    if (ready_->uniform_flat) {
+        // BB_V2_READY_UNIFORM_FLAT: the row and this word's offset are the same for every lane.
+        value = ReadyBroadcast(value);
+    }
+    return value;
 }
 
 Sirit::Id Builder::ReadyPointer(Sirit::Id low, Sirit::Id high) {
     return module_.OpBitwiseOr(T(Basic::U64), module_.OpUConvert(T(Basic::U64), low),
         module_.OpShiftLeftLogical(T(Basic::U64), module_.OpUConvert(T(Basic::U64), high),
                                    ConstU64(32)));
+}
+
+Sirit::Id Builder::ReadyBdaLoad(Sirit::Id type, Sirit::Id address, u32 alignment) {
+    // BB_V2_READY_BDA_CONST: the raw pointer gives the driver no access decoration, so a
+    // read-only guest load looks writable and can stay a vector VMEM load. A one-member Block
+    // with NonWritable carries the same address and bytes with the read-only access flag.
+    if (ready_ == nullptr || !ready_->bda_const || type.value == 0 || address.value == 0) {
+        const auto ptr = module_.OpConvertUToPtr(
+            Ptr(spv::StorageClass::PhysicalStorageBuffer, type), address);
+        return NoteType(module_.OpLoad(type, ptr, spv::MemoryAccessMask::Aligned, alignment),
+                        type);
+    }
+    auto it = bda_block_types_.find(type.value);
+    if (it == bda_block_types_.end()) {
+        const auto block = module_.TypeStruct(type);
+        module_.Decorate(block, spv::Decoration::Block);
+        module_.MemberDecorate(block, 0u, spv::Decoration::Offset, 0u);
+        module_.MemberDecorate(block, 0u, spv::Decoration::NonWritable);
+        it = bda_block_types_.emplace(type.value, block).first;
+    }
+    const auto block_ptr = module_.OpConvertUToPtr(
+        Ptr(spv::StorageClass::PhysicalStorageBuffer, it->second), address);
+    const auto member = module_.OpAccessChain(
+        Ptr(spv::StorageClass::PhysicalStorageBuffer, type), block_ptr, ConstU32(0));
+    return NoteType(module_.OpLoad(type, member, spv::MemoryAccessMask::Aligned, alignment),
+                    type);
 }
 
 void Builder::DeclareReadyReader() {
@@ -521,9 +550,7 @@ void Builder::DeclareReadyReader() {
         const auto zero = ReadyPointer(ReadyPushWord(8), ReadyPushWord(9));
         const auto safe =
             module_.OpSelect(u64_type, mapped, module_.OpIAdd(u64_type, base, offset), zero);
-        const auto ptr = module_.OpConvertUToPtr(
-            Ptr(spv::StorageClass::PhysicalStorageBuffer, u32_type), safe);
-        const auto loaded = module_.OpLoad(u32_type, ptr, spv::MemoryAccessMask::Aligned, 4u);
+        const auto loaded = ReadyBdaLoad(u32_type, safe, 4u);
         // BB_V2_READY_COST=nophys: the walk stays live (its base is the result) and the
         // physical load has no user, so the driver drops it.
         module_.OpReturnValue(ready_->cost == 2
@@ -573,10 +600,7 @@ void Builder::DeclareReadyReader() {
         const auto vec_zero = ReadyPointer(ReadyPushWord(8), ReadyPushWord(9));
         const auto vec_safe = module_.OpSelect(u64_type, vec_mapped,
             module_.OpIAdd(u64_type, vec_base, vec_offset), vec_zero);
-        const auto vec_ptr = module_.OpConvertUToPtr(
-            Ptr(spv::StorageClass::PhysicalStorageBuffer, vec4_type), vec_safe);
-        const auto vec_loaded =
-            module_.OpLoad(vec4_type, vec_ptr, spv::MemoryAccessMask::Aligned, 16u);
+        const auto vec_loaded = ReadyBdaLoad(vec4_type, vec_safe, 16u);
         // OpSelect of a vector result needs a vector condition: select per component.
         std::array<Sirit::Id, 4> vec_components{};
         for (u32 i = 0; i < 4; ++i) {
@@ -954,9 +978,7 @@ Sirit::Id Builder::ReadyWordAt(Sirit::Id base, Sirit::Id address, Sirit::Id rela
     const auto zero = ReadyPointer(ReadyPushWord(8), ReadyPushWord(9));
     const auto safe = module_.OpSelect(u64_type, mapped,
         module_.OpIAdd(u64_type, base, offset), zero);
-    const auto ptr = module_.OpConvertUToPtr(
-        Ptr(spv::StorageClass::PhysicalStorageBuffer, u32_type), safe);
-    const auto loaded = module_.OpLoad(u32_type, ptr, spv::MemoryAccessMask::Aligned, 4u);
+    const auto loaded = ReadyBdaLoad(u32_type, safe, 4u);
     return NoteType(module_.OpSelect(u32_type, mapped, loaded, ConstU32(0)), u32_type);
 }
 
@@ -1283,16 +1305,24 @@ Sirit::Id Builder::ReadyLoad(const Ir::Inst& inst, const Ir::MemInfo& mem,
                 module_.OpLogicalAnd(
                     T(Basic::Bool), in_range,
                     module_.OpLogicalAnd(T(Basic::Bool), aligned, within_resolved)));
-            const auto ptr = module_.OpConvertUToPtr(
-                Ptr(spv::StorageClass::PhysicalStorageBuffer, u32_type), flat_address);
             const auto load_flat = [&] {
-                auto value =
-                    module_.OpLoad(u32_type, ptr, spv::MemoryAccessMask::Aligned, 4u);
+                auto value = ReadyBdaLoad(u32_type, flat_address, 4u);
                 if (uniform) {
                     value = ReadyUniform(value);
                 }
                 return value;
             };
+            if (ready_->flat_only) {
+                // flat_ok already carries the sharp's range, the CPU-resolved span and
+                // 4-byte alignment; a failed check reads the zero page at offset 0.
+                const auto zero = ReadyPointer(ReadyPushWord(8), ReadyPushWord(9));
+                const auto safe = module_.OpSelect(u64_type, flat_ok, flat_address, zero);
+                auto value = ReadyBdaLoad(u32_type, safe, 4u);
+                if (uniform) {
+                    value = ReadyUniform(value);
+                }
+                return NoteType(value, u32_type);
+            }
             if (ready_->verify) {
                 const auto expected = slow_value();
                 module_.OpStore(ready_flat_word_var_, expected);
