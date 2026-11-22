@@ -182,6 +182,17 @@ void Builder::EmitReadyFlatPrologue() {
                         ReadyPointer(ReadyPushWord(Shader::AbiV2::ReadyFirstFlatMember),
                                      ReadyPushWord(Shader::AbiV2::ReadyFirstFlatMember + 1u)));
     }
+    if (ready_->tsharp_index && ready_->index_prologue && ready_index_epoch_var_.value != 0 &&
+        ready_control_var_.value != 0) {
+        // BB_V2_READY_INDEX_PROLOGUE: one SSBO read for every image the program samples, instead
+        // of one per sample inside each picker.
+        module_.OpStore(
+            ready_index_epoch_var_,
+            module_.OpLoad(u32_type,
+                           module_.OpAccessChain(
+                               Ptr(spv::StorageClass::StorageBuffer, u32_type),
+                               ready_control_var_, ConstU32(0), ConstU32(5))));
+    }
     if (aux_slot >= 0) {
         for (u32 i = 0; i < ready_aux_ud_vars_.size(); ++i) {
             module_.OpStore(ready_aux_ud_vars_[i], ConstU32(0));
