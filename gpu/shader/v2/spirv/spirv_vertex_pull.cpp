@@ -198,11 +198,7 @@ Sirit::Id Builder::PulledVertexComponent(u32 attribute, u32 component) {
                 module_.OpINotEqual(b1, row, ConstU64(0)),
                 module_.OpIAdd(u64_type, row, offset), zero);
             const auto load_vec = [&](Sirit::Id address) {
-                return module_.OpLoad(
-                    uvec4,
-                    module_.OpConvertUToPtr(
-                        Ptr(spv::StorageClass::PhysicalStorageBuffer, uvec4), address),
-                    spv::MemoryAccessMask::Aligned, 4u);
+                return ReadyBdaLoad(uvec4, address, 4u);
             };
             const auto low = load_vec(entry);
             const auto high = load_vec(module_.OpIAdd(u64_type, entry, ConstU64(16)));

@@ -127,6 +127,25 @@ struct ReadyInfo {
     /// with the non-Ready path and its admission, so a different V# format still selects a
     /// different module. Writes, stores, atomics and TFE stay refusals.
     bool allow_formatted = false;
+    /// BB_V2_READY_UNIFORM_FLAT: the flat row's root BDAs and V# slots are broadcast through
+    /// the subgroup's first lane once in the prologue. The per-read guard is then a
+    /// wave-uniform branch instead of one divergent branch per fragment, and the driver can
+    /// keep the flat address arithmetic on its scalar path. The page-table reader's base is
+    /// not broadcast: a cache miss may be lane-varying. Off emits exactly the old module.
+    bool uniform_flat = false;
+    /// BB_V2_READY_FLAT_ONLY (with BB_V2_READY_FLAT_ROOTS): a flat root or V# read is emitted
+    /// as the direct load only, with no page-table fallback arm. A zero (unresolved) row entry
+    /// reads the pushed zero page, so the module is safe but wrong for a draw whose row is not
+    /// complete; the switch exists for the G-buffer measurement, not as a default.
+    bool flat_only = false;
+    /// BB_V2_READY_BDA_CONST: every read-only PhysicalStorageBuffer load goes through a
+    /// one-member Block whose member is NonWritable, so the driver may treat the load as a
+    /// constant read (its scalar path when the address is wave uniform) instead of a possibly
+    /// written global load. The loaded bytes and the addresses are unchanged.
+    bool bda_const = false;
+    /// BB_V2_READY_TYPED_LAZY_WINDOW: a typed element's 8-dword window is decoded only in the
+    /// page-table arm, so a flat hit skips it. Off keeps the window decoded on both arms.
+    bool typed_lazy_window = false;
     /// True while the module's reads return real guest data (cost 0 or the hash-only 3).
     [[nodiscard]] bool ReadsRealData() const { return cost == 0 || cost == 3; }
 };

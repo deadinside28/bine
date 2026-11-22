@@ -293,6 +293,10 @@ private:
     /// A scalar S_LOAD address and data are wave uniform; broadcasting them lets the driver use
     /// its scalar (SGPR) path instead of one divergent load and branch per fragment.
     Sirit::Id ReadyUniform(Sirit::Id value);
+    /// BB_V2_READY_UNIFORM_FLAT: the subgroup's first lane's `value` for a value the prologue
+    /// knows is wave uniform (a flat row's root BDA or V# slot). Unlike ReadyUniform it does
+    /// not depend on BB_V2_READY_UNIFORM_READS.
+    Sirit::Id ReadyBroadcast(Sirit::Id value);
     /// One 4-byte-aligned word through the page cache (cache hit: no page-table load).
     Sirit::Id ReadyCachedWord(Sirit::Id address);
     /// BB_V2_READY_PAGE_CACHE: the resolved physical base of `address`'s page, 0 when the page is
@@ -314,6 +318,10 @@ private:
                              Sirit::Id image_type);
     Sirit::Id ReadyLoadSampler(const Ir::Inst& inst, const Ir::MemInfo& mem, u32 slot);
     Sirit::Id ReadyPointer(Sirit::Id low, Sirit::Id high);
+    /// BB_V2_READY_BDA_CONST: `type` at the physical `address`, read through a one-member
+    /// Block with NonWritable (the driver may then use a constant/scalar load); without the
+    /// flag the old convert-and-load pair stays byte for byte.
+    Sirit::Id ReadyBdaLoad(Sirit::Id type, Sirit::Id address, u32 alignment);
     Sirit::Id As(Sirit::Id value, Sirit::Id type);
     Sirit::Id NoteType(Sirit::Id value, Sirit::Id type);
     Sirit::Id SpvTypeOf(Sirit::Id value) const;
@@ -864,6 +872,7 @@ private:
     std::unordered_map<u32, Sirit::Id> basic_types_;
     std::unordered_map<u64, Sirit::Id> vector_types_; ///< key: component | count << 32
     std::unordered_map<u64, Sirit::Id> pointer_types_; ///< key: storage | type << 32
+    std::unordered_map<u32, Sirit::Id> bda_block_types_; ///< BB_V2_READY_BDA_CONST by member type
     std::map<std::pair<u32, u64>, Sirit::Id> constants_;
     std::unordered_map<u32, Sirit::Id> spec_constants_;
     std::unordered_map<u32, Sirit::Id> undefs_;

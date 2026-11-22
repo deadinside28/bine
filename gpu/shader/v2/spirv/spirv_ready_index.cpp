@@ -365,14 +365,13 @@ void Builder::DeclareReadyIndexPick() {
             module_.OpSelectionMerge(row_merge, spv::SelectionControlMask::MaskNone);
             module_.OpBranchConditional(row_ok, row_load, row_merge);
             module_.AddLabel(row_load);
-            const auto ptr = module_.OpConvertUToPtr(
-                Ptr(spv::StorageClass::PhysicalStorageBuffer, u32_type),
-                module_.OpIAdd(u64_type, row, ConstU64(aux_byte_offset)));
-            module_.OpStore(packed_var,
-                            module_.OpLoad(u32_type, ptr, spv::MemoryAccessMask::Aligned, 4u));
+            module_.OpStore(
+                packed_var,
+                ReadyBdaLoad(u32_type, module_.OpIAdd(u64_type, row, ConstU64(aux_byte_offset)),
+                             4u));
             module_.OpBranch(row_merge);
             module_.AddLabel(row_merge);
-            packed = module_.OpLoad(u32_type, packed_var);
+            packed = NoteType(module_.OpLoad(u32_type, packed_var), u32_type);
         } else if (ready_->gpu_flat_prep) {
             // BB_V2_GPU_FLAT_PREP: the packed half lives in the compute-prepared row. A draw
             // without a row (the fallback) reads the zero page and keeps ReadyNoIndex, the same
@@ -388,13 +387,16 @@ void Builder::DeclareReadyIndexPick() {
             const auto address = module_.OpSelect(
                 u64_type, row_ok,
                 module_.OpIAdd(u64_type, row, ConstU64(base + word * 4u)), zero);
-            const auto ptr = module_.OpConvertUToPtr(
-                Ptr(spv::StorageClass::PhysicalStorageBuffer, u32_type), address);
-            const auto loaded =
-                module_.OpLoad(u32_type, ptr, spv::MemoryAccessMask::Aligned, 4u);
-            packed = module_.OpSelect(u32_type, row_ok, loaded, ConstU32(0xFFFFFFFFu));
+            const auto loaded = ReadyBdaLoad(u32_type, address, 4u);
+            packed = NoteType(module_.OpSelect(u32_type, row_ok, loaded, ConstU32(0xFFFFFFFFu)),
+                              u32_type);
         } else {
             packed = ReadyPushWord(member);
+        }
+        if (ready_->uniform_flat) {
+            // BB_V2_READY_UNIFORM_FLAT: every form above is a per-draw constant (the row or the
+            // push block), so the has_index branch below can stay wave uniform.
+            packed = ReadyBroadcast(packed);
         }
         const auto index = module_.OpBitFieldUExtract(u32_type, packed, ConstU32(shift),
                                                       ConstU32(16));
@@ -406,6 +408,10 @@ void Builder::DeclareReadyIndexPick() {
             ctrl_epoch = module_.OpLoad(
                 u32_type, module_.OpAccessChain(Ptr(storage, u32_type), ready_control_var_,
                                                 ConstU32(0), ConstU32(5)));
+        }
+        ctrl_epoch = NoteType(ctrl_epoch, u32_type);
+        if (ready_->uniform_flat) {
+            ctrl_epoch = ReadyBroadcast(ctrl_epoch);
         }
         const auto epoch_ok = module_.OpIEqual(b1, ctrl_epoch, ReadyPushWord(10));
         const auto has_value =
