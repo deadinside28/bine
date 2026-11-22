@@ -96,6 +96,9 @@ struct ReadyInfo {
     /// while a missing/stale index still runs the old lookup. Off keeps the loads where the
     /// guest program put them.
     bool lazy_sharp = false;
+    /// BB_V2_READY_INDEX_PROLOGUE: the pickers read the flat row BDA and the control epoch from
+    /// function-local prologue values instead of per-sample loads. Needs flat_roots.
+    bool index_prologue = false;
     /// BB_V2_READY_LANE_OPS: the module may also carry DS_SWIZZLE_B32 (a lane permutation
     /// through subgroup shuffles) and the cache operations (a no-op in the v2 emitter). Neither
     /// touches guest memory, so the read-only admission still covers every guest read. LDS stays

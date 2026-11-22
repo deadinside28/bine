@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "shader/v2/plan/wave32.h"
 
+#include "shader/v2/ir/uses.h"
+#include "shim/bb_env.h"
+
 namespace GcnV2::Plan {
 
 bool RequiresWave64(const Ir::Program& program, const Plan& plan,
@@ -22,6 +25,57 @@ bool RequiresWave64(const Ir::Program& program, const Plan& plan,
         return true;
     }
 
+    // BB_V2_AUTO_WAVE32_LOCAL: a vertex/fragment program's EXEC and VCC masks are per-lane
+    // predicates. Every mask the IR builds from a compare is an OpGroupNonUniformBallot of that
+    // subgroup's lanes, and each consumer tests the lane's own bit, so a 32-lane subgroup sees
+    // exactly its 32 lanes' predicates. Splitting a guest wave into two subgroups changes no
+    // per-lane result of a read-only program whose only wave-wide effect is its exports. A
+    // cross-lane value exchange, a shared-memory lockstep or a lane count still needs the guest
+    // 64-lane wave, as do tessellation/geometry (their patches and rings are wave-sized) and
+    // compute.
+    const bool local = (stage == Spirv::Stage::Fragment || stage == Spirv::Stage::Vertex) &&
+                       bb_env_on("BB_V2_AUTO_WAVE32_LOCAL") != 0;
+    // A compare builds a mask through LaneMask+And+Ballot (vopc.cpp). Splitting the guest wave
+    // in two makes each 32-lane subgroup its own wave with its own SGPRs, so a mask is only
+    // per-lane when every reader tests this lane's bit. A scalar consumer — a mask count
+    // (S_BCNT1/S_FF1), a save/restore of the mask (S_AND/OR with EXEC), a phi carrying a mask —
+    // would see a different set of lanes per subgroup; those keep Wave64.
+    Ir::UseIndex mask_uses;
+    bool mask_uses_built = false;
+    const auto mask_is_local = [&](u32 id) {
+        if (id == Ir::NoValue) {
+            return false;
+        }
+        if (!mask_uses_built) {
+            mask_uses = Ir::BuildUses(program);
+            mask_uses_built = true;
+        }
+        for (const Ir::Use& use : mask_uses.UsesOf(id)) {
+            if (use.kind != Ir::UseKind::Inst || use.block >= program.blocks.size() ||
+                use.index >= program.blocks[use.block].insts.size()) {
+                return false;
+            }
+            const Ir::Inst& user = program.blocks[use.block].insts[use.index];
+            switch (user.op) {
+            case Ir::Op::LaneSelect:
+            case Ir::Op::LaneMask:
+            case Ir::Op::LaneRegionBegin:
+            case Ir::Op::LaneRegionEnd:
+                break;
+            default:
+                if (!Ir::IsMemoryOp(user.op) || user.imm >= program.mem.size()) {
+                    return false;
+                }
+                if (program.mem[user.imm].exec_arg == Ir::NoArg ||
+                    use.arg != program.mem[user.imm].exec_arg) {
+                    return false;
+                }
+                break;
+            }
+        }
+        return true;
+    };
+
     // Any non-entry definition of EXEC (comparison masks, saved EXEC masks, or 64-bit scalar
     // operations writing EXEC) makes the shader wave-mask aware. Note that every PS4 OrbShdr
     // starts with `s_mov_b32 vcc_hi, <imm>` (0xBEEB03FF) to name its header length, so a bare
@@ -30,19 +84,33 @@ bool RequiresWave64(const Ir::Program& program, const Plan& plan,
     // Likewise, EmitExportInst attaches the entry EXEC value to every `EXP ... vm` node even in
     // a uniform block (where EmitExport ignores exec_arg), so an unmodified entry EXEC referenced
     // only by uniform exports is not a wave64 dependency.
-    for (u32 id = 0; id < program.values.size(); ++id) {
-        const Ir::ValueInfo& value = program.values[id];
-        if (value.var == Ir::NoVar) {
-            continue;
+    if (!local) {
+        for (u32 id = 0; id < program.values.size(); ++id) {
+            const Ir::ValueInfo& value = program.values[id];
+            if (value.var == Ir::NoVar) {
+                continue;
+            }
+            const Ir::VarKind kind = Ir::VariableOf(value.var).kind;
+            if (kind == Ir::VarKind::Exec && value.kind != Ir::ValueKind::Entry) {
+                return true;
+            }
         }
-        const Ir::VarKind kind = Ir::VariableOf(value.var).kind;
-        if (kind == Ir::VarKind::Exec && value.kind != Ir::ValueKind::Entry) {
-            return true;
+    } else {
+        for (u32 id = 0; id < program.values.size(); ++id) {
+            const Ir::ValueInfo& value = program.values[id];
+            if (value.var == Ir::NoVar) {
+                continue;
+            }
+            const Ir::VarKind kind = Ir::VariableOf(value.var).kind;
+            if (kind == Ir::VarKind::Exec && value.kind != Ir::ValueKind::Entry &&
+                !mask_is_local(id)) {
+                return true;
+            }
         }
     }
 
     for (const Ir::Block& block : program.blocks) {
-        if (block.divergent) {
+        if (block.divergent && !local) {
             return true;
         }
         for (const Ir::Phi& phi : block.phis) {
@@ -58,6 +126,9 @@ bool RequiresWave64(const Ir::Program& program, const Plan& plan,
         case Cfg::BranchCond::Vccnz:
         case Cfg::BranchCond::Execz:
         case Cfg::BranchCond::Execnz:
+            // The guest scalar branch is wave-wide; each 32-lane subgroup would test its own
+            // half of the mask and could take the other arm.
+            return true;
         case Cfg::BranchCond::Indirect:
             return true;
         default:
@@ -66,15 +137,27 @@ bool RequiresWave64(const Ir::Program& program, const Plan& plan,
         for (const Ir::Inst& inst : block.insts) {
             switch (inst.op) {
             case Ir::Op::Ballot:
+                // The compare's mask reaches LaneSelect/LaneMask as a per-lane predicate; any
+                // other reader is wave-wide (see mask_is_local).
+                if (!local || !mask_is_local(inst.result)) {
+                    return true;
+                }
+                break;
+            case Ir::Op::LaneSelect:
+            case Ir::Op::LaneMask:
+            case Ir::Op::LaneRegionBegin:
+            case Ir::Op::LaneRegionEnd:
+                // Mask construction and per-lane selection: every consumer tests this lane's
+                // bit, so the subgroup's own 32 lanes are the whole truth.
+                if (!local) {
+                    return true;
+                }
+                break;
             case Ir::Op::ReadLane:
             case Ir::Op::ReadFirstLane:
             case Ir::Op::WriteLane:
             case Ir::Op::Mbcnt:
             case Ir::Op::QuadMask:
-            case Ir::Op::LaneSelect:
-            case Ir::Op::LaneMask:
-            case Ir::Op::LaneRegionBegin:
-            case Ir::Op::LaneRegionEnd:
             case Ir::Op::DataAppend:
             case Ir::Op::DataConsume:
             case Ir::Op::Opaque:
@@ -108,14 +191,23 @@ bool RequiresWave64(const Ir::Program& program, const Plan& plan,
                         mem != nullptr && mem->kind == Ir::MemKind::Export &&
                         !block.divergent && arg_idx == mem->exec_arg &&
                         arg_val.kind == Ir::ValueKind::Entry;
-                    if (!uniform_export_vm) {
+                    // BB_V2_AUTO_WAVE32_LOCAL: an EXEC operand is per-lane when it is the
+                    // instruction's memory guard or the mask a lane pseudo-op tests. A scalar
+                    // operation that reads the mask itself (S_BCNT1/S_FF1 and the like) still
+                    // counts the guest's 64 lanes, so it keeps Wave64.
+                    const bool lane_mask_op = inst.op == Ir::Op::Ballot ||
+                                              inst.op == Ir::Op::LaneSelect ||
+                                              inst.op == Ir::Op::LaneMask ||
+                                              inst.op == Ir::Op::LaneRegionBegin ||
+                                              inst.op == Ir::Op::LaneRegionEnd;
+                    if (!uniform_export_vm && !(local && (is_mem || lane_mask_op))) {
                         return true;
                     }
                 }
             }
             if (mem != nullptr) {
                 if (mem->exec_arg != Ir::NoArg &&
-                    (mem->kind != Ir::MemKind::Export || block.divergent)) {
+                    (mem->kind != Ir::MemKind::Export || block.divergent) && !local) {
                     return true;
                 }
                 switch (mem->kind) {

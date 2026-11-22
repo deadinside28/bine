@@ -37,7 +37,17 @@ bool ReadyImageKind(Ir::MemKind kind) {
 } // namespace
 
 void Builder::DeclareReadyIndexScratch() {
-    if (ready_ == nullptr || !ready_->tsharp_index || !ready_->lazy_sharp || ready_->verify) {
+    if (ready_ == nullptr) {
+        return;
+    }
+    // BB_V2_READY_INDEX_PROLOGUE: the prologue is emitted only with flat roots (the same module
+    // that reads the row), so the variable exists exactly when EmitReadyFlatPrologue stores it.
+    if (ready_->tsharp_index && ready_->index_prologue && ready_->flat_roots) {
+        const auto u32_ptr = Ptr(spv::StorageClass::Function, T(Basic::U32));
+        ready_index_epoch_var_ = module_.AddLocalVariable(u32_ptr, spv::StorageClass::Function);
+        module_.Name(ready_index_epoch_var_, "ready_index_epoch");
+    }
+    if (!ready_->tsharp_index || !ready_->lazy_sharp || ready_->verify) {
         return;
     }
     const auto u32_ptr = Ptr(spv::StorageClass::Function, T(Basic::U32));
@@ -47,17 +57,23 @@ void Builder::DeclareReadyIndexScratch() {
 
 void Builder::PrepareLazySharpLoads() {
     lazy_sharp_state_.assign(program_.values.size(), 0);
+    lazy_sharp_dup_epoch_.assign(program_.values.size(), 0);
     lazy_sharp_loads_.clear();
     if (ready_ == nullptr || !ready_->lazy_sharp || !ready_->tsharp_index || ready_->verify ||
         !ready_->allow_images) {
         return;
     }
-    // A descriptor S_LOAD may be moved into one image's fallback branch only when every word it
-    // produces is used by that single image operation and only as its T#/S# operand. A multi-word
-    // image is several IR nodes of one group that all carry the instruction's args, so the users
-    // are compared by group rather than by instruction. A load shared by two images, read
-    // anywhere else, or built from a lane-varying value keeps its guest position: moving it would
-    // break dominance or make a per-lane value depend on a uniform branch.
+    // A descriptor S_LOAD may be moved into the image fallback branch only when every word it
+    // produces is used by an image operation and only as its T#/S# operand. A multi-word image is
+    // several IR nodes of one group that all carry the instruction's args, so the users are
+    // compared by group rather than by instruction.
+    //
+    // A load whose words feed several image groups (the guest's S_LOAD_DWORDX16 loads two T# or
+    // four S# at once) is still deferred: each image's fallback re-emits the scalar load in its
+    // own arm (EmitLazySharpDupValue), so a current CPU index skips every word and a missing one
+    // still sees exactly the guest words. A load read anywhere outside a T#/S# operand keeps its
+    // guest position: duplicating it would duplicate a side-effect-free read, but an unrelated
+    // consumer would have no arm to duplicate it into.
     const Ir::UseIndex uses = Ir::BuildUses(program_);
     for (const Ir::Block& block : program_.blocks) {
         for (u32 index = 0; index < block.insts.size(); ++index) {
@@ -75,6 +91,7 @@ void Builder::PrepareLazySharpLoads() {
                 continue;
             }
             u32 user_group = Ir::NoValue;
+            bool multi_group = false;
             bool any = false;
             bool ok = true;
             for (const u32 id : results) {
@@ -103,12 +120,11 @@ void Builder::PrepareLazySharpLoads() {
                         break;
                     }
                     // A multi-word image is one group of IR nodes that all carry the same
-                    // instruction args; the users must all be that one image operation.
+                    // instruction args; the users must all be image operations.
                     if (user_group == Ir::NoValue) {
                         user_group = image.group;
                     } else if (image.group != user_group) {
-                        ok = false;
-                        break;
+                        multi_group = true;
                     }
                     const auto args = program_.Args(user);
                     const bool tsharp = image.resource_arg != Ir::NoArg &&
@@ -144,7 +160,7 @@ void Builder::PrepareLazySharpLoads() {
                 if (id == Ir::NoValue || id >= lazy_sharp_state_.size()) {
                     continue;
                 }
-                lazy_sharp_state_[id] = 1;
+                lazy_sharp_state_[id] = multi_group ? 3 : 1;
                 lazy_sharp_loads_.emplace(id, std::pair<u32, u32>{block.order, index});
             }
         }
@@ -191,6 +207,61 @@ void Builder::EmitLazySharpValue(u32 id) {
     }
 }
 
+Sirit::Id Builder::EmitLazySharpDupValue(u32 id) {
+    // BB_V2_READY_LAZY_SHARP, multi-image form: this descriptor word is used only as an image's
+    // T#/S# operand, and several images share the S_LOAD that produced it. Each image's fallback
+    // arm emits its own copy here, so no value crosses a branch and a draw with a CPU index
+    // never runs the load. Unlike the single-user form the copy is always fresh: a value already
+    // emitted for another branch is not dominated here.
+    if (id >= lazy_sharp_state_.size() || lazy_sharp_state_[id] != 3) {
+        return {};
+    }
+    if (value_ready_[id] != 0 && id < lazy_sharp_dup_epoch_.size() &&
+        lazy_sharp_dup_epoch_[id] == label_epoch_) {
+        // A copy already emitted in this straight-line block (the other descriptor words of the
+        // same S_LOAD read by one fill_args) dominates this use; a copy from a sibling branch
+        // carries an older epoch and is emitted again.
+        return values_[id];
+    }
+    const auto it = lazy_sharp_loads_.find(id);
+    if (it == lazy_sharp_loads_.end()) {
+        return {};
+    }
+    const u32 block = it->second.first;
+    const u32 index = it->second.second;
+    if (block >= program_.blocks.size() || index >= program_.blocks[block].insts.size()) {
+        return {};
+    }
+    const Ir::Inst& inst = program_.blocks[block].insts[index];
+    if (inst.imm >= program_.mem.size()) {
+        return {};
+    }
+    const Ir::MemInfo& mem = program_.mem[inst.imm];
+    const std::vector<u32> results = MemResults(inst.imm);
+    for (const u32 word : results) {
+        if (word != Ir::NoValue && word < lazy_sharp_state_.size()) {
+            lazy_sharp_state_[word] = 2;
+        }
+    }
+    if (!EmitScalarLoad(inst, mem)) {
+        // Keep the words "in progress" (2), like the single-user form: the load's own failure is
+        // already recorded, and a retry from a sibling use cannot succeed.
+        return {};
+    }
+    for (const u32 word : results) {
+        if (word != Ir::NoValue && word < lazy_sharp_state_.size()) {
+            lazy_sharp_state_[word] = 3;
+            if (word < lazy_sharp_dup_epoch_.size()) {
+                lazy_sharp_dup_epoch_[word] = label_epoch_;
+            }
+        }
+    }
+    if (id >= value_ready_.size() || value_ready_[id] == 0) {
+        return {};
+    }
+    return values_[id];
+}
+
 void Builder::DeclareReadyIndexPick() {
     if (ready_ == nullptr || !ready_->tsharp_index) {
         return;
@@ -201,6 +272,13 @@ void Builder::DeclareReadyIndexPick() {
     const auto storage = spv::StorageClass::StorageBuffer;
     const auto fn_u32_ptr = Ptr(spv::StorageClass::Function, u32_type);
     const int aux_slot = ReadyAuxSlot();
+    // BB_V2_READY_INDEX_PROLOGUE: one row address and one control-epoch load for the whole
+    // shader. The picker functions cannot see the main function's locals, so both travel as
+    // parameters. The row parameter exists only when the row itself is device-resolved
+    // (gpu_flat_prep); the push-constant row is cheaper to recompute than to pass.
+    const bool prologue = ready_->index_prologue && ready_->flat_roots;
+    const bool row_param = prologue && ready_->gpu_flat_prep;
+    const bool epoch_param = prologue;
     // A stage's entries: fragment 0..7, vertex/local/export 8..15; HS/DS/GS read 0..7 from their
     // aux block in ReadyMultiStageFlatArgs (flat_bda + 512 + aux_slot * 384).
     const u32 base = IsVertexClass(stage_) ? Shader::AbiV2::ReadyIndexPerStage : 0;
@@ -240,6 +318,12 @@ void Builder::DeclareReadyIndexPick() {
         const bool lazy = ReadyIndexPickLazy();
         const u32 sharp_words = lazy ? 0u : (sampler ? 4u : 8u);
         std::vector<Sirit::Id> param_types(sharp_words, u32_type);
+        if (row_param) {
+            param_types.push_back(u64_type);
+        }
+        if (epoch_param) {
+            param_types.push_back(u32_type);
+        }
         const auto fn_type = module_.TypeFunction(u32_type, param_types);
         const auto fn = module_.OpFunction(u32_type, spv::FunctionControlMask::MaskNone, fn_type);
         module_.Name(fn, sampler ? "ready_index_sampler_" + std::to_string(slot)
@@ -247,6 +331,14 @@ void Builder::DeclareReadyIndexPick() {
         std::vector<Sirit::Id> params(sharp_words);
         for (u32 i = 0; i < sharp_words; ++i) {
             params[i] = module_.OpFunctionParameter(u32_type);
+        }
+        Sirit::Id row_arg{};
+        Sirit::Id epoch_arg{};
+        if (row_param) {
+            row_arg = module_.OpFunctionParameter(u64_type);
+        }
+        if (epoch_param) {
+            epoch_arg = module_.OpFunctionParameter(u32_type);
         }
         module_.AddLabel(module_.OpLabel());
         // A function's OpVariable instructions must be the first ones in its first block.
@@ -261,11 +353,12 @@ void Builder::DeclareReadyIndexPick() {
             module_.OpStore(packed_var, ConstU32(0xFFFFFFFFu));
             // BB_V2_GPU_FLAT_PREP: the aux block follows the row (base + draw id * stride); the
             // old compact push has no flat BDA member, so the row is recomputed here.
-            const auto row = ready_->gpu_flat_prep
-                                 ? ReadyRowBdaInline()
-                                 : ReadyPointer(ReadyPushWord(Shader::AbiV2::ReadyFirstFlatMember),
-                                                ReadyPushWord(Shader::AbiV2::ReadyFirstFlatMember +
-                                                              1u));
+            const auto row = row_param ? row_arg
+                              : ready_->gpu_flat_prep
+                                  ? ReadyRowBdaInline()
+                                  : ReadyPointer(ReadyPushWord(Shader::AbiV2::ReadyFirstFlatMember),
+                                                 ReadyPushWord(Shader::AbiV2::ReadyFirstFlatMember +
+                                                               1u));
             const auto row_ok = module_.OpINotEqual(b1, row, ConstU64(0));
             const auto row_load = module_.OpLabel();
             const auto row_merge = module_.OpLabel();
@@ -289,7 +382,7 @@ void Builder::DeclareReadyIndexPick() {
                                  : Shader::AbiV2::ReadyGpuRowImageIndexOffset(ready_->multistage);
             const u32 word = member - (sampler ? Shader::AbiV2::ReadyFirstSamplerIndexMember
                                                : Shader::AbiV2::ReadyFirstImageIndexMember);
-            const auto row = ReadyRowBdaInline();
+            const auto row = row_param ? row_arg : ReadyRowBdaInline();
             const auto row_ok = module_.OpINotEqual(b1, row, ConstU64(0));
             const auto zero = ReadyPointer(ReadyPushWord(8), ReadyPushWord(9));
             const auto address = module_.OpSelect(
@@ -308,9 +401,12 @@ void Builder::DeclareReadyIndexPick() {
         // The hash lookup fails safe on an epoch bump (its entry epoch will not match), while a
         // pushed index resolved before the bump could name a bindless slot the new epoch freed:
         // only an index published under the table epoch the GPU holds now is used.
-        const auto ctrl_epoch = module_.OpLoad(
-            u32_type, module_.OpAccessChain(Ptr(storage, u32_type), ready_control_var_,
-                                            ConstU32(0), ConstU32(5)));
+        Sirit::Id ctrl_epoch = epoch_arg;
+        if (!epoch_param) {
+            ctrl_epoch = module_.OpLoad(
+                u32_type, module_.OpAccessChain(Ptr(storage, u32_type), ready_control_var_,
+                                                ConstU32(0), ConstU32(5)));
+        }
         const auto epoch_ok = module_.OpIEqual(b1, ctrl_epoch, ReadyPushWord(10));
         const auto has_value =
             module_.OpINotEqual(b1, index, ConstU32(Shader::AbiV2::ReadyNoIndex));
@@ -378,7 +474,16 @@ Sirit::Id Builder::ReadyIndexPick(u32 slot, bool sampler,
     if (it == functions.end()) {
         return {};
     }
-    return module_.OpFunctionCall(T(Basic::U32), it->second, sharp);
+    std::vector<Sirit::Id> args = sharp;
+    if (ready_ != nullptr && ready_->index_prologue && ready_->flat_roots) {
+        // BB_V2_READY_INDEX_PROLOGUE: the picker's row/epoch parameters, loaded from the entry
+        // block's locals (one load per sample instead of a row computation and an SSBO read).
+        if (ready_->gpu_flat_prep && ready_row_bda_var_.value != 0) {
+            args.push_back(module_.OpLoad(T(Basic::U64), ready_row_bda_var_));
+        }
+        args.push_back(module_.OpLoad(T(Basic::U32), ready_index_epoch_var_));
+    }
+    return module_.OpFunctionCall(T(Basic::U32), it->second, args);
 }
 
 } // namespace GcnV2::Spirv

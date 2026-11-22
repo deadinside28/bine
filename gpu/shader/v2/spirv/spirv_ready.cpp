@@ -1063,6 +1063,61 @@ Sirit::Id Builder::ReadyReadVec(Sirit::Id address, bool uniform) {
     return module_.OpFunctionCall(Vec(T(Basic::U32), 4), ready_read_vec_fn_, address);
 }
 
+std::array<Sirit::Id, 4> Builder::ReadyReadSharpWords(Sirit::Id table, u32 dword_offset) {
+    const auto u32_type = T(Basic::U32);
+    const auto u64_type = T(Basic::U64);
+    const auto b1 = T(Basic::Bool);
+    std::array<Sirit::Id, 4> words{};
+    if (ready_read_vec_fn_.value == 0) {
+        // The wide reader is not part of this module (no typed/flat reader): keep the per-word
+        // reader so the descriptor still resolves.
+        for (u32 i = 0; i < 4; ++i) {
+            words[i] = module_.OpFunctionCall(
+                u32_type, ready_read_fn_,
+                module_.OpIAdd(u64_type, table, ConstU64(u64(dword_offset) * 4 + i * 4)));
+        }
+        return words;
+    }
+    const bool uniform = ready_ != nullptr && ready_->uniform_reads;
+    const auto address = module_.OpIAdd(u64_type, table, ConstU64(u64(dword_offset) * 4));
+    const auto aligned = module_.OpBitwiseAnd(u64_type, address, ConstU64(~u64{15}));
+    const auto low = module_.OpUConvert(
+        u32_type, module_.OpBitwiseAnd(u64_type, address, ConstU64(15)));
+    const auto q = module_.OpShiftRightLogical(u32_type, low, ConstU32(2));
+    const auto shift = module_.OpShiftLeftLogical(
+        u32_type, module_.OpBitwiseAnd(u32_type, low, ConstU32(3)), ConstU32(3));
+    const auto aligned_bits = module_.OpIEqual(b1, shift, ConstU32(0));
+    const auto back = module_.OpBitwiseAnd(
+        u32_type, module_.OpISub(u32_type, ConstU32(32), shift), ConstU32(31));
+    const auto vec0 = ReadyReadVec(aligned, uniform);
+    const auto vec1 = ReadyReadVec(module_.OpIAdd(u64_type, aligned, ConstU64(16)), uniform);
+    std::array<Sirit::Id, 8> window{};
+    for (u32 k = 0; k < 4; ++k) {
+        window[k] = module_.OpCompositeExtract(u32_type, vec0, k);
+        window[4 + k] = module_.OpCompositeExtract(u32_type, vec1, k);
+    }
+    const auto pick = [&](u32 k) {
+        Sirit::Id value = window[k];
+        for (u32 j = 1; j < 4; ++j) {
+            value = module_.OpSelect(u32_type, module_.OpIEqual(b1, q, ConstU32(j)),
+                                     window[k + j], value);
+        }
+        return value;
+    };
+    for (u32 i = 0; i < 4; ++i) {
+        const auto lo = pick(i);
+        const auto hi = pick(i + 1);
+        const auto joined = module_.OpBitwiseOr(
+            u32_type, module_.OpShiftRightLogical(u32_type, lo, shift),
+            module_.OpShiftLeftLogical(u32_type, hi, back));
+        words[i] = module_.OpSelect(u32_type, aligned_bits, lo, joined);
+        if (uniform) {
+            words[i] = ReadyUniform(words[i]);
+        }
+    }
+    return words;
+}
+
 std::array<Sirit::Id, 8> Builder::ReadyReadWide(Sirit::Id address, u32 words, bool uniform) {
     std::array<Sirit::Id, 8> out{};
     if (ready_wide_vars_[0].value == 0) {
@@ -1309,9 +1364,20 @@ Sirit::Id Builder::ReadyLoadImage(const Ir::Inst& inst, const Ir::MemInfo& mem, 
     }
     const Plan::Resource& resource = plan_.resources[slot];
     std::array<Sirit::Id, 9> args{};
+    const auto sharp_arg = [&](u32 id) -> Sirit::Id {
+        if (id < lazy_sharp_state_.size() && lazy_sharp_state_[id] == 3) {
+            // BB_V2_READY_LAZY_SHARP: a descriptor word several images share; this arm gets its
+            // own copy of the scalar load (no value crosses a branch).
+            const auto value = EmitLazySharpDupValue(id);
+            if (value.value != 0) {
+                return AsU32(value);
+            }
+        }
+        return AsU32(Value(id));
+    };
     const auto fill_args = [&] {
         for (u32 i = 0; i < 8; ++i) {
-            args[i] = AsU32(Value(inst_args[mem.resource_arg + i]));
+            args[i] = sharp_arg(inst_args[mem.resource_arg + i]);
         }
     };
     const ImageSpecialization* spec = ImageSpec(resource.slot);
@@ -1396,9 +1462,18 @@ Sirit::Id Builder::ReadyLoadSampler(const Ir::Inst& inst, const Ir::MemInfo& mem
     }
     const Plan::Resource& resource = plan_.resources[slot];
     std::array<Sirit::Id, 5> args{};
+    const auto sharp_arg = [&](u32 id) -> Sirit::Id {
+        if (id < lazy_sharp_state_.size() && lazy_sharp_state_[id] == 3) {
+            const auto value = EmitLazySharpDupValue(id);
+            if (value.value != 0) {
+                return AsU32(value);
+            }
+        }
+        return AsU32(Value(id));
+    };
     const auto fill_args = [&] {
         for (u32 i = 0; i < 4; ++i) {
-            args[i] = AsU32(Value(inst_args[mem.sampler_arg + i]));
+            args[i] = sharp_arg(inst_args[mem.sampler_arg + i]);
         }
     };
     args[4] = ConstU32(

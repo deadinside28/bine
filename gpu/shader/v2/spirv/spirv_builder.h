@@ -198,6 +198,9 @@ private:
     /// T#/S# operands reads; deferred to the first use (the image's fallback branch).
     void PrepareLazySharpLoads();
     void EmitLazySharpValue(u32 id);
+    /// A descriptor word shared by several images' T#/S# operands: each fallback arm re-emits
+    /// the scalar load and uses its own copy (no value crosses a branch).
+    Sirit::Id EmitLazySharpDupValue(u32 id);
     /// The uniform-index check: every sharp operand is statically wave uniform (SGPR-derived).
     [[nodiscard]] bool ReadySharpUniform(const Ir::Inst& inst, const Ir::MemInfo& mem,
                                          bool sampler) const;
@@ -282,6 +285,10 @@ private:
                                            Sirit::Id offset, u32 words, bool uniform = false);
     /// One 16-byte-aligned page-table read (ready_read_vec16): one walk and one uvec4 load.
     Sirit::Id ReadyReadVec(Sirit::Id address, bool uniform = false);
+    /// A 16-byte descriptor's four dwords from the guest page table. Two chunk reads move the
+    /// same bits as four per-word reads with at most two page walks (one when the reader is not
+    /// emitted); the address is SGPR state, so a uniform read stays uniform.
+    std::array<Sirit::Id, 4> ReadyReadSharpWords(Sirit::Id table, u32 dword_offset);
     /// BB_V2_READY_UNIFORM_READS: the subgroup's first lane's `value` (spirv_ready_uniform.cpp).
     /// A scalar S_LOAD address and data are wave uniform; broadcasting them lets the driver use
     /// its scalar (SGPR) path instead of one divergent load and branch per fragment.
@@ -514,6 +521,15 @@ private:
     Sirit::Id NodeBufferOffset(const Ir::Inst& inst);
     static constexpr u32 BufferOffsetDwords = 10; ///< PushData::buf_offsets is 40 bytes
     Sirit::Id LoadWord(const Ir::Inst& inst, const Ir::MemInfo& mem, Sirit::Id byte_address);
+    /// The dword index of a byte address (a constant address folds to a constant index).
+    Sirit::Id WordIndex(Sirit::Id byte_address);
+    /// The plain storage-buffer binding a word access reads through, when it has one: not the
+    /// Ready reader, not the page table, not a Set 2 entry. `false` keeps the per-word reader.
+    /// A plain access is one access chain into the buffer's dword array.
+    [[nodiscard]] bool PlainWordBuffer(const Ir::Inst& inst, const Ir::MemInfo& mem,
+                                       Sirit::Id& buffer);
+    /// One dword of a plain storage buffer at a dword index.
+    Sirit::Id LoadWordAt(Sirit::Id buffer, Sirit::Id index);
     /// BB_LAYER_MEMORY: whether a plan Buffer slot is paged on this dispatch (the compute
     /// module reads the slot's 7-dword record and follows the BDA page table).
     [[nodiscard]] bool PagedSlot(u32 slot) const noexcept {
@@ -558,8 +574,11 @@ private:
     Sirit::Id LdsVar();
     Sirit::Id UnpackHalf(Sirit::Id bits, bool high);
     /// One 16-bit component of a compressed EXP pair, unpacked by the color target's export
-    /// format (the draw's specialization constant): half, unorm or snorm.
-    Sirit::Id UnpackColor16(Sirit::Id bits, bool high, u32 mrt);
+    /// format (the draw's specialization constant): half, unorm or snorm. `direct`, when set,
+    /// is the float the guest packed into this half: for an ABGR_FP16 target that value is the
+    /// export's component (BB_V2_EXPORT_F16_DIRECT), and the unpack arm stays for the other
+    /// formats behind the same specialization constant.
+    Sirit::Id UnpackColor16(Sirit::Id bits, bool high, u32 mrt, Sirit::Id direct = {});
     std::vector<u32> MemResults(u32 mem_index);
 
     // ---------------------------------------------------------------------------------------
@@ -823,8 +842,15 @@ private:
     /// and the leader instruction (block, index) that emits the whole load group.
     std::vector<u8> lazy_sharp_state_;
     std::unordered_map<u32, std::pair<u32, u32>> lazy_sharp_loads_;
+    /// Per-word label epoch of the multi-image copy (EmitLazySharpDupValue): a copy emitted in
+    /// the current straight-line block dominates the next use and is reused instead of being
+    /// emitted once per descriptor word.
+    std::vector<u64> lazy_sharp_dup_epoch_;
     /// The main function's scratch word for a lazily picked T#/S# index (declared in entry).
     Sirit::Id ready_picked_index_var_{};
+    /// BB_V2_READY_INDEX_PROLOGUE: the control table's epoch read once in the entry block; the
+    /// pickers take it (and the flat row BDA) as parameters.
+    Sirit::Id ready_index_epoch_var_{};
     /// BB_V2_TABLE_DRAW_ID: the row is the pushed base row plus gl_DrawID (vertex) or the flat
     /// varying the vertex stage wrote (fragment).
     bool table_draw_id_ = false;

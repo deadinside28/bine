@@ -106,7 +106,6 @@ void Builder::EmitVertexPull(const ReadyTypedFormat* spec) {
         return module_.OpBitFieldUExtract(u32_type, value, ConstU32(offset), ConstU32(count));
     };
     const auto eq = [&](Sirit::Id a, u32 c) { return module_.OpIEqual(b1, a, ConstU32(c)); };
-
     // The V# fields (Gcn::Buffer): a 40-bit base, STRIDE [29:16] of word 1, NUM_RECORDS.
     const auto stride = bits(v[1], 16, 14);
     const auto records = v[2];
@@ -226,12 +225,9 @@ Sirit::Id Builder::PulledVertexComponent(u32 attribute, u32 component) {
             module_.OpSelectionMerge(merge, spv::SelectionControlMask::MaskNone);
             module_.OpBranchConditional(valid, merge, miss);
             AddLabel(miss);
+            const auto fallback = ReadyReadSharpWords(table, a.dword_offset);
             for (u32 i = 0; i < 4; ++i) {
-                module_.OpStore(vars[i],
-                                module_.OpFunctionCall(
-                                    u32_type, ready_read_fn_,
-                                    module_.OpIAdd(u64_type, table,
-                                                   ConstU64(u64(a.dword_offset) * 4 + i * 4))));
+                module_.OpStore(vars[i], fallback[i]);
             }
             for (u32 i = 4; i < 8; ++i) {
                 module_.OpStore(vars[i], ConstU32(0));
@@ -255,11 +251,9 @@ Sirit::Id Builder::PulledVertexComponent(u32 attribute, u32 component) {
                 u64_type,
                 ReadyPointer(UserDataWord(a.sgpr_base), UserDataWord(a.sgpr_base + 1u)),
                 ConstU64(0xFFFFFFFFFFFFull));
+            const auto vsharp = ReadyReadSharpWords(table, a.dword_offset);
             for (u32 i = 0; i < 4; ++i) {
-                words[i] = module_.OpFunctionCall(
-                    u32_type, ready_read_fn_,
-                    module_.OpIAdd(u64_type, table,
-                                   ConstU64(u64(a.dword_offset) * 4 + i * 4)));
+                words[i] = vsharp[i];
             }
             bda_lo = ConstU32(0);
             bda_hi = ConstU32(0);

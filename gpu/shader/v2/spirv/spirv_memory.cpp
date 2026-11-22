@@ -9,6 +9,7 @@
 #include <bit>
 #include <string_view>
 
+#include "games/game_profile.h"
 #include "shader/abi_v2/bindings.h"
 #include "shader/v2/decode/mimg_modifiers.h"
 #include "shader/v2/spirv/spirv_builder.h"
@@ -327,7 +328,6 @@ Sirit::Id Builder::LoadWord(const Ir::Inst& inst, const Ir::MemInfo& mem,
         return ReadyLoad(inst, mem, byte_address);
     }
     const u32 slot = plan_.node_slots[inst.imm];
-    Sirit::Id buffer{};
     if (slot != Plan::NoSlot) {
         if (PagedSlot(slot)) {
             // BB_LAYER_MEMORY: the binding is the slot's record, not a V# range.
@@ -337,8 +337,40 @@ Sirit::Id Builder::LoadWord(const Ir::Inst& inst, const Ir::MemInfo& mem,
             plan_.resources[slot].kind == Plan::ResourceKind::Buffer) {
             return LoadTableWord(slot, byte_address);
         }
+    }
+    Sirit::Id buffer{};
+    if (!PlainWordBuffer(inst, mem, buffer)) {
+        return {};
+    }
+    return LoadWordAt(buffer, WordIndex(byte_address));
+}
+
+Sirit::Id Builder::WordIndex(Sirit::Id byte_address) {
+    // A translation-time address (the instruction's immediate offset, a constant soffset, the
+    // binding's fixed remainder) is a constant index, as the old backend's: an expression the
+    // driver only later folds leaves every chain looking dynamic and blocks vector loads.
+    const Sirit::Id word_address = AsU32(byte_address);
+    u32 address_bits = 0;
+    if (WordConstant(word_address, address_bits) && address_bits % 4 == 0) {
+        return ConstU32(address_bits / 4);
+    }
+    return module_.OpShiftRightLogical(T(Basic::U32), word_address, ConstU32(2));
+}
+
+bool Builder::PlainWordBuffer(const Ir::Inst& inst, const Ir::MemInfo& mem, Sirit::Id& buffer) {
+    buffer = {};
+    if (ready_ != nullptr) {
+        return false; // the Ready reader has its own wide path
+    }
+    const u32 slot = plan_.node_slots[inst.imm];
+    if (slot != Plan::NoSlot) {
+        if (PagedSlot(slot) || UsesTableBuffer(slot)) {
+            return false; // both bounds-check and translate one word at a time
+        }
         buffer = BufferVar(slot);
-    } else if (mem.kind == Ir::MemKind::ScalarLoad && mem.resource_arg == Ir::NoArg) {
+        return buffer.value != 0;
+    }
+    if (mem.kind == Ir::MemKind::ScalarLoad && mem.resource_arg == Ir::NoArg) {
         // An untraced constant table still has a user-data pointer; the temporary ABI binds it
         // at 16384 + root so a runtime table offset can be read. Not a plan slot.
         const auto args = program_.Args(inst);
@@ -347,24 +379,15 @@ Sirit::Id Builder::LoadWord(const Ir::Inst& inst, const Ir::MemInfo& mem,
                 ? args[mem.address_arg]
                 : Ir::NoValue;
         buffer = ConstantVar(ConstantRoot(address));
-    } else {
-        buffer = BufferForMem(inst, mem);
+        return buffer.value != 0;
     }
-    if (buffer.value == 0) {
-        return {};
-    }
-    // A translation-time address (the instruction's immediate offset, a constant soffset, the
-    // binding's fixed remainder) is a constant index, as the old backend's: an expression the
-    // driver only later folds leaves every chain looking dynamic and blocks vector loads.
-    const Sirit::Id word_address = AsU32(byte_address);
-    u32 address_bits = 0;
-    const Sirit::Id index = WordConstant(word_address, address_bits) && address_bits % 4 == 0
-                                ? ConstU32(address_bits / 4)
-                                : module_.OpShiftRightLogical(T(Basic::U32), word_address,
-                                                              ConstU32(2));
+    buffer = BufferForMem(inst, mem);
+    return buffer.value != 0;
+}
+
+Sirit::Id Builder::LoadWordAt(Sirit::Id buffer, Sirit::Id index) {
     const Sirit::Id pointer = module_.OpAccessChain(
         Ptr(spv::StorageClass::StorageBuffer, T(Basic::U32)), buffer, ConstU32(0), index);
-    (void)mem;
     return NoteType(module_.OpLoad(T(Basic::U32), pointer), T(Basic::U32));
 }
 
@@ -404,6 +427,21 @@ bool Builder::EmitScalarLoad(const Ir::Inst& inst, const Ir::MemInfo& mem) {
             for (u32 word = 0; word < mem.words; ++word) {
                 if (word < results.size() && results[word] != Ir::NoValue) {
                     SetValue(results[word], wide[word], T(Basic::U32));
+                }
+            }
+            return true;
+        }
+    }
+    if (Game::V2AccessWords() && mem.words >= 2) {
+        // One dword index for the whole run: the words stay adjacent, so the driver widens
+        // them into one wide load (BB_V2_ACCESS_WORDS).
+        Sirit::Id buffer{};
+        if (PlainWordBuffer(inst, mem, buffer)) {
+            const Sirit::Id base = WordIndex(address);
+            for (u32 word = 0; word < mem.words; ++word) {
+                const Sirit::Id value = LoadWordAt(buffer, AddU32(base, ConstU32(word)));
+                if (word < results.size() && results[word] != Ir::NoValue) {
+                    SetValue(results[word], value, T(Basic::U32));
                 }
             }
             return true;
@@ -509,6 +547,20 @@ bool Builder::EmitBufferLoad(const Ir::Inst& inst, const Ir::MemInfo& mem) {
             return true;
         }
     }
+    if (Game::V2AccessWords() && mem.words >= 2) {
+        // BB_V2_ACCESS_WORDS: one dword index for the run (see EmitScalarLoad).
+        Sirit::Id buffer{};
+        if (PlainWordBuffer(inst, mem, buffer)) {
+            const Sirit::Id base = WordIndex(address);
+            for (u32 word = 0; word < mem.words; ++word) {
+                const Sirit::Id value = LoadWordAt(buffer, AddU32(base, ConstU32(word)));
+                if (word < results.size() && results[word] != Ir::NoValue) {
+                    SetValue(results[word], value, T(Basic::U32));
+                }
+            }
+            return true;
+        }
+    }
     for (u32 word = 0; word < mem.words; ++word) {
         const Sirit::Id offset = word == 0 ? address : AddU32(address, ConstU32(word * 4));
         const Sirit::Id value = LoadWord(inst, mem, offset);
@@ -606,6 +658,11 @@ bool Builder::EmitBufferStore(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         return false;
     }
     const bool guest_write = compute_ != nullptr && compute_->is_buffer_copy_shader;
+    // BB_V2_ACCESS_WORDS: one dword index for the whole store run (see EmitScalarLoad). A paged
+    // store keeps its byte offset (the page walker takes the guest byte address).
+    const bool words =
+        Game::V2AccessWords() && !paged && mem.data_words >= 2 && buffer.value != 0;
+    const Sirit::Id word_index = words ? WordIndex(address) : Sirit::Id{};
     for (u32 word = 0; word < mem.data_words; ++word) {
         const Sirit::Id offset = word == 0 ? address : AddU32(address, ConstU32(word * 4));
         if (paged) {
@@ -613,11 +670,8 @@ bool Builder::EmitBufferStore(const Ir::Inst& inst, const Ir::MemInfo& mem) {
                            guest_write);
             continue;
         }
-        u32 address_bits = 0;
-        const Sirit::Id index = WordConstant(offset, address_bits) && address_bits % 4 == 0
-                                    ? ConstU32(address_bits / 4)
-                                    : module_.OpShiftRightLogical(T(Basic::U32), offset,
-                                                                  ConstU32(2));
+        const Sirit::Id index = words ? AddU32(word_index, ConstU32(word))
+                                      : WordIndex(offset);
         const Sirit::Id pointer = module_.OpAccessChain(
             Ptr(spv::StorageClass::StorageBuffer, T(Basic::U32)), buffer, ConstU32(0), index);
         module_.OpStore(pointer, AsU32(Value(args[mem.data_arg + word])));
@@ -885,7 +939,7 @@ std::array<Sirit::Id, 4> Builder::SelectStorageComponents(const std::array<Sirit
     return out;
 }
 
-Sirit::Id Builder::UnpackColor16(Sirit::Id bits, bool high, u32 mrt) {
+Sirit::Id Builder::UnpackColor16(Sirit::Id bits, bool high, u32 mrt, Sirit::Id direct) {
     // A compressed EXP writes two 16-bit components per source VGPR; how they decode is the
     // color target's export format, which the draw supplies as a specialization constant (the
     // same value the old frontend's AbiV2::Unpack2x16Spec selects on). The module's MRT output
@@ -904,6 +958,14 @@ Sirit::Id Builder::UnpackColor16(Sirit::Id bits, bool high, u32 mrt) {
            module_.OpUnpackUnorm2x16(Vec(T(Basic::F32), 2), word));
     select(::Gcn::ShaderExportFormat::ABGR_SNORM16,
            module_.OpUnpackSnorm2x16(Vec(T(Basic::F32), 2), word));
+    if (direct.value != 0) {
+        // BB_V2_EXPORT_F16_DIRECT: an ABGR_FP16 target stores the float the guest packed with
+        // V_CVT_PKRTZ_F16_F32, so the pair's source is the exported component and the f16
+        // round trip disappears once the specialization constant folds the other arm away.
+        const Sirit::Id fp16 = module_.OpIEqual(
+            T(Basic::Bool), format, ConstU32(u32(::Gcn::ShaderExportFormat::ABGR_FP16)));
+        result = module_.OpSelect(T(Basic::F32), fp16, direct, result);
+    }
     return result;
 }
 
@@ -2082,6 +2144,39 @@ bool Builder::EmitExport(const Ir::Block& block, const Ir::Inst& inst, const Ir:
         return true;
     }
     const bool compressed = (mem.flags & Ir::MemCompr) != 0;
+    // BB_V2_EXPORT_F16_DIRECT: the guest packs V_CVT_PKRTZ_F16_F32 straight into the export
+    // source; when the attachment is ABGR_FP16 the two source floats are the components, and
+    // unpacking the guest's half pair only to have the driver convert the f32 back is wasted
+    // VALU and live range. The unpack stays as the other arm of the format specialization.
+    const auto pack_source = [&](u32 value_id, std::array<Sirit::Id, 2>& out) -> bool {
+        if (!Game::V2ExportF16Direct()) {
+            return false;
+        }
+        u32 id = value_id;
+        for (u32 depth = 0; depth < 8; ++depth) {
+            if (id == Ir::NoValue || id >= program_.values.size()) {
+                return false;
+            }
+            const Ir::ValueInfo& info = program_.Value(id);
+            if (info.kind != Ir::ValueKind::Inst || info.block == Ir::NoBlock) {
+                return false;
+            }
+            const Ir::Inst& def = program_.blocks[info.block].insts[info.index];
+            const auto def_args = program_.Args(def);
+            if ((def.op == Ir::Op::Copy || def.op == Ir::Op::Bitcast) &&
+                def_args.size() == 1) {
+                id = def_args[0];
+                continue;
+            }
+            if (def.op != Ir::Op::Pack2xF16 || def_args.size() < 2) {
+                return false;
+            }
+            out[0] = AsF32(Value(def_args[0]));
+            out[1] = AsF32(Value(def_args[1]));
+            return true;
+        }
+        return false;
+    };
     if (compressed && target >= 8) {
         // The gate refuses compressed exports outside the MRTs (slice.cpp); a module that still
         // has one writes the two components each pair names.
@@ -2125,14 +2220,22 @@ bool Builder::EmitExport(const Ir::Block& block, const Ir::Inst& inst, const Ir:
             // ExportComponents path.
             if ((mem.exp_en & 1) != 0) {
                 const Sirit::Id pair = component(0);
-                components[0] = UnpackColor16(pair, false, target);
-                components[1] = UnpackColor16(pair, true, target);
+                std::array<Sirit::Id, 2> direct{};
+                const bool direct_ok = pack_source(args[data], direct);
+                components[0] = UnpackColor16(pair, false, target,
+                                              direct_ok ? direct[0] : Sirit::Id{});
+                components[1] = UnpackColor16(pair, true, target,
+                                              direct_ok ? direct[1] : Sirit::Id{});
                 data += 1;
             }
             if ((mem.exp_en & 4) != 0) {
                 const Sirit::Id pair = component(0);
-                components[2] = UnpackColor16(pair, false, target);
-                components[3] = UnpackColor16(pair, true, target);
+                std::array<Sirit::Id, 2> direct{};
+                const bool direct_ok = pack_source(args[data], direct);
+                components[2] = UnpackColor16(pair, false, target,
+                                              direct_ok ? direct[0] : Sirit::Id{});
+                components[3] = UnpackColor16(pair, true, target,
+                                              direct_ok ? direct[1] : Sirit::Id{});
             }
         } else {
             for (u32 c = 0; c < 4; ++c) {
