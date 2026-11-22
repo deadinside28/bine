@@ -185,9 +185,11 @@ struct Info : InfoPersistent {
     BB_X_MEMBER(InterpolationArray, fs_interpolation, {})
 
     Info() = default;
+    // Members are initialized in declaration order (user_data before pgm_base); both take
+    // independent values from params, so the order carries no meaning.
     Info(HwStage stage, SwStage language_stage, ShaderParams params)
-        : InfoPersistent(stage, language_stage, params.hash), pgm_base{params.Base()},
-          user_data{params.user_data} {}
+        : InfoPersistent(stage, language_stage, params.hash), user_data{params.user_data},
+          pgm_base{params.Base()} {}
 
     /// User data of this stage as a draw saw it. The GPU command thread refreshes
     /// user_data/flattened_ud_buf for every draw it decodes, while the draw recording thread

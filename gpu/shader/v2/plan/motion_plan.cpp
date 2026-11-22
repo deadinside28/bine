@@ -363,6 +363,8 @@ const char* CameraLayoutName(CameraLayout layout) noexcept {
 }
 
 MotionPlan AnalyzeMotionPlan(const Ir::Program& program, const Plan& plan) {
+    // Every member has a default member initializer; the struct's padding bytes (after
+    // camera_layout and has_instance_matrix) are zeroed when the module is serialized.
     MotionPlan motion;
     const std::vector<u32> distance = PositionDistances(program);
     if (std::ranges::find_if(distance, [](u32 d) { return d != NoDistance; }) == distance.end()) {
