@@ -99,9 +99,11 @@ bool Builder::ReadyTypedFormatForMem(u32 mem_index, ReadyTypedFormat& out) const
 bool Builder::ReadyTypedPulledFormat(const PulledVertexAttribute& attr,
                                      ReadyTypedFormat& out) const {
     if (attr.data_format == 0) {
-        // A fetch shader's untyped load takes its format from the V# at draw time; the pull
-        // path deliberately shares one module across vertex formats, so only the generic
-        // decoder can read it.
+        // Off, the pull path shares one module across vertex formats and reads the format from
+        // the V# at draw time; only the generic decoder can read that. On, the CPU copies the
+        // V#'s format into the pulled stage state and hash even for a format the typed decoder
+        // then refuses, so the generic decoder gets that keyed format and the module is no
+        // longer shared across formats.
         return false;
     }
     const Plan::BufferFormat format =

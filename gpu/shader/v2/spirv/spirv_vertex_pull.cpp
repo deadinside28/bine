@@ -15,8 +15,11 @@
 //
 // BB_V2_READY_TYPED_SPEC: a fetch shader's typed load carries dfmt/nfmt in its instruction (and
 // VertexStageHash names them), so the module gets one pulled-vertex decoder per such format with
-// the element's widths, conversion and DST_SEL folded in; an untyped load, whose format is the
-// draw's V#, keeps the generic runtime decoder.
+// the element's widths and conversion folded in. A BUFFER_LOAD_FORMAT_* load has no instruction
+// format: with BB_V2_READY_TYPED_PULL the CPU puts the draw's V# format into the pulled stage
+// state (and hash) before the module is selected, so that format is folded too (or, for a format
+// the typed decoder refuses, the generic decoder is pinned to it and the module is still keyed by
+// it); without the switch one shared module keeps the generic runtime decoder.
 //
 // The element decoder is the shared ready_typed_element (spirv_ready_typed.cpp), the same one a
 // BB_V2_READY_TYPED buffer load calls: this file only forms the attribute's address and its GCN
@@ -283,9 +286,10 @@ Sirit::Id Builder::PulledVertexComponent(u32 attribute, u32 component) {
         }
         const u32 override_fmt = a.data_format != 0 ? u32(a.data_format) | (u32(a.num_format) << 8)
                                                     : 0u;
-        // BB_V2_READY_TYPED_SPEC: a typed attribute's format is in the fetch instruction and the
-        // stage hash, so the module's per-format pulled decoder applies; an untyped one keeps the
-        // generic decoder (its format is the draw's V#).
+        // BB_V2_READY_TYPED_SPEC: a typed attribute's format is in the fetch instruction, and an
+        // untyped one's was copied from the V# into the pulled stage state (and its hash), so the
+        // module's per-format pulled decoder applies; without that format the generic decoder
+        // reads the V# at run time.
         ReadyTypedFormat spec;
         const bool spec_ok = ready_ != nullptr && ready_->typed_spec &&
                              ReadyTypedPulledFormat(a, spec);

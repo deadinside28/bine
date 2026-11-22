@@ -1278,6 +1278,24 @@ Sirit::Id Builder::ReadyLoad(const Ir::Inst& inst, const Ir::MemInfo& mem,
     return slow_value();
 }
 
+bool Builder::ReadySharpUniform(const Ir::Inst& inst, const Ir::MemInfo& mem,
+                                bool sampler) const {
+    const auto inst_args = program_.Args(inst);
+    const u32 words = sampler ? 4u : 8u;
+    const u32 base = sampler ? mem.sampler_arg : mem.resource_arg;
+    if (base == Ir::NoArg || base + words > inst_args.size()) {
+        return false;
+    }
+    for (u32 i = 0; i < words; ++i) {
+        const u32 id = inst_args[base + i];
+        if (id == Ir::NoValue || id >= program_.values.size() ||
+            !program_.Value(id).uniform) {
+            return false;
+        }
+    }
+    return true;
+}
+
 Sirit::Id Builder::ReadyLoadImage(const Ir::Inst& inst, const Ir::MemInfo& mem, u32 slot,
                                   Sirit::Id image_type) {
     if (ready_lookup_image_fn_.value == 0 || slot >= plan_.resources.size()) {
@@ -1291,31 +1309,78 @@ Sirit::Id Builder::ReadyLoadImage(const Ir::Inst& inst, const Ir::MemInfo& mem, 
     }
     const Plan::Resource& resource = plan_.resources[slot];
     std::array<Sirit::Id, 9> args{};
-    for (u32 i = 0; i < 8; ++i) {
-        args[i] = AsU32(Value(inst_args[mem.resource_arg + i]));
-    }
+    const auto fill_args = [&] {
+        for (u32 i = 0; i < 8; ++i) {
+            args[i] = AsU32(Value(inst_args[mem.resource_arg + i]));
+        }
+    };
     const ImageSpecialization* spec = ImageSpec(resource.slot);
     args[8] = ConstU32(ReadyImageSpecKey(resource, spec));
+    const bool sharp_uniform = ReadySharpUniform(inst, mem, false);
     // BB_V2_READY_TSHARP_INDEX: a picker reads this slot's pushed index and only runs the hash
     // lookup when the CPU had none. A slot without a picker (a ninth image, or the flag off)
     // keeps the lookup, so the fallback path is unchanged.
     Sirit::Id index{};
-    if (ready_->tsharp_index) {
-        const std::vector<Sirit::Id> sharp{args[0], args[1], args[2], args[3],
-                                           args[4], args[5], args[6], args[7]};
-        index = ReadyIndexPick(slot, false, sharp);
+    const bool lazy = ReadyIndexPickLazy() && sharp_uniform &&
+                      ready_picked_index_var_.value != 0;
+    if (lazy) {
+        index = ReadyIndexPick(slot, false, {});
     }
-    if (index.value == 0) {
-        index = module_.OpFunctionCall(T(Basic::U32), ready_lookup_image_fn_, args);
+    if (lazy && index.value != 0) {
+        // BB_V2_READY_LAZY_SHARP: the descriptor words are read only in the fallback arm. With
+        // a current CPU index the guest's S_LOADs (deferred by PrepareLazySharpLoads) never run.
+        const auto b1 = T(Basic::Bool);
+        const auto then_label = module_.OpLabel();
+        const auto else_label = module_.OpLabel();
+        const auto merge_label = module_.OpLabel();
+        const auto has_index = module_.OpINotEqual(
+            b1, index, ConstU32(Shader::AbiV2::ReadyNoIndex));
+        module_.OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
+        module_.OpBranchConditional(has_index, then_label, else_label);
+        module_.AddLabel(then_label);
+        module_.OpStore(ready_picked_index_var_, index);
+        module_.OpBranch(merge_label);
+        module_.AddLabel(else_label);
+        fill_args();
+        module_.OpStore(ready_picked_index_var_,
+                        module_.OpFunctionCall(T(Basic::U32), ready_lookup_image_fn_, args));
+        module_.OpBranch(merge_label);
+        AddLabel(merge_label);
+        if (current_block_ < block_exit_labels_.size()) {
+            block_exit_labels_[current_block_] = merge_label;
+        }
+        index = module_.OpLoad(T(Basic::U32), ready_picked_index_var_);
+    } else {
+        // With the lazy declaration the pickers take no sharp parameters, so a non-uniform
+        // sharp cannot ask them and the hash stays the only resolver.
+        if (ready_->tsharp_index && !ReadyIndexPickLazy()) {
+            fill_args();
+            const std::vector<Sirit::Id> sharp{args[0], args[1], args[2], args[3],
+                                               args[4], args[5], args[6], args[7]};
+            index = ReadyIndexPick(slot, false, sharp);
+        }
+        if (index.value == 0) {
+            fill_args();
+            index = module_.OpFunctionCall(T(Basic::U32), ready_lookup_image_fn_, args);
+        }
     }
-    module_.Decorate(index, spv::Decoration::NonUniform);
+    const bool uniform_index = ready_->uniform_index && sharp_uniform;
+    if (uniform_index) {
+        index = ReadyIndexUniform(index);
+    } else {
+        module_.Decorate(index, spv::Decoration::NonUniform);
+    }
     const auto kind = BindlessImageKindOf(resource, spec);
     const Sirit::Id array = BindlessImageArray(kind, image_type);
     const Sirit::Id element =
         module_.OpAccessChain(Ptr(spv::StorageClass::UniformConstant, image_type), array, index);
-    module_.Decorate(element, spv::Decoration::NonUniform);
+    if (!uniform_index) {
+        module_.Decorate(element, spv::Decoration::NonUniform);
+    }
     const Sirit::Id loaded = module_.OpLoad(image_type, element);
-    module_.Decorate(loaded, spv::Decoration::NonUniform);
+    if (!uniform_index) {
+        module_.Decorate(loaded, spv::Decoration::NonUniform);
+    }
     return loaded;
 }
 
@@ -1331,27 +1396,72 @@ Sirit::Id Builder::ReadyLoadSampler(const Ir::Inst& inst, const Ir::MemInfo& mem
     }
     const Plan::Resource& resource = plan_.resources[slot];
     std::array<Sirit::Id, 5> args{};
-    for (u32 i = 0; i < 4; ++i) {
-        args[i] = AsU32(Value(inst_args[mem.sampler_arg + i]));
-    }
+    const auto fill_args = [&] {
+        for (u32 i = 0; i < 4; ++i) {
+            args[i] = AsU32(Value(inst_args[mem.sampler_arg + i]));
+        }
+    };
     args[4] = ConstU32(
         ReadySamplerSpecKey(resource, SamplerSpec(resource.slot), SamplerAppliesSceneMipBias(slot)));
+    const bool sharp_uniform = ReadySharpUniform(inst, mem, true);
     Sirit::Id index{};
-    if (ready_->tsharp_index) {
-        const std::vector<Sirit::Id> sharp{args[0], args[1], args[2], args[3]};
-        index = ReadyIndexPick(slot, true, sharp);
+    const bool lazy = ReadyIndexPickLazy() && sharp_uniform &&
+                      ready_picked_index_var_.value != 0;
+    if (lazy) {
+        index = ReadyIndexPick(slot, true, {});
     }
-    if (index.value == 0) {
-        index = module_.OpFunctionCall(T(Basic::U32), ready_lookup_sampler_fn_, args);
+    if (lazy && index.value != 0) {
+        const auto b1 = T(Basic::Bool);
+        const auto then_label = module_.OpLabel();
+        const auto else_label = module_.OpLabel();
+        const auto merge_label = module_.OpLabel();
+        const auto has_index = module_.OpINotEqual(
+            b1, index, ConstU32(Shader::AbiV2::ReadyNoIndex));
+        module_.OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
+        module_.OpBranchConditional(has_index, then_label, else_label);
+        module_.AddLabel(then_label);
+        module_.OpStore(ready_picked_index_var_, index);
+        module_.OpBranch(merge_label);
+        module_.AddLabel(else_label);
+        fill_args();
+        module_.OpStore(ready_picked_index_var_,
+                        module_.OpFunctionCall(T(Basic::U32), ready_lookup_sampler_fn_, args));
+        module_.OpBranch(merge_label);
+        AddLabel(merge_label);
+        if (current_block_ < block_exit_labels_.size()) {
+            block_exit_labels_[current_block_] = merge_label;
+        }
+        index = module_.OpLoad(T(Basic::U32), ready_picked_index_var_);
+    } else {
+        // Same as the image path: a non-uniform sharp under the lazy declaration goes to
+        // the hash lookup, never to a picker that has no parameters.
+        if (ready_->tsharp_index && !ReadyIndexPickLazy()) {
+            fill_args();
+            const std::vector<Sirit::Id> sharp{args[0], args[1], args[2], args[3]};
+            index = ReadyIndexPick(slot, true, sharp);
+        }
+        if (index.value == 0) {
+            fill_args();
+            index = module_.OpFunctionCall(T(Basic::U32), ready_lookup_sampler_fn_, args);
+        }
     }
-    module_.Decorate(index, spv::Decoration::NonUniform);
+    const bool uniform_index = ready_->uniform_index && sharp_uniform;
+    if (uniform_index) {
+        index = ReadyIndexUniform(index);
+    } else {
+        module_.Decorate(index, spv::Decoration::NonUniform);
+    }
     const Sirit::Id sampler_type = module_.TypeSampler();
     const Sirit::Id array = BindlessSamplerArray(sampler_type);
     const Sirit::Id element = module_.OpAccessChain(
         Ptr(spv::StorageClass::UniformConstant, sampler_type), array, index);
-    module_.Decorate(element, spv::Decoration::NonUniform);
+    if (!uniform_index) {
+        module_.Decorate(element, spv::Decoration::NonUniform);
+    }
     const Sirit::Id loaded = module_.OpLoad(sampler_type, element);
-    module_.Decorate(loaded, spv::Decoration::NonUniform);
+    if (!uniform_index) {
+        module_.Decorate(loaded, spv::Decoration::NonUniform);
+    }
     return loaded;
 }
 

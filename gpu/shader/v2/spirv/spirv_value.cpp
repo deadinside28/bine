@@ -446,6 +446,15 @@ Sirit::Id Builder::Value(u32 id) {
             return values_[id];
         }
     }
+    if (id < lazy_sharp_state_.size() && lazy_sharp_state_[id] == 1) {
+        // BB_V2_READY_LAZY_SHARP: the descriptor S_LOAD was left out of its guest position
+        // because its only use is one image's T#/S# operand. Emit it here, where the use is
+        // (the image's hash-fallback arm), so a draw with a CPU index never reads it.
+        EmitLazySharpValue(id);
+        if (value_ready_[id] != 0) {
+            return values_[id];
+        }
+    }
     ++forward_missing_;
     if (missing_id_ == Ir::NoValue) {
         missing_id_ = id;
