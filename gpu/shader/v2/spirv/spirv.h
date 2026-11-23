@@ -120,6 +120,10 @@ struct ReadyInfo {
     /// user data, T#/S# indices and the flat row's BDA come from a device-local ReadyGpuDrawRow
     /// at rows_base + draw_id * row stride, prepared by the ready_flat_prep compute shader.
     bool gpu_flat_prep = false;
+    /// BB_GAME_VK_DIRECT_MOTION_DYNAMIC: with gpu_flat_prep, EmitVertexMotion reads motion_param
+    /// from ReadyGpuDrawRow (filled on the GPU thread before prep dispatch) instead of
+    /// ReadyCompactPassPush.
+    bool motion_param_from_row = false;
     /// BB_V2_READY_FORMATTED: a read-only V# may be a BUFFER_LOAD_FORMAT_* target. Its dfmt,
     /// nfmt and DST_SEL are decoded from the draw's V# words 3 at run time, so the emitted
     /// values follow the descriptor even when it changes after selection. The selection key
