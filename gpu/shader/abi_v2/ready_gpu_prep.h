@@ -50,13 +50,16 @@ struct alignas(64) ReadyGpuDrawRow {
     std::array<u32, ReadyIndexWords> sampler_index{};
     /// BB_V2_READY_TYPED_HW: the pulled vertex attributes' V#s and resolved base addresses.
     std::array<ReadyFlatPullAttr, ReadyFlatPullAttrCount> pull{};
+    /// BB_GAME_VK_DIRECT_MOTION_DYNAMIC: per-draw object motion parameter (0: static/off).
+    u32 motion_param = 0;
 };
 static_assert(offsetof(ReadyGpuDrawRow, vs_ud) == sizeof(ReadyFlatArgs));
 static_assert(offsetof(ReadyGpuDrawRow, ps_ud) == sizeof(ReadyFlatArgs) + 64);
 static_assert(offsetof(ReadyGpuDrawRow, image_index) == sizeof(ReadyFlatArgs) + 128);
 static_assert(offsetof(ReadyGpuDrawRow, sampler_index) == sizeof(ReadyFlatArgs) + 160);
 static_assert(offsetof(ReadyGpuDrawRow, pull) == 704);
-static_assert(sizeof(ReadyGpuDrawRow) == 960);
+static_assert(offsetof(ReadyGpuDrawRow, motion_param) == 960);
+static_assert(sizeof(ReadyGpuDrawRow) == 1024);
 static_assert((sizeof(ReadyGpuDrawRow) % 64) == 0);
 inline constexpr u32 ReadyFlatPullAttrRowOffsetSingle = offsetof(ReadyGpuDrawRow, pull);
 
@@ -72,11 +75,14 @@ struct alignas(64) ReadyGpuMultiDrawRow {
     /// BB_V2_READY_TYPED_HW: unused by a multistage (never pulled) pair; kept so one row stride
     /// covers both forms and the prep shader can write the array unconditionally.
     std::array<ReadyFlatPullAttr, ReadyFlatPullAttrCount> pull{};
+    /// BB_GAME_VK_DIRECT_MOTION_DYNAMIC: per-draw object motion parameter (0: static/off).
+    u32 motion_param = 0;
 };
 static_assert(offsetof(ReadyGpuMultiDrawRow, vs_ud) == sizeof(ReadyMultiStageFlatArgs));
 static_assert(offsetof(ReadyGpuMultiDrawRow, image_index) == sizeof(ReadyMultiStageFlatArgs) + 128);
 static_assert(offsetof(ReadyGpuMultiDrawRow, pull) == 1856);
-static_assert(sizeof(ReadyGpuMultiDrawRow) == 2112);
+static_assert(offsetof(ReadyGpuMultiDrawRow, motion_param) == 2112);
+static_assert(sizeof(ReadyGpuMultiDrawRow) == 2176);
 static_assert((sizeof(ReadyGpuMultiDrawRow) % 64) == 0);
 inline constexpr u32 ReadyFlatPullAttrRowOffsetMulti = offsetof(ReadyGpuMultiDrawRow, pull);
 
@@ -102,6 +108,10 @@ inline constexpr u32 ReadyFlatPullAttrRowOffsetMulti = offsetof(ReadyGpuMultiDra
 [[nodiscard]] constexpr u32 ReadyGpuRowSamplerIndexOffset(bool multistage) noexcept {
     return multistage ? u32(offsetof(ReadyGpuMultiDrawRow, sampler_index))
                       : u32(offsetof(ReadyGpuDrawRow, sampler_index));
+}
+[[nodiscard]] constexpr u32 ReadyGpuRowMotionParamOffset(bool multistage) noexcept {
+    return multistage ? u32(offsetof(ReadyGpuMultiDrawRow, motion_param))
+                      : u32(offsetof(ReadyGpuDrawRow, motion_param));
 }
 
 /// The plan's descriptor resolve recipe: exactly the fields render/v2_bind_tables.cpp reads, so
@@ -234,7 +244,7 @@ struct alignas(64) ReadyGpuPrepInput {
     u32 page_shift = 0;
     u32 row_id = 0;
     u32 aux_stage_mask = 0;
-    u32 pad = 0;
+    u32 motion_param = 0;
     std::array<u32, 16> vs_ud{};
     std::array<u32, 16> ps_ud{};
     std::array<std::array<u32, 16>, ReadyAuxStageCount> aux_ud{};
@@ -243,6 +253,7 @@ struct alignas(64) ReadyGpuPrepInput {
     u32 verify_row_bda_hi = 0;
     u64 pad2 = 0;
 };
+static_assert(offsetof(ReadyGpuPrepInput, motion_param) == 28);
 static_assert(sizeof(ReadyGpuPrepInput) == 384);
 static_assert((sizeof(ReadyGpuPrepInput) % 64) == 0);
 

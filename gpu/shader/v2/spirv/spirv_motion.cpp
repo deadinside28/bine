@@ -5,6 +5,7 @@
 // through the session's motion buffers, addressed by buffer device addresses as the old
 // backend's EmitVertexMotion does (backend/spirv/emit_spirv_special.cpp). The two extra outputs
 // are the varyings MotionVectors::CurrentLocation/PreviousLocation the fragment stage reads.
+#include "shader/abi_v2/ready_gpu_prep.h"
 #include "shader/runtime_info.h"
 #include "shader/v2/spirv/spirv_builder.h"
 
@@ -20,7 +21,10 @@ bool Builder::EmitVertexMotion() {
     const Sirit::Id bool_type = T(Basic::Bool);
     const Sirit::Id vec4 = Vec(f32_type, 4);
     const Sirit::Id position = module_.OpLoad(vec4, PositionOutput());
-    const Sirit::Id param_index = MotionParam();
+    const Sirit::Id param_index =
+        (ready_ != nullptr && ready_->gpu_flat_prep && ready_->motion_param_from_row)
+            ? ReadyRowWord(::Shader::AbiV2::ReadyGpuRowMotionParamOffset(ready_->multistage))
+            : MotionParam();
     const auto address = [&](u64 base, Sirit::Id index, u32 stride) {
         const Sirit::Id scaled =
             module_.OpIMul(u64_type, module_.OpUConvert(u64_type, index), ConstU64(stride));
