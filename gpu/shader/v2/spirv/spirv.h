@@ -847,6 +847,12 @@ struct PulledVertexAttribute {
     u8 instance_data = 0; ///< Shader::Gcn::VertexAttribute::InstanceIdType
     u8 data_format = 0;   ///< typed load (TBUFFER): the instruction's formats, else 0
     u8 num_format = 0;
+    /// BB_V2_READY_PULL_DST_SEL: the draw's V# DST_SEL, packed 3 bits per component. The stage
+    /// hash carries it, so a folded decoder emits the selects as constants instead of reading
+    /// the V# word at run time. `static_dst_sel` tells the decoder which form this is; both stay
+    /// zero otherwise and keep the old module hash.
+    u16 dst_sel = 0;
+    bool static_dst_sel = false;
 
     bool operator==(const PulledVertexAttribute&) const noexcept = default;
 };
