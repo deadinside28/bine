@@ -113,11 +113,18 @@ bool Builder::ReadyTypedPulledFormat(const PulledVertexAttribute& attr,
     }
     out.dfmt = format.raw_dfmt;
     out.nfmt = format.raw_nfmt;
-    out.dst_sel = PackSwizzle(format.swizzle);
     out.vertex_defaults = true;
-    // The fetch shader applies the V#'s DST_SEL even to a typed load, and the V# is draw state
-    // the stage hash does not carry: keep those selects on the runtime argument.
-    out.dynamic_dst_sel = true;
+    if (attr.static_dst_sel) {
+        // BB_V2_READY_PULL_DST_SEL: the V#'s select is in the pulled stage state and its hash,
+        // so the decoder emits it as constants.
+        out.dst_sel = attr.dst_sel;
+        out.dynamic_dst_sel = false;
+    } else {
+        out.dst_sel = PackSwizzle(format.swizzle);
+        // The fetch shader applies the V#'s DST_SEL even to a typed load, and the V# is draw
+        // state the stage hash does not carry: keep those selects on the runtime argument.
+        out.dynamic_dst_sel = true;
+    }
     return true;
 }
 
