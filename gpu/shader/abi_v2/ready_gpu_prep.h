@@ -251,11 +251,25 @@ struct alignas(64) ReadyGpuPrepInput {
     /// BB_V2_GPU_FLAT_PREP=verify: the BDA of the CPU reference row (0 when not verifying).
     u32 verify_row_bda_lo = 0;
     u32 verify_row_bda_hi = 0;
-    u64 pad2 = 0;
+    /// BB_V2_READY_CE_RING: BDA of ReadyGpuPrepCeOverrides (0 when no CE root is redirected).
+    u32 ce_override_bda_lo = 0;
+    u32 ce_override_bda_hi = 0;
 };
 static_assert(offsetof(ReadyGpuPrepInput, motion_param) == 28);
 static_assert(sizeof(ReadyGpuPrepInput) == 384);
 static_assert((sizeof(ReadyGpuPrepInput) % 64) == 0);
+
+/// BB_V2_READY_CE_RING: per-draw list of constant-only roots redirected to CE snapshot BDAs.
+/// Each byte k in keys[0..1] packs (stage << 4) | root.
+struct alignas(64) ReadyGpuPrepCeOverrides {
+    u32 count = 0;
+    u32 pad = 0;
+    u32 keys[2]{};
+    u64 bda[6]{};
+};
+static_assert(sizeof(ReadyGpuPrepCeOverrides) == 64);
+static_assert(offsetof(ReadyGpuPrepCeOverrides, keys) == 8);
+static_assert(offsetof(ReadyGpuPrepCeOverrides, bda) == 16);
 
 /// The compute pipeline's push block: the three base addresses of the rings/plans/rows and the
 /// number of invocations the caller dispatched. A non-zero `slot_list_bda` names a packed list of
