@@ -256,6 +256,8 @@ struct alignas(64) ReadyGpuPrepInput {
     u32 ce_override_bda_hi = 0;
 };
 static_assert(offsetof(ReadyGpuPrepInput, motion_param) == 28);
+static_assert(offsetof(ReadyGpuPrepInput, ce_override_bda_lo) == 90 * sizeof(u32));
+static_assert(offsetof(ReadyGpuPrepInput, ce_override_bda_hi) == 91 * sizeof(u32));
 static_assert(sizeof(ReadyGpuPrepInput) == 384);
 static_assert((sizeof(ReadyGpuPrepInput) % 64) == 0);
 
