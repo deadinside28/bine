@@ -15,6 +15,7 @@
 #include "shader/v2/decode/decode.h"
 #include "shader/v2/ir/build.h"
 #include "shader/v2/ir/integer_interpolation.h"
+#include "shader/v2/ir/local_predicate.h"
 #include "shim/bb_env.h"
 
 namespace GcnV2 {
@@ -86,6 +87,9 @@ bool BuildFrontEnd(std::span<const u32> code, FrontEnd& out) {
         out.reason = "ir";
         out.detail = Trim(ir_error.message);
         return false;
+    }
+    if (bb_env_on("BB_V2_LOCAL_PREDICATE") != 0) {
+        Ir::EliminateLocalBallots(out.ir);
     }
     out.plan = Plan::BuildPlan(out.ir);
     out.ok = true;
