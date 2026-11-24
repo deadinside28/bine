@@ -319,11 +319,31 @@ Sirit::Id Builder::TessAddressValue(u32 value) {
             module_.OpShiftRightLogical(T(Basic::U64), AsU64(arg(0)), ConstU32(32)));
         break;
     case Ir::Op::And:
-        result = module_.OpBitwiseAnd(T(Basic::U32), arg(0), arg(1));
+        if (inst->type == Ir::Type::U1) {
+            result = module_.OpLogicalAnd(T(Basic::Bool), As(arg(0), T(Basic::Bool)),
+                                          As(arg(1), T(Basic::Bool)));
+            result_type = T(Basic::Bool);
+        } else {
+            result = module_.OpBitwiseAnd(T(Basic::U32), arg(0), arg(1));
+        }
         break;
     case Ir::Op::Or:
-        result = module_.OpBitwiseOr(T(Basic::U32), arg(0), arg(1));
+        if (inst->type == Ir::Type::U1) {
+            result = module_.OpLogicalOr(T(Basic::Bool), As(arg(0), T(Basic::Bool)),
+                                         As(arg(1), T(Basic::Bool)));
+            result_type = T(Basic::Bool);
+        } else {
+            result = module_.OpBitwiseOr(T(Basic::U32), arg(0), arg(1));
+        }
         break;
+    case Ir::Op::Select: {
+        if (args.size() < 3) {
+            Fail("tess_address", "Select operands");
+            return ConstU32(0);
+        }
+        result = module_.OpSelect(T(Basic::U32), As(arg(0), T(Basic::Bool)), arg(1), arg(2));
+        break;
+    }
     case Ir::Op::Shl:
         result = module_.OpShiftLeftLogical(T(Basic::U32), arg(0), arg(1));
         break;

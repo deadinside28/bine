@@ -43,34 +43,107 @@ bool RequiresWave64(const Ir::Program& program, const Plan& plan,
     Ir::UseIndex mask_uses;
     bool mask_uses_built = false;
     const auto mask_is_local = [&](u32 id) {
-        if (id == Ir::NoValue) {
+        if (id == Ir::NoValue || id >= program.values.size()) {
             return false;
         }
         if (!mask_uses_built) {
             mask_uses = Ir::BuildUses(program);
             mask_uses_built = true;
         }
-        for (const Ir::Use& use : mask_uses.UsesOf(id)) {
-            if (use.kind != Ir::UseKind::Inst || use.block >= program.blocks.size() ||
-                use.index >= program.blocks[use.block].insts.size()) {
-                return false;
-            }
-            const Ir::Inst& user = program.blocks[use.block].insts[use.index];
-            switch (user.op) {
-            case Ir::Op::LaneSelect:
-            case Ir::Op::LaneMask:
-            case Ir::Op::LaneRegionBegin:
-            case Ir::Op::LaneRegionEnd:
-                break;
-            default:
-                if (!Ir::IsMemoryOp(user.op) || user.imm >= program.mem.size()) {
+        std::vector<u8> visited(program.values.size(), 0);
+        std::vector<u32> worklist;
+        visited[id] = 1;
+        worklist.push_back(id);
+        while (!worklist.empty()) {
+            const u32 cur = worklist.back();
+            worklist.pop_back();
+            for (const Ir::Use& use : mask_uses.UsesOf(cur)) {
+                if (use.kind != Ir::UseKind::Inst || use.block >= program.blocks.size() ||
+                    use.index >= program.blocks[use.block].insts.size()) {
                     return false;
                 }
-                if (program.mem[user.imm].exec_arg == Ir::NoArg ||
-                    use.arg != program.mem[user.imm].exec_arg) {
-                    return false;
+                const Ir::Inst& user = program.blocks[use.block].insts[use.index];
+                switch (user.op) {
+                case Ir::Op::LaneSelect:
+                case Ir::Op::LaneMask:
+                case Ir::Op::LaneRegionBegin:
+                case Ir::Op::LaneRegionEnd:
+                    break;
+                case Ir::Op::And:
+                case Ir::Op::Or:
+                case Ir::Op::Xor:
+                case Ir::Op::Not:
+                case Ir::Op::Copy:
+                case Ir::Op::QuadMask:
+                case Ir::Op::Select: {
+                    if (user.op == Ir::Op::Select && use.arg == 0) {
+                        return false;
+                    }
+                    if (user.result == Ir::NoValue || user.result >= program.values.size()) {
+                        return false;
+                    }
+                    if (!visited[user.result]) {
+                        visited[user.result] = 1;
+                        worklist.push_back(user.result);
+                    }
+                    break;
                 }
-                break;
+                case Ir::Op::Lo32:
+                case Ir::Op::Hi32: {
+                    if (user.result == Ir::NoValue || user.result >= program.values.size()) {
+                        return false;
+                    }
+                    const bool want_lo = user.op == Ir::Op::Lo32;
+                    for (const Ir::Use& hu : mask_uses.UsesOf(user.result)) {
+                        if (hu.kind != Ir::UseKind::Inst || hu.block >= program.blocks.size() ||
+                            hu.index >= program.blocks[hu.block].insts.size()) {
+                            return false;
+                        }
+                        const Ir::Inst& m = program.blocks[hu.block].insts[hu.index];
+                        const auto m_args = program.Args(m);
+                        if (m.op != Ir::Op::Make64 || m_args.size() != 2 ||
+                            hu.arg != (want_lo ? 0u : 1u) || m.result == Ir::NoValue ||
+                            m.result >= program.values.size()) {
+                            return false;
+                        }
+                        const u32 other_id = m_args[want_lo ? 1u : 0u];
+                        if (other_id >= program.values.size()) {
+                            return false;
+                        }
+                        const Ir::ValueInfo& ov = program.values[other_id];
+                        if (ov.kind != Ir::ValueKind::Inst || ov.block >= program.blocks.size() ||
+                            ov.index >= program.blocks[ov.block].insts.size()) {
+                            return false;
+                        }
+                        const Ir::Inst& other = program.blocks[ov.block].insts[ov.index];
+                        const auto o_args = program.Args(other);
+                        if (other.op != (want_lo ? Ir::Op::Hi32 : Ir::Op::Lo32) ||
+                            o_args.size() != 1 || o_args[0] != cur) {
+                            return false;
+                        }
+                        if (!visited[m.result]) {
+                            visited[m.result] = 1;
+                            worklist.push_back(m.result);
+                        }
+                    }
+                    break;
+                }
+                case Ir::Op::ICmp:
+                    // Dead SCC nonzero check emitted by S_AND/OR/NOR/XOR/NOT_B64 when SCC is unused.
+                    if (user.result == Ir::NoValue || mask_uses.HasUses(user.result)) {
+                        return false;
+                    }
+                    break;
+                default:
+                    if (!Ir::IsMemoryOp(user.op) || user.imm >= program.mem.size()) {
+                        return false;
+                    }
+                    if (program.mem[user.imm].exec_arg == Ir::NoArg ||
+                        use.arg != program.mem[user.imm].exec_arg) {
+                        return false;
+                    }
+                    break;
+                }
             }
         }
         return true;
@@ -153,11 +226,17 @@ bool RequiresWave64(const Ir::Program& program, const Plan& plan,
                     return true;
                 }
                 break;
+            case Ir::Op::QuadMask:
+                // A quad (4 adjacent lanes) never crosses a 32-lane wave boundary, so QuadMask
+                // is bit-identical per lane in Wave32 when its result is only consumed locally.
+                if (!local || !mask_is_local(inst.result)) {
+                    return true;
+                }
+                break;
             case Ir::Op::ReadLane:
             case Ir::Op::ReadFirstLane:
             case Ir::Op::WriteLane:
             case Ir::Op::Mbcnt:
-            case Ir::Op::QuadMask:
             case Ir::Op::DataAppend:
             case Ir::Op::DataConsume:
             case Ir::Op::Opaque:
@@ -195,11 +274,15 @@ bool RequiresWave64(const Ir::Program& program, const Plan& plan,
                     // instruction's memory guard or the mask a lane pseudo-op tests. A scalar
                     // operation that reads the mask itself (S_BCNT1/S_FF1 and the like) still
                     // counts the guest's 64 lanes, so it keeps Wave64.
-                    const bool lane_mask_op = inst.op == Ir::Op::Ballot ||
-                                              inst.op == Ir::Op::LaneSelect ||
-                                              inst.op == Ir::Op::LaneMask ||
-                                              inst.op == Ir::Op::LaneRegionBegin ||
-                                              inst.op == Ir::Op::LaneRegionEnd;
+                    const bool lane_mask_op =
+                        inst.op == Ir::Op::Ballot || inst.op == Ir::Op::LaneSelect ||
+                        inst.op == Ir::Op::LaneMask || inst.op == Ir::Op::LaneRegionBegin ||
+                        inst.op == Ir::Op::LaneRegionEnd ||
+                        ((inst.op == Ir::Op::QuadMask || inst.op == Ir::Op::And ||
+                          inst.op == Ir::Op::Or || inst.op == Ir::Op::Xor ||
+                          inst.op == Ir::Op::Not || inst.op == Ir::Op::Copy ||
+                          (inst.op == Ir::Op::Select && arg_idx != 0)) &&
+                         mask_is_local(inst.result));
                     if (!uniform_export_vm && !(local && (is_mem || lane_mask_op))) {
                         return true;
                     }
