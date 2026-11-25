@@ -16,6 +16,7 @@
 #include <string_view>
 
 #include "games/game_profile.h"
+#include "shader/v2/cfg/exec_lift.h"
 #include "shim/bb_env.h"
 
 namespace GcnV2::Ir {
@@ -291,6 +292,21 @@ void Emitter::RenameBlock(u32 cfg_block) {
     for (u32 i = machine_block.begin_index; i <= machine_block.end_index && i < insts.size();
          ++i) {
         current_pc = i < cfg.index_to_pc.size() ? cfg.index_to_pc[i] : 0;
+        if (exec_lifts != nullptr) {
+            if (cfg_block < exec_lifts->block_branch_inst.size() &&
+                exec_lifts->block_branch_inst[cfg_block] == i) {
+                const u32 mask = ReadSrc(insts[i], 0, Type::B64);
+                ir_block.branch_cond = Emit(Op::LaneMask, Type::U1, false, {mask});
+                continue;
+            }
+            if (i < exec_lifts->skip_inst.size() && exec_lifts->skip_inst[i] != 0) {
+                continue;
+            }
+            if (i < exec_lifts->demote_inst.size() && exec_lifts->demote_inst[i] != 0) {
+                TranslateDemote(insts[i]);
+                continue;
+            }
+        }
         if (defer_lane_select && WritesExec(insts[i])) {
             flush_deferred();
         } else if (regions) {

@@ -140,6 +140,7 @@ enum class Op : u16 {
     Barrier, ///< S_BARRIER: workgroup execution and LDS barrier (compute only)
     EmitVertex, ///< S_SENDMSG GS_EMIT: the geometry program completes a vertex
     EndPrimitive, ///< S_SENDMSG GS_CUT: the geometry program completes a primitive
+    Demote,     ///< arg U1 keep: demote invocation to helper when keep is false
 
     Opaque, ///< an unsupported ALU node, `imm` indexes Program::opaque_names
     Nop,

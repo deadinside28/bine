@@ -12,6 +12,7 @@
 
 #include "common/hash.h"
 #include "shader/v2/cfg/cfg.h"
+#include "shader/v2/cfg/exec_lift.h"
 #include "shader/v2/decode/decode.h"
 #include "shader/v2/ir/build.h"
 #include "shader/v2/ir/integer_interpolation.h"
@@ -82,8 +83,45 @@ bool BuildFrontEnd(std::span<const u32> code, FrontEnd& out) {
         out.detail = Trim(structure_error.message);
         return false;
     }
+    Cfg::ExecLiftInfo exec_lifts;
+    const bool structured_exec = bb_env_on("BB_V2_STRUCTURED_EXEC") != 0;
+    if (structured_exec) {
+        static const bool lift_stats = bb_env_on("BB_V2_EXEC_LIFT_STATS") != 0;
+        Cfg::ExecLiftStats stats;
+        Cfg::LiftStructuredExec(insts, out.cfg, out.dominators, loops, out.tree, exec_lifts,
+                                lift_stats ? &stats : nullptr);
+        if (lift_stats) {
+            static std::atomic<u64> g_cand{0}, g_if{0}, g_ifelse{0}, g_demote{0}, g_xlane{0},
+                g_sgpr{0}, g_wqm{0}, g_execrd{0}, g_unbal{0}, g_shape{0};
+            static const bool reg = [] {
+                std::atexit([] {
+                    std::printf(
+                        "V2 exec_lift: cand=%llu if=%llu if_else=%llu demote=%llu "
+                        "rej(xlane=%llu sgpr=%llu wqm=%llu exec_rd=%llu unbal=%llu shape=%llu)\n",
+                        (unsigned long long)g_cand.load(), (unsigned long long)g_if.load(),
+                        (unsigned long long)g_ifelse.load(), (unsigned long long)g_demote.load(),
+                        (unsigned long long)g_xlane.load(), (unsigned long long)g_sgpr.load(),
+                        (unsigned long long)g_wqm.load(), (unsigned long long)g_execrd.load(),
+                        (unsigned long long)g_unbal.load(), (unsigned long long)g_shape.load());
+                });
+                return true;
+            }();
+            (void)reg;
+            g_cand.fetch_add(stats.if_candidates, std::memory_order_relaxed);
+            g_if.fetch_add(stats.if_lifted, std::memory_order_relaxed);
+            g_ifelse.fetch_add(stats.if_else_lifted, std::memory_order_relaxed);
+            g_demote.fetch_add(stats.demote_lifted, std::memory_order_relaxed);
+            g_xlane.fetch_add(stats.rejected_cross_lane, std::memory_order_relaxed);
+            g_sgpr.fetch_add(stats.rejected_live_out_sgpr, std::memory_order_relaxed);
+            g_wqm.fetch_add(stats.rejected_wqm_sample, std::memory_order_relaxed);
+            g_execrd.fetch_add(stats.rejected_exec_read, std::memory_order_relaxed);
+            g_unbal.fetch_add(stats.rejected_exec_unbalanced, std::memory_order_relaxed);
+            g_shape.fetch_add(stats.rejected_shape, std::memory_order_relaxed);
+        }
+    }
     Ir::BuildError ir_error;
-    if (!Ir::BuildIr(insts, out.cfg, out.dominators, out.tree, out.ir, &ir_error)) {
+    if (!Ir::BuildIr(insts, out.cfg, out.dominators, out.tree, out.ir, &ir_error,
+                     structured_exec ? &exec_lifts : nullptr)) {
         out.reason = "ir";
         out.detail = Trim(ir_error.message);
         return false;
