@@ -92,7 +92,7 @@ IntCond ParseIntegerCondition(std::string_view name) {
 
 } // namespace
 
-void Emitter::TranslateVopc(const GcnV2::Inst& inst, bool demote) {
+void Emitter::TranslateVopc(const GcnV2::Inst& inst, bool demote, u32* branch_cond_out) {
     const std::string_view name{inst.name};
     const bool cmpx = IsCmpx(name);
     u32 condition;
@@ -130,6 +130,11 @@ void Emitter::TranslateVopc(const GcnV2::Inst& inst, bool demote) {
                          sign ? FlagSigned : 0);
     } else {
         EmitFallback(inst, "vopc");
+        return;
+    }
+
+    if (branch_cond_out != nullptr) {
+        *branch_cond_out = condition;
         return;
     }
 

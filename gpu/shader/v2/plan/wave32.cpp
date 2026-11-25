@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "shader/v2/plan/wave32.h"
 
+#include <array>
+
 #include "shader/v2/ir/uses.h"
 #include "shim/bb_env.h"
 
@@ -309,6 +311,38 @@ bool RequiresWave64(const Ir::Program& program, const Plan& plan,
                 default:
                     break;
                 }
+            }
+        }
+    }
+
+    if (stage == Spirv::Stage::Fragment && bb_env_on("BB_V2_AUTO_WAVE32_SELECTIVE") != 0) {
+        bool has_lifted_branch = false;
+        for (const Ir::Block& block : program.blocks) {
+            if (block.cond == Cfg::BranchCond::LaneTrue ||
+                block.cond == Cfg::BranchCond::LaneFalse) {
+                has_lifted_branch = true;
+                break;
+            }
+        }
+        if (!has_lifted_branch && plan.export_nodes < 4 && program.machine_instructions < 256) {
+            std::array<u64, 4> vgpr_mask{};
+            u32 distinct_vgprs = 0;
+            for (const Ir::ValueInfo& val : program.values) {
+                if (val.var == Ir::NoVar) {
+                    continue;
+                }
+                const Ir::VarRef ref = Ir::VariableOf(val.var);
+                if (ref.kind == Ir::VarKind::Vgpr && ref.index < 256) {
+                    const u64 bit = u64{1} << (ref.index & 63u);
+                    u64& word = vgpr_mask[ref.index >> 6];
+                    if ((word & bit) == 0) {
+                        word |= bit;
+                        ++distinct_vgprs;
+                    }
+                }
+            }
+            if (distinct_vgprs < 24) {
+                return true;
             }
         }
     }
