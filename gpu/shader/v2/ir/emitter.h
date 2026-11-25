@@ -17,13 +17,19 @@
 #include "shader/v2/decode/isa.h"
 #include "shader/v2/ir/program.h"
 
+namespace GcnV2::Cfg {
+struct ExecLiftInfo;
+}
+
 namespace GcnV2::Ir {
 
 class Emitter {
 public:
     Emitter(std::span<const GcnV2::Inst> insts, const Cfg::Program& cfg,
-            const Cfg::Dominators& dominators, Program& program)
-        : insts{insts}, cfg{cfg}, dominators{dominators}, program{program} {
+            const Cfg::Dominators& dominators, Program& program,
+            const Cfg::ExecLiftInfo* exec_lifts = nullptr)
+        : insts{insts}, cfg{cfg}, dominators{dominators}, program{program},
+          exec_lifts{exec_lifts} {
         entry_values.fill(NoValue);
     }
 
@@ -59,7 +65,8 @@ public:
     void TranslateInstruction(const GcnV2::Inst& inst);
     void TranslateScalar(const GcnV2::Inst& inst);
     void TranslateVector(const GcnV2::Inst& inst);
-    void TranslateVopc(const GcnV2::Inst& inst);
+    void TranslateVopc(const GcnV2::Inst& inst, bool demote = false);
+    void TranslateDemote(const GcnV2::Inst& inst);
 
     // --- typed memory, export and interpolation (gpu/shader/v2/mem/) -------------------
     void EmitMemory(const GcnV2::Inst& inst);
@@ -109,6 +116,7 @@ private:
     const Cfg::Program& cfg;
     const Cfg::Dominators& dominators;
     Program& program;
+    const Cfg::ExecLiftInfo* exec_lifts = nullptr;
     std::array<std::vector<u32>, VarCount> stacks;
     std::array<u32, VarCount> entry_values{};
     std::vector<std::vector<u32>> dom_children;

@@ -228,6 +228,14 @@ Sirit::Id Builder::BranchCondition(const Ir::Block& block) {
                               ? module_.OpBitwiseAnd(T(Basic::U64), AsU64(v), live_mask_) : AsU64(v);
         return module_.OpINotEqual(T(Basic::Bool), mask, ConstU64(0));
     }
+    case Cfg::BranchCond::LaneTrue:
+        return block.branch_cond != Ir::NoValue ? As(Value(block.branch_cond), T(Basic::Bool))
+                                                : ConstBool(true);
+    case Cfg::BranchCond::LaneFalse:
+        return block.branch_cond != Ir::NoValue
+                   ? module_.OpLogicalNot(T(Basic::Bool),
+                                          As(Value(block.branch_cond), T(Basic::Bool)))
+                   : ConstBool(false);
     case Cfg::BranchCond::Indirect:
         Fail("indirect_branch", "block " + std::to_string(cfg_block));
         return {};

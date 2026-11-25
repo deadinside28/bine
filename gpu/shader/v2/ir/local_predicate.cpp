@@ -277,6 +277,9 @@ void EliminateLocalBallots(Program& program) {
                 return false;
             }
             const u32 res = block.phis[use.index].result;
+            if (res < num_values && !uses.HasUses(res)) {
+                return true;
+            }
             return res < num_values && kind[res] == SeedKind::Phi;
         }
         if (use.index >= block.insts.size()) {
@@ -599,6 +602,33 @@ void EliminateLocalBallots(Program& program) {
         }
     }
 
+    // Dead Phis (0 uses) whose incoming values were eliminated would otherwise reference Nop'd
+    // HalfLo/HalfHi/Ballot values; replace those dead incoming references with Undef.
+    for (Block& block : program.blocks) {
+        for (Phi& phi : block.phis) {
+            if (phi.result >= num_values || kind[phi.result] == SeedKind::Phi ||
+                uses.HasUses(phi.result)) {
+                continue;
+            }
+            const auto incoming = program.MutableIncoming(phi);
+            bool has_dead_ref = false;
+            for (const u32 inc : incoming) {
+                if (inc < num_values && is_eliminable(inc) && kind[inc] != SeedKind::None) {
+                    has_dead_ref = true;
+                    break;
+                }
+            }
+            if (has_dead_ref) {
+                const u32 undef = program.Undef(phi.type, phi.uniform);
+                for (u32& inc : program.MutableIncoming(phi)) {
+                    if (inc < num_values && is_eliminable(inc) && kind[inc] != SeedKind::None) {
+                        inc = undef;
+                    }
+                }
+            }
+        }
+    }
+
     // Rewrite local consumers: LaneMask -> Copy(U1), LaneSelect -> Select(U1, t, f).
     for (Block& block : program.blocks) {
         for (Inst& inst : block.insts) {
@@ -629,6 +659,9 @@ void EliminateLocalBallots(Program& program) {
     // Eliminate dead Ballot / Copy / Bitcast / bypassed And / bypassed LaneMask instructions.
     std::vector<u32> use_count(program.values.size(), 0);
     for (const Block& block : program.blocks) {
+        if (block.branch_cond < use_count.size()) {
+            ++use_count[block.branch_cond];
+        }
         for (const Phi& phi : block.phis) {
             for (const u32 inc : program.Incoming(phi)) {
                 if (inc < use_count.size()) {

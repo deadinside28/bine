@@ -733,8 +733,9 @@ bool Builder::CheckSupported() {
             if (inst.op == Ir::Op::Nop) {
                 continue;
             }
-            if (inst.op == Ir::Op::LaneRegionBegin || inst.op == Ir::Op::LaneRegionEnd) {
-                continue; // spirv_lane_region.cpp
+            if (inst.op == Ir::Op::LaneRegionBegin || inst.op == Ir::Op::LaneRegionEnd ||
+                inst.op == Ir::Op::Demote) {
+                continue; // spirv_lane_region.cpp / EmitInst
             }
             if (inst.op == Ir::Op::EmitVertex || inst.op == Ir::Op::EndPrimitive) {
                 // EmitVertex/EndPrimitive exist only in a geometry program; anywhere else the
@@ -783,6 +784,28 @@ bool Builder::EmitInst(const Ir::Block& block, const Ir::Inst& inst) {
     }
     if (inst.op == Ir::Op::EndPrimitive) {
         module_.OpEndPrimitive();
+        return true;
+    }
+    if (inst.op == Ir::Op::Demote) {
+        if (stage_ != Stage::Fragment) {
+            return true;
+        }
+        const auto args = program_.Args(inst);
+        if (args.empty()) {
+            return Fail("demote", "missing condition");
+        }
+        module_.AddExtension("SPV_EXT_demote_to_helper_invocation");
+        module_.AddCapability(spv::Capability::DemoteToHelperInvocation);
+        const Sirit::Id keep = As(Value(args[0]), T(Basic::Bool));
+        const Sirit::Id inactive_label{module_.OpLabel()};
+        const Sirit::Id merge_label{module_.OpLabel()};
+        module_.OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
+        module_.OpBranchConditional(keep, merge_label, inactive_label);
+        AddLabel(inactive_label);
+        module_.OpDemoteToHelperInvocationEXT();
+        module_.OpBranch(merge_label);
+        AddLabel(merge_label);
+        block_exit_labels_[current_block_] = merge_label;
         return true;
     }
     if (inst.op == Ir::Op::LaneRegionBegin || inst.op == Ir::Op::LaneRegionEnd) {

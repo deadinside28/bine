@@ -136,6 +136,7 @@ struct Block {
     u32 end_pc = 0;
     bool divergent = false;
     Cfg::BranchCond cond = Cfg::BranchCond::None;
+    u32 branch_cond = NoValue; ///< per-lane U1 condition for BranchCond::LaneTrue/LaneFalse
     std::vector<Cfg::Edge> succ;
     std::vector<Phi> phis;
     std::vector<Inst> insts;

@@ -119,6 +119,7 @@ const char* OpName(Op op) noexcept {
         BB_IR_OP(Barrier)
         BB_IR_OP(EmitVertex)
         BB_IR_OP(EndPrimitive)
+        BB_IR_OP(Demote)
         BB_IR_OP(Opaque)
         BB_IR_OP(Nop)
 #undef BB_IR_OP
