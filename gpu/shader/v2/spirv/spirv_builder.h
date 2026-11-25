@@ -260,6 +260,8 @@ private:
     [[nodiscard]] int ReadyBufferOrdinal(u32 slot) const;
     /// The root SRT pair the instruction reads, or -1 (the RootSpans admission form).
     [[nodiscard]] int ReadyRootIndex(const Ir::Inst& inst, const Ir::MemInfo& mem) const;
+    /// The 2nd-level nested SRT slot the instruction reads, or -1.
+    [[nodiscard]] int ReadyNestedSrtIndex(const Ir::Inst& inst, const Ir::MemInfo& mem) const;
     /// The device address of the plan slot's V# range when the pushed slot is the instruction's
     /// own sharp (d0 and the base's high byte match), 0 otherwise; `max_bytes_out` receives the
     /// CPU-resolved byte span encoded in d1_tag.
@@ -271,6 +273,14 @@ private:
                                             bool uniform);
     /// One dword at `byte_offset` of a resolved root (the scalar S_LOAD path).
     Sirit::Id ReadyRootWord(u32 root, u32 byte_offset, Sirit::Id address, bool uniform);
+    /// `words` dwords at `byte_offset` of a resolved 2nd-level nested SRT slot.
+    std::array<Sirit::Id, 8> ReadyNestedWords(u32 slot, u32 byte_offset, u32 words,
+                                              Sirit::Id address, bool uniform);
+    /// One dword at `byte_offset` of a resolved 2nd-level nested SRT slot.
+    Sirit::Id ReadyNestedWord(u32 slot, u32 byte_offset, Sirit::Id address, bool uniform);
+    std::array<Sirit::Id, 8> ReadyFlatPtrWords(Sirit::Id bda_var, u32 byte_offset, u32 words,
+                                               Sirit::Id address, bool uniform);
+    Sirit::Id ReadyFlatPtrWord(Sirit::Id bda_var, u32 byte_offset, Sirit::Id address, bool uniform);
     /// `words` dwords at `byte_offset` of a resolved V#: the flat read of a whole run behind one
     /// guard (a uvec4 load per 4-byte-aligned chunk), the per-word page-table reader otherwise
     /// (and, in verify, as the comparison). Empty when the instruction's V# has no flat slot.
@@ -836,7 +846,9 @@ private:
     Sirit::Id ready_row_bda_var_{};
     std::array<Sirit::Id, 16> ready_aux_ud_vars_{};
     std::array<Sirit::Id, 15> ready_flat_root_vars_{};
-    std::array<Sirit::Id, 8> ready_flat_vsharp_vars_{};
+    std::array<Sirit::Id, 16> ready_flat_vsharp_vars_{};
+    std::array<Sirit::Id, 8> ready_flat_nested_vars_{};
+    std::vector<std::pair<u32, u32>> ready_nested_srt_list_;
     std::array<Sirit::Id, 8> ready_flat_word_vars_{};
     /// A wide flat V# read's answer words (S_BUFFER_LOAD_DWORDX2..16, BUFFER_LOAD_DWORDX2..4).
     std::array<Sirit::Id, 16> ready_flat_buf_word_vars_{};

@@ -79,12 +79,15 @@ struct DwordSource {
     u32 benign_ops = 0; ///< of `modified`, the recognized S# dword 0 edits (SamplerEdit bits)
     u64 patch = 0;    ///< hash of those operations (different masks are different resources)
     bool table = false; ///< root is a constant-table pointer (binding 16384 + root)
+    bool nested_table = false; ///< 2nd-level SRT: *(*(ud[root] + ptr_offset) + offset)
+    u32 ptr_offset = 0;        ///< byte offset in SRT1 of the 64-bit SRT2 pointer
 
     [[nodiscard]] bool operator==(const DwordSource& other) const noexcept {
         return kind == other.kind && root == other.root && offset == other.offset &&
                value == other.value && modified == other.modified &&
                benign_ops == other.benign_ops && patch == other.patch &&
-               table == other.table;
+               table == other.table && nested_table == other.nested_table &&
+               ptr_offset == other.ptr_offset;
     }
 };
 
