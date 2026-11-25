@@ -459,11 +459,13 @@ Sirit::Id Builder::ReadyPointer(Sirit::Id low, Sirit::Id high) {
                                    ConstU64(32)));
 }
 
-Sirit::Id Builder::ReadyBdaLoad(Sirit::Id type, Sirit::Id address, u32 alignment) {
+Sirit::Id Builder::ReadyBdaLoad(Sirit::Id type, Sirit::Id address, u32 alignment,
+                                bool force_non_writable) {
     // BB_V2_READY_BDA_CONST: the raw pointer gives the driver no access decoration, so a
     // read-only guest load looks writable and can stay a vector VMEM load. A one-member Block
     // with NonWritable carries the same address and bytes with the read-only access flag.
-    if (ready_ == nullptr || !ready_->bda_const || type.value == 0 || address.value == 0) {
+    if (ready_ == nullptr || (!ready_->bda_const && !force_non_writable) ||
+        type.value == 0 || address.value == 0) {
         const auto ptr = module_.OpConvertUToPtr(
             Ptr(spv::StorageClass::PhysicalStorageBuffer, type), address);
         return NoteType(module_.OpLoad(type, ptr, spv::MemoryAccessMask::Aligned, alignment),
@@ -661,7 +663,7 @@ void Builder::DeclareReadyReader() {
                      Shader::AbiV2::ReadySet);
     module_.Decorate(ready_control_var_, spv::Decoration::Binding,
                      Shader::AbiV2::ReadyControlBinding);
-    if (!ready_->verify) {
+    if (!ready_->verify && !ready_->index_prologue) {
         module_.Decorate(ready_control_var_, spv::Decoration::Coherent);
     }
 
@@ -848,7 +850,47 @@ void Builder::DeclareReadyReader() {
         return fn;
     };
 
-    if (has_images) {
+    bool need_image_lookup = has_images;
+    bool need_sampler_lookup = has_samplers;
+    if (ready_->index_only && !ready_->verify && ready_->tsharp_index) {
+        u32 img_count = 0;
+        u32 smp_count = 0;
+        for (const Plan::Resource& res : plan_.resources) {
+            if (res.kind == Plan::ResourceKind::Image) {
+                ++img_count;
+            } else if (res.kind == Plan::ResourceKind::Sampler) {
+                ++smp_count;
+            }
+        }
+        need_image_lookup = img_count > Shader::AbiV2::ReadyIndexPerStage;
+        need_sampler_lookup = smp_count > Shader::AbiV2::ReadyIndexPerStage;
+        if (!need_image_lookup || !need_sampler_lookup) {
+            for (const Ir::Block& block : program_.blocks) {
+                for (const Ir::Inst& inst : block.insts) {
+                    if (!Ir::IsMemoryOp(inst.op) || inst.imm >= program_.mem.size()) {
+                        continue;
+                    }
+                    const Ir::MemInfo& mem = program_.mem[inst.imm];
+                    if (mem.kind != Ir::MemKind::ImageSample &&
+                        mem.kind != Ir::MemKind::ImageGather &&
+                        mem.kind != Ir::MemKind::ImageLoad &&
+                        mem.kind != Ir::MemKind::ImageQuery) {
+                        continue;
+                    }
+                    if (!need_image_lookup && mem.resource_arg != Ir::NoArg &&
+                        !ReadySharpUniform(inst, mem, false)) {
+                        need_image_lookup = true;
+                    }
+                    if (!need_sampler_lookup && mem.sampler_arg != Ir::NoArg &&
+                        !ReadySharpUniform(inst, mem, true)) {
+                        need_sampler_lookup = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if (has_images && need_image_lookup) {
         ready_image_table_var_ = module_.AddGlobalVariable(Ptr(storage, BufferStruct()), storage);
         module_.Name(ready_image_table_var_, "ready_image_table");
         module_.Decorate(ready_image_table_var_, spv::Decoration::DescriptorSet,
@@ -861,7 +903,7 @@ void Builder::DeclareReadyReader() {
             Shader::AbiV2::ReadyImageEntryDwords, false, Shader::AbiV2::ReadyMissImage);
     }
 
-    if (has_samplers) {
+    if (has_samplers && need_sampler_lookup) {
         ready_sampler_table_var_ =
             module_.AddGlobalVariable(Ptr(storage, BufferStruct()), storage);
         module_.Name(ready_sampler_table_var_, "ready_sampler_table");
@@ -1278,17 +1320,32 @@ Sirit::Id Builder::ReadyLoad(const Ir::Inst& inst, const Ir::MemInfo& mem,
     const auto d0 = AsU32(Value(inst_args[mem.resource_arg]));
     const auto d1 = AsU32(Value(inst_args[mem.resource_arg + 1]));
     const auto records = AsU32(Value(inst_args[mem.resource_arg + 2]));
-    const auto stride = module_.OpBitFieldUExtract(u32_type, d1, ConstU32(16), ConstU32(14));
-    // Match Gcn::Buffer::GetSize, including its 32-bit multiplication semantics.
-    const auto size = module_.OpSelect(u32_type,
-        module_.OpIEqual(T(Basic::Bool), stride, ConstU32(0)), records,
-        module_.OpIMul(u32_type, records, stride));
-    const auto in_range = module_.OpULessThanEqual(T(Basic::Bool),
-        module_.OpIAdd(u64_type, module_.OpUConvert(u64_type, offset), ConstU64(bytes)),
-        module_.OpUConvert(u64_type, size));
-    const auto base = ReadyPointer(d0, module_.OpBitwiseAnd(u32_type, d1, ConstU32(0xFF)));
-    const auto address = module_.OpSelect(u64_type, in_range,
-        module_.OpIAdd(u64_type, base, module_.OpUConvert(u64_type, offset)), ConstU64(0));
+    const int flat_ordinal = (ready_->flat_roots && bytes == 4)
+                                 ? ReadyBufferOrdinal(plan_.node_slots[inst.imm])
+                                 : -1;
+    const bool flat_only_cache = ready_->flat_only && ready_->flat_cache && flat_ordinal >= 0;
+    const auto size = ready_->flat_cache
+                          ? ReadyBufferSize(d1, records)
+                          : [&] {
+                                const auto stride = module_.OpBitFieldUExtract(
+                                    u32_type, d1, ConstU32(16), ConstU32(14));
+                                // Match Gcn::Buffer::GetSize, including its 32-bit multiplication semantics.
+                                return module_.OpSelect(
+                                    u32_type, module_.OpIEqual(T(Basic::Bool), stride, ConstU32(0)),
+                                    records, module_.OpIMul(u32_type, records, stride));
+                            }();
+    const auto end_bytes =
+        module_.OpIAdd(u64_type, module_.OpUConvert(u64_type, offset), ConstU64(bytes));
+    Sirit::Id in_range{};
+    Sirit::Id base{};
+    Sirit::Id address{};
+    if (!flat_only_cache) {
+        in_range = module_.OpULessThanEqual(T(Basic::Bool), end_bytes,
+                                            module_.OpUConvert(u64_type, size));
+        base = ReadyPointer(d0, module_.OpBitwiseAnd(u32_type, d1, ConstU32(0xFF)));
+        address = module_.OpSelect(u64_type, in_range,
+            module_.OpIAdd(u64_type, base, module_.OpUConvert(u64_type, offset)), ConstU64(0));
+    }
     const auto slow_value = [&] {
         return module_.OpSelect(u32_type, in_range, ReadyRead(address, bytes, uniform),
                                 ConstU32(0));
@@ -1296,27 +1353,33 @@ Sirit::Id Builder::ReadyLoad(const Ir::Inst& inst, const Ir::MemInfo& mem,
     // BB_V2_READY_FLAT_ROOTS: a dword read whose V# the CPU resolved goes straight to the
     // device address. The flat arm runs only inside the caller's own range check and with a
     // 4-byte-aligned address, so no load can leave the V# range.
-    if (ready_->flat_roots && bytes == 4) {
-        const u32 resource_slot = plan_.node_slots[inst.imm];
-        const int ordinal = ReadyBufferOrdinal(resource_slot);
+    if (flat_ordinal >= 0) {
+        const int ordinal = flat_ordinal;
         if (ordinal >= 0) {
             Sirit::Id flat_max{};
-            const auto flat = ReadyFlatBufferBda(u32(ordinal), d0, d1, &flat_max);
+            Sirit::Id flat_nonzero{};
+            const auto flat = ReadyFlatBufferBda(
+                u32(ordinal), d0, d1, &flat_max, ready_->flat_cache ? &flat_nonzero : nullptr);
             const auto flat_address =
                 module_.OpIAdd(u64_type, flat, module_.OpUConvert(u64_type, offset));
             const auto aligned = module_.OpIEqual(
                 T(Basic::Bool), module_.OpBitwiseAnd(u64_type, flat_address, ConstU64(3)),
                 ConstU64(0));
-            const auto within_resolved = module_.OpULessThanEqual(
-                T(Basic::Bool),
-                module_.OpIAdd(u64_type, module_.OpUConvert(u64_type, offset), ConstU64(bytes)),
-                module_.OpUConvert(u64_type, flat_max));
+            const auto bounds_ok = ready_->flat_cache
+                                       ? module_.OpULessThanEqual(
+                                             T(Basic::Bool), end_bytes,
+                                             ReadyEffectiveSize64(size, flat_max))
+                                       : module_.OpLogicalAnd(
+                                             T(Basic::Bool), in_range,
+                                             module_.OpULessThanEqual(
+                                                 T(Basic::Bool), end_bytes,
+                                                 module_.OpUConvert(u64_type, flat_max)));
+            if (flat_nonzero.value == 0) {
+                flat_nonzero = module_.OpINotEqual(T(Basic::Bool), flat, ConstU64(0));
+            }
             const auto flat_ok = module_.OpLogicalAnd(
-                T(Basic::Bool),
-                module_.OpINotEqual(T(Basic::Bool), flat, ConstU64(0)),
-                module_.OpLogicalAnd(
-                    T(Basic::Bool), in_range,
-                    module_.OpLogicalAnd(T(Basic::Bool), aligned, within_resolved)));
+                T(Basic::Bool), flat_nonzero,
+                module_.OpLogicalAnd(T(Basic::Bool), bounds_ok, aligned));
             const auto load_flat = [&] {
                 auto value = ReadyBdaLoad(u32_type, flat_address, 4u);
                 if (uniform) {
@@ -1395,7 +1458,7 @@ bool Builder::ReadySharpUniform(const Ir::Inst& inst, const Ir::MemInfo& mem,
 
 Sirit::Id Builder::ReadyLoadImage(const Ir::Inst& inst, const Ir::MemInfo& mem, u32 slot,
                                   Sirit::Id image_type) {
-    if (ready_lookup_image_fn_.value == 0 || slot >= plan_.resources.size()) {
+    if (ready_control_var_.value == 0 || slot >= plan_.resources.size()) {
         Fail("ready_dynamic", "missing Ready T# table");
         return {};
     }
@@ -1431,43 +1494,58 @@ Sirit::Id Builder::ReadyLoadImage(const Ir::Inst& inst, const Ir::MemInfo& mem, 
     Sirit::Id index{};
     const bool lazy = ReadyIndexPickLazy() && sharp_uniform &&
                       ready_picked_index_var_.value != 0;
+    const bool index_only = ready_->index_only && !ready_->verify;
     if (lazy) {
         index = ReadyIndexPick(slot, false, {});
     }
     if (lazy && index.value != 0) {
-        // BB_V2_READY_LAZY_SHARP: the descriptor words are read only in the fallback arm. With
-        // a current CPU index the guest's S_LOADs (deferred by PrepareLazySharpLoads) never run.
-        const auto b1 = T(Basic::Bool);
-        const auto then_label = module_.OpLabel();
-        const auto else_label = module_.OpLabel();
-        const auto merge_label = module_.OpLabel();
-        const auto has_index = module_.OpINotEqual(
-            b1, index, ConstU32(Shader::AbiV2::ReadyNoIndex));
-        module_.OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
-        module_.OpBranchConditional(has_index, then_label, else_label);
-        module_.AddLabel(then_label);
-        module_.OpStore(ready_picked_index_var_, index);
-        module_.OpBranch(merge_label);
-        module_.AddLabel(else_label);
-        fill_args();
-        module_.OpStore(ready_picked_index_var_,
-                        module_.OpFunctionCall(T(Basic::U32), ready_lookup_image_fn_, args));
-        module_.OpBranch(merge_label);
-        AddLabel(merge_label);
-        if (current_block_ < block_exit_labels_.size()) {
-            block_exit_labels_[current_block_] = merge_label;
+        if (!index_only) {
+            // BB_V2_READY_LAZY_SHARP: the descriptor words are read only in the fallback arm. With
+            // a current CPU index the guest's S_LOADs (deferred by PrepareLazySharpLoads) never run.
+            const auto b1 = T(Basic::Bool);
+            const auto then_label = module_.OpLabel();
+            const auto else_label = module_.OpLabel();
+            const auto merge_label = module_.OpLabel();
+            const auto has_index = module_.OpINotEqual(
+                b1, index, ConstU32(Shader::AbiV2::ReadyNoIndex));
+            module_.OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
+            module_.OpBranchConditional(has_index, then_label, else_label);
+            module_.AddLabel(then_label);
+            module_.OpStore(ready_picked_index_var_, index);
+            module_.OpBranch(merge_label);
+            module_.AddLabel(else_label);
+            if (ready_lookup_image_fn_.value == 0) {
+                Fail("ready_dynamic", "missing Ready T# table");
+                return {};
+            }
+            fill_args();
+            module_.OpStore(ready_picked_index_var_,
+                            module_.OpFunctionCall(T(Basic::U32), ready_lookup_image_fn_, args));
+            module_.OpBranch(merge_label);
+            AddLabel(merge_label);
+            if (current_block_ < block_exit_labels_.size()) {
+                block_exit_labels_[current_block_] = merge_label;
+            }
+            index = module_.OpLoad(T(Basic::U32), ready_picked_index_var_);
         }
-        index = module_.OpLoad(T(Basic::U32), ready_picked_index_var_);
     } else {
         // With the lazy declaration the pickers take no sharp parameters, so a non-uniform
         // sharp cannot ask them and the hash stays the only resolver.
-        if (ready_->tsharp_index && !ReadyIndexPickLazy()) {
-            fill_args();
-            const std::vector<Sirit::Id> sharp{args[0], args[1], args[2], args[3],
-                                               args[4], args[5], args[6], args[7]};
-            index = ReadyIndexPick(slot, false, sharp);
+        if (ready_->tsharp_index && !ReadyIndexPickLazy() && (!index_only || sharp_uniform)) {
+            if (index_only) {
+                index = ReadyIndexPick(slot, false, {});
+            } else {
+                fill_args();
+                const std::vector<Sirit::Id> sharp{args[0], args[1], args[2], args[3],
+                                                   args[4], args[5], args[6], args[7]};
+                index = ReadyIndexPick(slot, false, sharp);
+            }
         }
         if (index.value == 0) {
+            if (ready_lookup_image_fn_.value == 0) {
+                Fail("ready_dynamic", "missing Ready T# table");
+                return {};
+            }
             fill_args();
             index = module_.OpFunctionCall(T(Basic::U32), ready_lookup_image_fn_, args);
         }
@@ -1493,7 +1571,7 @@ Sirit::Id Builder::ReadyLoadImage(const Ir::Inst& inst, const Ir::MemInfo& mem, 
 }
 
 Sirit::Id Builder::ReadyLoadSampler(const Ir::Inst& inst, const Ir::MemInfo& mem, u32 slot) {
-    if (ready_lookup_sampler_fn_.value == 0 || slot >= plan_.resources.size()) {
+    if (ready_control_var_.value == 0 || slot >= plan_.resources.size()) {
         Fail("ready_dynamic", "missing Ready S# table");
         return {};
     }
@@ -1524,40 +1602,55 @@ Sirit::Id Builder::ReadyLoadSampler(const Ir::Inst& inst, const Ir::MemInfo& mem
     Sirit::Id index{};
     const bool lazy = ReadyIndexPickLazy() && sharp_uniform &&
                       ready_picked_index_var_.value != 0;
+    const bool index_only = ready_->index_only && !ready_->verify;
     if (lazy) {
         index = ReadyIndexPick(slot, true, {});
     }
     if (lazy && index.value != 0) {
-        const auto b1 = T(Basic::Bool);
-        const auto then_label = module_.OpLabel();
-        const auto else_label = module_.OpLabel();
-        const auto merge_label = module_.OpLabel();
-        const auto has_index = module_.OpINotEqual(
-            b1, index, ConstU32(Shader::AbiV2::ReadyNoIndex));
-        module_.OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
-        module_.OpBranchConditional(has_index, then_label, else_label);
-        module_.AddLabel(then_label);
-        module_.OpStore(ready_picked_index_var_, index);
-        module_.OpBranch(merge_label);
-        module_.AddLabel(else_label);
-        fill_args();
-        module_.OpStore(ready_picked_index_var_,
-                        module_.OpFunctionCall(T(Basic::U32), ready_lookup_sampler_fn_, args));
-        module_.OpBranch(merge_label);
-        AddLabel(merge_label);
-        if (current_block_ < block_exit_labels_.size()) {
-            block_exit_labels_[current_block_] = merge_label;
+        if (!index_only) {
+            const auto b1 = T(Basic::Bool);
+            const auto then_label = module_.OpLabel();
+            const auto else_label = module_.OpLabel();
+            const auto merge_label = module_.OpLabel();
+            const auto has_index = module_.OpINotEqual(
+                b1, index, ConstU32(Shader::AbiV2::ReadyNoIndex));
+            module_.OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
+            module_.OpBranchConditional(has_index, then_label, else_label);
+            module_.AddLabel(then_label);
+            module_.OpStore(ready_picked_index_var_, index);
+            module_.OpBranch(merge_label);
+            module_.AddLabel(else_label);
+            if (ready_lookup_sampler_fn_.value == 0) {
+                Fail("ready_dynamic", "missing Ready S# table");
+                return {};
+            }
+            fill_args();
+            module_.OpStore(ready_picked_index_var_,
+                            module_.OpFunctionCall(T(Basic::U32), ready_lookup_sampler_fn_, args));
+            module_.OpBranch(merge_label);
+            AddLabel(merge_label);
+            if (current_block_ < block_exit_labels_.size()) {
+                block_exit_labels_[current_block_] = merge_label;
+            }
+            index = module_.OpLoad(T(Basic::U32), ready_picked_index_var_);
         }
-        index = module_.OpLoad(T(Basic::U32), ready_picked_index_var_);
     } else {
         // Same as the image path: a non-uniform sharp under the lazy declaration goes to
         // the hash lookup, never to a picker that has no parameters.
-        if (ready_->tsharp_index && !ReadyIndexPickLazy()) {
-            fill_args();
-            const std::vector<Sirit::Id> sharp{args[0], args[1], args[2], args[3]};
-            index = ReadyIndexPick(slot, true, sharp);
+        if (ready_->tsharp_index && !ReadyIndexPickLazy() && (!index_only || sharp_uniform)) {
+            if (index_only) {
+                index = ReadyIndexPick(slot, true, {});
+            } else {
+                fill_args();
+                const std::vector<Sirit::Id> sharp{args[0], args[1], args[2], args[3]};
+                index = ReadyIndexPick(slot, true, sharp);
+            }
         }
         if (index.value == 0) {
+            if (ready_lookup_sampler_fn_.value == 0) {
+                Fail("ready_dynamic", "missing Ready S# table");
+                return {};
+            }
             fill_args();
             index = module_.OpFunctionCall(T(Basic::U32), ready_lookup_sampler_fn_, args);
         }

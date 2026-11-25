@@ -99,6 +99,14 @@ struct ReadyInfo {
     /// BB_V2_READY_INDEX_PROLOGUE: the pickers read the flat row BDA and the control epoch from
     /// function-local prologue values instead of per-sample loads. Needs flat_roots.
     bool index_prologue = false;
+    /// BB_V2_READY_INDEX_ONLY (with BB_V2_READY_TSHARP_INDEX, off in verify): for ordinals
+    /// below ReadyIndexPerStage, a missing/stale CPU index returns 0 (bindless null) without
+    /// emitting or calling the 8-way hash lookup. Ordinals >= ReadyIndexPerStage keep the lookup.
+    bool index_only = false;
+    /// BB_V2_READY_FLAT_CACHE (with BB_V2_READY_FLAT_ROOTS): cache ReadyFlatBufferBda and
+    /// buffer size per straight-line block (label_epoch_) and hoist the zero-page OpSelect
+    /// out of the load_flat chunk loop.
+    bool flat_cache = false;
     /// BB_V2_READY_LANE_OPS: the module may also carry DS_SWIZZLE_B32 (a lane permutation
     /// through subgroup shuffles) and the cache operations (a no-op in the v2 emitter). Neither
     /// touches guest memory, so the read-only admission still covers every guest read. LDS stays
