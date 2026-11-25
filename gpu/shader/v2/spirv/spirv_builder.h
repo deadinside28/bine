@@ -266,7 +266,10 @@ private:
     /// own sharp (d0 and the base's high byte match), 0 otherwise; `max_bytes_out` receives the
     /// CPU-resolved byte span encoded in d1_tag.
     Sirit::Id ReadyFlatBufferBda(u32 ordinal, Sirit::Id d0, Sirit::Id d1,
-                                 Sirit::Id* max_bytes_out = nullptr);
+                                 Sirit::Id* max_bytes_out = nullptr,
+                                 Sirit::Id* nonzero_out = nullptr);
+    Sirit::Id ReadyBufferSize(Sirit::Id d1, Sirit::Id records);
+    Sirit::Id ReadyEffectiveSize64(Sirit::Id size, Sirit::Id flat_max);
     /// `words` dwords at `byte_offset` of a resolved root: the flat read behind the root's
     /// non-zero guard, the page-table reader (and, in verify, its comparison) otherwise.
     std::array<Sirit::Id, 8> ReadyRootWords(u32 root, u32 byte_offset, u32 words, Sirit::Id address,
@@ -331,7 +334,8 @@ private:
     /// BB_V2_READY_BDA_CONST: `type` at the physical `address`, read through a one-member
     /// Block with NonWritable (the driver may then use a constant/scalar load); without the
     /// flag the old convert-and-load pair stays byte for byte.
-    Sirit::Id ReadyBdaLoad(Sirit::Id type, Sirit::Id address, u32 alignment);
+    Sirit::Id ReadyBdaLoad(Sirit::Id type, Sirit::Id address, u32 alignment,
+                           bool force_non_writable = false);
     Sirit::Id As(Sirit::Id value, Sirit::Id type);
     Sirit::Id NoteType(Sirit::Id value, Sirit::Id type);
     Sirit::Id SpvTypeOf(Sirit::Id value) const;
@@ -868,9 +872,34 @@ private:
     std::vector<u64> lazy_sharp_dup_epoch_;
     /// The main function's scratch word for a lazily picked T#/S# index (declared in entry).
     Sirit::Id ready_picked_index_var_{};
-    /// BB_V2_READY_INDEX_PROLOGUE: the control table's epoch read once in the entry block; the
-    /// pickers take it (and the flat row BDA) as parameters.
-    Sirit::Id ready_index_epoch_var_{};
+    /// BB_V2_READY_INDEX_PROLOGUE: the control table's epoch comparison and batched uvec4
+    /// indices computed once in the entry block; the pickers take them as parameters.
+    Sirit::Id ready_index_epoch_ok_var_{};
+    Sirit::Id ready_index_image_vec_var_{};
+    Sirit::Id ready_index_sampler_vec_var_{};
+    /// BB_V2_READY_FLAT_CACHE: straight-line block memo (valid while label_epoch_ matches).
+    struct ReadyFlatBdaCacheEntry {
+        u32 ordinal = 0;
+        u32 d0 = 0;
+        u32 d1 = 0;
+        Sirit::Id flat{};
+        Sirit::Id flat_max{};
+        Sirit::Id flat_nonzero{};
+    };
+    struct ReadyBufSizeCacheEntry {
+        u32 d1 = 0;
+        u32 records = 0;
+        Sirit::Id size{};
+    };
+    struct ReadyEffSizeCacheEntry {
+        u32 size = 0;
+        u32 flat_max = 0;
+        Sirit::Id eff_size64{};
+    };
+    u64 ready_flat_cache_epoch_ = ~u64{0};
+    std::vector<ReadyFlatBdaCacheEntry> ready_flat_bda_cache_;
+    std::vector<ReadyBufSizeCacheEntry> ready_buf_size_cache_;
+    std::vector<ReadyEffSizeCacheEntry> ready_eff_size_cache_;
     /// BB_V2_TABLE_DRAW_ID: the row is the pushed base row plus gl_DrawID (vertex) or the flat
     /// varying the vertex stage wrote (fragment).
     bool table_draw_id_ = false;
