@@ -47,6 +47,68 @@ u32 SgprOf(const Ir::Program& program, u32 value) {
     const Ir::VarRef var = Ir::VariableOf(info.var);
     return var.kind == Ir::VarKind::Sgpr ? var.index : ~0u;
 }
+
+bool Level1SrtLoad(const Ir::Program& program, u32 value, u32& out_root, u32& out_offset) {
+    const Ir::Inst* inst = DefInst(program, StripValue(program, value));
+    if (inst == nullptr || inst->op != Ir::Op::ScalarLoad || inst->imm >= program.mem.size()) {
+        return false;
+    }
+    const Ir::MemInfo& m = program.mem[inst->imm];
+    const auto args = program.Args(*inst);
+    if (m.kind != Ir::MemKind::ScalarLoad || m.resource_arg != Ir::NoArg ||
+        m.address_arg == Ir::NoArg || m.address_arg >= args.size()) {
+        return false;
+    }
+    const Ir::Inst* ptr = DefInst(program, StripValue(program, args[m.address_arg]));
+    if (ptr == nullptr || ptr->op != Ir::Op::Make64 || program.Args(*ptr).size() != 2) {
+        return false;
+    }
+    const auto ptr_args = program.Args(*ptr);
+    const u32 r = SgprOf(program, ptr_args[0]);
+    if (r >= 15 || SgprOf(program, ptr_args[1]) != r + 1) {
+        return false;
+    }
+    u64 off = u64(m.offset) + 4ull * u64(m.word);
+    if ((m.flags & Ir::MemImmOffset) == 0) {
+        if (m.offset_arg == Ir::NoArg || m.offset_arg >= args.size()) {
+            return false;
+        }
+        const Ir::Inst* o = DefInst(program, StripValue(program, args[m.offset_arg]));
+        if (o == nullptr || o->op != Ir::Op::Const) {
+            return false;
+        }
+        off += o->imm;
+    }
+    if (off + 4ull > 4096ull) {
+        return false;
+    }
+    out_root = r;
+    out_offset = u32(off);
+    return true;
+}
+
+bool NestedSrtKey(const Ir::Program& program, const Ir::Inst& inst, const Ir::MemInfo& mem,
+                  u32& out_root, u32& out_ptr_offset) {
+    const auto args = program.Args(inst);
+    if (mem.kind != Ir::MemKind::ScalarLoad || mem.resource_arg != Ir::NoArg ||
+        mem.address_arg == Ir::NoArg || mem.address_arg >= args.size()) {
+        return false;
+    }
+    const Ir::Inst* pointer = DefInst(program, StripValue(program, args[mem.address_arg]));
+    if (pointer == nullptr || pointer->op != Ir::Op::Make64 || program.Args(*pointer).size() != 2) {
+        return false;
+    }
+    const auto ptr_args = program.Args(*pointer);
+    u32 r0 = 0, off0 = 0, r1 = 0, off1 = 0;
+    if (!Level1SrtLoad(program, ptr_args[0], r0, off0) ||
+        !Level1SrtLoad(program, ptr_args[1], r1, off1) || r0 != r1 || off1 != off0 + 4u ||
+        off0 + 8u > 4096u) {
+        return false;
+    }
+    out_root = r0;
+    out_ptr_offset = off0;
+    return true;
+}
 } // namespace
 
 int Builder::ReadyRootIndex(const Ir::Inst& inst, const Ir::MemInfo& mem) const {
@@ -67,6 +129,23 @@ int Builder::ReadyRootIndex(const Ir::Inst& inst, const Ir::MemInfo& mem) const 
     return int(root);
 }
 
+int Builder::ReadyNestedSrtIndex(const Ir::Inst& inst, const Ir::MemInfo& mem) const {
+    if (ready_ == nullptr || !ready_->nested_srt || ready_->multistage) {
+        return -1;
+    }
+    u32 root = 0, ptr_offset = 0;
+    if (!NestedSrtKey(program_, inst, mem, root, ptr_offset)) {
+        return -1;
+    }
+    for (size_t i = 0; i < ready_nested_srt_list_.size(); ++i) {
+        if (ready_nested_srt_list_[i].first == root &&
+            ready_nested_srt_list_[i].second == ptr_offset) {
+            return int(i);
+        }
+    }
+    return -1;
+}
+
 int Builder::ReadyBufferOrdinal(u32 slot) const {
     if (slot >= plan_.resources.size() ||
         plan_.resources[slot].kind != Plan::ResourceKind::Buffer) {
@@ -78,7 +157,11 @@ int Builder::ReadyBufferOrdinal(u32 slot) const {
             ++ordinal;
         }
     }
-    return ordinal < Shader::AbiV2::ReadyFlatVSharpSlots ? int(ordinal) : -1;
+    const bool ext_usable =
+        ready_ != nullptr && ready_->nested_srt && (!ready_->multistage || ready_->gpu_flat_prep);
+    const u32 limit = ext_usable ? Shader::AbiV2::ReadyFlatTotalVSharpSlots
+                                 : Shader::AbiV2::ReadyFlatVSharpSlots;
+    return ordinal < limit ? int(ordinal) : -1;
 }
 
 void Builder::DeclareReadyFlat() {
@@ -108,9 +191,17 @@ void Builder::DeclareReadyFlat() {
         module_.Name(var, "ready_flat_root");
     }
     const auto vec_ptr = Ptr(fn, Vec(u32_type, 4));
-    for (auto& var : ready_flat_vsharp_vars_) {
-        var = module_.AddLocalVariable(vec_ptr, fn);
-        module_.Name(var, "ready_flat_vsharp");
+    const u32 vsharp_limit = ready_->nested_srt ? Shader::AbiV2::ReadyFlatTotalVSharpSlots
+                                                : Shader::AbiV2::ReadyFlatVSharpSlots;
+    for (u32 i = 0; i < vsharp_limit; ++i) {
+        ready_flat_vsharp_vars_[i] = module_.AddLocalVariable(vec_ptr, fn);
+        module_.Name(ready_flat_vsharp_vars_[i], "ready_flat_vsharp");
+    }
+    if (ready_->nested_srt) {
+        for (auto& var : ready_flat_nested_vars_) {
+            var = module_.AddLocalVariable(Ptr(fn, u64_type), fn);
+            module_.Name(var, "ready_flat_nested");
+        }
     }
     for (auto& var : ready_flat_word_vars_) {
         var = module_.AddLocalVariable(Ptr(fn, u32_type), fn);
@@ -145,7 +236,8 @@ void Builder::EmitReadyFlatPrologue() {
     // Only the roots and V# slots this module can read are fetched: the prologue runs per
     // invocation, and an unused slot would cost a load for nothing.
     std::array<bool, 15> roots{};
-    std::array<bool, 8> buffers{};
+    std::array<bool, 16> buffers{};
+    ready_nested_srt_list_.clear();
     if (ready_->flat_roots) {
         for (const Ir::Block& block : program_.blocks) {
             for (const Ir::Inst& inst : block.insts) {
@@ -156,6 +248,18 @@ void Builder::EmitReadyFlatPrologue() {
                 const int root = ReadyRootIndex(inst, mem);
                 if (root >= 0) {
                     roots[root] = true;
+                } else if (ready_->nested_srt && !ready_->multistage) {
+                    u32 nroot = 0, nptr_off = 0;
+                    if (NestedSrtKey(program_, inst, mem, nroot, nptr_off)) {
+                        const auto key = std::make_pair(nroot, nptr_off);
+                        if (std::find(ready_nested_srt_list_.begin(),
+                                      ready_nested_srt_list_.end(), key) ==
+                                ready_nested_srt_list_.end() &&
+                            ready_nested_srt_list_.size() <
+                                Shader::AbiV2::ReadyFlatNestedSrtSlots) {
+                            ready_nested_srt_list_.push_back(key);
+                        }
+                    }
                 }
                 if (mem.resource_arg != Ir::NoArg && inst.imm < plan_.node_slots.size()) {
                     const u32 slot = plan_.node_slots[inst.imm];
@@ -207,8 +311,13 @@ void Builder::EmitReadyFlatPrologue() {
             }
         }
         for (u32 ordinal = 0; ordinal < buffers.size(); ++ordinal) {
-            if (buffers[ordinal]) {
+            if (buffers[ordinal] && ready_flat_vsharp_vars_[ordinal].value != 0) {
                 module_.OpStore(ready_flat_vsharp_vars_[ordinal], zero_vec);
+            }
+        }
+        if (ready_->nested_srt) {
+            for (size_t i = 0; i < ready_nested_srt_list_.size(); ++i) {
+                module_.OpStore(ready_flat_nested_vars_[i], ConstU64(0));
             }
         }
     }
@@ -246,14 +355,40 @@ void Builder::EmitReadyFlatPrologue() {
                 ready_flat_root_vars_[root],
                 uniform_value(ReadyBdaLoad(u64_type, ptr, 8u), u64_type));
         }
+        const u32 ext_offset =
+            ready_->gpu_flat_prep
+                ? Shader::AbiV2::ReadyGpuRowExtOffset(ready_->multistage)
+                : (Shader::AbiV2::ReadyFlatPullAttrRowOffsetSingle +
+                   Shader::AbiV2::ReadyFlatPullAttrCount *
+                       u32(sizeof(Shader::AbiV2::ReadyFlatPullAttr)));
         for (u32 ordinal = 0; ordinal < buffers.size(); ++ordinal) {
-            if (!buffers[ordinal]) {
+            if (!buffers[ordinal] || ready_flat_vsharp_vars_[ordinal].value == 0) {
                 continue;
             }
-            const auto ptr = module_.OpIAdd(u64_type, row, ConstU64(vsharp_offset + u64(ordinal) * 16u));
+            const u32 slot_off =
+                ordinal < Shader::AbiV2::ReadyFlatVSharpSlots
+                    ? (vsharp_offset + ordinal * 16u)
+                    : (ext_offset +
+                       (vertex ? u32(offsetof(Shader::AbiV2::ReadyFlatExtArgs, vs_vsharp_ext))
+                               : u32(offsetof(Shader::AbiV2::ReadyFlatExtArgs, ps_vsharp_ext))) +
+                       (ordinal - Shader::AbiV2::ReadyFlatVSharpSlots) * 16u);
+            const auto ptr = module_.OpIAdd(u64_type, row, ConstU64(slot_off));
             module_.OpStore(
                 ready_flat_vsharp_vars_[ordinal],
                 uniform_value(ReadyBdaLoad(Vec(u32_type, 4), ptr, 16u), Vec(u32_type, 4)));
+        }
+        if (ready_->nested_srt) {
+            const u32 nested_base =
+                ext_offset +
+                (vertex ? u32(offsetof(Shader::AbiV2::ReadyFlatExtArgs, vs_nested_bda))
+                        : u32(offsetof(Shader::AbiV2::ReadyFlatExtArgs, ps_nested_bda)));
+            for (size_t i = 0; i < ready_nested_srt_list_.size(); ++i) {
+                const auto ptr =
+                    module_.OpIAdd(u64_type, row, ConstU64(nested_base + u64(i) * 8u));
+                module_.OpStore(
+                    ready_flat_nested_vars_[i],
+                    uniform_value(ReadyBdaLoad(u64_type, ptr, 8u), u64_type));
+            }
         }
     }
     module_.OpBranch(merge);
@@ -320,16 +455,31 @@ void Builder::ReadyFlatMismatch(Sirit::Id cond) {
 
 std::array<Sirit::Id, 8> Builder::ReadyRootWords(u32 root, u32 byte_offset, u32 words,
                                                  Sirit::Id address, bool uniform) {
-    std::array<Sirit::Id, 8> out{};
     if (ready_ == nullptr || !ready_->flat_roots || root >= ready_flat_root_vars_.size() ||
         ready_flat_root_vars_[root].value == 0 || words == 0) {
         return ReadyReadWide(address, words, uniform);
     }
+    return ReadyFlatPtrWords(ready_flat_root_vars_[root], byte_offset, words, address, uniform);
+}
+
+std::array<Sirit::Id, 8> Builder::ReadyNestedWords(u32 slot, u32 byte_offset, u32 words,
+                                                   Sirit::Id address, bool uniform) {
+    if (ready_ == nullptr || !ready_->flat_roots || !ready_->nested_srt ||
+        slot >= ready_flat_nested_vars_.size() || ready_flat_nested_vars_[slot].value == 0 ||
+        words == 0) {
+        return ReadyReadWide(address, words, uniform);
+    }
+    return ReadyFlatPtrWords(ready_flat_nested_vars_[slot], byte_offset, words, address, uniform);
+}
+
+std::array<Sirit::Id, 8> Builder::ReadyFlatPtrWords(Sirit::Id bda_var, u32 byte_offset, u32 words,
+                                                    Sirit::Id address, bool uniform) {
+    std::array<Sirit::Id, 8> out{};
     const auto u32_type = T(Basic::U32);
     const auto u64_type = T(Basic::U64);
     const auto b1 = T(Basic::Bool);
     const auto& vars = ready_flat_word_vars_;
-    const auto root_bda = module_.OpLoad(u64_type, ready_flat_root_vars_[root]);
+    const auto root_bda = module_.OpLoad(u64_type, bda_var);
     // A resolved root is 4-byte aligned; the admission's extent bounds every run the fast arm
     // reads, so no read can leave the CPU-resolved span.
     const auto aligned = module_.OpIEqual(
@@ -586,10 +736,23 @@ Sirit::Id Builder::ReadyRootWord(u32 root, u32 byte_offset, Sirit::Id address, b
         ready_flat_root_vars_[root].value == 0) {
         return ReadyRead(address, 4, uniform);
     }
+    return ReadyFlatPtrWord(ready_flat_root_vars_[root], byte_offset, address, uniform);
+}
+
+Sirit::Id Builder::ReadyNestedWord(u32 slot, u32 byte_offset, Sirit::Id address, bool uniform) {
+    if (ready_ == nullptr || !ready_->flat_roots || !ready_->nested_srt ||
+        slot >= ready_flat_nested_vars_.size() || ready_flat_nested_vars_[slot].value == 0) {
+        return ReadyRead(address, 4, uniform);
+    }
+    return ReadyFlatPtrWord(ready_flat_nested_vars_[slot], byte_offset, address, uniform);
+}
+
+Sirit::Id Builder::ReadyFlatPtrWord(Sirit::Id bda_var, u32 byte_offset, Sirit::Id address,
+                                    bool uniform) {
     const auto u32_type = T(Basic::U32);
     const auto u64_type = T(Basic::U64);
     const auto b1 = T(Basic::Bool);
-    const auto root_bda = module_.OpLoad(u64_type, ready_flat_root_vars_[root]);
+    const auto root_bda = module_.OpLoad(u64_type, bda_var);
     if (ready_->flat_only) {
         // One direct load; an unresolved or unaligned root falls back to the zero page at
         // offset 0, never to an address the CPU did not resolve.
