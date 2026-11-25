@@ -43,9 +43,18 @@ void Builder::DeclareReadyIndexScratch() {
     // BB_V2_READY_INDEX_PROLOGUE: the prologue is emitted only with flat roots (the same module
     // that reads the row), so the variable exists exactly when EmitReadyFlatPrologue stores it.
     if (ready_->tsharp_index && ready_->index_prologue && ready_->flat_roots) {
-        const auto u32_ptr = Ptr(spv::StorageClass::Function, T(Basic::U32));
-        ready_index_epoch_var_ = module_.AddLocalVariable(u32_ptr, spv::StorageClass::Function);
-        module_.Name(ready_index_epoch_var_, "ready_index_epoch");
+        const auto u32_type = T(Basic::U32);
+        const auto u32_ptr = Ptr(spv::StorageClass::Function, u32_type);
+        const auto b1_ptr = Ptr(spv::StorageClass::Function, T(Basic::Bool));
+        const auto vec4_ptr = Ptr(spv::StorageClass::Function, Vec(u32_type, 4));
+        ready_index_epoch_ok_var_ = module_.AddLocalVariable(b1_ptr, spv::StorageClass::Function);
+        module_.Name(ready_index_epoch_ok_var_, "ready_index_epoch_ok");
+        ready_index_image_vec_var_ =
+            module_.AddLocalVariable(vec4_ptr, spv::StorageClass::Function);
+        module_.Name(ready_index_image_vec_var_, "ready_index_image_vec");
+        ready_index_sampler_vec_var_ =
+            module_.AddLocalVariable(vec4_ptr, spv::StorageClass::Function);
+        module_.Name(ready_index_sampler_vec_var_, "ready_index_sampler_vec");
     }
     if (!ready_->tsharp_index || !ready_->lazy_sharp || ready_->verify) {
         return;
@@ -277,8 +286,8 @@ void Builder::DeclareReadyIndexPick() {
     // parameters. The row parameter exists only when the row itself is device-resolved
     // (gpu_flat_prep); the push-constant row is cheaper to recompute than to pass.
     const bool prologue = ready_->index_prologue && ready_->flat_roots;
-    const bool row_param = prologue && ready_->gpu_flat_prep;
-    const bool epoch_param = prologue;
+    const bool batch_prologue = prologue && (aux_slot >= 0 || ready_->gpu_flat_prep);
+    const bool index_only = ready_->index_only && !ready_->verify;
     // A stage's entries: fragment 0..7, vertex/local/export 8..15; HS/DS/GS read 0..7 from their
     // aux block in ReadyMultiStageFlatArgs (flat_bda + 512 + aux_slot * 384).
     const u32 base = IsVertexClass(stage_) ? Shader::AbiV2::ReadyIndexPerStage : 0;
@@ -312,17 +321,17 @@ void Builder::DeclareReadyIndexPick() {
                     : ReadyImageSpecKey(resource, ImageSpec(resource.slot));
         const Sirit::Id lookup =
             sampler ? ready_lookup_sampler_fn_ : ready_lookup_image_fn_;
-        if (lookup.value == 0) {
+        if (!index_only && lookup.value == 0) {
             return; // the control/lookup block was not declared: not a Ready image module
         }
         const bool lazy = ReadyIndexPickLazy();
-        const u32 sharp_words = lazy ? 0u : (sampler ? 4u : 8u);
+        const u32 sharp_words = (lazy || index_only) ? 0u : (sampler ? 4u : 8u);
         std::vector<Sirit::Id> param_types(sharp_words, u32_type);
-        if (row_param) {
-            param_types.push_back(u64_type);
-        }
-        if (epoch_param) {
+        if (batch_prologue) {
             param_types.push_back(u32_type);
+        }
+        if (prologue) {
+            param_types.push_back(b1);
         }
         const auto fn_type = module_.TypeFunction(u32_type, param_types);
         const auto fn = module_.OpFunction(u32_type, spv::FunctionControlMask::MaskNone, fn_type);
@@ -332,33 +341,34 @@ void Builder::DeclareReadyIndexPick() {
         for (u32 i = 0; i < sharp_words; ++i) {
             params[i] = module_.OpFunctionParameter(u32_type);
         }
-        Sirit::Id row_arg{};
-        Sirit::Id epoch_arg{};
-        if (row_param) {
-            row_arg = module_.OpFunctionParameter(u64_type);
+        Sirit::Id packed_arg{};
+        Sirit::Id epoch_ok_arg{};
+        if (batch_prologue) {
+            packed_arg = module_.OpFunctionParameter(u32_type);
         }
-        if (epoch_param) {
-            epoch_arg = module_.OpFunctionParameter(u32_type);
+        if (prologue) {
+            epoch_ok_arg = module_.OpFunctionParameter(b1);
         }
         module_.AddLabel(module_.OpLabel());
         // A function's OpVariable instructions must be the first ones in its first block.
         Sirit::Id result_var{};
-        if (!ready_->verify && !lazy) {
+        if (!ready_->verify && !lazy && !index_only) {
             result_var = module_.AddLocalVariable(fn_u32_ptr, spv::StorageClass::Function);
         }
         Sirit::Id packed{};
-        if (aux_slot >= 0) {
+        if (batch_prologue) {
+            packed = packed_arg;
+        } else if (aux_slot >= 0) {
             const Sirit::Id packed_var =
                 module_.AddLocalVariable(fn_u32_ptr, spv::StorageClass::Function);
             module_.OpStore(packed_var, ConstU32(0xFFFFFFFFu));
             // BB_V2_GPU_FLAT_PREP: the aux block follows the row (base + draw id * stride); the
             // old compact push has no flat BDA member, so the row is recomputed here.
-            const auto row = row_param ? row_arg
-                              : ready_->gpu_flat_prep
-                                  ? ReadyRowBdaInline()
-                                  : ReadyPointer(ReadyPushWord(Shader::AbiV2::ReadyFirstFlatMember),
-                                                 ReadyPushWord(Shader::AbiV2::ReadyFirstFlatMember +
-                                                               1u));
+            const auto row = ready_->gpu_flat_prep
+                                 ? ReadyRowBdaInline()
+                                 : ReadyPointer(ReadyPushWord(Shader::AbiV2::ReadyFirstFlatMember),
+                                                ReadyPushWord(Shader::AbiV2::ReadyFirstFlatMember +
+                                                              1u));
             const auto row_ok = module_.OpINotEqual(b1, row, ConstU64(0));
             const auto row_load = module_.OpLabel();
             const auto row_merge = module_.OpLabel();
@@ -381,7 +391,7 @@ void Builder::DeclareReadyIndexPick() {
                                  : Shader::AbiV2::ReadyGpuRowImageIndexOffset(ready_->multistage);
             const u32 word = member - (sampler ? Shader::AbiV2::ReadyFirstSamplerIndexMember
                                                : Shader::AbiV2::ReadyFirstImageIndexMember);
-            const auto row = row_param ? row_arg : ReadyRowBdaInline();
+            const auto row = ReadyRowBdaInline();
             const auto row_ok = module_.OpINotEqual(b1, row, ConstU64(0));
             const auto zero = ReadyPointer(ReadyPushWord(8), ReadyPushWord(9));
             const auto address = module_.OpSelect(
@@ -393,7 +403,7 @@ void Builder::DeclareReadyIndexPick() {
         } else {
             packed = ReadyPushWord(member);
         }
-        if (ready_->uniform_flat) {
+        if (ready_->uniform_flat && !batch_prologue) {
             // BB_V2_READY_UNIFORM_FLAT: every form above is a per-draw constant (the row or the
             // push block), so the has_index branch below can stay wave uniform.
             packed = ReadyBroadcast(packed);
@@ -403,20 +413,28 @@ void Builder::DeclareReadyIndexPick() {
         // The hash lookup fails safe on an epoch bump (its entry epoch will not match), while a
         // pushed index resolved before the bump could name a bindless slot the new epoch freed:
         // only an index published under the table epoch the GPU holds now is used.
-        Sirit::Id ctrl_epoch = epoch_arg;
-        if (!epoch_param) {
-            ctrl_epoch = module_.OpLoad(
+        Sirit::Id epoch_ok{};
+        if (prologue) {
+            epoch_ok = epoch_ok_arg;
+        } else {
+            Sirit::Id ctrl_epoch = module_.OpLoad(
                 u32_type, module_.OpAccessChain(Ptr(storage, u32_type), ready_control_var_,
                                                 ConstU32(0), ConstU32(5)));
+            ctrl_epoch = NoteType(ctrl_epoch, u32_type);
+            if (ready_->uniform_flat) {
+                ctrl_epoch = ReadyBroadcast(ctrl_epoch);
+            }
+            epoch_ok = module_.OpIEqual(b1, ctrl_epoch, ReadyPushWord(10));
         }
-        ctrl_epoch = NoteType(ctrl_epoch, u32_type);
-        if (ready_->uniform_flat) {
-            ctrl_epoch = ReadyBroadcast(ctrl_epoch);
-        }
-        const auto epoch_ok = module_.OpIEqual(b1, ctrl_epoch, ReadyPushWord(10));
         const auto has_value =
             module_.OpINotEqual(b1, index, ConstU32(Shader::AbiV2::ReadyNoIndex));
         const auto has_index = module_.OpLogicalAnd(b1, epoch_ok, has_value);
+        if (index_only) {
+            module_.OpReturnValue(module_.OpSelect(u32_type, has_index, index, ConstU32(0)));
+            module_.OpFunctionEnd();
+            (sampler ? ready_pick_sampler_fn_ : ready_pick_image_fn_).emplace(slot, fn);
+            continue;
+        }
         if (lazy) {
             // BB_V2_READY_LAZY_SHARP: the picker only answers "is a current CPU index here".
             // Its caller branches and runs the hash lookup (with the descriptor words) in the
@@ -482,12 +500,18 @@ Sirit::Id Builder::ReadyIndexPick(u32 slot, bool sampler,
     }
     std::vector<Sirit::Id> args = sharp;
     if (ready_ != nullptr && ready_->index_prologue && ready_->flat_roots) {
-        // BB_V2_READY_INDEX_PROLOGUE: the picker's row/epoch parameters, loaded from the entry
-        // block's locals (one load per sample instead of a row computation and an SSBO read).
-        if (ready_->gpu_flat_prep && ready_row_bda_var_.value != 0) {
-            args.push_back(module_.OpLoad(T(Basic::U64), ready_row_bda_var_));
+        // BB_V2_READY_INDEX_PROLOGUE: the picker's batched packed word and epoch_ok, loaded from
+        // the entry block's locals (one uvec4 BDA load per stage and one SSBO read per shader).
+        if (ReadyAuxSlot() >= 0 || ready_->gpu_flat_prep) {
+            const u32 ordinal = OrdinalOf(
+                plan_, slot, sampler ? Plan::ResourceKind::Sampler : Plan::ResourceKind::Image);
+            const auto u32_type = T(Basic::U32);
+            const auto vec = module_.OpLoad(
+                Vec(u32_type, 4),
+                sampler ? ready_index_sampler_vec_var_ : ready_index_image_vec_var_);
+            args.push_back(module_.OpCompositeExtract(u32_type, vec, ordinal / 2u));
         }
-        args.push_back(module_.OpLoad(T(Basic::U32), ready_index_epoch_var_));
+        args.push_back(module_.OpLoad(T(Basic::Bool), ready_index_epoch_ok_var_));
     }
     return module_.OpFunctionCall(T(Basic::U32), it->second, args);
 }
