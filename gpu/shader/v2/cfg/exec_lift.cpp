@@ -666,6 +666,11 @@ bool CheckBranchSafety(std::span<const Inst> insts, const Program& cfg, const Li
             if (edge.target == merge) {
                 live.Clear(s_save);
                 live.Clear(s_save + 1);
+            } else if (live.Test(s_save) || live.Test(s_save + 1)) {
+                if (stats != nullptr) {
+                    ++stats->rejected_exec_unbalanced;
+                }
+                return false;
             }
             if (defs_in_arm.Overlaps(live)) {
                 if (stats != nullptr) {
@@ -730,10 +735,412 @@ bool MatchSiblingElseHeader(const Node& blk_node, const Node& if_node,
     return true;
 }
 
+void LiftLoop(Node& node, std::span<const Inst> insts, Program& cfg, const Liveness& liveness,
+              ExecLiftInfo& info, ExecLiftStats* stats, bool lift_ifs, u32 enclosing_if_header,
+              u32 enclosing_if_merge) {
+    const u32 header = node.header;
+    const u32 merge = node.merge;
+
+    std::vector<u32> loop_blocks;
+    CollectNodeBlocks(node, loop_blocks);
+    std::sort(loop_blocks.begin(), loop_blocks.end());
+    loop_blocks.erase(std::unique(loop_blocks.begin(), loop_blocks.end()), loop_blocks.end());
+    std::unordered_set<u32> loop_set(loop_blocks.begin(), loop_blocks.end());
+
+    bool has_exec_op = false;
+    for (const u32 b : loop_blocks) {
+        if (b >= cfg.blocks.size()) {
+            continue;
+        }
+        const Block& blk = cfg.blocks[b];
+        if (blk.cond == BranchCond::Execz || blk.cond == BranchCond::Execnz) {
+            has_exec_op = true;
+            break;
+        }
+        for (u32 i = blk.begin_index; i <= blk.end_index && i < insts.size(); ++i) {
+            if (info.skip_inst[i] == 0 && WritesExec(insts[i])) {
+                has_exec_op = true;
+                break;
+            }
+        }
+        if (has_exec_op) {
+            break;
+        }
+    }
+    if (!has_exec_op) {
+        return;
+    }
+    if (stats != nullptr) {
+        ++stats->loop_candidates;
+    }
+
+    if (header >= cfg.blocks.size() || merge == NoBlock || merge >= cfg.blocks.size()) {
+        if (stats != nullptr) {
+            ++stats->rejected_shape;
+        }
+        return;
+    }
+
+    std::vector<u32> entry_preds;
+    for (const u32 p : cfg.blocks[header].pred) {
+        if (p < cfg.blocks.size() && cfg.IsReachable(p) && !loop_set.contains(p)) {
+            entry_preds.push_back(p);
+        }
+    }
+    if (entry_preds.size() != 1) {
+        if (stats != nullptr) {
+            ++stats->rejected_shape;
+        }
+        return;
+    }
+    const u32 preheader = entry_preds[0];
+    const Block& pre_blk = cfg.blocks[preheader];
+
+    bool preheader_is_if = false;
+    u32 s_save = 0;
+    u32 save_idx = NoBlock;
+    if (pre_blk.succ.size() == 1) {
+        for (u32 i = pre_blk.end_index + 1; i-- > pre_blk.begin_index;) {
+            if (i >= insts.size()) {
+                continue;
+            }
+            const Inst& inst = insts[i];
+            const std::string_view name = inst.name ? inst.name : "";
+            if (name == "S_MOV_B64" && info.skip_inst[i] == 0 && info.demote_inst[i] == 0 &&
+                inst.dst_count != 0 && inst.dst[0].field == OperandField::ScalarGPR &&
+                inst.dst[0].code + 1 < kSgprCount && inst.src_count >= 1 &&
+                IsExecSrc(inst.src[0])) {
+                const u32 cand = inst.dst[0].code;
+                // Ensure s_save wasn't overwritten or read between save_idx and end of preheader.
+                bool clobbered = false;
+                for (u32 j = i + 1; j <= pre_blk.end_index && j < insts.size(); ++j) {
+                    RegMask d, u;
+                    InstScalarDefUse(insts[j], d, u);
+                    if (d.Test(cand) || d.Test(cand + 1) || u.Test(cand) || u.Test(cand + 1)) {
+                        clobbered = true;
+                        break;
+                    }
+                }
+                if (!clobbered) {
+                    s_save = cand;
+                    save_idx = i;
+                }
+                break;
+            }
+            if (WritesExec(inst) || ReadsRawExec(inst)) {
+                break;
+            }
+        }
+    } else if (lift_ifs && preheader == enclosing_if_header && merge == enclosing_if_merge &&
+               pre_blk.succ.size() == 2 &&
+               (pre_blk.cond == BranchCond::Execz || pre_blk.cond == BranchCond::Scc0) &&
+               pre_blk.succ[0].target == merge && pre_blk.succ[1].target == header) {
+        preheader_is_if = true;
+        save_idx = FindSaveExecInHeader(insts, cfg, pre_blk, info, {merge},
+                                        pre_blk.cond == BranchCond::Scc0, s_save);
+    }
+
+    if (save_idx == NoBlock) {
+        if (stats != nullptr) {
+            ++stats->rejected_shape;
+        }
+        return;
+    }
+
+    u32 restore_idx = NoBlock;
+    if (!FindRestoreInMerge(insts, cfg.blocks[merge], s_save, info, restore_idx)) {
+        if (stats != nullptr) {
+            ++stats->rejected_shape;
+        }
+        return;
+    }
+    if (SavedMaskLiveAfterMerge(insts, cfg.blocks[merge], restore_idx, s_save, liveness, merge)) {
+        if (stats != nullptr) {
+            ++stats->rejected_exec_unbalanced;
+        }
+        return;
+    }
+
+    struct LiftedLoopBranch {
+        u32 block = NoBlock;
+        u32 inst = NoBlock;
+        BranchCond cond = BranchCond::None;
+    };
+    std::vector<LiftedLoopBranch> branches;
+    std::unordered_set<u32> matched_exec_insts;
+
+    const auto is_valid_mask_op = [&](const InstOperand& op) {
+        if (op.field == OperandField::VccLo) {
+            return true;
+        }
+        if (op.field == OperandField::ScalarGPR && op.code + 1 < kSgprCount) {
+            return op.code != s_save && op.code != s_save + 1 && op.code + 1 != s_save;
+        }
+        return false;
+    };
+
+    for (const u32 b : loop_blocks) {
+        if (b >= cfg.blocks.size()) {
+            continue;
+        }
+        const Block& blk = cfg.blocks[b];
+        u32 exec_idx = NoBlock;
+        std::vector<u32> inter_vgprs;
+        bool block_ok = true;
+
+        for (u32 i = blk.end_index + 1; i-- > blk.begin_index;) {
+            if (i >= insts.size() || info.skip_inst[i] != 0) {
+                continue;
+            }
+            const Inst& inst = insts[i];
+            const std::string_view name = inst.name ? inst.name : "";
+            if (exec_idx == NoBlock) {
+                if (name.starts_with("S_CBRANCH_") || name == "S_BRANCH" || IsNopOrWait(inst)) {
+                    continue;
+                }
+                if (WritesExec(inst)) {
+                    exec_idx = i;
+                    continue;
+                }
+                if (ReadsRawExec(inst) || IsForbiddenCrossLane(inst) || WritesNonVgpr(inst) ||
+                    inst.encoding == Encoding::EXP || IsMemoryOrResourceOp(inst)) {
+                    // Only allow non-EXEC-writing blocks if there is no EXEC write anywhere in blk.
+                    exec_idx = NoBlock;
+                    inter_vgprs.clear();
+                    break;
+                }
+                for (const InstOperand& dst : inst.dst) {
+                    if (IsDecodedDst(dst) && dst.field == OperandField::VectorGPR) {
+                        inter_vgprs.push_back(dst.code);
+                    }
+                }
+            } else if (WritesExec(inst)) {
+                block_ok = false;
+                break;
+            }
+        }
+        if (!block_ok) {
+            if (stats != nullptr) {
+                ++stats->rejected_exec_unbalanced;
+            }
+            return;
+        }
+        // Also scan forward up to exec_idx (if exec_idx == NoBlock, scan whole block) for any
+        // WritesExec that might have been preceded by non-VGPR ops.
+        if (exec_idx == NoBlock) {
+            for (u32 i = blk.begin_index; i <= blk.end_index && i < insts.size(); ++i) {
+                if (info.skip_inst[i] == 0 && WritesExec(insts[i])) {
+                    if (stats != nullptr) {
+                        ++stats->rejected_exec_unbalanced;
+                    }
+                    return;
+                }
+            }
+            if (blk.cond == BranchCond::Execz || blk.cond == BranchCond::Execnz) {
+                if (stats != nullptr) {
+                    ++stats->rejected_exec_unbalanced;
+                }
+                return;
+            }
+            continue;
+        }
+
+        if (blk.succ.size() != 2 ||
+            (blk.cond != BranchCond::Execz && blk.cond != BranchCond::Execnz &&
+             blk.cond != BranchCond::Scc0 && blk.cond != BranchCond::Scc1)) {
+            if (stats != nullptr) {
+                ++stats->rejected_shape;
+            }
+            return;
+        }
+
+        const Inst& ein = insts[exec_idx];
+        const std::string_view ename = ein.name ? ein.name : "";
+        const bool is_zero_branch = blk.cond == BranchCond::Execz || blk.cond == BranchCond::Scc0;
+        const u32 exit_target = is_zero_branch ? blk.succ[0].target : blk.succ[1].target;
+        if (exit_target != merge) {
+            if (stats != nullptr) {
+                ++stats->rejected_shape;
+            }
+            return;
+        }
+        for (const u32 v : inter_vgprs) {
+            if (VgprMayBeLiveIn(insts, cfg, {exit_target}, v)) {
+                if (stats != nullptr) {
+                    ++stats->rejected_shape;
+                }
+                return;
+            }
+        }
+
+        BranchCond new_cond = BranchCond::None;
+        if (ename == "S_AND_B64" && IsExecDst(ein) && ein.src_count >= 2) {
+            const InstOperand* mask_op = nullptr;
+            if (IsExecSrc(ein.src[0]) && is_valid_mask_op(ein.src[1])) {
+                mask_op = &ein.src[1];
+            } else if (IsExecSrc(ein.src[1]) && is_valid_mask_op(ein.src[0])) {
+                mask_op = &ein.src[0];
+            }
+            if (mask_op == nullptr || liveness.live_out[b].Test(kSccBit)) {
+                if (stats != nullptr) {
+                    ++stats->rejected_exec_unbalanced;
+                }
+                return;
+            }
+            new_cond = is_zero_branch ? BranchCond::LaneFalse : BranchCond::LaneTrue;
+        } else if (ename == "S_ANDN2_B64" && IsExecDst(ein) && ein.src_count >= 2 &&
+                   IsExecSrc(ein.src[0]) && is_valid_mask_op(ein.src[1]) &&
+                   !liveness.live_out[b].Test(kSccBit)) {
+            new_cond = is_zero_branch ? BranchCond::LaneTrue : BranchCond::LaneFalse;
+        } else if (IsCmpx(ein) &&
+                   (ein.dst_count == 0 || ein.dst[0].field == OperandField::ExecLo) &&
+                   (blk.cond == BranchCond::Execz || blk.cond == BranchCond::Execnz)) {
+            new_cond = (blk.cond == BranchCond::Execz) ? BranchCond::LaneFalse
+                                                       : BranchCond::LaneTrue;
+        } else {
+            if (stats != nullptr) {
+                ++stats->rejected_exec_unbalanced;
+            }
+            return;
+        }
+
+        matched_exec_insts.insert(exec_idx);
+        branches.push_back(LiftedLoopBranch{b, exec_idx, new_cond});
+    }
+
+    if (branches.empty()) {
+        if (stats != nullptr) {
+            ++stats->rejected_shape;
+        }
+        return;
+    }
+
+    // Safety checks across all loop blocks (ignoring the matched EXEC-branch instructions).
+    RegMask defs_in_loop{};
+    bool has_wqm = false;
+    bool has_implicit_sample = false;
+
+    for (const u32 b : loop_blocks) {
+        if (b >= cfg.blocks.size()) {
+            continue;
+        }
+        const Block& blk = cfg.blocks[b];
+        for (u32 i = blk.begin_index; i <= blk.end_index && i < insts.size(); ++i) {
+            if (info.skip_inst[i] != 0 || matched_exec_insts.contains(i)) {
+                continue;
+            }
+            const Inst& inst = insts[i];
+            if (IsForbiddenCrossLane(inst)) {
+                if (stats != nullptr) {
+                    ++stats->rejected_cross_lane;
+                }
+                return;
+            }
+            if (ReadsRawExec(inst)) {
+                if (stats != nullptr) {
+                    ++stats->rejected_exec_read;
+                }
+                return;
+            }
+            if (WritesExec(inst) || info.demote_inst[i] != 0) {
+                if (stats != nullptr) {
+                    ++stats->rejected_exec_unbalanced;
+                }
+                return;
+            }
+            if (IsWqm(inst)) {
+                has_wqm = true;
+            }
+            if (IsImplicitLodSample(inst)) {
+                has_implicit_sample = true;
+            }
+            RegMask d, u;
+            InstScalarDefUse(inst, d, u);
+            if (d.Test(s_save) || d.Test(s_save + 1) || u.Test(s_save) || u.Test(s_save + 1)) {
+                if (stats != nullptr) {
+                    ++stats->rejected_exec_unbalanced;
+                }
+                return;
+            }
+            defs_in_loop.Or(d);
+        }
+    }
+
+    if (has_wqm && has_implicit_sample) {
+        if (stats != nullptr) {
+            ++stats->rejected_wqm_sample;
+        }
+        return;
+    }
+
+    for (const u32 b : loop_blocks) {
+        if (b >= cfg.blocks.size()) {
+            continue;
+        }
+        for (const Edge& edge : cfg.blocks[b].succ) {
+            if (edge.target == NoBlock || edge.target >= cfg.blocks.size() ||
+                loop_set.contains(edge.target)) {
+                continue;
+            }
+            RegMask live = liveness.live_in[edge.target];
+            if (edge.target == merge) {
+                live.Clear(s_save);
+                live.Clear(s_save + 1);
+            } else if (live.Test(s_save) || live.Test(s_save + 1)) {
+                if (stats != nullptr) {
+                    ++stats->rejected_exec_unbalanced;
+                }
+                return;
+            }
+            if (defs_in_loop.Overlaps(live)) {
+                if (stats != nullptr) {
+                    ++stats->rejected_live_out_sgpr;
+                }
+                return;
+            }
+        }
+    }
+
+    for (const LiftedLoopBranch& br : branches) {
+        info.block_branch_inst[br.block] = br.inst;
+        info.skip_inst[br.inst] = 1;
+        cfg.blocks[br.block].cond = br.cond;
+    }
+    if (header < info.lifted_loop_header.size()) {
+        info.lifted_loop_header[header] = 1;
+    }
+    if (!preheader_is_if) {
+        info.skip_inst[save_idx] = 1;
+        info.skip_inst[restore_idx] = 1;
+    }
+    if (stats != nullptr) {
+        ++stats->loop_lifted;
+    }
+}
+
 void LiftNode(Node& node, std::span<const Inst> insts, Program& cfg, const Liveness& liveness,
-              ExecLiftInfo& info, ExecLiftStats* stats, bool& cfg_changed) {
-    for (Node& child : node.children) {
-        LiftNode(child, insts, cfg, liveness, info, stats, cfg_changed);
+              ExecLiftInfo& info, ExecLiftStats* stats, bool& cfg_changed, bool lift_ifs,
+              bool lift_loops, u32 enclosing_if_header = NoBlock,
+              u32 enclosing_if_merge = NoBlock) {
+    if (node.kind == NodeKind::If && node.children.size() == 2 &&
+        (node.cond == BranchCond::Execz || node.cond == BranchCond::Scc0) &&
+        IsEmptyArm(node.children[0])) {
+        LiftNode(node.children[0], insts, cfg, liveness, info, stats, cfg_changed, lift_ifs,
+                 lift_loops);
+        LiftNode(node.children[1], insts, cfg, liveness, info, stats, cfg_changed, lift_ifs,
+                 lift_loops, node.block, node.merge);
+    } else {
+        for (Node& child : node.children) {
+            LiftNode(child, insts, cfg, liveness, info, stats, cfg_changed, lift_ifs, lift_loops);
+        }
+    }
+    if (node.kind == NodeKind::Loop && lift_loops) {
+        LiftLoop(node, insts, cfg, liveness, info, stats, lift_ifs, enclosing_if_header,
+                 enclosing_if_merge);
+        return;
+    }
+    if (!lift_ifs) {
+        return;
     }
     if (node.kind == NodeKind::Sequence) {
         // Recognize sibling fallthrough if/else:
@@ -1204,22 +1611,23 @@ bool LiftEarlyDemotes(std::span<const Inst> insts, Program& cfg, const LoopInfo&
 
 void LiftStructuredExec(std::span<const Inst> insts, Program& cfg, Dominators& dominators,
                         const LoopInfo& loops, Tree& tree, ExecLiftInfo& out,
-                        ExecLiftStats* stats) {
+                        ExecLiftStats* stats, bool lift_ifs, bool lift_loops) {
     out.skip_inst.assign(insts.size(), 0);
     out.demote_inst.assign(insts.size(), 0);
     out.block_branch_inst.assign(cfg.blocks.size(), NoBlock);
+    out.lifted_loop_header.assign(cfg.blocks.size(), 0);
     if (tree.fallback) {
         return;
     }
 
     const Liveness liveness = ComputeScalarLiveness(insts, cfg);
     bool cfg_changed = false;
-    LiftNode(tree.root, insts, cfg, liveness, out, stats, cfg_changed);
+    LiftNode(tree.root, insts, cfg, liveness, out, stats, cfg_changed, lift_ifs, lift_loops);
     if (cfg_changed) {
         (void)ComputeDominators(cfg, dominators);
     }
     AnalyzeExec(insts, cfg, nullptr, out.skip_inst, out.demote_inst);
-    if (LiftEarlyDemotes(insts, cfg, loops, tree, liveness, out, stats)) {
+    if (lift_ifs && LiftEarlyDemotes(insts, cfg, loops, tree, liveness, out, stats)) {
         (void)ComputeDominators(cfg, dominators);
     }
     AnalyzeExec(insts, cfg, nullptr, out.skip_inst, out.demote_inst);

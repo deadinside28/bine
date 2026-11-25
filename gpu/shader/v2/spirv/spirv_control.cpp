@@ -394,6 +394,7 @@ bool Builder::CollectControl(const Cfg::Node& node) {
         continue_labels_[node.header] = loop.continue_label;
         controls_[node.header].loop_header = node.header;
         bool memory_guard = false;
+        bool has_lane_region = false;
         const u32 ir = ir_of_cfg_[node.header];
         if (ir != Ir::NoBlock) {
             for (const auto& inst : program_.blocks[ir].insts) {
@@ -402,6 +403,9 @@ bool Builder::CollectControl(const Cfg::Node& node) {
                      program_.mem[inst.imm].exec_arg != Ir::NoArg) ||
                     inst.op == Ir::Op::Demote) {
                     memory_guard = true;
+                }
+                if (inst.op == Ir::Op::LaneRegionBegin) {
+                    has_lane_region = true;
                 }
             }
         }
@@ -413,7 +417,7 @@ bool Builder::CollectControl(const Cfg::Node& node) {
         const bool ready_inline_read =
             ready_ != nullptr && ready_->ReadsRealData() &&
             (ready_->page_cache || ready_->srt_direct);
-        if ((SplitComputeWave() || memory_guard || ready_inline_read) &&
+        if ((SplitComputeWave() || memory_guard || ready_inline_read || has_lane_region) &&
             controls_[node.header].loop_body_label.value == 0) {
             // Rendezvous loops and memory EXEC guards need their own merge. Keep them inside
             // the guest loop without moving its OpLoopMerge off the back-edge target. An If

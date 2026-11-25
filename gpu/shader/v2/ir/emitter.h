@@ -65,7 +65,8 @@ public:
     void TranslateInstruction(const GcnV2::Inst& inst);
     void TranslateScalar(const GcnV2::Inst& inst);
     void TranslateVector(const GcnV2::Inst& inst);
-    void TranslateVopc(const GcnV2::Inst& inst, bool demote = false);
+    void TranslateVopc(const GcnV2::Inst& inst, bool demote = false,
+                       u32* branch_cond_out = nullptr);
     void TranslateDemote(const GcnV2::Inst& inst);
 
     // --- typed memory, export and interpolation (gpu/shader/v2/mem/) -------------------

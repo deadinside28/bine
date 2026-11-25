@@ -286,17 +286,36 @@ void Emitter::RenameBlock(u32 cfg_block) {
     // A loop header keeps the block's merge instruction (OpLoopMerge) after its instructions;
     // moving the terminator into a region's merge block would leave the back edge without a
     // loop header (spirv-val: "back-edges can only be formed between a block and a loop
-    // header"). The stretch keeps its deferred selects there.
+    // header"). Lifted loop headers split the OpLoopMerge into a pre-body label in
+    // spirv_control.cpp so lane regions are safe there; unlifted headers keep deferred selects.
+    const bool lifted_loop =
+        exec_lifts != nullptr && cfg_block < exec_lifts->lifted_loop_header.size() &&
+        exec_lifts->lifted_loop_header[cfg_block] != 0;
     const bool regions = defer_lane_select && LaneRegionsEnabled() &&
-                         !BlockIsLoopHeader(cfg, dominators, cfg_block);
+                         (!BlockIsLoopHeader(cfg, dominators, cfg_block) || lifted_loop);
     for (u32 i = machine_block.begin_index; i <= machine_block.end_index && i < insts.size();
          ++i) {
         current_pc = i < cfg.index_to_pc.size() ? cfg.index_to_pc[i] : 0;
         if (exec_lifts != nullptr) {
             if (cfg_block < exec_lifts->block_branch_inst.size() &&
                 exec_lifts->block_branch_inst[cfg_block] == i) {
-                const u32 mask = ReadSrc(insts[i], 0, Type::B64);
-                ir_block.branch_cond = Emit(Op::LaneMask, Type::U1, false, {mask});
+                if (defer_lane_select) {
+                    flush_deferred();
+                }
+                const std::string_view bname = insts[i].name ? insts[i].name : "";
+                if (bname.starts_with("V_CMPX") || bname.starts_with("V_CMPSX")) {
+                    TranslateVopc(insts[i], false, &ir_block.branch_cond);
+                } else {
+                    u32 mask_src = 0;
+                    if (bname == "S_ANDN2_B64") {
+                        mask_src = 1;
+                    } else if (bname == "S_AND_B64" && insts[i].src_count >= 2 &&
+                               insts[i].src[0].field == OperandField::ExecLo) {
+                        mask_src = 1;
+                    }
+                    const u32 mask = ReadSrc(insts[i], mask_src, Type::B64);
+                    ir_block.branch_cond = Emit(Op::LaneMask, Type::U1, false, {mask});
+                }
                 continue;
             }
             if (i < exec_lifts->skip_inst.size() && exec_lifts->skip_inst[i] != 0) {
