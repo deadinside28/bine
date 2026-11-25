@@ -150,6 +150,9 @@ struct ReadyInfo {
     /// BB_V2_READY_TYPED_LAZY_WINDOW: a typed element's 8-dword window is decoded only in the
     /// page-table arm, so a flat hit skips it. Off keeps the window decoded on both arms.
     bool typed_lazy_window = false;
+    /// BB_V2_READY_NESTED_SRT: resolve 2nd-level nested SRTs (ud -> SRT1 -> SRT2 -> V#/CB) and
+    /// extra flat V# slots (8..15) from the extended flat row.
+    bool nested_srt = false;
     /// True while the module's reads return real guest data (cost 0 or the hash-only 3).
     [[nodiscard]] bool ReadsRealData() const { return cost == 0 || cost == 3; }
 };
