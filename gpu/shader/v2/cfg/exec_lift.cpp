@@ -235,17 +235,7 @@ void InstScalarDefUse(const Inst& inst, RegMask& defs, RegMask& uses) {
     if (inst.encoding == Encoding::DS) {
         uses.Set(kM0Bit);
     }
-    if (name.starts_with("S_ADD_") || name.starts_with("S_SUB_") ||
-        name.starts_with("S_ADDC_") || name.starts_with("S_SUBB_") ||
-        name.starts_with("S_AND_") || name.starts_with("S_OR_") ||
-        name.starts_with("S_XOR_") || name.starts_with("S_NAND_") ||
-        name.starts_with("S_NOR_") || name.starts_with("S_XNOR_") ||
-        name.starts_with("S_ANDN2_") || name.starts_with("S_ORN2_") ||
-        name.starts_with("S_CMP_") || name.starts_with("S_BITCMP") ||
-        name.starts_with("S_ABS_") || name.starts_with("S_BCNT") ||
-        name.starts_with("S_LSHL") || name.starts_with("S_LSHR") ||
-        name.starts_with("S_ASHR") || name.starts_with("S_BFE") ||
-        name.starts_with("S_ABSDIFF") || IsSaveExec(inst)) {
+    if (Ir::WritesScc(inst) || IsSaveExec(inst)) {
         defs.Set(kSccBit);
     }
 }
@@ -444,22 +434,39 @@ bool InstUsesVgpr(const Inst& inst, u32 vreg) {
     return false;
 }
 
-/// Checks if a VGPR `vreg` may be live on entry to `target_blocks` (conservative: true if read
-/// anywhere in `target_blocks` before a definite overwrite in the same block).
+/// Checks if a VGPR `vreg` may be live on entry to `taken_entries` by traversing reachable CFG
+/// blocks (stopping along a path if `vreg` is overwritten before any use in a block).
 bool VgprMayBeLiveIn(std::span<const Inst> insts, const Program& cfg,
-                     const std::vector<u32>& target_blocks, u32 vreg) {
-    for (const u32 b : target_blocks) {
-        if (b >= cfg.blocks.size()) {
-            continue;
+                     const std::vector<u32>& taken_entries, u32 vreg) {
+    std::vector<u8> visited(cfg.blocks.size(), 0);
+    std::vector<u32> work;
+    for (const u32 entry : taken_entries) {
+        if (entry < cfg.blocks.size() && visited[entry] == 0) {
+            visited[entry] = 1;
+            work.push_back(entry);
         }
+    }
+    while (!work.empty()) {
+        const u32 b = work.back();
+        work.pop_back();
         const Block& blk = cfg.blocks[b];
+        bool killed = false;
         for (u32 i = blk.begin_index; i <= blk.end_index && i < insts.size(); ++i) {
             if (InstUsesVgpr(insts[i], vreg)) {
                 return true;
             }
             if (insts[i].dst_count != 0 && insts[i].dst[0].field == OperandField::VectorGPR &&
                 insts[i].dst[0].code == vreg && !WritesNonVgpr(insts[i])) {
+                killed = true;
                 break;
+            }
+        }
+        if (!killed) {
+            for (const Edge& e : blk.succ) {
+                if (e.target < cfg.blocks.size() && visited[e.target] == 0) {
+                    visited[e.target] = 1;
+                    work.push_back(e.target);
+                }
             }
         }
     }
@@ -748,21 +755,31 @@ void LiftNode(Node& node, std::span<const Inst> insts, Program& cfg, const Liven
                 cfg.blocks[header].succ.size() != 2) {
                 continue;
             }
-            u32 xor_idx = NoBlock;
-            if (!MatchSiblingElseHeader(else_blk, second_if, insts, cfg, header, else_hdr, 0,
-                                        info, xor_idx)) {
-                // Note: s_save not known yet; check with FindSaveExecInHeader first.
-            }
-            std::vector<u32> taken_blocks{else_hdr};
+            std::vector<u32> taken_entries{else_hdr};
             u32 s_save = 0;
             const u32 saveexec_idx = FindSaveExecInHeader(
-                insts, cfg, cfg.blocks[header], info, taken_blocks,
+                insts, cfg, cfg.blocks[header], info, taken_entries,
                 first_if.cond == BranchCond::Scc0, s_save);
             if (saveexec_idx == NoBlock) {
                 continue;
             }
+            u32 xor_idx = NoBlock;
             if (!MatchSiblingElseHeader(else_blk, second_if, insts, cfg, header, else_hdr,
                                         s_save, info, xor_idx)) {
+                continue;
+            }
+            std::vector<u32> then_blocks;
+            CollectNodeBlocks(first_if.children[1], then_blocks);
+            // Every predecessor of else_hdr must be either `header` or inside `then_blocks`.
+            bool external_pred = false;
+            for (const u32 p : cfg.blocks[else_hdr].pred) {
+                if (p != header &&
+                    std::find(then_blocks.begin(), then_blocks.end(), p) == then_blocks.end()) {
+                    external_pred = true;
+                    break;
+                }
+            }
+            if (external_pred) {
                 continue;
             }
             const u32 merge = second_if.merge;
@@ -785,8 +802,6 @@ void LiftNode(Node& node, std::span<const Inst> insts, Program& cfg, const Liven
                     continue;
                 }
             }
-            std::vector<u32> then_blocks;
-            CollectNodeBlocks(first_if.children[1], then_blocks);
             std::vector<u32> else_blocks{else_hdr};
             CollectNodeBlocks(second_if.children[1], else_blocks);
             bool has_wqm = false;
@@ -994,6 +1009,7 @@ void LiftNode(Node& node, std::span<const Inst> insts, Program& cfg, const Liven
         }
         Node else_body = std::move(node.children[0].children[1].children[1]);
         node.children[0].children[1] = std::move(else_body);
+        cfg_changed = true;
         if (stats != nullptr) {
             ++stats->if_else_lifted;
         }
@@ -1038,22 +1054,58 @@ bool IsTopLevelKillWrite(const Inst& inst) {
            inst.src_count >= 2 && IsExecSrc(inst.src[0]);
 }
 
-void RemoveKillBranchInTree(Node& node, u32 block_id) {
+bool RemoveKillBranchInTree(Node& node, u32 block_id) {
     for (size_t i = 0; i < node.children.size(); ++i) {
         Node& child = node.children[i];
         if (child.kind == NodeKind::If && child.block == block_id && child.children.size() == 2) {
             Node kept = std::move(child.children[1]);
             child = std::move(kept);
+            return true;
         }
-        RemoveKillBranchInTree(child, block_id);
+        if (RemoveKillBranchInTree(child, block_id)) {
+            return true;
+        }
     }
+    return false;
 }
 
-void LiftEarlyDemotes(std::span<const Inst> insts, Program& cfg, const LoopInfo& loops,
+bool SubsequentHelperLanesSafe(std::span<const Inst> insts, const Program& cfg, u32 start_block,
+                                 u32 after_inst, const ExecLiftInfo& info) {
+    std::vector<u8> visited(cfg.blocks.size(), 0);
+    std::vector<u32> work{start_block};
+    visited[start_block] = 1;
+    while (!work.empty()) {
+        const u32 b = work.back();
+        work.pop_back();
+        const Block& blk = cfg.blocks[b];
+        const u32 begin = (b == start_block) ? (after_inst + 1) : blk.begin_index;
+        for (u32 i = begin; i <= blk.end_index && i < insts.size(); ++i) {
+            if (info.skip_inst[i] != 0) {
+                continue;
+            }
+            const Inst& inst = insts[i];
+            const std::string_view name = inst.name ? inst.name : "";
+            if (IsForbiddenCrossLane(inst) || ReadsRawExec(inst) ||
+                name == "S_CBRANCH_VCCZ" || name == "S_CBRANCH_VCCNZ" ||
+                name.starts_with("S_BCNT1") || name.starts_with("S_FF1")) {
+                return false;
+            }
+        }
+        for (const Edge& e : blk.succ) {
+            if (e.target < cfg.blocks.size() && visited[e.target] == 0) {
+                visited[e.target] = 1;
+                work.push_back(e.target);
+            }
+        }
+    }
+    return true;
+}
+
+bool LiftEarlyDemotes(std::span<const Inst> insts, Program& cfg, const LoopInfo& loops,
                       Tree& tree, const Liveness& liveness, ExecLiftInfo& info,
                       ExecLiftStats* stats) {
     if (!HasFragmentExport(insts)) {
-        return;
+        return false;
     }
     // Never lift demote if EXEC is ever restored in the program (conservative against restore
     // reviving killed lanes).
@@ -1063,14 +1115,15 @@ void LiftEarlyDemotes(std::span<const Inst> insts, Program& cfg, const LoopInfo&
         }
         const Inst& inst = insts[i];
         if (IsSaveExec(inst)) {
-            return;
+            return false;
         }
         const std::string_view name = inst.name ? inst.name : "";
         if ((name == "S_OR_B64" || name == "S_MOV_B64") && IsExecDst(inst)) {
-            return;
+            return false;
         }
     }
 
+    bool demote_cfg_changed = false;
     for (u32 b = 0; b < cfg.blocks.size(); ++b) {
         if (!cfg.IsReachable(b) || loops.IsHeader(b)) {
             continue;
@@ -1112,12 +1165,18 @@ void LiftEarlyDemotes(std::span<const Inst> insts, Program& cfg, const LoopInfo&
         if (!IsCmpx(insts[kill_idx]) && liveness.live_out[b].Test(kSccBit)) {
             continue;
         }
+        if (!SubsequentHelperLanesSafe(insts, cfg, b, kill_idx, info)) {
+            continue;
+        }
 
         if (blk.cond == BranchCond::Execz && blk.succ.size() == 2) {
             const u32 kill_target = blk.succ[0].target;
             const u32 keep_target = blk.succ[1].target;
             if (kill_target >= cfg.blocks.size() || !IsPureKillBlock(insts, cfg.blocks[kill_target]) ||
                 cfg.blocks[kill_target].pred.size() != 1) {
+                continue;
+            }
+            if (!RemoveKillBranchInTree(tree.root, b)) {
                 continue;
             }
             info.demote_inst[kill_idx] = 1;
@@ -1127,7 +1186,7 @@ void LiftEarlyDemotes(std::span<const Inst> insts, Program& cfg, const LoopInfo&
             cfg.blocks[kill_target].pred.clear();
             cfg.blocks[kill_target].unreachable = true;
             ++cfg.unreachable_blocks;
-            RemoveKillBranchInTree(tree.root, b);
+            demote_cfg_changed = true;
             if (stats != nullptr) {
                 ++stats->demote_lifted;
             }
@@ -1138,6 +1197,7 @@ void LiftEarlyDemotes(std::span<const Inst> insts, Program& cfg, const LoopInfo&
             }
         }
     }
+    return demote_cfg_changed;
 }
 
 } // namespace
@@ -1159,7 +1219,9 @@ void LiftStructuredExec(std::span<const Inst> insts, Program& cfg, Dominators& d
         (void)ComputeDominators(cfg, dominators);
     }
     AnalyzeExec(insts, cfg, nullptr, out.skip_inst, out.demote_inst);
-    LiftEarlyDemotes(insts, cfg, loops, tree, liveness, out, stats);
+    if (LiftEarlyDemotes(insts, cfg, loops, tree, liveness, out, stats)) {
+        (void)ComputeDominators(cfg, dominators);
+    }
     AnalyzeExec(insts, cfg, nullptr, out.skip_inst, out.demote_inst);
 }
 
