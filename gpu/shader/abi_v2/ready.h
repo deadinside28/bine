@@ -109,6 +109,9 @@ static_assert(sizeof(ReadyPushData) == ReadyFlatPushBytes);
 /// V# slot whose tag does not match the instruction's sharp keep the page-table reader.
 inline constexpr u32 ReadyFlatRootsPerStage = 16;
 inline constexpr u32 ReadyFlatVSharpSlots = 8;
+inline constexpr u32 ReadyFlatVSharpExtSlots = 8;
+inline constexpr u32 ReadyFlatTotalVSharpSlots = ReadyFlatVSharpSlots + ReadyFlatVSharpExtSlots;
+inline constexpr u32 ReadyFlatNestedSrtSlots = 8;
 
 /// One dense V# slot of a stage: the resolved device address of the sharp's guest base plus the
 /// two words the module compares the instruction's own sharp against. d1_tag carries the low 8
@@ -184,6 +187,20 @@ struct alignas(64) ReadyMultiStageFlatArgs {
 };
 static_assert(offsetof(ReadyMultiStageFlatArgs, aux) == sizeof(ReadyFlatArgs));
 static_assert(sizeof(ReadyMultiStageFlatArgs) == 1664);
+
+/// BB_V2_READY_NESTED_SRT: extended flat block appended to the row when enabled. Carries
+/// V# slots 8..15 and 2nd-level nested SRT BDAs (0..7) for VS and PS.
+struct ReadyFlatExtArgs {
+    std::array<ReadyFlatBufferSlot, ReadyFlatVSharpExtSlots> vs_vsharp_ext{}; ///< +0   (128 B)
+    std::array<ReadyFlatBufferSlot, ReadyFlatVSharpExtSlots> ps_vsharp_ext{}; ///< +128 (128 B)
+    std::array<u64, ReadyFlatNestedSrtSlots> vs_nested_bda{};                 ///< +256 (64 B)
+    std::array<u64, ReadyFlatNestedSrtSlots> ps_nested_bda{};                 ///< +320 (64 B)
+};
+static_assert(offsetof(ReadyFlatExtArgs, vs_vsharp_ext) == 0);
+static_assert(offsetof(ReadyFlatExtArgs, ps_vsharp_ext) == 128);
+static_assert(offsetof(ReadyFlatExtArgs, vs_nested_bda) == 256);
+static_assert(offsetof(ReadyFlatExtArgs, ps_nested_bda) == 320);
+static_assert(sizeof(ReadyFlatExtArgs) == 384);
 
 [[nodiscard]] constexpr u32 ReadyAuxBaseOffset(u32 aux_slot) noexcept {
     return u32(sizeof(ReadyFlatArgs)) + aux_slot * u32(sizeof(ReadyAuxStageArgs));

@@ -94,7 +94,8 @@ namespace {
 /// descriptor: the post operation only changes sampler state that lives in that one word.
 bool SameReference(const Origin& first, const Origin& next) {
     if (first.kind != next.kind || first.root != next.root || first.offset != next.offset ||
-        first.value != next.value || first.table != next.table) {
+        first.value != next.value || first.table != next.table ||
+        first.nested_table != next.nested_table || first.ptr_offset != next.ptr_offset) {
         return false;
     }
     if (first.modified == next.modified && first.patch == next.patch &&
@@ -468,10 +469,43 @@ Origin Tracer::TraceImpl(u32 value) {
             delta += u32(offset_bits);
         }
         if (base.kind == RefKind::UserData) {
-            base.offset += delta;
-            // The address SGPR points at a constant table bound at 16384 + root, not at a
-            // value inside the user-data block.
-            base.table = true;
+            if (base.nested_table) {
+                return Dynamic(DynamicReason::Chain); // 3rd-level SRT is not traced
+            }
+            if (base.table) {
+                // 2nd-level SRT: ud[root] -> SRT1[ptr_offset] -> SRT2[delta]. Verify the high
+                // 32 bits of Make64(lo, hi) come from SRT1[ptr_offset + 4] when Make64 is present.
+                u32 addr_val = arg(mem.address_arg);
+                for (u32 d = 0; d < 16 && addr_val != Ir::NoValue && addr_val < program.values.size();
+                     ++d) {
+                    const Ir::ValueInfo& ai = program.Value(addr_val);
+                    if (ai.kind != ValueKind::Inst || ai.block == Ir::NoBlock) {
+                        break;
+                    }
+                    const Ir::Inst& ainst = program.blocks[ai.block].insts[ai.index];
+                    if ((ainst.op == Op::Copy || ainst.op == Op::Bitcast) &&
+                        !program.Args(ainst).empty()) {
+                        addr_val = program.Args(ainst)[0];
+                    } else if (ainst.op == Op::Make64 && program.Args(ainst).size() == 2) {
+                        const Origin hi = Trace(program.Args(ainst)[1]);
+                        if (hi.kind != RefKind::UserData || !hi.table || hi.nested_table ||
+                            hi.root != base.root || hi.offset != base.offset + 4u) {
+                            return Dynamic(DynamicReason::Chain);
+                        }
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+                base.nested_table = true;
+                base.ptr_offset = base.offset;
+                base.offset = delta;
+            } else {
+                base.offset += delta;
+                // The address SGPR points at a constant table bound at 16384 + root, not at a
+                // value inside the user-data block.
+                base.table = true;
+            }
         } else if (base.kind == RefKind::Immediate) {
             // The address is a 64-bit constant here; keep the upper half (two pointers that
             // differ above 4 GiB must not merge into one constant resource).

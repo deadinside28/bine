@@ -81,6 +81,8 @@ Resource* AddTraced(Plan& plan, ResourceKind kind, const Origin& origin,
         sources[i].benign_ops = details[i].benign_ops;
         sources[i].patch = details[i].patch;
         sources[i].table = details[i].table;
+        sources[i].nested_table = details[i].nested_table;
+        sources[i].ptr_offset = details[i].ptr_offset;
         all_immediate = all_immediate && details[i].kind == RefKind::Immediate;
     }
     if (count == 0) {
@@ -93,6 +95,8 @@ Resource* AddTraced(Plan& plan, ResourceKind kind, const Origin& origin,
         sources[0].benign_ops = origin.benign_ops;
         sources[0].patch = origin.patch;
         sources[0].table = origin.table;
+        sources[0].nested_table = origin.nested_table;
+        sources[0].ptr_offset = origin.ptr_offset;
         all_immediate = origin.kind == RefKind::Immediate;
     }
     const u8 source_count = u8(count == 0 ? 1 : count);

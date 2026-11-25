@@ -55,13 +55,16 @@ struct Origin {
     u32 sampler_edits = 0; ///< SamplerEdit bits seen in the chain (S# dword 0 rewrites)
     u32 benign_ops = 0;    ///< of `modified`, how many are recognized sampler edits
     bool table = false; ///< root is a constant-table pointer, not a direct user-data SGPR
+    bool nested_table = false; ///< 2nd-level SRT: *(*(ud[root] + ptr_offset) + offset)
+    u32 ptr_offset = 0;        ///< byte offset in SRT1 of the 64-bit SRT2 pointer
     DynamicReason reason = DynamicReason::None;
 
     [[nodiscard]] bool operator==(const Origin& other) const noexcept {
         return kind == other.kind && root == other.root && offset == other.offset &&
                value == other.value && modified == other.modified && patch == other.patch &&
                sampler_edits == other.sampler_edits && benign_ops == other.benign_ops &&
-               table == other.table && reason == other.reason;
+               table == other.table && nested_table == other.nested_table &&
+               ptr_offset == other.ptr_offset && reason == other.reason;
     }
 };
 

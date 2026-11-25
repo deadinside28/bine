@@ -424,7 +424,7 @@ Sirit::Id Builder::ReadyRowBdaInline() {
     const auto draw_word = ReadyCompactWord(12);
     const auto draw = module_.OpUConvert(u64_type, draw_word);
     const auto stride = ConstU64(Shader::AbiV2::ReadyGpuRowBytes(
-        ready_ != nullptr && ready_->multistage));
+        ready_ != nullptr && ready_->multistage, ready_ != nullptr && ready_->nested_srt));
     const auto offset = module_.OpIMul(u64_type, draw, stride);
     const auto row = module_.OpIAdd(u64_type, base, offset);
     // ReadyCompactNoRow names no row, and a zero base means no row buffer was pushed: every
@@ -1217,6 +1217,12 @@ std::array<Sirit::Id, 8> Builder::ReadySrtWords(const Ir::Inst& inst, const Ir::
             if (root >= 0) {
                 return ReadyRootWords(u32(root), offset_bits, words, address, uniform);
             }
+            if (ready_->nested_srt) {
+                const int nested = ReadyNestedSrtIndex(inst, mem);
+                if (nested >= 0) {
+                    return ReadyNestedWords(u32(nested), offset_bits, words, address, uniform);
+                }
+            }
         }
     }
     return ReadyReadWide(address, words, uniform);
@@ -1247,6 +1253,12 @@ Sirit::Id Builder::ReadyLoad(const Ir::Inst& inst, const Ir::MemInfo& mem,
                 const int root = ReadyRootIndex(inst, mem);
                 if (root >= 0) {
                     return ReadyRootWord(u32(root), offset_bits, address, uniform);
+                }
+                if (ready_->nested_srt) {
+                    const int nested = ReadyNestedSrtIndex(inst, mem);
+                    if (nested >= 0) {
+                        return ReadyNestedWord(u32(nested), offset_bits, address, uniform);
+                    }
                 }
             }
         }

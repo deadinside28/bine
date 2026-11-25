@@ -90,8 +90,11 @@ inline constexpr u32 ReadyFlatPullAttrRowOffsetMulti = offsetof(ReadyGpuMultiDra
     return multistage ? ReadyFlatPullAttrRowOffsetMulti : ReadyFlatPullAttrRowOffsetSingle;
 }
 
-[[nodiscard]] constexpr u32 ReadyGpuRowBytes(bool multistage) noexcept {
+[[nodiscard]] constexpr u32 ReadyGpuRowExtOffset(bool multistage) noexcept {
     return multistage ? u32(sizeof(ReadyGpuMultiDrawRow)) : u32(sizeof(ReadyGpuDrawRow));
+}
+[[nodiscard]] constexpr u32 ReadyGpuRowBytes(bool multistage, bool nested_srt = false) noexcept {
+    return ReadyGpuRowExtOffset(multistage) + (nested_srt ? u32(sizeof(ReadyFlatExtArgs)) : 0u);
 }
 [[nodiscard]] constexpr u32 ReadyGpuRowVsUdOffset(bool multistage) noexcept {
     return multistage ? u32(offsetof(ReadyGpuMultiDrawRow, vs_ud))
@@ -153,6 +156,8 @@ inline constexpr u32 ReadyGpuPrepPlanMultistage = 1u << 0;
 /// BB_V2_READY_TYPED_HW: the prep resolves the VS's pulled attributes (ReadyGpuPrepPull) and
 /// keeps V# element spans to a bounded prefix instead of refusing a large or non-contiguous V#.
 inline constexpr u32 ReadyGpuPrepPlanTypedHw = 1u << 1;
+/// BB_V2_READY_NESTED_SRT: the prep resolves 2nd-level nested SRTs and V# slots 8..15.
+inline constexpr u32 ReadyGpuPrepPlanNestedSrt = 1u << 2;
 /// The contiguous prefix the prep (and the CPU row) resolves for one V# / pulled attribute.
 /// Reads past it keep the page-table reader; a small window keeps the prep's page walk bounded.
 inline constexpr u32 ReadyGpuPrepTypedHwPrefixBytes = 1u << 20;
@@ -198,7 +203,32 @@ struct ReadyGpuPrepPull {
 };
 static_assert(sizeof(ReadyGpuPrepPull) == 2 * sizeof(u32) + ReadyGpuPrepMaxPulled * 2 * sizeof(u32));
 
-/// The whole plan. Plans live in one persistent host-visible buffer at a fixed 16 KiB stride so
+/// BB_V2_READY_NESTED_SRT: per-stage 2nd-level SRT pointer metadata and extra V# slots (8..15).
+struct ReadyGpuPrepNestedSrtEntry {
+    u32 root = 0;
+    u32 ptr_offset = 0;
+    u32 bytes = 0;
+};
+static_assert(sizeof(ReadyGpuPrepNestedSrtEntry) == 12);
+
+struct ReadyGpuPrepNestedDesc {
+    u32 nested_mask = 0;
+    std::array<u32, ReadyGpuPrepResolveWords> ptr_offset{};
+};
+static_assert(sizeof(ReadyGpuPrepNestedDesc) == 36);
+
+struct ReadyGpuPrepStageExt {
+    u32 vsharp_ext_count = 0;
+    u32 nested_srt_count = 0;
+    std::array<ReadyGpuPrepVSharp, ReadyFlatVSharpExtSlots> vsharp_ext{};
+    std::array<ReadyGpuPrepNestedSrtEntry, ReadyFlatNestedSrtSlots> nested_srt{};
+    std::array<ReadyGpuPrepNestedDesc, ReadyFlatTotalVSharpSlots> vsharp_nested{};
+    std::array<ReadyGpuPrepNestedDesc, ReadyGpuPrepMaxIndices> image_nested{};
+    std::array<ReadyGpuPrepNestedDesc, ReadyGpuPrepMaxIndices> sampler_nested{};
+};
+static_assert(sizeof(ReadyGpuPrepStageExt) == 2120);
+
+/// The whole plan. Plans live in one persistent host-visible buffer at a fixed 24 KiB stride so
 /// a plan id is an array index the compute shader can scale without a table.
 struct alignas(64) ReadyGpuPrepPlan {
     u32 version = ReadyGpuPrepPlanVersion;
@@ -207,9 +237,12 @@ struct alignas(64) ReadyGpuPrepPlan {
     u32 stage_mask = 0; ///< bits u32(Shader::SwStage) of the stages the plan fills
     std::array<ReadyGpuPrepStage, ReadyGpuPrepMaxStages> stages{};
     ReadyGpuPrepPull pull{};
+    /// BB_V2_READY_NESTED_SRT: [0] = Vertex, [1] = Fragment.
+    std::array<ReadyGpuPrepStageExt, 2> ext{};
 };
-static_assert(sizeof(ReadyGpuPrepPlan) <= 16384);
-inline constexpr u32 ReadyGpuPrepPlanStride = 16384;
+static_assert(sizeof(ReadyGpuPrepPlan) <= 24576);
+static_assert(offsetof(ReadyGpuPrepPlan, ext) == 14428);
+inline constexpr u32 ReadyGpuPrepPlanStride = 24576;
 
 /// Offsets the compute shader mirrors with layout(offset): the plan's stage array and the row's
 /// image/sampler halves. Everything else is reached through the named structs.
