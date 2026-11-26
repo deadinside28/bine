@@ -441,7 +441,7 @@ Sirit::Id Builder::ReadyRowWord(u32 byte_offset) {
     const auto b1 = T(Basic::Bool);
     const auto u64_type = T(Basic::U64);
     const auto row = module_.OpLoad(u64_type, ready_row_bda_var_);
-    const auto zero = ReadyPointer(ReadyPushWord(8), ReadyPushWord(9));
+    const auto zero = ReadyZeroBda();
     const auto valid = module_.OpINotEqual(b1, row, ConstU64(0));
     const auto address = module_.OpSelect(
         u64_type, valid, module_.OpIAdd(u64_type, row, ConstU64(byte_offset)), zero);
@@ -451,6 +451,13 @@ Sirit::Id Builder::ReadyRowWord(u32 byte_offset) {
         value = ReadyBroadcast(value);
     }
     return value;
+}
+
+Sirit::Id Builder::ReadyZeroBda() {
+    if (ready_ != nullptr && ready_->slim_6mrt && ready_zero_bda_var_.value != 0) {
+        return module_.OpLoad(T(Basic::U64), ready_zero_bda_var_);
+    }
+    return ReadyPointer(ReadyPushWord(8), ReadyPushWord(9));
 }
 
 Sirit::Id Builder::ReadyPointer(Sirit::Id low, Sirit::Id high) {
@@ -1334,8 +1341,12 @@ Sirit::Id Builder::ReadyLoad(const Ir::Inst& inst, const Ir::MemInfo& mem,
                                     u32_type, module_.OpIEqual(T(Basic::Bool), stride, ConstU32(0)),
                                     records, module_.OpIMul(u32_type, records, stride));
                             }();
+    const bool slim_flat_only =
+        ready_->slim_6mrt && ready_->flat_only && !ready_->verify && flat_ordinal >= 0;
     const auto end_bytes =
-        module_.OpIAdd(u64_type, module_.OpUConvert(u64_type, offset), ConstU64(bytes));
+        slim_flat_only
+            ? Sirit::Id{}
+            : module_.OpIAdd(u64_type, module_.OpUConvert(u64_type, offset), ConstU64(bytes));
     Sirit::Id in_range{};
     Sirit::Id base{};
     Sirit::Id address{};
@@ -1365,15 +1376,26 @@ Sirit::Id Builder::ReadyLoad(const Ir::Inst& inst, const Ir::MemInfo& mem,
             const auto aligned = module_.OpIEqual(
                 T(Basic::Bool), module_.OpBitwiseAnd(u64_type, flat_address, ConstU64(3)),
                 ConstU64(0));
-            const auto bounds_ok = ready_->flat_cache
-                                       ? module_.OpULessThanEqual(
-                                             T(Basic::Bool), end_bytes,
-                                             ReadyEffectiveSize64(size, flat_max))
-                                       : module_.OpLogicalAnd(
-                                             T(Basic::Bool), in_range,
-                                             module_.OpULessThanEqual(
-                                                 T(Basic::Bool), end_bytes,
-                                                 module_.OpUConvert(u64_type, flat_max)));
+            Sirit::Id bounds_ok{};
+            if (slim_flat_only) {
+                const auto b1 = T(Basic::Bool);
+                const auto eff = module_.OpSelect(
+                    u32_type, module_.OpULessThan(b1, size, flat_max), size, flat_max);
+                bounds_ok = module_.OpLogicalAnd(
+                    b1, module_.OpUGreaterThanEqual(b1, eff, ConstU32(bytes)),
+                    module_.OpULessThanEqual(b1, offset,
+                                             module_.OpISub(u32_type, eff, ConstU32(bytes))));
+            } else {
+                bounds_ok = ready_->flat_cache
+                                ? module_.OpULessThanEqual(
+                                      T(Basic::Bool), end_bytes,
+                                      ReadyEffectiveSize64(size, flat_max))
+                                : module_.OpLogicalAnd(
+                                      T(Basic::Bool), in_range,
+                                      module_.OpULessThanEqual(
+                                          T(Basic::Bool), end_bytes,
+                                          module_.OpUConvert(u64_type, flat_max)));
+            }
             if (flat_nonzero.value == 0) {
                 flat_nonzero = module_.OpINotEqual(T(Basic::Bool), flat, ConstU64(0));
             }
@@ -1390,7 +1412,7 @@ Sirit::Id Builder::ReadyLoad(const Ir::Inst& inst, const Ir::MemInfo& mem,
             if (ready_->flat_only) {
                 // flat_ok already carries the sharp's range, the CPU-resolved span and
                 // 4-byte alignment; a failed check reads the zero page at offset 0.
-                const auto zero = ReadyPointer(ReadyPushWord(8), ReadyPushWord(9));
+                const auto zero = ReadyZeroBda();
                 const auto safe = module_.OpSelect(u64_type, flat_ok, flat_address, zero);
                 auto value = ReadyBdaLoad(u32_type, safe, 4u);
                 if (uniform) {

@@ -177,6 +177,10 @@ void Builder::DeclareReadyFlat() {
         ready_row_bda_var_ = module_.AddLocalVariable(Ptr(fn, u64_type), fn);
         module_.Name(ready_row_bda_var_, "ready_row_bda");
     }
+    if (ready_->slim_6mrt && ready_->flat_roots) {
+        ready_zero_bda_var_ = module_.AddLocalVariable(Ptr(fn, u64_type), fn);
+        module_.Name(ready_zero_bda_var_, "ready_zero_bda");
+    }
     if (IsAuxReadyStage()) {
         for (auto& var : ready_aux_ud_vars_) {
             var = module_.AddLocalVariable(Ptr(fn, u32_type), fn);
@@ -295,16 +299,29 @@ void Builder::EmitReadyFlatPrologue() {
             }
         }
     }
+    const auto uniform_value = [&](Sirit::Id value, Sirit::Id type) {
+        const Sirit::Id typed = NoteType(value, type);
+        return ready_->uniform_flat ? ReadyBroadcast(typed) : typed;
+    };
+    Sirit::Id prologue_row{};
     if (ready_->gpu_flat_prep) {
         // The compute-prepared row: the flat block is the row's first 512/1664 bytes, so every
         // existing flat reader keeps its offsets.
-        const auto row = ReadyRowBdaInline();
+        const auto row = uniform_value(ReadyRowBdaInline(), u64_type);
         module_.OpStore(ready_row_bda_var_, row);
         module_.OpStore(ready_flat_bda_var_, row);
+        prologue_row = row;
     } else {
-        module_.OpStore(ready_flat_bda_var_,
-                        ReadyPointer(ReadyPushWord(Shader::AbiV2::ReadyFirstFlatMember),
-                                     ReadyPushWord(Shader::AbiV2::ReadyFirstFlatMember + 1u)));
+        const auto row = uniform_value(
+            ReadyPointer(ReadyPushWord(Shader::AbiV2::ReadyFirstFlatMember),
+                         ReadyPushWord(Shader::AbiV2::ReadyFirstFlatMember + 1u)),
+            u64_type);
+        module_.OpStore(ready_flat_bda_var_, row);
+        prologue_row = row;
+    }
+    if (ready_->slim_6mrt && ready_zero_bda_var_.value != 0) {
+        module_.OpStore(ready_zero_bda_var_,
+                        ReadyPointer(ReadyPushWord(8), ReadyPushWord(9)));
     }
     if (ready_->tsharp_index && ready_->index_prologue && ready_index_epoch_ok_var_.value != 0 &&
         ready_control_var_.value != 0) {
@@ -355,19 +372,18 @@ void Builder::EmitReadyFlatPrologue() {
             }
         }
     }
-    const auto uniform_value = [&](Sirit::Id value, Sirit::Id type) {
-        const Sirit::Id typed = NoteType(value, type);
-        return ready_->uniform_flat ? ReadyBroadcast(typed) : typed;
-    };
     const auto load = module_.OpLabel();
     const auto merge = module_.OpLabel();
-    const auto flat = module_.OpINotEqual(
-        b1, uniform_value(module_.OpLoad(u64_type, ready_flat_bda_var_), u64_type),
-        ConstU64(0));
+    const auto row_val = ready_->slim_6mrt
+                             ? prologue_row
+                             : uniform_value(module_.OpLoad(u64_type, ready_flat_bda_var_), u64_type);
+    const auto flat = module_.OpINotEqual(b1, row_val, ConstU64(0));
     module_.OpSelectionMerge(merge, spv::SelectionControlMask::MaskNone);
     module_.OpBranchConditional(flat, load, merge);
     module_.AddLabel(load);
-    const auto row = uniform_value(module_.OpLoad(u64_type, ready_flat_bda_var_), u64_type);
+    const auto row = ready_->slim_6mrt
+                         ? prologue_row
+                         : uniform_value(module_.OpLoad(u64_type, ready_flat_bda_var_), u64_type);
     if (aux_slot >= 0) {
         for (u32 chunk = 0; chunk < 4u; ++chunk) {
             const u32 byte_off = Shader::AbiV2::ReadyAuxUdOffset(u32(aux_slot), chunk * 4u);
@@ -502,13 +518,13 @@ Sirit::Id Builder::ReadyFlatBufferBda(u32 ordinal, Sirit::Id d0, Sirit::Id d1,
     const auto high_match = module_.OpIEqual(
         b1, module_.OpBitwiseAnd(u32_type, d1, ConstU32(0xFFu)),
         module_.OpBitwiseAnd(u32_type, tag, ConstU32(0xFFu)));
-    const auto flat = module_.OpSelect(
-        T(Basic::U64),
-        module_.OpLogicalAnd(b1, filled, module_.OpLogicalAnd(b1, base_match, high_match)),
-        ReadyPointer(word(0), word(1)), ConstU64(0));
+    const auto cond =
+        module_.OpLogicalAnd(b1, filled, module_.OpLogicalAnd(b1, base_match, high_match));
+    const auto flat =
+        module_.OpSelect(T(Basic::U64), cond, ReadyPointer(word(0), word(1)), ConstU64(0));
     Sirit::Id flat_nonzero{};
     if (ready_->flat_cache) {
-        flat_nonzero = module_.OpINotEqual(b1, flat, ConstU64(0));
+        flat_nonzero = ready_->slim_6mrt ? cond : module_.OpINotEqual(b1, flat, ConstU64(0));
         if (nonzero_out != nullptr) {
             *nonzero_out = flat_nonzero;
         }
@@ -627,9 +643,7 @@ std::array<Sirit::Id, 8> Builder::ReadyFlatPtrWords(Sirit::Id bda_var, u32 byte_
         b1, module_.OpBitwiseAnd(u64_type, root_bda, ConstU64(3)), ConstU64(0));
     const auto flat = module_.OpLogicalAnd(
         b1, module_.OpINotEqual(b1, root_bda, ConstU64(0)), aligned);
-    const auto zero = ready_->flat_only
-                          ? ReadyPointer(ReadyPushWord(8), ReadyPushWord(9))
-                          : Sirit::Id{};
+    const auto zero = ready_->flat_only ? ReadyZeroBda() : Sirit::Id{};
     const auto load_flat = [&](Sirit::Id base, Sirit::Id valid) {
         const auto safe_base = (ready_->flat_cache && valid.value != 0)
                                    ? module_.OpSelect(u64_type, valid,
@@ -771,16 +785,26 @@ std::array<Sirit::Id, 16> Builder::ReadyFlatBufferWords(const Ir::Inst& inst,
     // own range check) and inside the span the CPU resolved (never read past the mapping), and
     // its first word must be 4-byte aligned (the page-table reader's tail semantics are
     // byte-addressed; a flat read starts at a dword).
+    const bool slim_flat_only = ready_->slim_6mrt && ready_->flat_only && !ready_->verify;
     const auto offset64 = module_.OpUConvert(u64_type, byte_offset);
-    const auto end_bytes = module_.OpIAdd(u64_type, offset64, ConstU64(u64(words) * 4u));
     Sirit::Id size64{};
     Sirit::Id bounds_ok{};
-    if (ready_->flat_cache) {
+    if (slim_flat_only) {
+        const u32 total_bytes = words * 4u;
+        const auto eff =
+            module_.OpSelect(u32_type, module_.OpULessThan(b1, size, flat_max), size, flat_max);
+        bounds_ok = module_.OpLogicalAnd(
+            b1, module_.OpUGreaterThanEqual(b1, eff, ConstU32(total_bytes)),
+            module_.OpULessThanEqual(b1, byte_offset,
+                                     module_.OpISub(u32_type, eff, ConstU32(total_bytes))));
+    } else if (ready_->flat_cache) {
+        const auto end_bytes = module_.OpIAdd(u64_type, offset64, ConstU64(u64(words) * 4u));
         if (!ready_->flat_only) {
             size64 = module_.OpUConvert(u64_type, size);
         }
         bounds_ok = module_.OpULessThanEqual(b1, end_bytes, ReadyEffectiveSize64(size, flat_max));
     } else {
+        const auto end_bytes = module_.OpIAdd(u64_type, offset64, ConstU64(u64(words) * 4u));
         size64 = module_.OpUConvert(u64_type, size);
         const auto in_range = module_.OpULessThanEqual(b1, end_bytes, size64);
         const auto within_resolved =
@@ -813,9 +837,7 @@ std::array<Sirit::Id, 16> Builder::ReadyFlatBufferWords(const Ir::Inst& inst,
         return module_.OpSelect(u32_type, word_in_range, ReadyRead(address, 4, uniform),
                                 ConstU32(0));
     };
-    const auto zero = ready_->flat_only
-                          ? ReadyPointer(ReadyPushWord(8), ReadyPushWord(9))
-                          : Sirit::Id{};
+    const auto zero = ready_->flat_only ? ReadyZeroBda() : Sirit::Id{};
     const auto load_flat = [&](Sirit::Id address, Sirit::Id valid) {
         const auto safe_base = (ready_->flat_cache && valid.value != 0)
                                    ? module_.OpSelect(u64_type, valid, address, zero)
@@ -944,7 +966,7 @@ Sirit::Id Builder::ReadyFlatPtrWord(Sirit::Id bda_var, u32 byte_offset, Sirit::I
             b1, module_.OpBitwiseAnd(u64_type, root_bda, ConstU64(3)), ConstU64(0));
         const auto valid = module_.OpLogicalAnd(
             b1, module_.OpINotEqual(b1, root_bda, ConstU64(0)), aligned);
-        const auto zero = ReadyPointer(ReadyPushWord(8), ReadyPushWord(9));
+        const auto zero = ReadyZeroBda();
         const auto safe = module_.OpSelect(
             u64_type, valid, module_.OpIAdd(u64_type, root_bda, ConstU64(byte_offset)), zero);
         auto value = ReadyBdaLoad(u32_type, safe, 4u);
