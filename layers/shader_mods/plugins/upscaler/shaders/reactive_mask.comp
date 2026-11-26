@@ -1,0 +1,62 @@
+#version 450
+// SPDX-License-Identifier: MIT
+// bine open upscaler: reactive mask from colour/depth discontinuities and pass hints.
+//
+// R8_UNORM, 1.0 = "do not trust the temporal history here". Luminance and depth gradients catch
+// object silhouettes and outline pixels; the skinning/cel-shading hints raise the floor over the
+// whole frame so a moving character or a hand-drawn contour cannot leave a long trail.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D in_color;
+layout(set = 0, binding = 1) uniform sampler2D in_depth;
+layout(set = 0, binding = 2, r8) writeonly uniform image2D out_mask;
+
+layout(push_constant) uniform Params {
+    // x: width, y: height, z: hint floor (skinning/cel), w: depth scale
+    vec4 p0;
+    // x: colour weight, y: depth weight, z: hint flags, w: unused
+    vec4 p1;
+} pc;
+
+float Luminance(vec3 color) {
+    return dot(color, vec3(0.2126, 0.7152, 0.0722));
+}
+
+void main() {
+    const ivec2 size = imageSize(out_mask);
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) {
+        return;
+    }
+    const ivec2 left = clamp(p + ivec2(-1, 0), ivec2(0), size - 1);
+    const ivec2 right = clamp(p + ivec2(1, 0), ivec2(0), size - 1);
+    const ivec2 up = clamp(p + ivec2(0, -1), ivec2(0), size - 1);
+    const ivec2 down = clamp(p + ivec2(0, 1), ivec2(0), size - 1);
+
+    const float luma = Luminance(texelFetch(in_color, p, 0).rgb);
+    const float luma_gradient =
+        abs(Luminance(texelFetch(in_color, left, 0).rgb) -
+            Luminance(texelFetch(in_color, right, 0).rgb)) +
+        abs(Luminance(texelFetch(in_color, up, 0).rgb) -
+            Luminance(texelFetch(in_color, down, 0).rgb));
+
+    const float depth = texelFetch(in_depth, p, 0).r;
+    const float depth_gradient =
+        abs(texelFetch(in_depth, left, 0).r - texelFetch(in_depth, right, 0).r) +
+        abs(texelFetch(in_depth, up, 0).r - texelFetch(in_depth, down, 0).r);
+    const float relative_depth =
+        depth_gradient / max(max(abs(depth), 1e-4), pc.p0.w * 1e-4);
+
+    float reactive = pc.p1.x * clamp(luma_gradient * 4.0, 0.0, 1.0) +
+                     pc.p1.y * clamp(relative_depth * 8.0, 0.0, 1.0);
+    // Hints: a skinned character or a cel/outline pass changes shading without a trustworthy
+    // motion vector; a moderate floor stops the history from smearing it.
+    if ((int(pc.p1.z) & 1) != 0) {
+        reactive = max(reactive, 0.35);
+    }
+    if ((int(pc.p1.z) & 2) != 0) {
+        reactive = max(reactive, 0.55);
+    }
+    reactive = max(reactive, pc.p0.z);
+    imageStore(out_mask, p, vec4(clamp(reactive, 0.0, 1.0), 0.0, 0.0, 1.0));
+}

@@ -1,0 +1,89 @@
+#version 450
+// SPDX-License-Identifier: MIT
+// bine RT denoiser, pass 2: edge-stopping a-trous (5x5) filter, one iteration per dispatch.
+//
+// OUT_FORMAT selects the storage image format of the final iteration (the plugin compiles the
+// rgba16f, rgba32f and rgba8 variants); the history image is always rgba16f, so the next frame's
+// temporal pass has one canonical format regardless of the game's output format.
+#ifndef OUT_FORMAT
+#define OUT_FORMAT rgba16f
+#endif
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D in_depth;
+layout(set = 0, binding = 1) uniform sampler2D in_normals;
+layout(set = 0, binding = 2) uniform sampler2D in_variance;
+layout(set = 0, binding = 3) uniform sampler2D in_color;
+layout(set = 0, binding = 4, OUT_FORMAT) writeonly uniform image2D out_color;
+layout(set = 0, binding = 5, rgba16f) writeonly uniform image2D out_history;
+
+layout(push_constant) uniform Params {
+    // x: width, y: height, z: step, w: final iteration
+    vec4 p0;
+    // x: depth phi, y: normal power, z: variance scale
+    vec4 p1;
+} pc;
+
+vec3 DecodeNormal(vec4 encoded) {
+    const vec3 decoded = encoded.xyz * 2.0 - 1.0;
+    const float length2 = dot(decoded, decoded);
+    // Zeroed G-buffer/sky pixels decode to a zero vector; normalize() would produce NaN.
+    return length2 > 1e-8 ? decoded * inversesqrt(length2) : vec3(0.0, 0.0, 1.0);
+}
+
+float Luminance(vec3 color) {
+    return dot(color, vec3(0.2126, 0.7152, 0.0722));
+}
+
+void main() {
+    const ivec2 size = imageSize(out_color);
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) {
+        return;
+    }
+
+    const vec3 center_color = texelFetch(in_color, p, 0).rgb;
+    const float center_depth = texelFetch(in_depth, p, 0).r;
+    const vec4 center_encoded = texelFetch(in_normals, p, 0);
+    const vec3 center_normal = DecodeNormal(center_encoded);
+    const float center_variance = texelFetch(in_variance, p, 0).r;
+    const float roughness = clamp(center_encoded.a, 0.0, 1.0);
+    const int step = max(int(pc.p0.z), 1);
+
+    vec3 sum = vec3(0.0);
+    float weight_sum = 0.0;
+    for (int y = -2; y <= 2; ++y) {
+        for (int x = -2; x <= 2; ++x) {
+            const ivec2 q = clamp(p + ivec2(x, y) * step, ivec2(0), size - ivec2(1));
+            const float depth = texelFetch(in_depth, q, 0).r;
+            const vec4 encoded = texelFetch(in_normals, q, 0);
+            const vec3 normal = DecodeNormal(encoded);
+            const float variance = texelFetch(in_variance, q, 0).r;
+            const vec3 color = texelFetch(in_color, q, 0).rgb;
+
+            // Edge stopping on geometry and on luminance relative to the local noise estimate:
+            // a strong Monte Carlo variance keeps the kernel wide, a resolved edge narrows it.
+            const float depth_weight =
+                exp(-abs(center_depth - depth) / max(pc.p1.x, 1e-4));
+            const float normal_weight =
+                pow(max(dot(center_normal, normal), 1e-4), max(pc.p1.y, 1.0));
+            const float noise = max(sqrt(center_variance) + sqrt(variance), 0.005);
+            const float luma_weight =
+                exp(-abs(Luminance(center_color) - Luminance(color)) /
+                    (noise * max(pc.p1.z, 1.0)));
+            // Roughness edge stopping: neighbour pixels of a different material (alpha differs)
+            // contribute less, independent of the absolute roughness value.
+            const float rough_weight =
+                mix(1.0, 0.35, clamp(abs(roughness - clamp(encoded.a, 0.0, 1.0)), 0.0, 1.0));
+            const float weight =
+                depth_weight * normal_weight * luma_weight * rough_weight;
+            sum += color * weight;
+            weight_sum += weight;
+        }
+    }
+    const vec3 result = weight_sum > 1e-5 ? sum / weight_sum : center_color;
+    imageStore(out_color, p, vec4(result, 1.0));
+    if (pc.p0.w > 0.5) {
+        imageStore(out_history, p, vec4(result, 1.0));
+    }
+}

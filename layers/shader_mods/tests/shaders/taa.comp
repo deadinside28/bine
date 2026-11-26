@@ -1,0 +1,38 @@
+#version 450
+// Temporal anti-aliasing compute pass: color/depth/motion/history inputs,
+// 3x3 neighbourhood clamp, and two rgba16f outputs (resolved + next history).
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D in_color;
+layout(set = 0, binding = 1) uniform sampler2D in_depth;
+layout(set = 0, binding = 2) uniform sampler2D in_motion;
+layout(set = 0, binding = 3) uniform sampler2D in_history;
+
+layout(set = 0, binding = 4, rgba16f) writeonly uniform image2D out_color;
+layout(set = 0, binding = 5, rgba16f) writeonly uniform image2D out_history;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    vec2 size = vec2(textureSize(in_color, 0));
+    vec2 uv = (vec2(p) + 0.5) / size;
+
+    vec3 center = texelFetch(in_color, p, 0).rgb;
+    float d = texelFetch(in_depth, p, 0).r;
+    vec2 vel = texelFetch(in_motion, p, 0).rg;
+
+    vec3 nmin = center;
+    vec3 nmax = center;
+    vec3 s0 = texelFetch(in_color, p + ivec2(-1, 0), 0).rgb;
+    vec3 s1 = texelFetch(in_color, p + ivec2( 1, 0), 0).rgb;
+    vec3 s2 = texelFetch(in_color, p + ivec2( 0,-1), 0).rgb;
+    vec3 s3 = texelFetch(in_color, p + ivec2( 0, 1), 0).rgb;
+    nmin = min(nmin, min(min(s0, s1), min(s2, s3)));
+    nmax = max(nmax, max(max(s0, s1), max(s2, s3)));
+
+    vec3 hist = texture(in_history, uv - vel).rgb;
+    hist = clamp(hist, nmin, nmax);
+
+    vec3 resolved = mix(center, hist, mix(0.85, 0.5, clamp(length(vel) * (1.0 + d), 0.0, 1.0)));
+    imageStore(out_color, p, vec4(resolved, 1.0));
+    imageStore(out_history, p, vec4(resolved, 1.0));
+}

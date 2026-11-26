@@ -1,0 +1,2973 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: MIT
+//
+// bine shader mods: BINE_SHADER_FRAMES (shader_frames.h).
+
+#include "shader_frames.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include "descriptor_bindings.h"
+#include "descriptor_buffer_tracker.h"
+#include "drs_viewport.h"
+#include "frame_intercept.h"
+#include "frame_plugin_host.h"
+#include "implicit_profile.h"
+#include "layer_state.h"
+#include "shader_catalog.h"
+#include "shader_json.h"
+#include "shader_roles.h"
+#include "spirv_info.h"
+#include "swapchain_upscale.h"
+#include "synthesized_upscale.h"
+
+namespace BineShaderMods::Frames {
+
+namespace {
+
+struct Capture {
+    bool enabled = false;
+    bool endless = false; ///< a frame plugin without BINE_SHADER_FRAMES: every frame, 1..inf
+    uint32_t start = 1; ///< first present that closes a recorded frame (1-based)
+    uint32_t count = 1; ///< frames to record (endless: unused)
+    bool fallback_last = false; ///< test-only: no swapchain, last pass is the final one
+};
+
+bool InWindow(const Capture& capture, uint64_t frame) {
+    return frame >= capture.start &&
+           (capture.endless || frame < uint64_t{capture.start} + capture.count);
+}
+
+const Capture& Settings() {
+    static const Capture capture = [] {
+        Capture result;
+        const bool plugin = FramePipeline::Requested() || DrsViewport::Active() ||
+                            SwapchainUpscale::Active();
+        bool windowed = false;
+        const char* value = ImplicitProfile::Lookup("BINE_SHADER_FRAMES", "shader_frames");
+        if (value != nullptr && value[0] != '\0') {
+            char* end = nullptr;
+            const unsigned long start = std::strtoul(value, &end, 10);
+            unsigned long count = 1;
+            if (end != nullptr && *end == ':') {
+                count = std::strtoul(end + 1, nullptr, 10);
+            }
+            if (start == 0 || count == 0) {
+                Log("bine-shader-mods: BINE_SHADER_FRAMES=%s is not N[:K] with N,K >= 1\n",
+                    value);
+            } else {
+                result.start = static_cast<uint32_t>(start);
+                result.count = static_cast<uint32_t>(count);
+                windowed = true;
+            }
+        }
+        const char* swapchain = std::getenv("BINE_SHADER_FRAMES_SWAPCHAIN");
+        result.fallback_last = swapchain != nullptr && std::strcmp(swapchain, "last") == 0;
+        if (!windowed) {
+            if (!plugin) {
+                return result;
+            }
+            // A frame plugin is a per-frame consumer: run on every frame, not a test window.
+            result.endless = true;
+        } else if (!Catalog::FileEnabled() && !plugin) {
+            Log("bine-shader-mods: BINE_SHADER_FRAMES needs BINE_SHADER_CATALOG; frame capture off\n");
+            return result;
+        }
+        result.enabled = true;
+        if (!Catalog::FileEnabled()) {
+            Log("bine-shader-mods: frame capture is in memory only (no BINE_SHADER_CATALOG); "
+                "frame JSONL is off\n");
+        }
+        if (result.endless) {
+            Log("bine-shader-mods: frame capture on every frame (frame plugin)%s\n",
+                result.fallback_last ? " (test fallback: last pass, frame per submit)" : "");
+        } else {
+            Log("bine-shader-mods: frame capture from present %lu, %lu frame(s)%s\n",
+                static_cast<unsigned long>(result.start),
+                static_cast<unsigned long>(result.count),
+                result.fallback_last ? " (test fallback: last pass, frame per submit)" : "");
+        }
+        return result;
+    }();
+    return capture;
+}
+
+std::atomic<uint64_t> presents{0};
+std::atomic<bool> finished{false};
+std::atomic<uint64_t> diag_desc_writes{0};
+std::atomic<uint64_t> diag_desc_image_writes{0};
+std::atomic<uint64_t> diag_desc_template_updates{0};
+std::atomic<uint64_t> diag_desc_binds{0};
+std::atomic<uint64_t> diag_desc_pushes{0};
+std::atomic<uint64_t> diag_desc_push_templates{0};
+std::atomic<uint64_t> diag_desc_push_template_misses{0};
+std::atomic<uint64_t> diag_desc_cmd_misses{0};
+std::atomic<uint64_t> diag_desc_views_missing{0};
+std::atomic<uint64_t> diag_desc_get_descriptor{0};
+std::atomic<uint64_t> diag_desc_set_buffer_offsets{0};
+std::atomic<uint64_t> diag_desc_db_images_resolved{0};
+
+uint64_t FrameNumber() {
+    return presents.load(std::memory_order_relaxed) + 1;
+}
+
+struct PipelineUse {
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    std::shared_ptr<const Catalog::PipelineSnapshot> snapshot;
+    uint64_t draws = 0;
+    uint64_t vertices = 0;
+    uint64_t indices = 0;
+    uint64_t instances = 0;
+    uint64_t indexed = 0;
+    uint64_t indirect = 0;
+    uint64_t fullscreen = 0;
+};
+
+struct PassRecord {
+    bool dynamic = false;
+    VkRenderPass render_pass = VK_NULL_HANDLE;
+    uint32_t subpass = 0;
+    std::vector<uint32_t> colors;
+    std::vector<uint32_t> color_loads;
+    std::vector<uint32_t> color_stores;
+    std::vector<uint32_t> color_layouts;
+    uint32_t color_attachments = 0;
+    uint32_t depth_format = 0;
+    uint32_t depth_load = 0;
+    uint32_t depth_store = 0;
+    uint32_t depth_layout = 0;
+    uint32_t depth_attachments = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    bool formats_known = false;
+    /// The pipeline whose rendering info filled `colors`/`depth_format` (dynamic rendering).
+    VkPipeline formats_pipeline = VK_NULL_HANDLE;
+    bool swapchain = false;
+    bool suppressed = false; ///< a frame plugin replaced this pass; do not run its draws
+    /// A graphics insertion cannot record a compute dispatch inside the pass. The plugin records
+    /// into this secondary buffer at draw time; the layer executes it after the pass ends.
+    VkCommandBuffer deferred_cb = VK_NULL_HANDLE;
+    VkFramebuffer framebuffer = VK_NULL_HANDLE;
+    std::vector<VkImageView> color_views;
+    VkImageView depth_view = VK_NULL_HANDLE;
+    /// The layout each colour/depth attachment has after the pass (finalLayout for a render pass,
+    /// the attachment layout for dynamic rendering). A deferred insertion runs in this layout.
+    std::vector<uint32_t> color_after_layouts;
+    uint32_t depth_after_layout = 0;
+    /// The viewport/scissor the pass's draw actually uses (dynamic state or pipeline static state).
+    bool viewport_known = false;
+    float viewport[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    bool scissor_known = false;
+    int32_t scissor[4] = {0, 0, 0, 0};
+    std::vector<PipelineUse> uses;
+    std::unordered_map<VkPipeline, size_t> use_index;
+    uint64_t draws = 0;
+    uint64_t vertices = 0;
+    uint64_t indices = 0;
+    uint64_t instances = 0;
+    uint64_t indexed = 0;
+    uint64_t indirect = 0;
+    uint64_t fullscreen = 0;
+};
+
+struct DispatchRecord {
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    std::shared_ptr<const Catalog::PipelineSnapshot> snapshot;
+    uint32_t groups[3] = {0, 0, 0};
+    uint32_t after_pass = 0;
+    bool indirect = false;
+    bool ray_tracing = false; ///< vkCmdTraceRays*: groups are the ray grid, not thread groups
+};
+
+/// The pipeline bound to one bind point (Vulkan keeps graphics and compute separate). The layout
+/// of the bound descriptor sets lives in CommandRecord::graphics_layout/compute_layout: sets are
+/// tracked per bind point, not per pipeline.
+struct BoundPipeline {
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    std::shared_ptr<const Catalog::PipelineSnapshot> snapshot;
+};
+
+struct CommandRecord {
+    std::vector<PassRecord> passes;
+    std::vector<DispatchRecord> dispatches;
+    bool in_pass = false;
+    BoundPipeline graphics;
+    BoundPipeline compute;
+    BoundPipeline ray;
+    std::vector<VkBuffer> vertex_buffers;
+    std::vector<VkDescriptorSet> graphics_sets;
+    std::vector<VkDescriptorSet> compute_sets;
+    std::vector<VkDescriptorSet> ray_sets;
+    /// Dynamic offsets per bound set index, in the set's dynamic-descriptor order (empty when the
+    /// set has none or the layer could not attribute them safely).
+    std::vector<std::vector<uint32_t>> graphics_dynamic;
+    std::vector<std::vector<uint32_t>> compute_dynamic;
+    std::vector<std::vector<uint32_t>> ray_dynamic;
+    VkPipelineLayout graphics_layout = VK_NULL_HANDLE;
+    VkPipelineLayout compute_layout = VK_NULL_HANDLE;
+    VkPipelineLayout ray_layout = VK_NULL_HANDLE;
+    std::map<uint32_t, std::vector<DescriptorBinding>> push_graphics; // set -> bindings
+    std::map<uint32_t, std::vector<DescriptorBinding>> push_compute;
+    std::map<uint32_t, std::vector<DescriptorBinding>> push_ray;
+    /// Command buffers a deferred graphics insertion recorded into. The pool is created with
+    /// RESET_COMMAND_BUFFER_BIT; the whole pool is destroyed when the game re-begins/resets/frees
+    /// this command buffer (Vulkan guarantees the previous submission completed by then).
+    VkCommandPool deferred_pool = VK_NULL_HANDLE;
+    std::vector<VkCommandBuffer> deferred_buffers;
+    /// Current dynamic viewport/scissor state; the pipeline's static state is used when the
+    /// pipeline does not declare the corresponding dynamic state.
+    bool viewport_known = false;
+    float viewport[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    bool scissor_known = false;
+    int32_t scissor[4] = {0, 0, 0, 0};
+    FrameDeviceInfo device;
+};
+
+struct ImageInfo {
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    uint32_t width = 0;
+    uint32_t height = 0;
+};
+
+struct ViewInfo {
+    VkImage image = VK_NULL_HANDLE;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+};
+
+std::mutex mutex;
+std::unordered_map<VkCommandBuffer, CommandRecord> commands;
+std::vector<PassRecord> pending_passes;
+std::vector<DispatchRecord> pending_dispatches;
+std::unordered_set<VkImage> swapchain_images; ///< union of the live swapchains' images
+std::unordered_map<VkSwapchainKHR, std::vector<VkImage>> swapchain_image_lists;
+std::unordered_set<VkSwapchainKHR> swapchains;
+uint32_t swapchain_width = 0;
+uint32_t swapchain_height = 0;
+VkFormat swapchain_format = VK_FORMAT_UNDEFINED;
+std::unordered_map<VkImageView, ViewInfo> view_images;
+std::unordered_map<VkImage, ImageInfo> image_info;
+std::unordered_map<VkFramebuffer, std::vector<VkImageView>> framebuffer_views;
+std::unordered_map<VkDescriptorSet, DescriptorBindingMap> descriptor_writes;
+// Pool lifetime: which command buffers/descriptor sets a pool owns, so a pool reset or destroy
+// can drop exactly those records (per-frame pools otherwise leak for the whole session).
+std::unordered_map<VkCommandPool, std::unordered_set<VkCommandBuffer>> command_pool_buffers;
+std::unordered_map<VkDescriptorPool, std::unordered_set<VkDescriptorSet>> descriptor_pool_sets;
+/// Last recorded layout of each image. A composite pass often runs after a barrier that moved the
+/// scene colour to SHADER_READ_ONLY; a deferred insertion must transition from that layout, not
+/// from the layout the producing pass had while it was an attachment.
+std::unordered_map<VkImage, VkImageLayout> image_layouts;
+
+void ClearBindPointLocked(CommandRecord* record, VkPipelineBindPoint bind_point);
+
+void SetImageLayoutLocked(VkImage image, VkImageLayout layout) {
+    if (image == VK_NULL_HANDLE) {
+        return;
+    }
+    if (layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+        image_layouts.erase(image);
+        return;
+    }
+    image_layouts[image] = layout;
+}
+
+VkImageLayout ImageLayoutLocked(VkImage image, VkImageLayout fallback) {
+    const auto it = image_layouts.find(image);
+    return it != image_layouts.end() ? it->second : fallback;
+}
+
+bool IsSwapchainViewLocked(VkImageView view) { // mutex held
+    const auto it = view_images.find(view);
+    return it != view_images.end() && swapchain_images.count(it->second.image) != 0;
+}
+
+bool IsSwapchainImage(const std::vector<VkImageView>& views) { // mutex held
+    for (const VkImageView view : views) {
+        if (IsSwapchainViewLocked(view)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool PassHitsSwapchain(const PassRecord& pass) { // mutex held
+    if (IsSwapchainImage(pass.color_views)) {
+        return true;
+    }
+    return pass.depth_view != VK_NULL_HANDLE && IsSwapchainViewLocked(pass.depth_view);
+}
+
+bool HasVertexBuffers(const CommandRecord& record) {
+    for (const VkBuffer buffer : record.vertex_buffers) {
+        if (buffer != VK_NULL_HANDLE) {
+            return true;
+        }
+    }
+    return false;
+}
+
+PipelineUse& UseOf(PassRecord& pass, VkPipeline pipeline,
+                   const std::shared_ptr<const Catalog::PipelineSnapshot>& snapshot) {
+    const auto it = pass.use_index.find(pipeline);
+    if (it != pass.use_index.end()) {
+        return pass.uses[it->second];
+    }
+    pass.use_index[pipeline] = pass.uses.size();
+    pass.uses.push_back(PipelineUse{});
+    pass.uses.back().pipeline = pipeline;
+    pass.uses.back().snapshot = snapshot;
+    return pass.uses.back();
+}
+
+/// Dynamic rendering has no render-pass object: the formats are the pipeline's rendering info.
+/// `force` replaces formats prefilled from a pipeline that was still bound from the previous
+/// pass: a bind inside the pass is the one the draws actually use.
+void FillDynamicFormats(PassRecord& pass, VkPipeline pipeline,
+                        const Catalog::PipelineSnapshot& snapshot, bool force) {
+    if (!pass.dynamic || (pass.formats_known && !force) || !snapshot.facts.valid) {
+        return;
+    }
+    pass.colors = snapshot.facts.color_formats;
+    if (pass.color_views.empty()) {
+        // VkRenderingInfo has no colour attachments: formats of the pipeline's slots are not
+        // targets of this pass (e.g. a depth-only dynamic shadow pass).
+        pass.colors.clear();
+    }
+    pass.depth_format = snapshot.facts.depth_format != 0 ? snapshot.facts.depth_format
+                                                         : snapshot.facts.stencil_format;
+    pass.formats_known = true;
+    pass.formats_pipeline = pipeline;
+}
+
+void AppendHashText(std::string& out, uint64_t hash) {
+    char text[32];
+    std::snprintf(text, sizeof(text), "%016" PRIx64, hash);
+    out += text;
+}
+
+void AppendUint(std::string& out, bool& first, const char* key, uint64_t value) {
+    AppendJsonKey(out, first, key);
+    out += std::to_string(value);
+}
+
+void AppendBool(std::string& out, bool& first, const char* key, bool value) {
+    AppendJsonKey(out, first, key);
+    out += value ? "true" : "false";
+}
+
+void AppendStringField(std::string& out, bool& first, const char* key, const std::string& value) {
+    AppendJsonKey(out, first, key);
+    AppendJsonString(out, value);
+}
+
+void AppendExtent(std::string& out, bool& first, const char* key, uint32_t width,
+                  uint32_t height) {
+    AppendJsonKey(out, first, key);
+    out.push_back('[');
+    out += std::to_string(width);
+    out.push_back(',');
+    out += std::to_string(height);
+    out.push_back(']');
+}
+
+void AppendRatio(std::string& out, uint32_t value, uint32_t reference) {
+    if (reference == 0) {
+        out += "0.000";
+        return;
+    }
+    const uint64_t per_mille =
+        (static_cast<uint64_t>(value) * 1000 + reference / 2) / reference;
+    out += std::to_string(per_mille / 1000);
+    out.push_back('.');
+    const uint64_t fraction = per_mille % 1000;
+    if (fraction < 100) {
+        out.push_back('0');
+    }
+    if (fraction < 10) {
+        out.push_back('0');
+    }
+    out += std::to_string(fraction);
+}
+
+void AppendScale(std::string& out, bool& first, const char* key, uint32_t width, uint32_t height,
+                 uint32_t swap_width, uint32_t swap_height) {
+    AppendJsonKey(out, first, key);
+    out.push_back('[');
+    AppendRatio(out, width, swap_width);
+    out.push_back(',');
+    AppendRatio(out, height, swap_height);
+    out.push_back(']');
+}
+
+bool IsPowerOfTwo(uint32_t value) {
+    return value != 0 && (value & (value - 1)) == 0;
+}
+
+void AppendFormats(std::string& out, bool& first, const char* key,
+                   const std::vector<uint32_t>& formats) {
+    AppendJsonKey(out, first, key);
+    out.push_back('[');
+    bool first_format = true;
+    for (const uint32_t format : formats) {
+        if (!first_format) {
+            out.push_back(',');
+        }
+        first_format = false;
+        AppendJsonString(out, FormatName(format));
+    }
+    out.push_back(']');
+}
+
+void AppendOps(std::string& out, bool& first, const char* key, const std::vector<uint32_t>& ops,
+               bool loads) {
+    AppendJsonKey(out, first, key);
+    out.push_back('[');
+    bool first_op = true;
+    for (const uint32_t op : ops) {
+        if (!first_op) {
+            out.push_back(',');
+        }
+        first_op = false;
+        AppendJsonString(out, loads ? LoadOpName(op) : StoreOpName(op));
+    }
+    out.push_back(']');
+}
+
+void AppendStages(std::string& out, bool& first, const char* key,
+                  const std::vector<Catalog::StageRef>& stages) {
+    if (stages.empty()) {
+        return;
+    }
+    AppendJsonKey(out, first, key);
+    out.push_back('[');
+    bool first_stage = true;
+    for (const Catalog::StageRef& stage : stages) {
+        if (!first_stage) {
+            out.push_back(',');
+        }
+        first_stage = false;
+        out.push_back('{');
+        bool first_field = true;
+        AppendStringField(out, first_field, "stage", StageName(stage.stage));
+        AppendJsonKey(out, first_field, "hash");
+        out.push_back('"');
+        AppendHashText(out, stage.hash);
+        out.push_back('"');
+        if (!stage.name.empty()) {
+            AppendStringField(out, first_field, "name", stage.name);
+        }
+        out.push_back('}');
+    }
+    out.push_back(']');
+}
+
+struct SceneState {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    bool had_hdr = false;
+};
+
+void DispatchExtent(const DispatchRecord& dispatch, const Catalog::PipelineSnapshot& snapshot,
+                    bool known, uint32_t* out_width, uint32_t* out_height) {
+    *out_width = 0;
+    *out_height = 0;
+    if (dispatch.ray_tracing || (known && snapshot.ray_tracing)) {
+        if (!dispatch.indirect && dispatch.groups[0] != 0 && dispatch.groups[1] != 0) {
+            *out_width = dispatch.groups[0];
+            *out_height = dispatch.groups[1];
+        }
+        return;
+    }
+    if (!known || dispatch.indirect) {
+        return;
+    }
+    if (snapshot.local_size[0] == 0 || snapshot.local_size[1] <= 1 ||
+        snapshot.local_size[2] != 1 || dispatch.groups[0] == 0 || dispatch.groups[1] == 0 ||
+        dispatch.groups[2] != 1) {
+        return;
+    }
+    const uint64_t width = static_cast<uint64_t>(dispatch.groups[0]) * snapshot.local_size[0];
+    const uint64_t height = static_cast<uint64_t>(dispatch.groups[1]) * snapshot.local_size[1];
+    if (width <= 0xffffffffu && height <= 0xffffffffu) {
+        *out_width = static_cast<uint32_t>(width);
+        *out_height = static_cast<uint32_t>(height);
+    }
+}
+
+// --- frame pipeline input (frame_intercept.h) ------------------------------------------------
+
+FrameImage ImageOfViewLocked(VkImageView view, uint32_t fallback_format, VkImageLayout layout) {
+    FrameImage image;
+    image.view = view;
+    image.layout = layout;
+    const auto view_it = view_images.find(view);
+    if (view_it != view_images.end()) {
+        image.image = view_it->second.image;
+        image.format = view_it->second.format;
+        const auto image_it = image_info.find(image.image);
+        if (image_it != image_info.end()) {
+            if (image_it->second.format != VK_FORMAT_UNDEFINED) {
+                image.format = image_it->second.format;
+            }
+            image.width = image_it->second.width;
+            image.height = image_it->second.height;
+        }
+    } else if (view != VK_NULL_HANDLE) {
+        diag_desc_views_missing.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (image.format == VK_FORMAT_UNDEFINED && fallback_format != 0) {
+        image.format = static_cast<VkFormat>(fallback_format);
+    }
+    return image;
+}
+
+void AddBoundImageLocked(VkImageView view, VkImageLayout layout, bool storage, uint32_t set,
+                         uint32_t binding, std::vector<FrameImage>* sampled,
+                         std::vector<FrameImage>* writes) {
+    std::vector<FrameImage>& target = storage ? *writes : *sampled;
+    for (const FrameImage& existing : target) {
+        // The same view may be bound at several (set, binding) pairs; each one needs its own key
+        // in the per-binding DRS mask.
+        if (existing.view == view && existing.set == set && existing.binding == binding) {
+            return;
+        }
+    }
+    FrameImage image = ImageOfViewLocked(view, 0, layout);
+    image.set = set;
+    image.binding = binding;
+    target.push_back(image);
+}
+
+void CollectDescriptorImagesLocked(const CommandRecord& record, VkCommandBuffer command_buffer,
+                                   VkPipelineBindPoint bind_point,
+                                   std::vector<FrameImage>* sampled,
+                                   std::vector<FrameImage>* writes) {
+    const bool graphics = bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS;
+    const bool ray = bind_point == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR;
+    const std::vector<VkDescriptorSet>& sets =
+        graphics ? record.graphics_sets : ray ? record.ray_sets : record.compute_sets;
+    const std::map<uint32_t, std::vector<DescriptorBinding>>& pushed =
+        graphics ? record.push_graphics : ray ? record.push_ray : record.push_compute;
+    // A vkd3d-proton bindless array can hold 65k elements. The contract only needs a bounded
+    // sample of the live views; walking every element for every recorded draw is what made the
+    // recorder unusable with descriptor indexing.
+    //
+    // The set number is the vector index: vkCmdBindDescriptorSets stores sets at first_set + i.
+    // The per-binding DRS rewrite needs it to name the exact (set, binding) a sample reads.
+    const auto collect = [&](uint32_t set, const DescriptorBinding& binding) {
+        AddBoundImageLocked(binding.view, binding.layout, binding.storage, set, binding.binding,
+                            sampled, writes);
+    };
+    for (uint32_t set = 0; set < sets.size(); ++set) {
+        const auto it = descriptor_writes.find(sets[set]);
+        if (it != descriptor_writes.end()) {
+            VisitDescriptorBindings(it->second, 64, 256,
+                                    [&](const DescriptorBinding& binding) {
+                                        collect(set, binding);
+                                    });
+        }
+    }
+    for (const auto& entry : pushed) {
+        VisitDescriptorBindings(entry.second, 64, 256,
+                                [&](const DescriptorBinding& binding) {
+                                    collect(entry.first, binding);
+                                });
+    }
+    // VK_EXT_descriptor_buffer: the sets bound by vkCmdSetDescriptorBufferOffsetsEXT have no
+    // VkDescriptorSet; the tracker resolves their bound bytes back to image views. The layout
+    // recorded by vkCmdSetDescriptorBufferOffsetsEXT is the one those sets were bound with; a
+    // pipeline layout from an earlier vkCmdBindDescriptorSets (record.*_layout) may be a different
+    // one and would resolve the offsets against the wrong set layouts.
+    std::vector<Descriptors::BoundImage> buffer_images;
+    Descriptors::DescriptorBufferImages(command_buffer, bind_point, VK_NULL_HANDLE,
+                                        &buffer_images);
+    if (!buffer_images.empty()) {
+        diag_desc_db_images_resolved.fetch_add(buffer_images.size(), std::memory_order_relaxed);
+    }
+    for (const Descriptors::BoundImage& image : buffer_images) {
+        AddBoundImageLocked(image.view, image.layout, image.storage, image.set, image.binding,
+                            sampled, writes);
+    }
+}
+
+/// A compute dispatch without a usable local-size estimate still has a render extent: the largest
+/// image it writes (a denoiser output) or, without a write, the largest one it reads. A 1x1 LUT
+/// binding must not win over the full-resolution target, hence the area comparison.
+void ExtentFromImages(const std::vector<FrameImage>& images, uint32_t* width, uint32_t* height) {
+    uint64_t best = 0;
+    for (const FrameImage& image : images) {
+        if (image.width == 0 || image.height == 0) {
+            continue;
+        }
+        const uint64_t area = static_cast<uint64_t>(image.width) * image.height;
+        if (area > best) {
+            best = area;
+            *width = image.width;
+            *height = image.height;
+        }
+    }
+}
+
+struct RecordingScene {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    bool had_hdr = false;
+};
+
+/// The scene of the last closed frame, kept when its pass records are dropped so the first pass of
+/// the next frame still has a scale/HDR hint (shader_frames.cpp: continuous capture).
+RecordingScene previous_scene;
+
+RecordingScene SceneBeforeLocked(const std::vector<PassRecord>& passes, size_t before) {
+    RecordingScene scene;
+    if (before == 0) {
+        scene = previous_scene;
+    }
+    for (size_t i = 0; i < before && i < passes.size(); ++i) {
+        const PassRecord& pass = passes[i];
+        for (const uint32_t format : pass.colors) {
+            if (IsHdrFormat(format)) {
+                scene.had_hdr = true;
+                break;
+            }
+        }
+        if (pass.color_attachments >= 1 && !pass.swapchain && pass.width >= 64 &&
+            pass.height >= 64) {
+            const bool updates = pass.depth_attachments >= 1 || pass.color_attachments >= 2 ||
+                                 pass.draws >= 4 || scene.width == 0 ||
+                                 (pass.width >= scene.width && pass.height >= scene.height);
+            if (updates) {
+                scene.width = pass.width;
+                scene.height = pass.height;
+            }
+        }
+    }
+    return scene;
+}
+
+FrameFacts RecordingFactsLocked(const CommandRecord& record, bool is_dispatch,
+                                const uint32_t groups[3], size_t pass_index,
+                                const Catalog::PipelineSnapshot* snapshot,
+                                bool is_ray_tracing = false) {
+    FrameFacts facts;
+    facts.known = true;
+    facts.is_dispatch = is_dispatch;
+    facts.frame = static_cast<uint32_t>(FrameNumber());
+    facts.passes = static_cast<uint32_t>(record.passes.size());
+    facts.swapchain_width = swapchain_width;
+    facts.swapchain_height = swapchain_height;
+    facts.scale_known = swapchain_width != 0 && swapchain_height != 0;
+    if (is_dispatch) {
+        facts.after_pass = static_cast<uint32_t>(record.passes.size());
+        facts.dispatch_groups[0] = groups[0];
+        facts.dispatch_groups[1] = groups[1];
+        facts.dispatch_groups[2] = groups[2];
+        uint32_t width = 0;
+        uint32_t height = 0;
+        if (is_ray_tracing || (snapshot != nullptr && snapshot->ray_tracing)) {
+            if (groups[0] != 0 && groups[1] != 0) {
+                width = groups[0];
+                height = groups[1];
+            }
+        } else if (snapshot != nullptr && snapshot->local_size[0] != 0 &&
+                   snapshot->local_size[1] > 1 && snapshot->local_size[2] == 1 && groups[0] != 0 &&
+                   groups[1] != 0 && groups[2] == 1) {
+            const uint64_t est_width =
+                static_cast<uint64_t>(groups[0]) * snapshot->local_size[0];
+            const uint64_t est_height =
+                static_cast<uint64_t>(groups[1]) * snapshot->local_size[1];
+            if (est_width <= 0xffffffffu && est_height <= 0xffffffffu) {
+                width = static_cast<uint32_t>(est_width);
+                height = static_cast<uint32_t>(est_height);
+            }
+        }
+        facts.width = width;
+        facts.height = height;
+        facts.scale_known = facts.scale_known && width != 0 && height != 0;
+        if (facts.scale_known) {
+            facts.scale_x = static_cast<float>(width) / static_cast<float>(swapchain_width);
+            facts.scale_y = static_cast<float>(height) / static_cast<float>(swapchain_height);
+        }
+    } else {
+        const PassRecord& pass = record.passes[pass_index];
+        facts.pass = static_cast<uint32_t>(pass_index + 1);
+        facts.width = pass.width;
+        facts.height = pass.height;
+        facts.swapchain_target = pass.swapchain;
+        facts.final_pass = pass.swapchain;
+        facts.color_count = pass.color_attachments;
+        facts.depth_count = pass.depth_attachments;
+        facts.draws = static_cast<uint32_t>(pass.draws);
+        if (facts.scale_known) {
+            facts.scale_x = static_cast<float>(pass.width) / static_cast<float>(swapchain_width);
+            facts.scale_y = static_cast<float>(pass.height) / static_cast<float>(swapchain_height);
+        }
+    }
+    const RecordingScene scene = SceneBeforeLocked(
+        record.passes, is_dispatch ? record.passes.size() : pass_index);
+    facts.scene_width = scene.width;
+    facts.scene_height = scene.height;
+    facts.had_hdr_scene = scene.had_hdr;
+    return facts;
+}
+
+/// The most recent completed pass that rendered a 3D scene: a colour target plus depth, not the
+/// swapchain. A tonemap/composite pass often samples that colour through a bindless descriptor the
+/// layer cannot resolve; the producing pass attachments are still an exact observation.
+void SceneImagesBeforeLocked(const CommandRecord& record, size_t pass_index, FrameInterceptInput* input) {
+    for (size_t i = pass_index; i-- > 0;) {
+        const PassRecord& pass = record.passes[i];
+        if (pass.swapchain || pass.depth_view == VK_NULL_HANDLE || pass.color_views.empty()) {
+            continue;
+        }
+        const FrameImage color = ImageOfViewLocked(
+            pass.color_views[0], pass.colors.empty() ? 0 : pass.colors[0],
+            static_cast<VkImageLayout>(
+                pass.color_layouts.empty() ? static_cast<uint32_t>(VK_IMAGE_LAYOUT_UNDEFINED)
+                                           : pass.color_layouts[0]));
+        if (color.width == 0 || color.height == 0 || IsDepthFormat(static_cast<uint32_t>(color.format))) {
+            continue;
+        }
+        const FrameImage depth =
+            ImageOfViewLocked(pass.depth_view, pass.depth_format,
+                              static_cast<VkImageLayout>(pass.depth_after_layout != 0
+                                                             ? pass.depth_after_layout
+                                                             : pass.depth_layout));
+        if (depth.width != color.width || depth.height != color.height) {
+            continue;
+        }
+        input->has_scene_color = true;
+        input->scene_color = color;
+        input->scene_color.layout =
+            ImageLayoutLocked(color.image, static_cast<VkImageLayout>(color.layout));
+        input->has_scene_depth = true;
+        input->scene_depth = depth;
+        input->scene_depth.layout =
+            ImageLayoutLocked(depth.image, static_cast<VkImageLayout>(depth.layout));
+        return;
+    }
+}
+
+FrameInterceptInput BuildPassInputLocked(CommandRecord& record, size_t pass_index,
+                                         VkCommandBuffer command_buffer) {    FrameInterceptInput input;
+    PassRecord& pass = record.passes[pass_index];
+    input.valid = true;
+    input.is_dispatch = false;
+    input.frame = FrameNumber();
+    input.pass = static_cast<uint32_t>(pass_index + 1);
+    input.passes = static_cast<uint32_t>(record.passes.size());
+    input.width = pass.width;
+    input.height = pass.height;
+    input.swapchain_width = swapchain_width;
+    input.swapchain_height = swapchain_height;
+    input.swapchain_target = pass.swapchain;
+    // Passes are intercepted as they are recorded, so `pass_index + 1 == record.passes.size()`
+    // is true for every pass. Only a swapchain attachment proves that a pass is final; treating
+    // the newest recorded pass as final would veto a pre-UI composite (and its deferred
+    // insertion) in every game.
+    input.final_pass = pass.swapchain;
+    input.had_hdr_scene = SceneBeforeLocked(record.passes, pass_index).had_hdr;
+    input.command_buffer = command_buffer;
+    input.owner_command_buffer = command_buffer;
+    input.device = record.device;
+    SceneImagesBeforeLocked(record, pass_index, &input);
+    const Catalog::PipelineSnapshot* snapshot = record.graphics.snapshot.get();
+    const bool dynamic_viewport = snapshot != nullptr && snapshot->dynamic_viewport;
+    const bool dynamic_scissor = snapshot != nullptr && snapshot->dynamic_scissor;
+    const auto set_viewport = [&input](const float viewport[4]) {
+        input.viewport_known = true;
+        input.viewport_x = viewport[0];
+        input.viewport_y = viewport[1];
+        input.viewport_width = viewport[2];
+        input.viewport_height = viewport[3];
+    };
+    const auto set_scissor = [&input](const int32_t scissor[4]) {
+        input.scissor_known = true;
+        input.scissor_x = scissor[0];
+        input.scissor_y = scissor[1];
+        input.scissor_width = static_cast<uint32_t>(std::max<int32_t>(scissor[2], 0));
+        input.scissor_height = static_cast<uint32_t>(std::max<int32_t>(scissor[3], 0));
+    };
+    if (dynamic_viewport || (snapshot == nullptr || !snapshot->viewport_known)) {
+        if (record.viewport_known) {
+            set_viewport(record.viewport);
+        }
+    } else {
+        set_viewport(snapshot->viewport);
+    }
+    if (dynamic_scissor || (snapshot == nullptr || !snapshot->scissor_known)) {
+        if (record.scissor_known) {
+            set_scissor(record.scissor);
+        }
+    } else {
+        set_scissor(snapshot->scissor);
+    }
+    input.colors.reserve(pass.color_views.size());
+    for (size_t i = 0; i < pass.color_views.size(); ++i) {
+        const uint32_t format = i < pass.colors.size() ? pass.colors[i] : 0;
+        // color_layouts is filled parallel to color_views in BeginRenderPass/BeginRendering;
+        // VK_IMAGE_LAYOUT_UNDEFINED means "not known", never a fabricated attachment layout.
+        input.colors.push_back(
+            ImageOfViewLocked(pass.color_views[i], format,
+                              static_cast<VkImageLayout>(pass.color_layouts[i])));
+    }
+    if (pass.depth_view != VK_NULL_HANDLE) {
+        input.depth = ImageOfViewLocked(pass.depth_view, pass.depth_format,
+                                        static_cast<VkImageLayout>(pass.depth_layout));
+        input.has_depth = true;
+    }
+    if (record.graphics.snapshot != nullptr) {
+        const Catalog::PipelineSnapshot& snapshot = *record.graphics.snapshot;
+        const FrameFacts facts =
+            RecordingFactsLocked(record, false, nullptr, pass_index, &snapshot);
+        PipelineFacts pipeline_facts = snapshot.facts;
+        pipeline_facts.frame = &facts;
+        input.roles = Catalog::ClassifyStages(snapshot.all_stages, pipeline_facts);
+        input.fragment_reads_color =
+            Catalog::StageReadsColor(snapshot.all_stages, Stage::Fragment);
+    }
+    CollectDescriptorImagesLocked(record, command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                  &input.sampled, &input.storage);
+    FramePipeline::Synthesized::CollectUniforms(record.device.device, record.graphics_sets,
+                                                record.graphics_dynamic, &input.uniforms);
+    return input;
+}
+
+FrameInterceptInput BuildDispatchInputLocked(CommandRecord& record,
+                                             const DispatchRecord& dispatch,
+                                             VkCommandBuffer command_buffer) {
+    FrameInterceptInput input;
+    input.valid = true;
+    input.is_dispatch = true;
+    input.is_ray_tracing =
+        dispatch.ray_tracing || (dispatch.snapshot != nullptr && dispatch.snapshot->ray_tracing);
+    input.frame = FrameNumber();
+    input.passes = static_cast<uint32_t>(record.passes.size());
+    input.after_pass = static_cast<uint32_t>(record.passes.size());
+    input.swapchain_width = swapchain_width;
+    input.swapchain_height = swapchain_height;
+    input.had_hdr_scene = SceneBeforeLocked(record.passes, record.passes.size()).had_hdr;
+    input.command_buffer = command_buffer;
+    input.owner_command_buffer = command_buffer;
+    input.dispatch_groups[0] = dispatch.groups[0];
+    input.dispatch_groups[1] = dispatch.groups[1];
+    input.dispatch_groups[2] = dispatch.groups[2];
+    input.device = record.device;
+    if (input.is_ray_tracing && !dispatch.indirect && dispatch.groups[0] != 0 &&
+        dispatch.groups[1] != 0) {
+        input.width = dispatch.groups[0];
+        input.height = dispatch.groups[1];
+    }
+    if (dispatch.snapshot != nullptr) {
+        const Catalog::PipelineSnapshot& snapshot = *dispatch.snapshot;
+        const FrameFacts facts = RecordingFactsLocked(record, true, dispatch.groups, 0, &snapshot,
+                                                      input.is_ray_tracing);
+        input.width = facts.width;
+        input.height = facts.height;
+        PipelineFacts pipeline_facts = snapshot.facts;
+        pipeline_facts.frame = &facts;
+        input.roles = Catalog::ClassifyStages(snapshot.all_stages, pipeline_facts);
+    }
+    const VkPipelineBindPoint bind_point =
+        dispatch.ray_tracing ? VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR
+                             : VK_PIPELINE_BIND_POINT_COMPUTE;
+    CollectDescriptorImagesLocked(record, command_buffer, bind_point, &input.sampled,
+                                  &input.storage);
+    if (!input.is_ray_tracing && (input.width == 0 || input.height == 0)) {
+        // The shader metadata gave no local size (or this is an indirect dispatch): fall back to
+        // the images the descriptor buffer resolved, output first, and keep the scale honest.
+        input.width = 0;
+        input.height = 0;
+        ExtentFromImages(input.storage, &input.width, &input.height);
+        if (input.width == 0 || input.height == 0) {
+            input.width = 0;
+            input.height = 0;
+            ExtentFromImages(input.sampled, &input.width, &input.height);
+        }
+    }
+    FramePipeline::Synthesized::CollectUniforms(
+        record.device.device, dispatch.ray_tracing ? record.ray_sets : record.compute_sets,
+        dispatch.ray_tracing ? record.ray_dynamic : record.compute_dynamic, &input.uniforms);
+    return input;
+}
+
+namespace {
+
+VkCommandBuffer AllocateDeferredLocked(CommandRecord* record) {
+    if (record->device.create_command_pool == nullptr ||
+        record->device.allocate_command_buffers == nullptr) {
+        return VK_NULL_HANDLE;
+    }
+    if (record->deferred_pool == VK_NULL_HANDLE) {
+        VkCommandPoolCreateInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        info.queueFamilyIndex = record->device.queue_family;
+        if (record->device.create_command_pool(record->device.device, &info, nullptr,
+                                               &record->deferred_pool) != VK_SUCCESS) {
+            record->deferred_pool = VK_NULL_HANDLE;
+            return VK_NULL_HANDLE;
+        }
+    }
+    VkCommandBufferAllocateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    info.commandPool = record->deferred_pool;
+    info.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+    info.commandBufferCount = 1;
+    VkCommandBuffer buffer = VK_NULL_HANDLE;
+    if (record->device.allocate_command_buffers(record->device.device, &info, &buffer) !=
+        VK_SUCCESS) {
+        return VK_NULL_HANDLE;
+    }
+    record->deferred_buffers.push_back(buffer);
+    return buffer;
+}
+
+} // namespace
+
+/// The first draw of a pass asks the frame pipeline; a replaced pass then suppresses all of its
+/// draws. Returns true when the layer must not record the original draw.
+bool DrawDecision(VkCommandBuffer command_buffer, FrameInterceptInput* input,
+                  uint32_t vertex_count, uint32_t instance_count) {
+    bool first = false;
+    {
+        std::scoped_lock guard{mutex};
+        const auto it = commands.find(command_buffer);
+        if (it == commands.end() || !it->second.in_pass || it->second.passes.empty()) {
+            return false;
+        }
+        PassRecord& pass = it->second.passes.back();
+        if (pass.suppressed) {
+            return true;
+        }
+        if (pass.draws != 0) {
+            return false;
+        }
+        *input = BuildPassInputLocked(it->second, it->second.passes.size() - 1, command_buffer);
+        input->draw_vertices = vertex_count;
+        input->draw_instances = instance_count;
+        first = true;
+    }
+    if (!first) {
+        return false;
+    }
+    // A graphics composite must record its dispatch outside the game's render pass. Give the
+    // plugin a secondary command buffer and run it after the pass; the game's draw is suppressed
+    // only when the plugin really executed. Every other graphics pass still goes through the
+    // normal entry point so its contract is logged and its roles update the frame tracker.
+    // A deferred dispatch needs vkCmdExecuteCommands after the pass and a known final layout of
+    // every image the plugin will touch: transitioning from UNDEFINED discards the clear colour
+    // the game wrote into the bars, and leaving a frame without its composite is worse than
+    // keeping the game's own pass.
+    const bool try_deferred = FramePipeline::Synthesized::GraphicsCompositeCandidate(*input) &&
+                              input->device.cmd_execute_commands != nullptr;
+    VkCommandBuffer deferred = VK_NULL_HANDLE;
+    if (try_deferred) {
+        std::scoped_lock guard{mutex};
+        const auto it = commands.find(command_buffer);
+        if (it != commands.end() && !it->second.passes.empty()) {
+            PassRecord& pass = it->second.passes.back();
+            for (size_t i = 0;
+                 i < input->colors.size() && i < pass.color_after_layouts.size(); ++i) {
+                input->colors[i].layout =
+                    static_cast<VkImageLayout>(pass.color_after_layouts[i]);
+            }
+            if (input->has_depth) {
+                input->depth.layout = static_cast<VkImageLayout>(pass.depth_after_layout);
+            }
+            bool layouts_known = true;
+            for (const FrameImage& image : input->colors) {
+                layouts_known = layouts_known && image.layout != VK_IMAGE_LAYOUT_UNDEFINED;
+            }
+            if (input->has_depth) {
+                layouts_known = layouts_known && input->depth.layout != VK_IMAGE_LAYOUT_UNDEFINED;
+            }
+            if (input->has_scene_color) {
+                layouts_known =
+                    layouts_known && input->scene_color.layout != VK_IMAGE_LAYOUT_UNDEFINED;
+            }
+            if (input->has_scene_depth) {
+                layouts_known =
+                    layouts_known && input->scene_depth.layout != VK_IMAGE_LAYOUT_UNDEFINED;
+            }
+            if (layouts_known) {
+                input->deferred = true;
+                deferred = AllocateDeferredLocked(&it->second);
+                if (deferred != VK_NULL_HANDLE) {
+                    pass.deferred_cb = deferred;
+                }
+            }
+        }
+    }
+    bool replaced = false;
+    bool begun = false;
+    if (deferred != VK_NULL_HANDLE && input->device.begin_command_buffer != nullptr) {
+        VkCommandBufferBeginInfo begin{};
+        begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        VkCommandBufferInheritanceInfo inheritance{};
+        inheritance.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
+        // Executed outside a render pass; Vulkan still requires a valid inheritance struct.
+        inheritance.renderPass = VK_NULL_HANDLE;
+        inheritance.framebuffer = VK_NULL_HANDLE;
+        begin.pInheritanceInfo = &inheritance;
+        begun = input->device.begin_command_buffer(deferred, &begin) == VK_SUCCESS;
+    }
+    if (begun) {
+        replaced = FramePipeline::InterceptDeferred(*input, deferred);
+        if (input->device.end_command_buffer != nullptr &&
+            input->device.end_command_buffer(deferred) != VK_SUCCESS) {
+            replaced = false;
+        }
+    }
+    if (!begun) {
+        // No deferred command buffer: this is a normal graphics pass. The plugin cannot record
+        // inside the game's pass (the contract carries IN_RENDER_PASS), so this call only logs
+        // the contract and lets the frame tracker see the pass's role.
+        input->deferred = false;
+        replaced = FramePipeline::Intercept(*input);
+    }
+    if (replaced) {
+        std::scoped_lock guard{mutex};
+        const auto it = commands.find(command_buffer);
+        if (it != commands.end() && !it->second.passes.empty()) {
+            it->second.passes.back().suppressed = true;
+        }
+    } else if (deferred != VK_NULL_HANDLE) {
+        std::scoped_lock guard{mutex};
+        const auto it = commands.find(command_buffer);
+        if (it != commands.end() && !it->second.passes.empty()) {
+            it->second.passes.back().deferred_cb = VK_NULL_HANDLE;
+        }
+    }
+    return replaced;
+}
+
+FrameFacts FactsFor(const PassRecord& pass, size_t index, size_t count, int final_index,                    uint32_t swap_width, uint32_t swap_height, const SceneState& scene,
+                    const PipelineUse& use) {
+    FrameFacts facts;
+    facts.known = true;
+    facts.is_dispatch = false;
+    facts.frame = static_cast<uint32_t>(FrameNumber());
+    facts.pass = static_cast<uint32_t>(index + 1);
+    facts.passes = static_cast<uint32_t>(count);
+    facts.swapchain_target = pass.swapchain;
+    facts.final_pass = static_cast<int>(index) == final_index;
+    facts.width = pass.width;
+    facts.height = pass.height;
+    facts.swapchain_width = swap_width;
+    facts.swapchain_height = swap_height;
+    facts.scale_known = swap_width != 0 && swap_height != 0;
+    if (facts.scale_known) {
+        facts.scale_x = static_cast<float>(pass.width) / static_cast<float>(swap_width);
+        facts.scale_y = static_cast<float>(pass.height) / static_cast<float>(swap_height);
+    }
+    facts.scene_width = scene.width;
+    facts.scene_height = scene.height;
+    facts.had_hdr_scene = scene.had_hdr;
+    facts.color_count = pass.color_attachments;
+    facts.depth_count = pass.depth_attachments;
+    facts.draws = static_cast<uint32_t>(pass.draws);
+    facts.pipeline_draws = static_cast<uint32_t>(use.draws);
+    facts.vertices = use.vertices;
+    facts.indices = use.indices;
+    facts.fullscreen_triangle = use.fullscreen != 0;
+    facts.indexed = use.indexed != 0;
+    facts.indirect = use.indirect != 0;
+    return facts;
+}
+
+std::string PassJson(uint64_t frame, size_t index, size_t count, int final_index,
+                     uint32_t swap_width, uint32_t swap_height, const PassRecord& pass) {
+    std::string out;
+    out.reserve(512);
+    out.push_back('{');
+    bool first = true;
+    AppendStringField(out, first, "type", "frame_pass");
+    AppendUint(out, first, "frame", frame);
+    AppendUint(out, first, "pass", index + 1);
+    AppendUint(out, first, "passes", count);
+    AppendStringField(out, first, "kind", pass.dynamic ? "dynamic_rendering" : "render_pass");
+    AppendUint(out, first, "color_count", pass.color_attachments);
+    AppendFormats(out, first, "colors", pass.colors);
+    if (pass.depth_format != 0) {
+        AppendStringField(out, first, "depth", FormatName(pass.depth_format));
+    }
+    AppendUint(out, first, "depth_count", pass.depth_attachments);
+    AppendOps(out, first, "load", pass.color_loads, true);
+    AppendOps(out, first, "store", pass.color_stores, false);
+    if (pass.depth_attachments != 0) {
+        AppendStringField(out, first, "depth_load", LoadOpName(pass.depth_load));
+        AppendStringField(out, first, "depth_store", StoreOpName(pass.depth_store));
+    }
+    AppendExtent(out, first, "extent", pass.width, pass.height);
+    if (swap_width != 0 && swap_height != 0) {
+        AppendExtent(out, first, "swapchain_extent", swap_width, swap_height);
+        AppendScale(out, first, "scale", pass.width, pass.height, swap_width, swap_height);
+    }
+    AppendBool(out, first, "square", pass.width == pass.height && pass.width != 0);
+    AppendBool(out, first, "power_of_two",
+               pass.width == pass.height && IsPowerOfTwo(pass.width));
+    AppendBool(out, first, "swapchain", pass.swapchain);
+    AppendBool(out, first, "final", static_cast<int>(index) == final_index);
+    AppendBool(out, first, "formats_known", pass.formats_known);
+    AppendUint(out, first, "draws", pass.draws);
+    AppendUint(out, first, "vertices", pass.vertices);
+    AppendUint(out, first, "indices", pass.indices);
+    AppendUint(out, first, "instances", pass.instances);
+    AppendBool(out, first, "indexed", pass.indexed != 0);
+    AppendBool(out, first, "indirect", pass.indirect != 0);
+    AppendBool(out, first, "fullscreen_triangle", pass.fullscreen != 0);
+    out.push_back('}');
+    return out;
+}
+
+std::string PipelineJson(uint64_t frame, size_t index, size_t count, int final_index,
+                         uint32_t swap_width, uint32_t swap_height, const SceneState& scene,
+                         const PassRecord& pass, const PipelineUse& use,
+                         const Catalog::PipelineSnapshot& snapshot, bool known) {
+    std::string out;
+    out.reserve(768);
+    out.push_back('{');
+    bool first = true;
+    AppendStringField(out, first, "type", "frame_pipeline");
+    AppendUint(out, first, "frame", frame);
+    AppendUint(out, first, "pass", index + 1);
+    AppendUint(out, first, "passes", count);
+    AppendUint(out, first, "pipeline", known ? snapshot.id : 0);
+    AppendStringField(out, first, "pipeline_type", "graphics");
+    if (!known) {
+        AppendBool(out, first, "unknown_pipeline", true);
+    }
+    AppendStages(out, first, "stages", snapshot.stages);
+    AppendStages(out, first, "library_stages", snapshot.library_stages);
+    AppendUint(out, first, "draws", use.draws);
+    AppendUint(out, first, "vertices", use.vertices);
+    AppendUint(out, first, "indices", use.indices);
+    AppendUint(out, first, "instances", use.instances);
+    AppendBool(out, first, "indexed", use.indexed != 0);
+    AppendBool(out, first, "indirect", use.indirect != 0);
+    AppendBool(out, first, "fullscreen_triangle", use.fullscreen != 0);
+    AppendBool(out, first, "swapchain", pass.swapchain);
+    AppendBool(out, first, "final", static_cast<int>(index) == final_index);
+    AppendUint(out, first, "pass_draws", pass.draws);
+    AppendExtent(out, first, "extent", pass.width, pass.height);
+    if (swap_width != 0 && swap_height != 0) {
+        AppendScale(out, first, "scale", pass.width, pass.height, swap_width, swap_height);
+    }
+    if (known) {
+        PipelineFacts facts = snapshot.facts;
+        const FrameFacts frame_facts =
+            FactsFor(pass, index, count, final_index, swap_width, swap_height, scene, use);
+        facts.frame = &frame_facts;
+        const std::vector<RoleVerdict> roles =
+            Catalog::ClassifyStages(snapshot.all_stages, facts);
+        AppendRolesJson(out, first, roles);
+    }
+    out.push_back('}');
+    return out;
+}
+
+std::string DispatchJson(uint64_t frame, size_t pass_count, uint32_t swap_width,
+                         uint32_t swap_height, const SceneState& scene,
+                         const DispatchRecord& dispatch, const Catalog::PipelineSnapshot& snapshot,
+                         bool known) {
+    std::string out;
+    out.reserve(512);
+    out.push_back('{');
+    bool first = true;
+    const uint32_t after_pass =
+        std::min<uint32_t>(dispatch.after_pass, static_cast<uint32_t>(pass_count));
+    uint32_t est_width = 0;
+    uint32_t est_height = 0;
+    DispatchExtent(dispatch, snapshot, known, &est_width, &est_height);
+    AppendStringField(out, first, "type", "frame_dispatch");
+    AppendUint(out, first, "frame", frame);
+    AppendUint(out, first, "after_pass", after_pass);
+    AppendUint(out, first, "passes", pass_count);
+    AppendUint(out, first, "pipeline", known ? snapshot.id : 0);
+    AppendStringField(out, first, "pipeline_type",
+                      (dispatch.ray_tracing || snapshot.ray_tracing) ? "ray_tracing" : "compute");
+    if (!known) {
+        AppendBool(out, first, "unknown_pipeline", true);
+    }
+    AppendStages(out, first, "stages", snapshot.stages);
+    AppendStages(out, first, "library_stages", snapshot.library_stages);
+    if (dispatch.indirect) {
+        AppendBool(out, first, "indirect", true);
+    } else {
+        AppendJsonKey(out, first, "groups");
+        out.push_back('[');
+        out += std::to_string(dispatch.groups[0]);
+        out.push_back(',');
+        out += std::to_string(dispatch.groups[1]);
+        out.push_back(',');
+        out += std::to_string(dispatch.groups[2]);
+        out.push_back(']');
+    }
+    if (est_width != 0 && est_height != 0) {
+        AppendExtent(out, first, "extent", est_width, est_height);
+        if (swap_width != 0 && swap_height != 0) {
+            AppendScale(out, first, "scale", est_width, est_height, swap_width, swap_height);
+        }
+    }
+    if (known) {
+        PipelineFacts facts = snapshot.facts;
+        FrameFacts frame_facts;
+        frame_facts.known = true;
+        frame_facts.is_dispatch = true;
+        frame_facts.frame = static_cast<uint32_t>(frame);
+        frame_facts.passes = static_cast<uint32_t>(pass_count);
+        frame_facts.after_pass = after_pass;
+        frame_facts.dispatch_groups[0] = dispatch.groups[0];
+        frame_facts.dispatch_groups[1] = dispatch.groups[1];
+        frame_facts.dispatch_groups[2] = dispatch.groups[2];
+        frame_facts.width = est_width;
+        frame_facts.height = est_height;
+        frame_facts.swapchain_width = swap_width;
+        frame_facts.swapchain_height = swap_height;
+        frame_facts.scale_known =
+            est_width != 0 && est_height != 0 && swap_width != 0 && swap_height != 0;
+        if (frame_facts.scale_known) {
+            frame_facts.scale_x = static_cast<float>(est_width) / static_cast<float>(swap_width);
+            frame_facts.scale_y = static_cast<float>(est_height) / static_cast<float>(swap_height);
+        }
+        frame_facts.scene_width = scene.width;
+        frame_facts.scene_height = scene.height;
+        frame_facts.had_hdr_scene = scene.had_hdr;
+        frame_facts.indirect = dispatch.indirect;
+        facts.frame = &frame_facts;
+        const std::vector<RoleVerdict> roles =
+            Catalog::ClassifyStages(snapshot.all_stages, facts);
+        AppendRolesJson(out, first, roles);
+    }
+    out.push_back('}');
+    return out;
+}
+
+void WriteFrameLocked(uint64_t frame) { // mutex held
+    std::vector<PassRecord>& passes = pending_passes;
+    const size_t count = passes.size();
+    int final_index = -1;
+    for (size_t i = 0; i < count; ++i) {
+        if (passes[i].swapchain) {
+            final_index = static_cast<int>(i);
+        }
+    }
+    if (final_index < 0 && Settings().fallback_last && !passes.empty() &&
+        swapchain_images.empty()) {
+        final_index = static_cast<int>(passes.size() - 1);
+        passes.back().swapchain = true;
+    }
+    uint32_t frame_width = swapchain_width;
+    uint32_t frame_height = swapchain_height;
+    if ((frame_width == 0 || frame_height == 0) && final_index >= 0) {
+        frame_width = passes[static_cast<size_t>(final_index)].width;
+        frame_height = passes[static_cast<size_t>(final_index)].height;
+    }
+
+    // Reconstruct the active scene resolution and HDR history chronologically so each pass and
+    // compute dispatch sees the input resolution produced before it.
+    std::vector<SceneState> pass_scene(count);
+    std::vector<SceneState> dispatch_scene(pending_dispatches.size());
+    SceneState current_scene;
+    for (size_t i = 0; i <= count; ++i) {
+        for (size_t d = 0; d < pending_dispatches.size(); ++d) {
+            const DispatchRecord& dispatch = pending_dispatches[d];
+            if (std::min<size_t>(dispatch.after_pass, count) != i) {
+                continue;
+            }
+            dispatch_scene[d] = current_scene;
+            const Catalog::PipelineSnapshot* snapshot = dispatch.snapshot.get();
+            uint32_t est_w = 0;
+            uint32_t est_h = 0;
+            if (snapshot != nullptr) {
+                DispatchExtent(dispatch, *snapshot, true, &est_w, &est_h);
+            }
+            if (est_w != 0 && est_h != 0 && frame_width != 0 && frame_height != 0 &&
+                static_cast<uint64_t>(est_w) * 10 >= static_cast<uint64_t>(frame_width) * 9 &&
+                static_cast<uint64_t>(est_h) * 10 >= static_cast<uint64_t>(frame_height) * 9 &&
+                est_w > current_scene.width && est_h > current_scene.height) {
+                current_scene.width = est_w;
+                current_scene.height = est_h;
+            }
+        }
+        if (i == count) {
+            break;
+        }
+        pass_scene[i] = current_scene;
+        const PassRecord& pass = passes[i];
+        for (const uint32_t format : pass.colors) {
+            if (IsHdrFormat(format)) {
+                current_scene.had_hdr = true;
+                break;
+            }
+        }
+        if (pass.color_attachments >= 1 && !pass.swapchain && pass.width >= 64 &&
+            pass.height >= 64) {
+            const bool updates_scene =
+                pass.depth_attachments >= 1 || pass.color_attachments >= 2 || pass.draws >= 4 ||
+                current_scene.width == 0 ||
+                (pass.width >= current_scene.width && pass.height >= current_scene.height);
+            if (updates_scene) {
+                current_scene.width = pass.width;
+                current_scene.height = pass.height;
+            }
+        }
+    }
+
+    for (size_t i = 0; i < count; ++i) {
+        const PassRecord& pass = passes[i];
+        Catalog::AppendLine(
+            PassJson(frame, i, count, final_index, frame_width, frame_height, pass));
+        for (const PipelineUse& use : pass.uses) {
+            // The snapshot was taken when the pipeline was bound; a pipeline destroyed before the
+            // present still has its stages here. A missing snapshot is honest "unknown", not a
+            // lookup by a possibly reused handle.
+            Catalog::PipelineSnapshot fallback;
+            const Catalog::PipelineSnapshot* snapshot = use.snapshot.get();
+            Catalog::AppendLine(PipelineJson(frame, i, count, final_index, frame_width,
+                                             frame_height, pass_scene[i], pass, use,
+                                             snapshot != nullptr ? *snapshot : fallback,
+                                             snapshot != nullptr));
+        }
+    }
+    for (size_t d = 0; d < pending_dispatches.size(); ++d) {
+        const DispatchRecord& dispatch = pending_dispatches[d];
+        Catalog::PipelineSnapshot fallback;
+        const Catalog::PipelineSnapshot* snapshot = dispatch.snapshot.get();
+        Catalog::AppendLine(DispatchJson(frame, count, frame_width, frame_height,
+                                         dispatch_scene[d], dispatch,
+                                         snapshot != nullptr ? *snapshot : fallback,
+                                         snapshot != nullptr));
+    }
+    pending_passes.clear();
+    pending_dispatches.clear();
+}
+
+void ClearPendingLocked() { // mutex held
+    pending_passes.clear();
+    pending_dispatches.clear();
+}
+
+void FinishFrameLocked() { // mutex held
+    const uint64_t frame = FrameNumber();
+    const Capture& capture = Settings();
+    const bool keep_live_tracking =
+        FramePipeline::Requested() || DrsViewport::Active() || SwapchainUpscale::Active();
+    if (InWindow(capture, frame)) {
+        // One summary survives the frame: the first pass of the next frame keeps the previous
+        // scene scale/HDR hint, but the pass/dispatch vectors do not grow across frames.
+        previous_scene = SceneBeforeLocked(pending_passes, pending_passes.size());
+        if (Catalog::FileEnabled()) {
+            WriteFrameLocked(frame);
+        } else {
+            ClearPendingLocked();
+        }
+    } else if (keep_live_tracking) {
+        previous_scene = SceneBeforeLocked(pending_passes, pending_passes.size());
+        ClearPendingLocked();
+    }
+    presents.fetch_add(1, std::memory_order_relaxed);
+    if (!capture.endless && !keep_live_tracking &&
+        presents.load(std::memory_order_relaxed) >=
+            uint64_t{capture.start} + capture.count) {
+        finished.store(true, std::memory_order_relaxed);
+        commands.clear(); // no more recording: release command-buffer contexts
+        Descriptors::PrintStats();
+    }
+}
+
+void AppendSnapshotLocked(VkCommandBuffer command_buffer) { // mutex held
+    const auto it = commands.find(command_buffer);
+    if (it == commands.end()) {
+        return;
+    }
+    const uint32_t base_passes = static_cast<uint32_t>(pending_passes.size());
+    pending_passes.insert(pending_passes.end(), it->second.passes.begin(),
+                          it->second.passes.end());
+    for (DispatchRecord dispatch : it->second.dispatches) {
+        dispatch.after_pass += base_passes;
+        pending_dispatches.push_back(std::move(dispatch));
+    }
+}
+
+} // namespace
+
+bool Enabled() {
+    const Capture& capture = Settings();
+    // Endless capture is plugin-driven; once the plugin failed there is nothing to capture.
+    return capture.enabled && (!capture.endless || FramePipeline::Requested() ||
+                               DrsViewport::Active() || SwapchainUpscale::Active());
+}
+
+bool Recording() {
+    const Capture& capture = Settings();
+    if (!capture.enabled) {
+        return false;
+    }
+    if (capture.endless || FramePipeline::Requested() || DrsViewport::Active() ||
+        SwapchainUpscale::Active()) {
+        // The endless capture exists only for a plugin. A plugin that failed to load must not keep
+        // the hooks and the contract builder running for every frame.
+        return FramePipeline::Requested() || DrsViewport::Active() || SwapchainUpscale::Active();
+    }
+    const uint64_t done = presents.load(std::memory_order_relaxed);
+    // Record command buffers one frame ahead too: a frontend may record the next frame before
+    // its previous present. Stop once the last recorded present has happened.
+    return done + 2 >= capture.start && done < uint64_t{capture.start} + capture.count;
+}
+
+bool CapturingContract(uint64_t frame) {
+    const Capture& capture = Settings();
+    if (!capture.enabled) {
+        return true;
+    }
+    return InWindow(capture, frame);
+}
+
+bool Finished() {
+    return finished.load(std::memory_order_relaxed);
+}
+
+FrameDeviceInfo DeviceInfoOf(const void* handle) {
+    const DeviceData& data = Device(handle);
+    FrameDeviceInfo info;
+    info.instance = data.instance;
+    info.physical = data.physical;
+    info.device = data.device;
+    info.queue = data.queue;
+    info.queue_family = data.queue_family;
+    info.get_instance_proc_addr = data.next_gipa;
+    info.get_device_proc_addr = data.next_gdpa;
+    info.create_command_pool = data.create_command_pool;
+    info.destroy_command_pool = data.destroy_command_pool;
+    info.allocate_command_buffers = data.allocate_command_buffers;
+    info.begin_command_buffer = data.begin_command_buffer;
+    info.end_command_buffer = data.end_command_buffer;
+    info.cmd_execute_commands = data.cmd_execute_commands;
+    return info;
+}
+
+namespace {
+
+void DestroyDeferredLocked(CommandRecord* record) {
+    if (record->deferred_pool != VK_NULL_HANDLE && record->device.destroy_command_pool != nullptr) {
+        record->device.destroy_command_pool(record->device.device, record->deferred_pool, nullptr);
+    }
+    record->deferred_pool = VK_NULL_HANDLE;
+    record->deferred_buffers.clear();
+}
+
+} // namespace
+
+void BeginCommandBuffer(VkCommandBuffer command_buffer) {
+    if (!Recording()) {
+        return;
+    }
+    const FrameDeviceInfo device = DeviceInfoOf(command_buffer);
+    {
+        std::scoped_lock guard{mutex};
+        const auto existing = commands.find(command_buffer);
+        if (existing != commands.end()) {
+            DestroyDeferredLocked(&existing->second);
+        }
+        commands[command_buffer] = CommandRecord{};
+        commands[command_buffer].device = device;
+    }
+    Descriptors::BeginCommandBuffer(command_buffer);
+}
+
+void ResetCommandBuffer(VkCommandBuffer command_buffer) {
+    {
+        std::scoped_lock guard{mutex};
+        const auto it = commands.find(command_buffer);
+        if (it != commands.end()) {
+            DestroyDeferredLocked(&it->second);
+            commands.erase(it);
+        }
+    }
+    Descriptors::ForgetCommandBuffer(command_buffer);
+}
+
+void ForgetCommandBuffer(VkCommandBuffer command_buffer) {
+    {
+        std::scoped_lock guard{mutex};
+        const auto it = commands.find(command_buffer);
+        if (it != commands.end()) {
+            DestroyDeferredLocked(&it->second);
+            commands.erase(it);
+        }
+    }
+    Descriptors::ForgetCommandBuffer(command_buffer);
+}
+
+void BeginRenderPass(VkCommandBuffer command_buffer, const VkRenderPassBeginInfo* info) {
+    if (!Recording() || info == nullptr) {
+        return;
+    }
+    PassRecord pass;
+    pass.dynamic = false;
+    pass.render_pass = info->renderPass;
+    pass.subpass = 0;
+    pass.width = info->renderArea.extent.width;
+    pass.height = info->renderArea.extent.height;
+    pass.framebuffer = info->framebuffer;
+    pass.color_attachments = 0;
+    Catalog::RenderPassFacts facts;
+    const bool known = Catalog::LookupRenderPass(info->renderPass, 0, &facts);
+    if (known) {
+        pass.colors = facts.color_formats;
+        pass.color_loads = facts.color_load_ops;
+        pass.color_stores = facts.color_store_ops;
+        pass.color_attachments = static_cast<uint32_t>(facts.color_formats.size());
+        pass.depth_format = facts.depth_format;
+        pass.depth_load = facts.depth_load_op;
+        pass.depth_store = facts.depth_store_op;
+        pass.depth_attachments = facts.depth_format != 0 ? 1u : 0u;
+        pass.formats_known = true;
+    }
+    std::scoped_lock guard{mutex};
+    const auto framebuffer = framebuffer_views.find(info->framebuffer);
+    if (framebuffer != framebuffer_views.end()) {
+        const std::vector<VkImageView>& views = framebuffer->second;
+        if (known && !facts.color_attachment_indices.empty()) {
+            // The framebuffer holds every render-pass attachment (including resolve and input
+            // attachments); only the subpass's colour references are this pass's colour targets.
+            for (const uint32_t index : facts.color_attachment_indices) {
+                if (index < views.size()) {
+                    pass.color_views.push_back(views[index]);
+                }
+            }
+        } else {
+            pass.color_views = views;
+        }
+        if (known && facts.depth_attachment_index != VK_ATTACHMENT_UNUSED &&
+            facts.depth_attachment_index < views.size()) {
+            pass.depth_view = views[facts.depth_attachment_index];
+            pass.depth_attachments = 1;
+        }
+    }
+    if (pass.depth_view == VK_NULL_HANDLE) {
+        // Without render-pass facts (catalog off, plugin-only capture) find the depth view by its
+        // format instead of mistaking it for a colour target.
+        for (auto it = pass.color_views.begin(); it != pass.color_views.end(); ++it) {
+            const auto view = view_images.find(*it);
+            if (view == view_images.end()) {
+                continue;
+            }
+            if (IsDepthFormat(static_cast<uint32_t>(view->second.format))) {
+                pass.depth_view = *it;
+                pass.depth_attachments = 1;
+                pass.color_views.erase(it);
+                break;
+            }
+        }
+    }
+    // The layout of an attachment during its subpass is the reference layout, not
+    // COLOR_ATTACHMENT_OPTIMAL: a subpass may read a colour attachment in GENERAL or
+    // SHADER_READ_ONLY_OPTIMAL, and input/resolve attachments are not colour targets at all.
+    // Without render-pass facts the layout is unknown and stays UNDEFINED instead of a guess.
+    pass.color_layouts.assign(pass.color_views.size(), VK_IMAGE_LAYOUT_UNDEFINED);
+    pass.color_after_layouts = pass.color_layouts;
+    if (known && facts.color_layouts.size() == pass.color_views.size()) {
+        pass.color_layouts.assign(facts.color_layouts.begin(), facts.color_layouts.end());
+        pass.color_after_layouts = pass.color_layouts;
+        if (facts.color_final_layouts.size() == facts.color_layouts.size()) {
+            pass.color_after_layouts.assign(facts.color_final_layouts.begin(),
+                                            facts.color_final_layouts.end());
+        }
+    }
+    if (pass.depth_attachments != 0) {
+        pass.depth_layout =
+            known ? facts.depth_layout : static_cast<uint32_t>(VK_IMAGE_LAYOUT_UNDEFINED);
+        pass.depth_after_layout =
+            known && facts.depth_final_layout != 0 ? facts.depth_final_layout : pass.depth_layout;
+    }
+    pass.swapchain = PassHitsSwapchain(pass);
+    // Inside the pass the attachments are already in the subpass layout.
+    for (size_t i = 0; i < pass.color_views.size(); ++i) {
+        const auto view = view_images.find(pass.color_views[i]);
+        if (view != view_images.end()) {
+            SetImageLayoutLocked(view->second.image,
+                                 static_cast<VkImageLayout>(pass.color_layouts[i]));
+        }
+    }
+    if (pass.depth_view != VK_NULL_HANDLE) {
+        const auto view = view_images.find(pass.depth_view);
+        if (view != view_images.end()) {
+            SetImageLayoutLocked(view->second.image,
+                                 static_cast<VkImageLayout>(pass.depth_layout));
+        }
+    }
+    const auto it = commands.find(command_buffer);
+    if (it == commands.end()) {
+        return;
+    }
+    if (it->second.in_pass && !it->second.passes.empty()) {
+        // A render pass cannot nest; close the stale record instead of growing forever.
+        it->second.passes.pop_back();
+    }
+    it->second.passes.push_back(std::move(pass));
+    it->second.in_pass = true;
+}
+
+void EndRenderPass(VkCommandBuffer command_buffer) {
+    if (!Recording()) {
+        return;
+    }
+    std::scoped_lock guard{mutex};
+    const auto it = commands.find(command_buffer);
+    if (it != commands.end()) {
+        it->second.in_pass = false;
+        if (!it->second.passes.empty()) {
+            PassRecord& pass = it->second.passes.back();
+            if (pass.deferred_cb != VK_NULL_HANDLE) {
+                // The game's render pass has ended; this is the first point where the plugin's
+                // dispatch may legally run. The attachments are now in finalLayout, which is what
+                // the contract declared as layout_after.
+                if (it->second.device.cmd_execute_commands != nullptr) {
+                    it->second.device.cmd_execute_commands(command_buffer, 1, &pass.deferred_cb);
+                }
+                pass.deferred_cb = VK_NULL_HANDLE;
+            }
+            for (size_t i = 0; i < pass.color_views.size() &&
+                               i < pass.color_after_layouts.size();
+                 ++i) {
+                const auto view = view_images.find(pass.color_views[i]);
+                if (view != view_images.end()) {
+                    SetImageLayoutLocked(
+                        view->second.image,
+                        static_cast<VkImageLayout>(pass.color_after_layouts[i]));
+                }
+            }
+            if (pass.depth_view != VK_NULL_HANDLE) {
+                const auto view = view_images.find(pass.depth_view);
+                if (view != view_images.end()) {
+                    SetImageLayoutLocked(view->second.image,
+                                         static_cast<VkImageLayout>(pass.depth_after_layout));
+                }
+            }
+        }
+    }
+}
+
+void BeginRendering(VkCommandBuffer command_buffer, const VkRenderingInfo* info) {
+    if (!Recording() || info == nullptr) {
+        return;
+    }
+    PassRecord pass;
+    pass.dynamic = true;
+    pass.width = info->renderArea.extent.width;
+    pass.height = info->renderArea.extent.height;
+    pass.color_views.reserve(info->colorAttachmentCount);
+    pass.color_loads.reserve(info->colorAttachmentCount);
+    pass.color_stores.reserve(info->colorAttachmentCount);
+    pass.color_layouts.reserve(info->colorAttachmentCount);
+    for (uint32_t i = 0; i < info->colorAttachmentCount; ++i) {
+        const VkRenderingAttachmentInfo& attachment = info->pColorAttachments[i];
+        if (attachment.imageView == VK_NULL_HANDLE) {
+            continue; // an unused slot is not a colour target
+        }
+        pass.color_views.push_back(attachment.imageView);
+        pass.color_loads.push_back(attachment.loadOp);
+        pass.color_stores.push_back(attachment.storeOp);
+        pass.color_layouts.push_back(attachment.imageLayout);
+    }
+    pass.color_attachments = static_cast<uint32_t>(pass.color_views.size());
+    // Dynamic rendering has no finalLayout: the attachment stays in imageLayout after the pass.
+    pass.color_after_layouts = pass.color_layouts;
+    const VkRenderingAttachmentInfo* depth = info->pDepthAttachment;
+    if (depth == nullptr || depth->imageView == VK_NULL_HANDLE) {
+        depth = info->pStencilAttachment;
+    }
+    if (depth != nullptr && depth->imageView != VK_NULL_HANDLE) {
+        pass.depth_attachments = 1;
+        pass.depth_view = depth->imageView;
+        pass.depth_load = depth->loadOp;
+        pass.depth_store = depth->storeOp;
+        pass.depth_layout = depth->imageLayout;
+        pass.depth_after_layout = depth->imageLayout;
+    }
+    std::scoped_lock guard{mutex};
+    pass.swapchain = PassHitsSwapchain(pass);
+    for (size_t i = 0; i < pass.color_views.size(); ++i) {
+        const auto view = view_images.find(pass.color_views[i]);
+        if (view != view_images.end()) {
+            SetImageLayoutLocked(view->second.image,
+                                 static_cast<VkImageLayout>(pass.color_layouts[i]));
+        }
+    }
+    if (pass.depth_view != VK_NULL_HANDLE) {
+        const auto view = view_images.find(pass.depth_view);
+        if (view != view_images.end()) {
+            SetImageLayoutLocked(view->second.image,
+                                 static_cast<VkImageLayout>(pass.depth_layout));
+        }
+    }
+    const auto it = commands.find(command_buffer);
+    if (it == commands.end()) {
+        return;
+    }
+    if (it->second.graphics.snapshot != nullptr) {
+        FillDynamicFormats(pass, it->second.graphics.pipeline, *it->second.graphics.snapshot,
+                           false);
+        pass.swapchain = pass.swapchain || PassHitsSwapchain(pass);
+    }
+    if (it->second.in_pass && !it->second.passes.empty()) {
+        it->second.passes.pop_back();
+    }
+    it->second.passes.push_back(std::move(pass));
+    it->second.in_pass = true;
+}
+
+void EndRendering(VkCommandBuffer command_buffer) {
+    if (!Recording()) {
+        return;
+    }
+    std::scoped_lock guard{mutex};
+    const auto it = commands.find(command_buffer);
+    if (it == commands.end()) {
+        return;
+    }
+    it->second.in_pass = false;
+    if (it->second.passes.empty()) {
+        return;
+    }
+    PassRecord& pass = it->second.passes.back();
+    if (pass.deferred_cb != VK_NULL_HANDLE) {
+        // Dynamic rendering leaves the attachments in imageLayout; the plugin recorded its
+        // transitions from that layout and this is now the correct moment to run them.
+        if (it->second.device.cmd_execute_commands != nullptr) {
+            it->second.device.cmd_execute_commands(command_buffer, 1, &pass.deferred_cb);
+        }
+        pass.deferred_cb = VK_NULL_HANDLE;
+    }
+    for (size_t i = 0; i < pass.color_views.size() && i < pass.color_after_layouts.size(); ++i) {
+        const auto view = view_images.find(pass.color_views[i]);
+        if (view != view_images.end()) {
+            SetImageLayoutLocked(view->second.image,
+                                 static_cast<VkImageLayout>(pass.color_after_layouts[i]));
+        }
+    }
+    if (pass.depth_view != VK_NULL_HANDLE) {
+        const auto view = view_images.find(pass.depth_view);
+        if (view != view_images.end()) {
+            SetImageLayoutLocked(view->second.image,
+                                 static_cast<VkImageLayout>(pass.depth_after_layout));
+        }
+    }
+}
+
+void SetViewport(VkCommandBuffer command_buffer, uint32_t first, uint32_t count,
+                 const VkViewport* viewports) {
+    if (!Recording() || viewports == nullptr || count == 0 || first != 0) {
+        return;
+    }
+    std::scoped_lock guard{mutex};
+    const auto it = commands.find(command_buffer);
+    if (it == commands.end()) {
+        return;
+    }
+    it->second.viewport_known = true;
+    it->second.viewport[0] = viewports[0].x;
+    it->second.viewport[1] = viewports[0].y;
+    it->second.viewport[2] = viewports[0].width;
+    it->second.viewport[3] = viewports[0].height;
+}
+
+void SetScissor(VkCommandBuffer command_buffer, uint32_t first, uint32_t count,
+                const VkRect2D* scissors) {
+    if (!Recording() || scissors == nullptr || count == 0 || first != 0) {
+        return;
+    }
+    std::scoped_lock guard{mutex};
+    const auto it = commands.find(command_buffer);
+    if (it == commands.end()) {
+        return;
+    }
+    it->second.scissor_known = true;
+    it->second.scissor[0] = scissors[0].offset.x;
+    it->second.scissor[1] = scissors[0].offset.y;
+    it->second.scissor[2] = static_cast<int32_t>(scissors[0].extent.width);
+    it->second.scissor[3] = static_cast<int32_t>(scissors[0].extent.height);
+}
+
+void ImageBarriers(uint32_t count, const VkImageMemoryBarrier* barriers) {
+    if (!Recording() || barriers == nullptr || count == 0) {
+        return;
+    }
+    std::scoped_lock guard{mutex};
+    for (uint32_t i = 0; i < count; ++i) {
+        SetImageLayoutLocked(barriers[i].image, barriers[i].newLayout);
+    }
+}
+
+void ImageBarriers2(uint32_t count, const VkImageMemoryBarrier2* barriers) {
+    if (!Recording() || barriers == nullptr || count == 0) {
+        return;
+    }
+    std::scoped_lock guard{mutex};
+    for (uint32_t i = 0; i < count; ++i) {
+        SetImageLayoutLocked(barriers[i].image, barriers[i].newLayout);
+    }
+}
+
+void BindPipeline(VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point,
+                  VkPipeline pipeline) {
+    if (!Recording()) {
+        return;
+    }
+    Catalog::PipelineSnapshot snapshot;
+    const bool known = Catalog::LookupPipeline(pipeline, &snapshot);
+    std::shared_ptr<const Catalog::PipelineSnapshot> held;
+    if (known) {
+        held = std::make_shared<const Catalog::PipelineSnapshot>(std::move(snapshot));
+    }
+    std::scoped_lock guard{mutex};
+    const auto it = commands.find(command_buffer);
+    if (it == commands.end()) {
+        return;
+    }
+    BoundPipeline* bound = nullptr;
+    VkPipelineLayout* desc_layout = nullptr;
+    if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+        bound = &it->second.graphics;
+        desc_layout = &it->second.graphics_layout;
+    } else if (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) {
+        bound = &it->second.compute;
+        desc_layout = &it->second.compute_layout;
+    } else if (bind_point == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR) {
+        bound = &it->second.ray;
+        desc_layout = &it->second.ray_layout;
+    }
+    if (bound == nullptr) {
+        return;
+    }
+    if (held != nullptr && held->layout != VK_NULL_HANDLE && *desc_layout != VK_NULL_HANDLE &&
+        held->layout != *desc_layout) {
+        // Descriptor sets bound for the previous layout are not this pipeline's bindings (Vulkan
+        // only reuses them when the layouts are compatible; a conservative clear makes the
+        // contract miss those channels instead of attaching a stale image). Compare with the
+        // layout the sets were bound with, not the previous pipeline: Vulkan allows the legal
+        // order BindDescriptorSets(layoutB) -> BindPipeline(pipeB) and those sets must survive.
+        ClearBindPointLocked(&it->second, bind_point);
+    }
+    bound->pipeline = pipeline;
+    bound->snapshot = held;
+    if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS && it->second.in_pass &&
+        !it->second.passes.empty() && held != nullptr) {
+        PassRecord& pass = it->second.passes.back();
+        // A pipeline from the previous pass may have prefilled the formats at BeginRendering;
+        // the pipeline bound inside this pass is the one the draws use.
+        if (pass.dynamic && pass.formats_pipeline != pipeline) {
+            FillDynamicFormats(pass, pipeline, *held, true);
+            pass.swapchain = pass.swapchain || PassHitsSwapchain(pass);
+        }
+    }
+}
+
+void BindVertexBuffers(VkCommandBuffer command_buffer, uint32_t first, uint32_t count,
+                       const VkBuffer* buffers) {
+    if (!Recording() || count == 0) {
+        return;
+    }
+    std::scoped_lock guard{mutex};
+    const auto it = commands.find(command_buffer);
+    if (it == commands.end()) {
+        return;
+    }
+    if (it->second.vertex_buffers.size() < first + count) {
+        it->second.vertex_buffers.resize(first + count, VK_NULL_HANDLE);
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        it->second.vertex_buffers[first + i] = buffers[i];
+    }
+}
+
+bool Draw(VkCommandBuffer command_buffer, uint32_t vertex_count, uint32_t instance_count,
+          bool indexed) {
+    if (!Recording()) {
+        return false;
+    }
+    FrameInterceptInput input;
+    const bool suppress = DrawDecision(command_buffer, &input, vertex_count, instance_count);
+    std::scoped_lock guard{mutex};
+    const auto it = commands.find(command_buffer);
+    if (it == commands.end() || !it->second.in_pass || it->second.passes.empty()) {
+        return suppress;
+    }
+    CommandRecord& record = it->second;
+    PassRecord& pass = record.passes.back();
+    PipelineUse& use = UseOf(pass, record.graphics.pipeline, record.graphics.snapshot);
+    const uint64_t count = indexed ? 0 : vertex_count;
+    const uint64_t indices = indexed ? vertex_count : 0;
+    ++use.draws;
+    ++pass.draws;
+    use.vertices += count;
+    pass.vertices += count;
+    use.indices += indices;
+    pass.indices += indices;
+    use.instances += instance_count;
+    pass.instances += instance_count;
+    if (indexed) {
+        ++use.indexed;
+        ++pass.indexed;
+    }
+    if (vertex_count == 3 && instance_count == 1 && !HasVertexBuffers(record)) {
+        ++use.fullscreen;
+        ++pass.fullscreen;
+    }
+    return suppress;
+}
+
+bool DrawIndirect(VkCommandBuffer command_buffer, bool indexed, uint32_t draw_count) {
+    if (!Recording() || draw_count == 0) {
+        return false;
+    }
+    FrameInterceptInput input;
+    const bool suppress = DrawDecision(command_buffer, &input, 0, 1);
+    std::scoped_lock guard{mutex};
+    const auto it = commands.find(command_buffer);
+    if (it == commands.end() || !it->second.in_pass || it->second.passes.empty()) {
+        return suppress;
+    }
+    PassRecord& pass = it->second.passes.back();
+    PipelineUse& use = UseOf(pass, it->second.graphics.pipeline, it->second.graphics.snapshot);
+    use.draws += draw_count;
+    pass.draws += draw_count;
+    ++use.indirect;
+    ++pass.indirect;
+    if (indexed) {
+        use.indexed += draw_count;
+        pass.indexed += draw_count;
+    }
+    return suppress;
+}
+
+bool DrawIndirectCount(VkCommandBuffer command_buffer, bool indexed) {
+    // The real draw count lives on the GPU; record the call, not an invented number.
+    if (!Recording()) {
+        return false;
+    }
+    FrameInterceptInput input;
+    const bool suppress = DrawDecision(command_buffer, &input, 0, 1);
+    std::scoped_lock guard{mutex};
+    const auto it = commands.find(command_buffer);
+    if (it == commands.end() || !it->second.in_pass || it->second.passes.empty()) {
+        return suppress;
+    }
+    PassRecord& pass = it->second.passes.back();
+    PipelineUse& use = UseOf(pass, it->second.graphics.pipeline, it->second.graphics.snapshot);
+    ++use.draws;
+    ++pass.draws;
+    ++use.indirect;
+    ++pass.indirect;
+    if (indexed) {
+        ++use.indexed;
+        ++pass.indexed;
+    }
+    return suppress;
+}
+
+bool Dispatch(VkCommandBuffer command_buffer, uint32_t group_x, uint32_t group_y,
+              uint32_t group_z) {
+    if (!Recording()) {
+        return false;
+    }
+    FrameInterceptInput input;
+    {
+        std::scoped_lock guard{mutex};
+        const auto it = commands.find(command_buffer);
+        if (it == commands.end() || it->second.in_pass) {
+            return false;
+        }
+        DispatchRecord dispatch;
+        dispatch.pipeline = it->second.compute.pipeline;
+        dispatch.snapshot = it->second.compute.snapshot;
+        dispatch.after_pass = static_cast<uint32_t>(it->second.passes.size());
+        dispatch.groups[0] = group_x;
+        dispatch.groups[1] = group_y;
+        dispatch.groups[2] = group_z;
+        it->second.dispatches.push_back(std::move(dispatch));
+        input = BuildDispatchInputLocked(it->second, it->second.dispatches.back(), command_buffer);
+    }
+    return FramePipeline::Intercept(input);
+}
+
+bool DispatchIndirect(VkCommandBuffer command_buffer) {
+    if (!Recording()) {
+        return false;
+    }
+    FrameInterceptInput input;
+    {
+        std::scoped_lock guard{mutex};
+        const auto it = commands.find(command_buffer);
+        if (it == commands.end() || it->second.in_pass) {
+            return false;
+        }
+        DispatchRecord dispatch;
+        dispatch.pipeline = it->second.compute.pipeline;
+        dispatch.snapshot = it->second.compute.snapshot;
+        dispatch.after_pass = static_cast<uint32_t>(it->second.passes.size());
+        dispatch.indirect = true;
+        it->second.dispatches.push_back(std::move(dispatch));
+        input = BuildDispatchInputLocked(it->second, it->second.dispatches.back(), command_buffer);
+    }
+    return FramePipeline::Intercept(input);
+}
+
+bool TraceRays(VkCommandBuffer command_buffer, uint32_t width, uint32_t height, uint32_t depth) {
+    if (!Recording()) {
+        return false;
+    }
+    FrameInterceptInput input;
+    {
+        std::scoped_lock guard{mutex};
+        const auto it = commands.find(command_buffer);
+        if (it == commands.end() || it->second.in_pass) {
+            return false;
+        }
+        DispatchRecord dispatch;
+        dispatch.pipeline = it->second.ray.pipeline;
+        dispatch.snapshot = it->second.ray.snapshot;
+        dispatch.after_pass = static_cast<uint32_t>(it->second.passes.size());
+        dispatch.groups[0] = width;
+        dispatch.groups[1] = height;
+        dispatch.groups[2] = depth;
+        dispatch.ray_tracing = true;
+        it->second.dispatches.push_back(std::move(dispatch));
+        input = BuildDispatchInputLocked(it->second, it->second.dispatches.back(), command_buffer);
+    }
+    return FramePipeline::Intercept(input);
+}
+
+bool TraceRaysIndirect(VkCommandBuffer command_buffer) {
+    if (!Recording()) {
+        return false;
+    }
+    FrameInterceptInput input;
+    {
+        std::scoped_lock guard{mutex};
+        const auto it = commands.find(command_buffer);
+        if (it == commands.end() || it->second.in_pass) {
+            return false;
+        }
+        DispatchRecord dispatch;
+        dispatch.pipeline = it->second.ray.pipeline;
+        dispatch.snapshot = it->second.ray.snapshot;
+        dispatch.after_pass = static_cast<uint32_t>(it->second.passes.size());
+        dispatch.indirect = true;
+        dispatch.ray_tracing = true;
+        it->second.dispatches.push_back(std::move(dispatch));
+        input = BuildDispatchInputLocked(it->second, it->second.dispatches.back(), command_buffer);
+    }
+    return FramePipeline::Intercept(input);
+}
+
+void NoteSwapchain(VkSwapchainKHR swapchain, const VkSwapchainCreateInfoKHR* info) {
+    if (info == nullptr) {
+        return;
+    }
+    std::scoped_lock guard{mutex};
+    swapchains.insert(swapchain);
+    swapchain_width = info->imageExtent.width;
+    swapchain_height = info->imageExtent.height;
+    swapchain_format = info->imageFormat;
+    // The images arrive from vkGetSwapchainImagesKHR. A previous swapchain may still be alive
+    // (a game creates the new one before destroying the old), so its images stay tracked.
+}
+
+void ForgetSwapchain(VkSwapchainKHR swapchain) {
+    std::scoped_lock guard{mutex};
+    swapchains.erase(swapchain);
+    const auto list = swapchain_image_lists.find(swapchain);
+    if (list != swapchain_image_lists.end()) {
+        for (const VkImage image : list->second) {
+            bool other_chain = false;
+            for (const auto& entry : swapchain_image_lists) {
+                if (entry.first == swapchain) {
+                    continue;
+                }
+                if (std::find(entry.second.begin(), entry.second.end(), image) !=
+                    entry.second.end()) {
+                    other_chain = true;
+                    break;
+                }
+            }
+            if (!other_chain) {
+                swapchain_images.erase(image);
+                image_info.erase(image);
+            }
+        }
+        swapchain_image_lists.erase(list);
+    }
+    if (swapchains.empty()) {
+        swapchain_images.clear();
+        swapchain_image_lists.clear();
+        swapchain_width = 0;
+        swapchain_height = 0;
+        swapchain_format = VK_FORMAT_UNDEFINED;
+    }
+}
+
+void NoteSwapchainImages(VkSwapchainKHR swapchain, uint32_t count, const VkImage* images) {
+    if (images == nullptr) {
+        return;
+    }
+    std::scoped_lock guard{mutex};
+    std::vector<VkImage>& list = swapchain_image_lists[swapchain];
+    for (uint32_t i = 0; i < count; ++i) {
+        swapchain_images.insert(images[i]);
+        if (std::find(list.begin(), list.end(), images[i]) == list.end()) {
+            list.push_back(images[i]);
+        }
+        // Swapchain images are not created with vkCreateImage, so their format/extent come from
+        // VkSwapchainCreateInfoKHR (a plugin clearing an output slot needs the extent). Refresh
+        // it on every call: a driver reuses a VkImage handle of a destroyed chain.
+        ImageInfo& known = image_info[images[i]];
+        known.format = swapchain_format;
+        known.width = swapchain_width;
+        known.height = swapchain_height;
+    }
+}
+
+void NoteImage(VkImage image, const VkImageCreateInfo* info) {
+    if (info == nullptr) {
+        return;
+    }
+    std::scoped_lock guard{mutex};
+    ImageInfo& known = image_info[image];
+    known.format = info->format;
+    known.width = info->extent.width;
+    known.height = info->extent.height;
+}
+
+void ForgetImage(VkImage image) {
+    std::scoped_lock guard{mutex};
+    image_info.erase(image);
+    // A driver may reuse the handle for a new image; a stale layout would make the next barrier
+    // declare the wrong oldLayout.
+    image_layouts.erase(image);
+}
+
+void NoteImageView(VkImageView view, VkImage image, VkFormat format) {
+    std::scoped_lock guard{mutex};
+    view_images[view] = ViewInfo{image, format};
+}
+
+void ForgetImageView(VkImageView view) {
+    std::scoped_lock guard{mutex};
+    view_images.erase(view);
+}
+
+void NoteDescriptorWrites(VkDevice device, uint32_t count, const VkWriteDescriptorSet* writes) {
+    if (writes == nullptr || finished.load(std::memory_order_relaxed)) {
+        return;
+    }
+    diag_desc_writes.fetch_add(count, std::memory_order_relaxed);
+    // Uniform buffers (Scenario 4 camera UBO) are recorded by the synthesized module; the image
+    // map below only sees image descriptors.
+    FramePipeline::Synthesized::NoteDescriptorWrites(device, count, writes);
+    // Recorded for the whole process, not only inside the capture window: a game usually fills
+    // its descriptors once at start-up and only binds the sets in the captured frame.
+    std::scoped_lock guard{mutex};
+    for (uint32_t i = 0; i < count; ++i) {
+        const VkWriteDescriptorSet& write = writes[i];
+        if (write.pImageInfo == nullptr || write.descriptorCount == 0 ||
+            write.dstSet == VK_NULL_HANDLE) {
+            continue;
+        }
+        bool storage = false;
+        switch (write.descriptorType) {
+        case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+        case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+        case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+            break;
+        case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+            storage = true;
+            break;
+        default:
+            continue;
+        }
+        diag_desc_image_writes.fetch_add(write.descriptorCount, std::memory_order_relaxed);
+        DescriptorBindingMap& bindings = descriptor_writes[write.dstSet];
+        for (uint32_t element = 0; element < write.descriptorCount; ++element) {
+            const VkDescriptorImageInfo& image = write.pImageInfo[element];
+            if (image.imageView == VK_NULL_HANDLE) {
+                RemoveDescriptorBindingRange(&bindings, write.dstBinding,
+                                             write.dstArrayElement + element, 1);
+                continue;
+            }
+            // Sorted in place by (binding, array_element): a later update of binding 0 must not
+            // move it after binding 5, or the contract's channel order would depend on the game's
+            // descriptor update order.
+            UpsertDescriptorBinding(&bindings,
+                                    DescriptorBinding{write.dstBinding,
+                                                      write.dstArrayElement + element,
+                                                      image.imageView, image.imageLayout, storage});
+        }
+    }
+}
+
+void RemoveDescriptorRange(VkDescriptorSet set, uint32_t binding, uint32_t first,
+                           uint32_t count) {
+    if (set == VK_NULL_HANDLE || count == 0 || finished.load(std::memory_order_relaxed)) {
+        return;
+    }
+    FramePipeline::Synthesized::RemoveUniformRange(set, binding, first, count);
+    std::scoped_lock guard{mutex};
+    const auto it = descriptor_writes.find(set);
+    if (it != descriptor_writes.end()) {
+        RemoveDescriptorBindingRange(&it->second, binding, first, count);
+    }
+}
+
+void NoteDescriptorImages(VkDevice device, VkDescriptorSet set, uint32_t binding, uint32_t first,
+                          uint32_t count, VkDescriptorType type, const void* image_info,
+                          size_t stride) {
+    if (set == VK_NULL_HANDLE || count == 0 || finished.load(std::memory_order_relaxed)) {
+        return;
+    }
+    // A uniform-buffer template entry carries VkDescriptorBufferInfo, not VkDescriptorImageInfo;
+    // the camera tracker consumes those before the image path ignores the type.
+    FramePipeline::Synthesized::NoteUniformTemplate(device, set, binding, first, count, type,
+                                                    image_info, stride);
+    bool storage = false;
+    bool image = false;
+    switch (type) {
+    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+    case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+    case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+        image = true;
+        break;
+    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+        image = true;
+        storage = true;
+        break;
+    default:
+        break;
+    }
+    // The template's pData is only valid during the call; copy what the contract needs now. A zero
+    // stride repeats the same element for every array index (vkUpdateDescriptorSetWithTemplate
+    // addresses pData + offset + element * stride).
+    std::scoped_lock guard{mutex};
+    DescriptorBindingMap& bindings = descriptor_writes[set];
+    RemoveDescriptorBindingRange(&bindings, binding, first, count);
+    if (!image || image_info == nullptr) {
+        return;
+    }
+    diag_desc_template_updates.fetch_add(count, std::memory_order_relaxed);
+    const unsigned char* base = static_cast<const unsigned char*>(image_info);
+    for (uint32_t element = 0; element < count; ++element) {
+        const auto* info = reinterpret_cast<const VkDescriptorImageInfo*>(base + element * stride);
+        if (info->imageView == VK_NULL_HANDLE) {
+            continue;
+        }
+        UpsertDescriptorBinding(&bindings,
+                                DescriptorBinding{binding, first + element, info->imageView,
+                                                  info->imageLayout, storage});
+    }
+}
+
+void CopyDescriptorSets(VkDevice device, uint32_t count, const VkCopyDescriptorSet* copies) {
+    if (copies == nullptr || finished.load(std::memory_order_relaxed)) {
+        return;
+    }
+    FramePipeline::Synthesized::CopyUniformSets(device, count, copies);
+    std::scoped_lock guard{mutex};
+    for (uint32_t i = 0; i < count; ++i) {
+        const VkCopyDescriptorSet& copy = copies[i];
+        if (copy.srcSet == VK_NULL_HANDLE || copy.dstSet == VK_NULL_HANDLE ||
+            copy.descriptorCount == 0) {
+            continue;
+        }
+        // Insert/lookup target first so any unordered_map rehash happens before looking up srcSet.
+        DescriptorBindingMap& target = descriptor_writes[copy.dstSet];
+        const DescriptorBindingMap* source = nullptr;
+        if (copy.srcSet == copy.dstSet) {
+            source = &target;
+        } else {
+            const auto source_it = descriptor_writes.find(copy.srcSet);
+            if (source_it != descriptor_writes.end()) {
+                source = &source_it->second;
+            }
+        }
+        CopyDescriptorBindingRange(source, copy.srcBinding, copy.srcArrayElement,
+                                   copy.descriptorCount, &target, copy.dstBinding,
+                                   copy.dstArrayElement);
+    }
+}
+
+void ForgetDescriptorSet(VkDescriptorSet set) {
+    FramePipeline::Synthesized::ForgetDescriptorSet(set);
+    std::scoped_lock guard{mutex};
+    descriptor_writes.erase(set);
+}
+
+void NoteDescriptorSets(VkDescriptorPool pool, uint32_t count, const VkDescriptorSet* sets) {
+    if (sets == nullptr || count == 0) {
+        return;
+    }
+    std::scoped_lock guard{mutex};
+    std::unordered_set<VkDescriptorSet>& children = descriptor_pool_sets[pool];
+    for (uint32_t i = 0; i < count; ++i) {
+        children.insert(sets[i]);
+        descriptor_writes.erase(sets[i]); // a reused handle starts empty
+        FramePipeline::Synthesized::ForgetDescriptorSet(sets[i]);
+    }
+}
+
+void ResetDescriptorPool(VkDescriptorPool pool) {
+    std::scoped_lock guard{mutex};
+    const auto it = descriptor_pool_sets.find(pool);
+    if (it == descriptor_pool_sets.end()) {
+        return;
+    }
+    for (const VkDescriptorSet set : it->second) {
+        descriptor_writes.erase(set);
+        // A set reused from this pool must not keep the old layout's camera uniforms.
+        FramePipeline::Synthesized::ForgetDescriptorSet(set);
+    }
+    it->second.clear(); // the pool keeps its sets until they are allocated again
+}
+
+void ReleaseDescriptorSets(VkDescriptorPool pool, uint32_t count, const VkDescriptorSet* sets) {
+    if (sets == nullptr || count == 0) {
+        return;
+    }
+    std::scoped_lock guard{mutex};
+    const auto it = descriptor_pool_sets.find(pool);
+    for (uint32_t i = 0; i < count; ++i) {
+        descriptor_writes.erase(sets[i]);
+        FramePipeline::Synthesized::ForgetDescriptorSet(sets[i]);
+        if (it != descriptor_pool_sets.end()) {
+            it->second.erase(sets[i]);
+        }
+    }
+    // A freed set can be handed out by another pool later; do not keep it as this pool's child.
+    if (it != descriptor_pool_sets.end() && it->second.empty()) {
+        descriptor_pool_sets.erase(it);
+    }
+}
+
+void ForgetDescriptorPool(VkDescriptorPool pool) {
+    std::scoped_lock guard{mutex};
+    const auto it = descriptor_pool_sets.find(pool);
+    if (it == descriptor_pool_sets.end()) {
+        return;
+    }
+    for (const VkDescriptorSet set : it->second) {
+        descriptor_writes.erase(set);
+        FramePipeline::Synthesized::ForgetDescriptorSet(set);
+    }
+    descriptor_pool_sets.erase(it);
+}
+
+void NoteCommandBuffers(VkCommandPool pool, uint32_t count, const VkCommandBuffer* buffers) {
+    if (buffers == nullptr || count == 0) {
+        return;
+    }
+    std::scoped_lock guard{mutex};
+    std::unordered_set<VkCommandBuffer>& children = command_pool_buffers[pool];
+    for (uint32_t i = 0; i < count; ++i) {
+        children.insert(buffers[i]);
+        commands.erase(buffers[i]); // a reused handle starts empty
+    }
+}
+
+void ResetCommandPool(VkCommandPool pool) {
+    std::scoped_lock guard{mutex};
+    const auto it = command_pool_buffers.find(pool);
+    if (it == command_pool_buffers.end()) {
+        return;
+    }
+    for (const VkCommandBuffer command_buffer : it->second) {
+        const auto command = commands.find(command_buffer);
+        if (command != commands.end()) {
+            DestroyDeferredLocked(&command->second);
+            commands.erase(command);
+        }
+        Descriptors::ForgetCommandBuffer(command_buffer);
+    }
+    // The command buffers stay allocated in the pool until vkAllocateCommandBuffers is called.
+}
+
+void ReleaseCommandBuffers(VkCommandPool pool, uint32_t count, const VkCommandBuffer* buffers) {
+    if (buffers == nullptr || count == 0) {
+        return;
+    }
+    std::scoped_lock guard{mutex};
+    const auto it = command_pool_buffers.find(pool);
+    for (uint32_t i = 0; i < count; ++i) {
+        commands.erase(buffers[i]);
+        Descriptors::ForgetCommandBuffer(buffers[i]);
+        if (it != command_pool_buffers.end()) {
+            it->second.erase(buffers[i]);
+        }
+    }
+    // A freed handle can be handed out by another pool later; keeping it in this pool's child set
+    // would let a reset of this pool erase the other pool's live record.
+    if (it != command_pool_buffers.end() && it->second.empty()) {
+        command_pool_buffers.erase(it);
+    }
+}
+
+void ForgetCommandPool(VkCommandPool pool) {
+    std::scoped_lock guard{mutex};
+    const auto it = command_pool_buffers.find(pool);
+    if (it == command_pool_buffers.end()) {
+        return;
+    }
+    for (const VkCommandBuffer command_buffer : it->second) {
+        commands.erase(command_buffer);
+        Descriptors::ForgetCommandBuffer(command_buffer);
+    }
+    command_pool_buffers.erase(it);
+}
+
+namespace {
+
+/// Clears the descriptor state of one bind point when a different pipeline layout takes over.
+void ClearBindPointLocked(CommandRecord* record, VkPipelineBindPoint bind_point) {
+    switch (bind_point) {
+    case VK_PIPELINE_BIND_POINT_GRAPHICS:
+        record->graphics_sets.clear();
+        record->graphics_dynamic.clear();
+        record->push_graphics.clear();
+        record->graphics_layout = VK_NULL_HANDLE;
+        break;
+    case VK_PIPELINE_BIND_POINT_COMPUTE:
+        record->compute_sets.clear();
+        record->compute_dynamic.clear();
+        record->push_compute.clear();
+        record->compute_layout = VK_NULL_HANDLE;
+        break;
+    case VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR:
+        record->ray_sets.clear();
+        record->ray_dynamic.clear();
+        record->push_ray.clear();
+        record->ray_layout = VK_NULL_HANDLE;
+        break;
+    default:
+        break;
+    }
+}
+
+/// Clears sets >= `from_set` when a different pipeline layout takes over. Per Vulkan layout
+/// compatibility rules, sets < `from_set` remain valid across a bind/push at `from_set`.
+void ClearBindPointFromSetLocked(CommandRecord* record, VkPipelineBindPoint bind_point,
+                                 uint32_t from_set) {
+    if (from_set == 0) {
+        ClearBindPointLocked(record, bind_point);
+        return;
+    }
+    auto clear_from = [&](std::vector<VkDescriptorSet>* sets,
+                          std::vector<std::vector<uint32_t>>* dynamic,
+                          std::map<uint32_t, std::vector<DescriptorBinding>>* pushed) {
+        if (sets->size() > from_set) {
+            sets->resize(from_set);
+        }
+        if (dynamic->size() > from_set) {
+            dynamic->resize(from_set);
+        }
+        for (auto it = pushed->lower_bound(from_set); it != pushed->end();) {
+            it = pushed->erase(it);
+        }
+    };
+    switch (bind_point) {
+    case VK_PIPELINE_BIND_POINT_GRAPHICS:
+        clear_from(&record->graphics_sets, &record->graphics_dynamic, &record->push_graphics);
+        break;
+    case VK_PIPELINE_BIND_POINT_COMPUTE:
+        clear_from(&record->compute_sets, &record->compute_dynamic, &record->push_compute);
+        break;
+    case VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR:
+        clear_from(&record->ray_sets, &record->ray_dynamic, &record->push_ray);
+        break;
+    default:
+        break;
+    }
+}
+
+} // namespace
+
+void BindDescriptorSets(VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point,
+                        VkPipelineLayout layout, uint32_t first_set, uint32_t count,
+                        const VkDescriptorSet* sets, uint32_t dynamic_offset_count,
+                        const uint32_t* dynamic_offsets) {
+    if (sets == nullptr || count == 0 || !Recording()) {
+        return;
+    }
+    diag_desc_binds.fetch_add(1, std::memory_order_relaxed);
+    std::scoped_lock guard{mutex};
+    const auto it = commands.find(command_buffer);
+    if (it == commands.end()) {
+        diag_desc_cmd_misses.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    std::vector<VkDescriptorSet>* bound = nullptr;
+    std::vector<std::vector<uint32_t>>* bound_dynamic = nullptr;
+    VkPipelineLayout* bound_layout = nullptr;
+    if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+        bound = &it->second.graphics_sets;
+        bound_dynamic = &it->second.graphics_dynamic;
+        bound_layout = &it->second.graphics_layout;
+    } else if (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) {
+        bound = &it->second.compute_sets;
+        bound_dynamic = &it->second.compute_dynamic;
+        bound_layout = &it->second.compute_layout;
+    } else if (bind_point == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR) {
+        bound = &it->second.ray_sets;
+        bound_dynamic = &it->second.ray_dynamic;
+        bound_layout = &it->second.ray_layout;
+    }
+    if (bound == nullptr) {
+        return;
+    }
+    if (layout != VK_NULL_HANDLE && *bound_layout != VK_NULL_HANDLE && *bound_layout != layout) {
+        ClearBindPointFromSetLocked(&it->second, bind_point, first_set);
+    }
+    if (layout != VK_NULL_HANDLE) {
+        *bound_layout = layout;
+    }
+    if (bound->size() < first_set + count || bound_dynamic->size() < first_set + count) {
+        bound->resize(first_set + count, VK_NULL_HANDLE);
+        bound_dynamic->resize(first_set + count);
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        (*bound)[first_set + i] = sets[i];
+        // vkCmdBindDescriptorSets overrides a set pushed earlier at the same index; keeping both
+        // would feed stale images of the earlier pass into the contract.
+        if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+            it->second.push_graphics.erase(first_set + i);
+        } else if (bind_point == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR) {
+            it->second.push_ray.erase(first_set + i);
+        } else {
+            it->second.push_compute.erase(first_set + i);
+        }
+    }
+    // Dynamic offsets belong to the sets of this call, in the dynamic-descriptor order of each
+    // set. Attribute them through the tracked uniform/storage-buffer bindings; a set whose
+    // composition the layer did not observe keeps no offsets rather than reading a wrong slice.
+    std::vector<uint32_t> begins(count, 0);
+    uint32_t cursor = 0;
+    bool belongs = dynamic_offsets != nullptr || dynamic_offset_count == 0;
+    for (uint32_t i = 0; i < count && belongs; ++i) {
+        begins[i] = cursor;
+        const uint32_t dynamic = FramePipeline::Synthesized::DynamicDescriptorCount(sets[i]);
+        // cursor <= dynamic_offset_count always holds here, so the subtraction cannot wrap while
+        // `cursor + dynamic` could.
+        if (dynamic > dynamic_offset_count - cursor) {
+            belongs = false;
+        } else {
+            cursor += dynamic;
+        }
+    }
+    belongs = belongs && cursor == dynamic_offset_count;
+    for (uint32_t i = 0; i < count; ++i) {
+        std::vector<uint32_t>& offsets = (*bound_dynamic)[first_set + i];
+        offsets.clear();
+        if (!belongs) {
+            continue;
+        }
+        const uint32_t dynamic = FramePipeline::Synthesized::DynamicDescriptorCount(sets[i]);
+        offsets.assign(dynamic_offsets + begins[i], dynamic_offsets + begins[i] + dynamic);
+    }
+}
+
+namespace {
+
+/// Whether a descriptor type carries an image and whether it is a storage image. Non-image types
+/// still need their binding range removed from the pushed record.
+bool ImageBindingType(VkDescriptorType type, bool* storage) {
+    switch (type) {
+    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+    case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+    case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+        return true;
+    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+        *storage = true;
+        return true;
+    default:
+        return false;
+    }
+}
+
+/// The pushed binding list for `set`, after applying the shared descriptor-set-slot bookkeeping.
+/// A push at set N replaces what was bound/pushed there: the two mechanisms share the slot.
+std::vector<DescriptorBinding>* PushSetLocked(CommandRecord* record,
+                                              VkPipelineBindPoint bind_point,
+                                              VkPipelineLayout layout, uint32_t set) {
+    std::map<uint32_t, std::vector<DescriptorBinding>>* pushed = nullptr;
+    std::vector<VkDescriptorSet>* bound = nullptr;
+    std::vector<std::vector<uint32_t>>* bound_dynamic = nullptr;
+    VkPipelineLayout* bound_layout = nullptr;
+    if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+        pushed = &record->push_graphics;
+        bound = &record->graphics_sets;
+        bound_dynamic = &record->graphics_dynamic;
+        bound_layout = &record->graphics_layout;
+    } else if (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) {
+        pushed = &record->push_compute;
+        bound = &record->compute_sets;
+        bound_dynamic = &record->compute_dynamic;
+        bound_layout = &record->compute_layout;
+    } else if (bind_point == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR) {
+        pushed = &record->push_ray;
+        bound = &record->ray_sets;
+        bound_dynamic = &record->ray_dynamic;
+        bound_layout = &record->ray_layout;
+    }
+    if (pushed == nullptr) {
+        return nullptr;
+    }
+    if (layout != VK_NULL_HANDLE && *bound_layout != VK_NULL_HANDLE && *bound_layout != layout) {
+        ClearBindPointFromSetLocked(record, bind_point, set);
+    }
+    if (layout != VK_NULL_HANDLE) {
+        *bound_layout = layout;
+    }
+    if (set < bound->size()) {
+        (*bound)[set] = VK_NULL_HANDLE;
+    }
+    if (set < bound_dynamic->size()) {
+        // Push descriptors use static offsets and replace the vkCmdBindDescriptorSets state of
+        // this set slot: stale dynamic offsets must not shift a later camera UBO read.
+        (*bound_dynamic)[set].clear();
+    }
+    return &(*pushed)[set];
+}
+
+} // namespace
+
+void PushDescriptorSet(VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point,
+                       VkPipelineLayout layout, uint32_t set, uint32_t count,
+                       const VkWriteDescriptorSet* writes) {
+    if (writes == nullptr || !Recording()) {
+        return;
+    }
+    diag_desc_pushes.fetch_add(1, std::memory_order_relaxed);
+    std::scoped_lock guard{mutex};
+    const auto it = commands.find(command_buffer);
+    if (it == commands.end()) {
+        diag_desc_cmd_misses.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    std::vector<DescriptorBinding>* bindings =
+        PushSetLocked(&it->second, bind_point, layout, set);
+    if (bindings == nullptr) {
+        return;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        const VkWriteDescriptorSet& write = writes[i];
+        if (write.descriptorCount == 0) {
+            continue;
+        }
+        // A push writes only the listed binding ranges: replace those and keep the other
+        // bindings pushed earlier for the same set instead of dropping the whole set.
+        RemoveDescriptorBindingRange(bindings, write.dstBinding, write.dstArrayElement,
+                                     write.descriptorCount);
+        bool storage = false;
+        if (write.pImageInfo == nullptr || !ImageBindingType(write.descriptorType, &storage)) {
+            continue;
+        }
+        for (uint32_t element = 0; element < write.descriptorCount; ++element) {
+            const VkDescriptorImageInfo& image = write.pImageInfo[element];
+            if (image.imageView == VK_NULL_HANDLE) {
+                continue;
+            }
+            UpsertDescriptorBinding(bindings,
+                                    DescriptorBinding{write.dstBinding,
+                                                      write.dstArrayElement + element,
+                                                      image.imageView, image.imageLayout, storage});
+        }
+    }
+}
+
+void PushDescriptorSetWithTemplate(VkCommandBuffer command_buffer,
+                                   VkPipelineBindPoint bind_point, VkPipelineLayout layout,
+                                   uint32_t set, VkDescriptorUpdateTemplate descriptor_template,
+                                   const void* data) {
+    if (!Recording()) {
+        return;
+    }
+    diag_desc_push_templates.fetch_add(1, std::memory_order_relaxed);
+    std::scoped_lock guard{mutex};
+    const auto it = commands.find(command_buffer);
+    if (it == commands.end()) {
+        diag_desc_cmd_misses.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    std::vector<DescriptorBinding>* bindings =
+        PushSetLocked(&it->second, bind_point, layout, set);
+    if (bindings == nullptr) {
+        return;
+    }
+    // A template the layer did not create (or a push template from another layer/instance) does
+    // not tell which bindings pData overwrites. Drop the whole set: keeping stale images would
+    // feed the previous pass's targets into the contract.
+    const std::shared_ptr<const std::vector<Descriptors::UpdateTemplateEntry>> entries =
+        Descriptors::UpdateTemplate(descriptor_template);
+    if (entries == nullptr) {
+        diag_desc_push_template_misses.fetch_add(1, std::memory_order_relaxed);
+        bindings->clear();
+        return;
+    }
+    const unsigned char* base = static_cast<const unsigned char*>(data);
+    for (const Descriptors::UpdateTemplateEntry& entry : *entries) {
+        RemoveDescriptorBindingRange(bindings, entry.binding, entry.dst_array_element,
+                                     entry.count);
+        bool storage = false;
+        if (base == nullptr || !ImageBindingType(entry.type, &storage)) {
+            continue;
+        }
+        const unsigned char* range = base + entry.offset;
+        for (uint32_t element = 0; element < entry.count; ++element) {
+            // stride 0 repeats the same VkDescriptorImageInfo for every array element
+            // (vkCmdPushDescriptorSetWithTemplate* addresses pData + offset + element * stride).
+            const auto* image =
+                reinterpret_cast<const VkDescriptorImageInfo*>(range + element * entry.stride);
+            if (image->imageView == VK_NULL_HANDLE) {
+                continue;
+            }
+            UpsertDescriptorBinding(bindings,
+                                    DescriptorBinding{entry.binding,
+                                                      entry.dst_array_element + element,
+                                                      image->imageView, image->imageLayout,
+                                                      storage});
+        }
+    }
+}
+
+void NoteFramebuffer(VkFramebuffer framebuffer, uint32_t count, const VkImageView* views) {
+    if (views == nullptr) {
+        return;
+    }
+    std::scoped_lock guard{mutex};
+    framebuffer_views[framebuffer] = std::vector<VkImageView>(views, views + count);
+}
+
+void ForgetFramebuffer(VkFramebuffer framebuffer) {
+    std::scoped_lock guard{mutex};
+    framebuffer_views.erase(framebuffer);
+}
+
+void Submit(uint32_t count, const VkSubmitInfo* infos) {
+    if (!Recording() || infos == nullptr) {
+        return;
+    }
+    const Capture& capture = Settings();
+    std::scoped_lock guard{mutex};
+    const uint64_t frame = FrameNumber();
+    if (InWindow(capture, frame)) {
+        for (uint32_t i = 0; i < count; ++i) {
+            for (uint32_t c = 0; c < infos[i].commandBufferCount; ++c) {
+                AppendSnapshotLocked(infos[i].pCommandBuffers[c]);
+            }
+        }
+    }
+    if (capture.fallback_last && swapchain_images.empty()) {
+        FinishFrameLocked();
+    }
+}
+
+void Submit2(uint32_t count, const VkSubmitInfo2* infos) {
+    if (!Recording() || infos == nullptr) {
+        return;
+    }
+    const Capture& capture = Settings();
+    std::scoped_lock guard{mutex};
+    // One lock and one frame number for the whole call: a concurrent present on another queue
+    // must not split one vkQueueSubmit2 batch between two captured frames.
+    const uint64_t frame = FrameNumber();
+    if (InWindow(capture, frame)) {
+        for (uint32_t i = 0; i < count; ++i) {
+            for (uint32_t c = 0; c < infos[i].commandBufferInfoCount; ++c) {
+                AppendSnapshotLocked(infos[i].pCommandBufferInfos[c].commandBuffer);
+            }
+        }
+    }
+    if (capture.fallback_last && swapchain_images.empty()) {
+        FinishFrameLocked();
+    }
+}
+
+void Present() {
+    const Capture& capture = Settings();
+    if (!capture.enabled || finished.load(std::memory_order_relaxed)) {
+        return;
+    }
+    std::scoped_lock guard{mutex};
+    FinishFrameLocked();
+}
+
+void Reset() {
+    {
+        std::scoped_lock guard{mutex};
+        commands.clear();
+        pending_passes.clear();
+        pending_dispatches.clear();
+        previous_scene = RecordingScene{};
+        swapchain_images.clear();
+        swapchain_image_lists.clear();
+        swapchains.clear();
+        swapchain_width = 0;
+        swapchain_height = 0;
+        swapchain_format = VK_FORMAT_UNDEFINED;
+        view_images.clear();
+        image_info.clear();
+        image_layouts.clear();
+        framebuffer_views.clear();
+        descriptor_writes.clear();
+        command_pool_buffers.clear();
+        descriptor_pool_sets.clear();
+        presents.store(0, std::memory_order_relaxed);
+        finished.store(false, std::memory_order_relaxed);
+    }
+    Descriptors::Reset();
+    DrsViewport::Reset();
+    SwapchainUpscale::Reset();
+    FramePipeline::Synthesized::Reset();
+    FramePipeline::Reset();
+}
+
+void ForgetDevice(VkDevice device) {
+    {
+        std::scoped_lock guard{mutex};
+        for (auto it = commands.begin(); it != commands.end();) {
+            if (it->second.device.device == device) {
+                Descriptors::ForgetCommandBuffer(it->first);
+                it = commands.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    // The plugin instance is tied to a VkDevice: shut it down here, while `device` is still valid.
+    // When the plugin was loaded on this device and another device stays alive, the next evaluate()
+    // on that device reloads it; without this the later dlclose would run vkDestroy* on the
+    // already-destroyed handle.
+    DrsViewport::ForgetDevice(device);
+    SwapchainUpscale::ForgetDevice(device);
+    FramePipeline::ForgetDevice(device);
+    FramePipeline::Synthesized::ForgetDevice(device);
+    // Command buffers/descriptor sets of the destroyed device: the pool maps do not carry a
+    // device id, but a VkDevice handle is never shared with another live device, so the records
+    // that only exist through the command map are gone; the remaining maps are content-addressed
+    // by handles and are dropped by Reset() when the last device goes.
+}
+
+uint64_t CurrentFrame() { return FrameNumber(); }
+
+void SwapchainExtent(uint32_t* width, uint32_t* height) {
+    std::scoped_lock guard{mutex};
+    if (width != nullptr) {
+        *width = swapchain_width;
+    }
+    if (height != nullptr) {
+        *height = swapchain_height;
+    }
+}
+
+bool IsSwapchainView(VkImageView view) {
+    std::scoped_lock guard{mutex};
+    return IsSwapchainViewLocked(view);
+}
+
+FrameImage LookupView(VkImageView view, uint32_t fallback_format, VkImageLayout layout) {
+    std::scoped_lock guard{mutex};
+    return ImageOfViewLocked(view, fallback_format, layout);
+}
+
+std::vector<VkImageView> LookupFramebuffer(VkFramebuffer framebuffer) {
+    std::scoped_lock guard{mutex};
+    const auto it = framebuffer_views.find(framebuffer);
+    return it != framebuffer_views.end() ? it->second : std::vector<VkImageView>{};
+}
+
+void QueryBoundResources(VkCommandBuffer command_buffer, bool is_dispatch,
+                         std::vector<FrameImage>* sampled, std::vector<FrameImage>* storage,
+                         std::vector<FrameUniform>* uniforms, uint32_t* pass_count,
+                         bool* had_hdr_scene) {
+    VkDevice dev = VK_NULL_HANDLE;
+    std::vector<VkDescriptorSet> sets;
+    std::vector<std::vector<uint32_t>> dynamic;
+    {
+        std::scoped_lock guard{mutex};
+        const auto it = commands.find(command_buffer);
+        if (it == commands.end()) {
+            return;
+        }
+        if (pass_count != nullptr) {
+            *pass_count = static_cast<uint32_t>(it->second.passes.size());
+        }
+        if (had_hdr_scene != nullptr) {
+            *had_hdr_scene =
+                SceneBeforeLocked(it->second.passes, it->second.passes.size()).had_hdr;
+        }
+        const VkPipelineBindPoint bind_point =
+            is_dispatch ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS;
+        if (sampled != nullptr && storage != nullptr) {
+            CollectDescriptorImagesLocked(it->second, command_buffer, bind_point, sampled,
+                                          storage);
+        }
+        dev = it->second.device.device;
+        sets = is_dispatch ? it->second.compute_sets : it->second.graphics_sets;
+        dynamic = is_dispatch ? it->second.compute_dynamic : it->second.graphics_dynamic;
+    }
+    if (uniforms != nullptr && dev != VK_NULL_HANDLE) {
+        FramePipeline::Synthesized::CollectUniforms(dev, sets, dynamic, uniforms);
+    }
+}
+
+void NoteDescriptorBufferGetDescriptor() {
+    diag_desc_get_descriptor.fetch_add(1, std::memory_order_relaxed);
+}
+
+void NoteDescriptorBufferSetOffsets() {
+    diag_desc_set_buffer_offsets.fetch_add(1, std::memory_order_relaxed);
+}
+
+void GetDescriptorDiagnostics(VkCommandBuffer command_buffer, bool is_dispatch,
+                              DescriptorDiagnostics* out) {
+    if (out == nullptr) {
+        return;
+    }
+    *out = DescriptorDiagnostics{};
+    out->writes = diag_desc_writes.load(std::memory_order_relaxed);
+    out->image_writes = diag_desc_image_writes.load(std::memory_order_relaxed);
+    out->template_updates = diag_desc_template_updates.load(std::memory_order_relaxed);
+    out->binds = diag_desc_binds.load(std::memory_order_relaxed);
+    out->pushes = diag_desc_pushes.load(std::memory_order_relaxed);
+    out->push_templates = diag_desc_push_templates.load(std::memory_order_relaxed);
+    out->push_template_misses = diag_desc_push_template_misses.load(std::memory_order_relaxed);
+    out->cmd_misses = diag_desc_cmd_misses.load(std::memory_order_relaxed);
+    out->views_missing = diag_desc_views_missing.load(std::memory_order_relaxed);
+    out->get_descriptor = diag_desc_get_descriptor.load(std::memory_order_relaxed);
+    out->set_buffer_offsets = diag_desc_set_buffer_offsets.load(std::memory_order_relaxed);
+    out->db_images_resolved = diag_desc_db_images_resolved.load(std::memory_order_relaxed);
+    std::scoped_lock guard{mutex};
+    const auto it = commands.find(command_buffer);
+    if (it != commands.end()) {
+        out->cmd_found = true;
+        out->cmd_sets = static_cast<uint32_t>(
+            is_dispatch ? it->second.compute_sets.size() : it->second.graphics_sets.size());
+        out->cmd_pushed_sets = static_cast<uint32_t>(
+            is_dispatch ? it->second.push_compute.size() : it->second.push_graphics.size());
+    }
+}
+
+} // namespace BineShaderMods::Frames

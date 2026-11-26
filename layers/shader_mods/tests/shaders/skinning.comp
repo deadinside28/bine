@@ -1,0 +1,16 @@
+#version 450
+// Skinning/copy-like compute pass: storage buffers only.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer Input {
+    vec4 position[];
+} input_data;
+
+layout(set = 0, binding = 1) writeonly buffer Output {
+    vec4 position[];
+} output_data;
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    output_data.position[index] = input_data.position[index];
+}

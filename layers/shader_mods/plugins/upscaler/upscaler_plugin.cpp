@@ -1,0 +1,1481 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: MIT
+//
+// bine open upscaler: a cross-vendor Vulkan frame plugin (bine_frame_plugin_v1_t) for Scenario 4.
+//
+// It claims BINE_FRAME_ROLE_UPSCALER and turns a split-resolution pass (render-sized colour/depth
+// written into a display-sized target) into:
+//   1. camera_mv.comp      pixel-space motion vectors from depth + inv/prev view-projection when
+//                          the game has no motion buffer;
+//   2. reactive_mask.comp  R8 mask from colour/depth gradients and skinning/cel-shading hints;
+//   3. temporal_upscale.comp  YCoCg temporal reconstruction with a neighbourhood clamp, or
+//   4. an external backend loaded through include/bine/upscaler_backend_abi.h
+//      (BINE_UPSCALER_BACKEND / `upscaler_backend`, assets in BINE_FSR4_ASSETS_DIR /
+//      `fsr4_assets_dir`).
+//
+// Every check (render pass, formats, extents, required channels, ABI struct_size) runs before the
+// first barrier or command; any failure returns BINE_FRAME_EVAL_FALLBACK_NATIVE with nothing
+// recorded, so the game's own pass runs. The plugin allocates its images itself and only touches
+// the game's layouts between GENERAL and the layout the contract declared.
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+#include <dlfcn.h>
+#include <vulkan/vulkan.h>
+
+#include "bine/frame_pipeline_sdk.h"
+#include "bine/upscaler_backend_abi.h"
+#include "upscaler_spirv.h"
+
+#if defined(_WIN32)
+#define BINE_PLUGIN_EXPORT extern "C" __declspec(dllexport)
+#else
+#define BINE_PLUGIN_EXPORT extern "C" __attribute__((visibility("default")))
+#endif
+
+namespace {
+
+constexpr uint32_t kFramesInFlight = 4;
+
+struct Image {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    uint32_t width = 0;
+    uint32_t height = 0;
+};
+
+struct FrameResources {
+    Image motion;
+    Image reactive;
+    Image history[2];
+    bool first_use = true;
+    bool history_valid = false;
+    uint32_t render_width = 0;
+    uint32_t render_height = 0;
+    uint32_t display_width = 0;
+    uint32_t display_height = 0;
+    VkFormat color_format = VK_FORMAT_UNDEFINED;
+    VkFormat depth_format = VK_FORMAT_UNDEFINED;
+    VkFormat output_format = VK_FORMAT_UNDEFINED;
+};
+
+struct CameraBuffer {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    void* mapped = nullptr;
+};
+
+struct Backend {
+    void* library = nullptr;
+    const bine_upscaler_backend_v1_t* api = nullptr;
+    void* context = nullptr;
+    bool tried = false;
+    bool usable = false;
+    std::string path;
+    std::string assets;
+};
+
+struct State {
+    bine_frame_host_v1_t host_copy{};
+    const bine_frame_host_v1_t* host = nullptr;
+    VkDevice device = VK_NULL_HANDLE;
+    VkPhysicalDevice physical = VK_NULL_HANDLE;
+    VkSampler sampler_linear = VK_NULL_HANDLE;
+    VkSampler sampler_nearest = VK_NULL_HANDLE;
+    VkDescriptorSetLayout camera_layout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout reactive_layout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout temporal_layout = VK_NULL_HANDLE;
+    VkPipelineLayout camera_pipeline_layout = VK_NULL_HANDLE;
+    VkPipelineLayout reactive_pipeline_layout = VK_NULL_HANDLE;
+    VkPipelineLayout temporal_pipeline_layout = VK_NULL_HANDLE;
+    VkPipeline camera_pipeline = VK_NULL_HANDLE;
+    VkPipeline reactive_pipeline = VK_NULL_HANDLE;
+    VkPipeline temporal_pipelines[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkDescriptorSet camera_sets[kFramesInFlight]{};
+    VkDescriptorSet reactive_sets[kFramesInFlight]{};
+    VkDescriptorSet temporal_sets[kFramesInFlight]{};
+    CameraBuffer cameras[kFramesInFlight]{};
+    std::unique_ptr<FrameResources> frame;
+    std::vector<std::unique_ptr<FrameResources>> retired;
+    uint64_t frame_index = 0;
+    bool initialized = false;
+    bool failed = false;
+    bool external_ran = false;
+    bool backend_region_warned = false;
+    // Fallback reasons repeat every frame; log each distinct one once.
+    std::unordered_set<std::string> logged_fallbacks;
+    Backend backend;
+
+    PFN_vkCreateSampler create_sampler = nullptr;
+    PFN_vkDestroySampler destroy_sampler = nullptr;
+    PFN_vkCreateImage create_image = nullptr;
+    PFN_vkDestroyImage destroy_image = nullptr;
+    PFN_vkGetImageMemoryRequirements get_image_memory_requirements = nullptr;
+    PFN_vkAllocateMemory allocate_memory = nullptr;
+    PFN_vkFreeMemory free_memory = nullptr;
+    PFN_vkBindImageMemory bind_image_memory = nullptr;
+    PFN_vkCreateImageView create_image_view = nullptr;
+    PFN_vkDestroyImageView destroy_image_view = nullptr;
+    PFN_vkCreateBuffer create_buffer = nullptr;
+    PFN_vkDestroyBuffer destroy_buffer = nullptr;
+    PFN_vkGetBufferMemoryRequirements get_buffer_memory_requirements = nullptr;
+    PFN_vkBindBufferMemory bind_buffer_memory = nullptr;
+    PFN_vkMapMemory map_memory = nullptr;
+    PFN_vkUnmapMemory unmap_memory = nullptr;
+    PFN_vkCreateShaderModule create_shader_module = nullptr;
+    PFN_vkDestroyShaderModule destroy_shader_module = nullptr;
+    PFN_vkDestroyDescriptorSetLayout destroy_descriptor_set_layout = nullptr;
+    PFN_vkDestroyPipelineLayout destroy_pipeline_layout = nullptr;
+    PFN_vkDestroyPipeline destroy_pipeline = nullptr;
+    PFN_vkDestroyDescriptorPool destroy_descriptor_pool = nullptr;
+    PFN_vkUpdateDescriptorSets update_descriptor_sets = nullptr;
+    PFN_vkCmdPipelineBarrier cmd_pipeline_barrier = nullptr;
+    PFN_vkCmdBindPipeline cmd_bind_pipeline = nullptr;
+    PFN_vkCmdBindDescriptorSets cmd_bind_descriptor_sets = nullptr;
+    PFN_vkCmdPushConstants cmd_push_constants = nullptr;
+    PFN_vkCmdDispatch cmd_dispatch = nullptr;
+};
+
+State& GetState() {
+    static State state;
+    return state;
+}
+
+void Log(const State& state, const char* message) {
+    if (state.host != nullptr && state.host->log_fn != nullptr) {
+        state.host->log_fn(state.host->user_data, 0, message);
+    }
+}
+
+void Logf(const State& state, const char* format, const char* argument) {
+    char message[512];
+    std::snprintf(message, sizeof(message), format, argument != nullptr ? argument : "");
+    Log(state, message);
+}
+
+template <typename T>
+T GetDeviceProc(const State& state, const char* name) {
+    return reinterpret_cast<T>(state.host->get_device_proc_addr(state.host->device, name));
+}
+
+bool IsDepthFormat(VkFormat format) {
+    switch (format) {
+    case VK_FORMAT_D16_UNORM:
+    case VK_FORMAT_D32_SFLOAT:
+    case VK_FORMAT_D24_UNORM_S8_UINT:
+    case VK_FORMAT_D32_SFLOAT_S8_UINT:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool SupportedColor(VkFormat format) {
+    switch (format) {
+    case VK_FORMAT_R16G16B16A16_SFLOAT:
+    case VK_FORMAT_R8G8B8A8_UNORM:
+    case VK_FORMAT_B8G8R8A8_UNORM:
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+    case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool SupportedDepth(VkFormat format) {
+    switch (format) {
+    case VK_FORMAT_D32_SFLOAT:
+    case VK_FORMAT_D16_UNORM:
+    case VK_FORMAT_D24_UNORM_S8_UINT:
+    case VK_FORMAT_D32_SFLOAT_S8_UINT:
+    case VK_FORMAT_R32_SFLOAT:
+    case VK_FORMAT_R16_UNORM:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool SupportedMotion(VkFormat format) {
+    return format == VK_FORMAT_R16G16_SFLOAT || format == VK_FORMAT_R32G32_SFLOAT;
+}
+
+bool SupportedReactive(VkFormat format) {
+    return format == VK_FORMAT_R8_UNORM || format == VK_FORMAT_R16_UNORM ||
+           format == VK_FORMAT_R16_SFLOAT || format == VK_FORMAT_R32_SFLOAT;
+}
+
+int OutputVariant(const State& state, VkFormat format) {
+    // The storage-image format qualifier of each pipeline must match the output view: rgba16f
+    // cannot imageStore into R32G32B32A32_SFLOAT and rgba8 cannot into A2B10G10R10_UNORM_PACK32,
+    // so those formats are left to an external backend or fall back to the game's own pass.
+    if (format == VK_FORMAT_R16G16B16A16_SFLOAT && state.temporal_pipelines[0] != VK_NULL_HANDLE) {
+        return 0;
+    }
+    // Only R8G8B8A8_UNORM: the SPIR-V `rgba8` qualifier does not match B8G8R8A8_UNORM views.
+    if (format == VK_FORMAT_R8G8B8A8_UNORM && state.temporal_pipelines[1] != VK_NULL_HANDLE) {
+        return 1;
+    }
+    return -1;
+}
+
+uint32_t MemoryType(const State& state, uint32_t bits, VkMemoryPropertyFlags flags) {
+    if (state.host == nullptr || state.host->get_instance_proc_addr == nullptr) {
+        return UINT32_MAX;
+    }
+    const auto get = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
+        state.host->get_instance_proc_addr(state.host->instance,
+                                           "vkGetPhysicalDeviceMemoryProperties"));
+    if (get == nullptr) {
+        return UINT32_MAX;
+    }
+    VkPhysicalDeviceMemoryProperties properties{};
+    get(state.physical, &properties);
+    for (uint32_t i = 0; i < properties.memoryTypeCount; ++i) {
+        if ((bits & (1u << i)) != 0 &&
+            (properties.memoryTypes[i].propertyFlags & flags) == flags) {
+            return i;
+        }
+    }
+    return UINT32_MAX;
+}
+
+void DestroyImage(State* state, Image* image) {
+    if (image->view != VK_NULL_HANDLE) {
+        state->destroy_image_view(state->device, image->view, nullptr);
+    }
+    if (image->image != VK_NULL_HANDLE) {
+        state->destroy_image(state->device, image->image, nullptr);
+    }
+    if (image->memory != VK_NULL_HANDLE) {
+        state->free_memory(state->device, image->memory, nullptr);
+    }
+    *image = Image{};
+}
+
+bool CreateImage(State* state, VkFormat format, VkImageAspectFlags aspect, uint32_t width,
+                 uint32_t height, VkImageUsageFlags usage, Image* out) {
+    VkImageCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    info.imageType = VK_IMAGE_TYPE_2D;
+    info.format = format;
+    info.extent = {width, height, 1};
+    info.mipLevels = 1;
+    info.arrayLayers = 1;
+    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    info.usage = usage;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (state->create_image(state->device, &info, nullptr, &out->image) != VK_SUCCESS) {
+        return false;
+    }
+    VkMemoryRequirements requirements{};
+    state->get_image_memory_requirements(state->device, out->image, &requirements);
+    VkMemoryAllocateInfo allocate{};
+    allocate.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    allocate.allocationSize = requirements.size;
+    allocate.memoryTypeIndex =
+        MemoryType(*state, requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (allocate.memoryTypeIndex == UINT32_MAX ||
+        state->allocate_memory(state->device, &allocate, nullptr, &out->memory) != VK_SUCCESS) {
+        DestroyImage(state, out);
+        return false;
+    }
+    if (state->bind_image_memory(state->device, out->image, out->memory, 0) != VK_SUCCESS) {
+        DestroyImage(state, out);
+        return false;
+    }
+    VkImageViewCreateInfo view{};
+    view.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    view.image = out->image;
+    view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    view.format = format;
+    view.subresourceRange = {aspect, 0, 1, 0, 1};
+    if (state->create_image_view(state->device, &view, nullptr, &out->view) != VK_SUCCESS) {
+        DestroyImage(state, out);
+        return false;
+    }
+    out->format = format;
+    out->width = width;
+    out->height = height;
+    return true;
+}
+
+void DestroyFrame(State* state, FrameResources* frame) {
+    DestroyImage(state, &frame->motion);
+    DestroyImage(state, &frame->reactive);
+    DestroyImage(state, &frame->history[0]);
+    DestroyImage(state, &frame->history[1]);
+}
+
+std::unique_ptr<FrameResources> CreateFrame(State* state, uint32_t render_width,
+                                            uint32_t render_height, uint32_t display_width,
+                                            uint32_t display_height, VkFormat color_format,
+                                            VkFormat depth_format, VkFormat output_format) {
+    auto frame = std::make_unique<FrameResources>();
+    frame->render_width = render_width;
+    frame->render_height = render_height;
+    frame->display_width = display_width;
+    frame->display_height = display_height;
+    frame->color_format = color_format;
+    frame->depth_format = depth_format;
+    frame->output_format = output_format;
+    const VkImageUsageFlags storage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+                                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                      VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (!CreateImage(state, VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, render_width,
+                     render_height, storage, &frame->motion) ||
+        !CreateImage(state, VK_FORMAT_R8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, render_width,
+                     render_height, storage, &frame->reactive) ||
+        !CreateImage(state, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT,
+                     display_width, display_height, storage, &frame->history[0]) ||
+        !CreateImage(state, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT,
+                     display_width, display_height, storage, &frame->history[1])) {
+        DestroyFrame(state, frame.get());
+        return nullptr;
+    }
+    return frame;
+}
+
+bool CreateCameraBuffer(State* state, CameraBuffer* camera) {
+    VkBufferCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    info.size = 160; // two mat4 (128) + vec4 params (16) + padding
+    info.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (state->create_buffer(state->device, &info, nullptr, &camera->buffer) != VK_SUCCESS) {
+        return false;
+    }
+    VkMemoryRequirements requirements{};
+    state->get_buffer_memory_requirements(state->device, camera->buffer, &requirements);
+    VkMemoryAllocateInfo allocate{};
+    allocate.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    allocate.allocationSize = requirements.size;
+    allocate.memoryTypeIndex = MemoryType(*state, requirements.memoryTypeBits,
+                                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                              VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (allocate.memoryTypeIndex == UINT32_MAX ||
+        state->allocate_memory(state->device, &allocate, nullptr, &camera->memory) != VK_SUCCESS ||
+        state->bind_buffer_memory(state->device, camera->buffer, camera->memory, 0) != VK_SUCCESS ||
+        state->map_memory(state->device, camera->memory, 0, VK_WHOLE_SIZE, 0, &camera->mapped) !=
+            VK_SUCCESS) {
+        if (camera->buffer != VK_NULL_HANDLE) {
+            state->destroy_buffer(state->device, camera->buffer, nullptr);
+        }
+        if (camera->memory != VK_NULL_HANDLE) {
+            state->free_memory(state->device, camera->memory, nullptr);
+        }
+        *camera = CameraBuffer{};
+        return false;
+    }
+    return true;
+}
+
+void DestroyCameraBuffer(State* state, CameraBuffer* camera) {
+    if (camera->buffer != VK_NULL_HANDLE) {
+        state->destroy_buffer(state->device, camera->buffer, nullptr);
+    }
+    if (camera->memory != VK_NULL_HANDLE) {
+        state->free_memory(state->device, camera->memory, nullptr);
+    }
+    *camera = CameraBuffer{};
+}
+
+bool LoadFunctions(State* state) {
+    const char* names[] = {
+        "vkCreateSampler",        "vkDestroySampler",      "vkCreateImage",
+        "vkDestroyImage",         "vkGetImageMemoryRequirements", "vkAllocateMemory",
+        "vkFreeMemory",           "vkBindImageMemory",     "vkCreateImageView",
+        "vkDestroyImageView",     "vkCreateBuffer",        "vkDestroyBuffer",
+        "vkGetBufferMemoryRequirements", "vkBindBufferMemory", "vkMapMemory",
+        "vkUnmapMemory",          "vkCreateShaderModule",  "vkDestroyShaderModule",
+        "vkDestroyDescriptorSetLayout", "vkDestroyPipelineLayout", "vkDestroyPipeline",
+        "vkDestroyDescriptorPool", "vkUpdateDescriptorSets", "vkCmdPipelineBarrier",
+        "vkCmdBindPipeline",      "vkCmdBindDescriptorSets", "vkCmdPushConstants",
+        "vkCmdDispatch",
+    };
+    PFN_vkVoidFunction* slots[] = {
+        reinterpret_cast<PFN_vkVoidFunction*>(&state->create_sampler),
+        reinterpret_cast<PFN_vkVoidFunction*>(&state->destroy_sampler),
+        reinterpret_cast<PFN_vkVoidFunction*>(&state->create_image),
+        reinterpret_cast<PFN_vkVoidFunction*>(&state->destroy_image),
+        reinterpret_cast<PFN_vkVoidFunction*>(&state->get_image_memory_requirements),
+        reinterpret_cast<PFN_vkVoidFunction*>(&state->allocate_memory),
+        reinterpret_cast<PFN_vkVoidFunction*>(&state->free_memory),
+        reinterpret_cast<PFN_vkVoidFunction*>(&state->bind_image_memory),
+        reinterpret_cast<PFN_vkVoidFunction*>(&state->create_image_view),
+        reinterpret_cast<PFN_vkVoidFunction*>(&state->destroy_image_view),
+        reinterpret_cast<PFN_vkVoidFunction*>(&state->create_buffer),
+        reinterpret_cast<PFN_vkVoidFunction*>(&state->destroy_buffer),
+        reinterpret_cast<PFN_vkVoidFunction*>(&state->get_buffer_memory_requirements),
+        reinterpret_cast<PFN_vkVoidFunction*>(&state->bind_buffer_memory),
+        reinterpret_cast<PFN_vkVoidFunction*>(&state->map_memory),
+        reinterpret_cast<PFN_vkVoidFunction*>(&state->unmap_memory),
+        reinterpret_cast<PFN_vkVoidFunction*>(&state->create_shader_module),
+        reinterpret_cast<PFN_vkVoidFunction*>(&state->destroy_shader_module),
+        reinterpret_cast<PFN_vkVoidFunction*>(&state->destroy_descriptor_set_layout),
+        reinterpret_cast<PFN_vkVoidFunction*>(&state->destroy_pipeline_layout),
+        reinterpret_cast<PFN_vkVoidFunction*>(&state->destroy_pipeline),
+        reinterpret_cast<PFN_vkVoidFunction*>(&state->destroy_descriptor_pool),
+        reinterpret_cast<PFN_vkVoidFunction*>(&state->update_descriptor_sets),
+        reinterpret_cast<PFN_vkVoidFunction*>(&state->cmd_pipeline_barrier),
+        reinterpret_cast<PFN_vkVoidFunction*>(&state->cmd_bind_pipeline),
+        reinterpret_cast<PFN_vkVoidFunction*>(&state->cmd_bind_descriptor_sets),
+        reinterpret_cast<PFN_vkVoidFunction*>(&state->cmd_push_constants),
+        reinterpret_cast<PFN_vkVoidFunction*>(&state->cmd_dispatch),
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+        *slots[i] = state->host->get_device_proc_addr(state->host->device, names[i]);
+        if (*slots[i] == nullptr) {
+            Logf(*state, "bine_upscaler: missing Vulkan command %s", names[i]);
+            return false;
+        }
+    }
+    return true;
+}
+
+VkShaderModule MakeModule(State& state, const BineUpscaler::Spirv& code) {
+    VkShaderModuleCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    info.codeSize = code.size;
+    info.pCode = code.data;
+    VkShaderModule module = VK_NULL_HANDLE;
+    if (state.create_shader_module(state.device, &info, nullptr, &module) != VK_SUCCESS) {
+        return VK_NULL_HANDLE;
+    }
+    return module;
+}
+
+bool CreatePipeline(State* state, VkPipelineLayout layout, const BineUpscaler::Spirv& code,
+                    VkPipeline* pipeline) {
+    VkShaderModule module = MakeModule(*state, code);
+    if (module == VK_NULL_HANDLE) {
+        return false;
+    }
+    VkComputePipelineCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    info.stage.module = module;
+    info.stage.pName = "main";
+    info.layout = layout;
+    const auto create = reinterpret_cast<PFN_vkCreateComputePipelines>(
+        state->host->get_device_proc_addr(state->host->device, "vkCreateComputePipelines"));
+    const bool ok =
+        create != nullptr &&
+        create(state->device, VK_NULL_HANDLE, 1, &info, nullptr, pipeline) == VK_SUCCESS;
+    state->destroy_shader_module(state->device, module, nullptr);
+    return ok;
+}
+
+bool CreateDescriptorLayout(State* state, uint32_t binding_count,
+                            const VkDescriptorType* types, VkDescriptorSetLayout* out) {
+    std::vector<VkDescriptorSetLayoutBinding> bindings(binding_count);
+    for (uint32_t i = 0; i < binding_count; ++i) {
+        bindings[i].binding = i;
+        bindings[i].descriptorCount = 1;
+        bindings[i].descriptorType = types[i];
+        bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    info.bindingCount = binding_count;
+    info.pBindings = bindings.data();
+    const auto create = reinterpret_cast<PFN_vkCreateDescriptorSetLayout>(
+        state->host->get_device_proc_addr(state->host->device, "vkCreateDescriptorSetLayout"));
+    return create != nullptr && create(state->device, &info, nullptr, out) == VK_SUCCESS;
+}
+
+bool CreatePipelineLayout(State* state, VkDescriptorSetLayout set_layout, uint32_t push_size,
+                          VkPipelineLayout* layout) {
+    VkPipelineLayoutCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    info.setLayoutCount = 1;
+    info.pSetLayouts = &set_layout;
+    const VkPushConstantRange range = {VK_SHADER_STAGE_COMPUTE_BIT, 0, push_size};
+    info.pushConstantRangeCount = 1;
+    info.pPushConstantRanges = &range;
+    const auto create = reinterpret_cast<PFN_vkCreatePipelineLayout>(
+        state->host->get_device_proc_addr(state->host->device, "vkCreatePipelineLayout"));
+    return create != nullptr && create(state->device, &info, nullptr, layout) == VK_SUCCESS;
+}
+
+bool CreateSampler(State* state, VkFilter filter, VkSampler* sampler) {
+    VkSamplerCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    info.magFilter = filter;
+    info.minFilter = filter;
+    info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    info.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    info.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    info.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+    return state->create_sampler(state->device, &info, nullptr, sampler) == VK_SUCCESS;
+}
+
+bool CreateDescriptorPool(State* state) {
+    const auto create = reinterpret_cast<PFN_vkCreateDescriptorPool>(
+        state->host->get_device_proc_addr(state->host->device, "vkCreateDescriptorPool"));
+    if (create == nullptr) {
+        return false;
+    }
+    const VkDescriptorPoolSize sizes[3] = {
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 512},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 256},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16},
+    };
+    VkDescriptorPoolCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    info.maxSets = 64;
+    info.poolSizeCount = 3;
+    info.pPoolSizes = sizes;
+    return create(state->device, &info, nullptr, &state->pool) == VK_SUCCESS;
+}
+
+bool CreateDescriptors(State* state) {
+    const VkDescriptorType camera_types[3] = {
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+    };
+    const VkDescriptorType reactive_types[3] = {
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+    };
+    const VkDescriptorType temporal_types[7] = {
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+    };
+    if (!CreateDescriptorLayout(state, 3, camera_types, &state->camera_layout) ||
+        !CreateDescriptorLayout(state, 3, reactive_types, &state->reactive_layout) ||
+        !CreateDescriptorLayout(state, 7, temporal_types, &state->temporal_layout) ||
+        !CreateDescriptorPool(state)) {
+        return false;
+    }
+    const auto allocate = reinterpret_cast<PFN_vkAllocateDescriptorSets>(
+        state->host->get_device_proc_addr(state->host->device, "vkAllocateDescriptorSets"));
+    if (allocate == nullptr) {
+        return false;
+    }
+    for (uint32_t i = 0; i < kFramesInFlight; ++i) {
+        const VkDescriptorSetLayout layouts[3] = {state->camera_layout, state->reactive_layout,
+                                                  state->temporal_layout};
+        VkDescriptorSet* sets[3] = {&state->camera_sets[i], &state->reactive_sets[i],
+                                    &state->temporal_sets[i]};
+        for (uint32_t s = 0; s < 3; ++s) {
+            VkDescriptorSetAllocateInfo info{};
+            info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+            info.descriptorPool = state->pool;
+            info.descriptorSetCount = 1;
+            info.pSetLayouts = &layouts[s];
+            if (allocate(state->device, &info, sets[s]) != VK_SUCCESS) {
+                return false;
+            }
+        }
+        if (!CreateCameraBuffer(state, &state->cameras[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool Initialize(State* state) {
+    if (state->initialized) {
+        return true;
+    }
+    if (state->failed) {
+        return false;
+    }
+    if (state->host == nullptr || !LoadFunctions(state)) {
+        state->failed = true;
+        return false;
+    }
+    state->device = state->host->device;
+    state->physical = state->host->physical_device;
+    if (!CreateSampler(state, VK_FILTER_LINEAR, &state->sampler_linear) ||
+        !CreateSampler(state, VK_FILTER_NEAREST, &state->sampler_nearest) ||
+        !CreateDescriptors(state)) {
+        state->failed = true;
+        return false;
+    }
+    if (!CreatePipelineLayout(state, state->camera_layout, 16, &state->camera_pipeline_layout) ||
+        !CreatePipelineLayout(state, state->reactive_layout, 32,
+                              &state->reactive_pipeline_layout) ||
+        !CreatePipelineLayout(state, state->temporal_layout, 80,
+                              &state->temporal_pipeline_layout) ||
+        !CreatePipeline(state, state->camera_pipeline_layout, BineUpscaler::kCameraMvSpirv,
+                        &state->camera_pipeline) ||
+        !CreatePipeline(state, state->reactive_pipeline_layout, BineUpscaler::kReactiveMaskSpirv,
+                        &state->reactive_pipeline) ||
+        !CreatePipeline(state, state->temporal_pipeline_layout, BineUpscaler::kTemporal16Spirv,
+                        &state->temporal_pipelines[0]) ||
+        !CreatePipeline(state, state->temporal_pipeline_layout, BineUpscaler::kTemporal8Spirv,
+                        &state->temporal_pipelines[1])) {
+        state->failed = true;
+        return false;
+    }
+    state->initialized = true;
+    Log(*state, "bine_upscaler: initialized (camera_mv + reactive_mask + temporal)");
+    return true;
+}
+
+// --- external backend --------------------------------------------------------
+
+const char* HostBackendPath(const State& state) {
+    if (state.host != nullptr &&
+        state.host->struct_size >= offsetof(bine_frame_host_v1_t, upscaler_backend) +
+                                      sizeof(state.host->upscaler_backend) &&
+        state.host->upscaler_backend != nullptr && state.host->upscaler_backend[0] != '\0') {
+        return state.host->upscaler_backend;
+    }
+    const char* environment = std::getenv("BINE_UPSCALER_BACKEND");
+    return environment != nullptr && environment[0] != '\0' ? environment : nullptr;
+}
+
+const char* HostAssetsDir(const State& state) {
+    if (state.host != nullptr &&
+        state.host->struct_size >= offsetof(bine_frame_host_v1_t, upscaler_assets_dir) +
+                                      sizeof(state.host->upscaler_assets_dir) &&
+        state.host->upscaler_assets_dir != nullptr && state.host->upscaler_assets_dir[0] != '\0') {
+        return state.host->upscaler_assets_dir;
+    }
+    const char* environment = std::getenv("BINE_FSR4_ASSETS_DIR");
+    return environment != nullptr && environment[0] != '\0' ? environment : nullptr;
+}
+
+bool EnsureBackend(State* state) {
+    Backend& backend = state->backend;
+    if (backend.tried) {
+        return backend.usable;
+    }
+    backend.tried = true;
+    const char* path = HostBackendPath(*state);
+    if (path == nullptr) {
+        return false;
+    }
+    backend.path = path;
+    const char* assets = HostAssetsDir(*state);
+    backend.assets = assets != nullptr ? assets : "";
+    backend.library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (backend.library == nullptr) {
+        Logf(*state, "bine_upscaler: backend dlopen failed: %s", dlerror());
+        return false;
+    }
+    const auto get = reinterpret_cast<bine_upscaler_backend_get_v1_fn_t>(
+        reinterpret_cast<void (*)()>(dlsym(backend.library, BINE_UPSCALER_BACKEND_ENTRY_POINT)));
+    if (get == nullptr) {
+        Logf(*state, "bine_upscaler: backend has no %s", BINE_UPSCALER_BACKEND_ENTRY_POINT);
+        return false;
+    }
+    backend.api = get();
+    if (!bine_upscaler_backend_usable(backend.api)) {
+        Logf(*state, "bine_upscaler: backend is not usable (ABI/status), built-in upscaler runs%s",
+             "");
+        return false;
+    }
+    bine_upscaler_host_v1_t host{};
+    host.struct_size = static_cast<uint32_t>(sizeof(host));
+    host.abi_version = BINE_UPSCALER_BACKEND_ABI_VERSION;
+    host.instance = state->host->instance;
+    host.physical_device = state->host->physical_device;
+    host.device = state->host->device;
+    host.queue = state->host->queue;
+    host.queue_family_index = state->host->queue_family_index;
+    host.get_instance_proc_addr = state->host->get_instance_proc_addr;
+    host.get_device_proc_addr = state->host->get_device_proc_addr;
+    host.log_fn = state->host->log_fn;
+    host.user_data = state->host->user_data;
+    const VkResult result = backend.api->init(&host, backend.assets.c_str(), &backend.context);
+    if (result != VK_SUCCESS) {
+        Logf(*state, "bine_upscaler: backend init failed, built-in upscaler runs%s", "");
+        return false;
+    }
+    backend.usable = true;
+    Logf(*state, "bine_upscaler: external backend loaded: %s",
+         backend.api->name != nullptr ? backend.api->name : "unnamed");
+    return true;
+}
+
+void ShutdownBackend(State* state) {
+    Backend& backend = state->backend;
+    if (backend.usable && backend.api != nullptr && backend.api->shutdown != nullptr) {
+        backend.api->shutdown(backend.context);
+    }
+    if (backend.library != nullptr) {
+        dlclose(backend.library);
+    }
+    backend = Backend{};
+}
+
+// --- command recording -------------------------------------------------------
+
+void Barrier(State* state, VkCommandBuffer cmd,
+             const std::vector<VkImageMemoryBarrier>& barriers, VkPipelineStageFlags src_stage,
+             VkPipelineStageFlags dst_stage, VkAccessFlags src_access, VkAccessFlags dst_access) {
+    if (barriers.empty()) {
+        return;
+    }
+    VkMemoryBarrier memory{};
+    memory.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    memory.srcAccessMask = src_access;
+    memory.dstAccessMask = dst_access;
+    state->cmd_pipeline_barrier(cmd, src_stage, dst_stage, 0, 1, &memory, 0, nullptr,
+                                static_cast<uint32_t>(barriers.size()), barriers.data());
+}
+
+VkImageMemoryBarrier ImageBarrier(VkImage image, VkImageAspectFlags aspect,
+                                  VkImageLayout old_layout, VkImageLayout new_layout,
+                                  VkAccessFlags src_access, VkAccessFlags dst_access) {
+    VkImageMemoryBarrier barrier{};
+    barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    barrier.srcAccessMask = src_access;
+    barrier.dstAccessMask = dst_access;
+    barrier.oldLayout = old_layout;
+    barrier.newLayout = new_layout;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = image;
+    barrier.subresourceRange = {aspect, 0, 1, 0, 1};
+    return barrier;
+}
+
+// Image memory barriers on a combined depth-stencil image must name both aspects
+// (VUID-VkImageMemoryBarrier-image-03320); sampled views of it keep DEPTH only and are created by
+// the host, never here.
+VkImageAspectFlags AspectOf(VkFormat format) {
+    if (format == VK_FORMAT_D24_UNORM_S8_UINT || format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+        return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+    }
+    return IsDepthFormat(format) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+}
+
+const bine_frame_image_slot_t* Channel(const bine_frame_contract_t* contract,
+                                       bine_frame_channel_t channel) {
+    if (!bine_frame_contract_has_channel(contract, channel)) {
+        return nullptr;
+    }
+    return bine_frame_contract_channel_const(contract, channel);
+}
+
+bine_frame_eval_status_t Fallback(State& state, const char* reason) {
+    char message[256];
+    std::snprintf(message, sizeof(message), "bine_upscaler: fallback: %s", reason);
+    bool log = state.logged_fallbacks.insert(reason != nullptr ? reason : "").second;
+    if (log) {
+        Log(state, message);
+    }
+    return BINE_FRAME_EVAL_FALLBACK_NATIVE;
+}
+
+bool UpdateReactiveSet(State* state, uint32_t slot, const bine_frame_image_slot_t& color,
+                       const bine_frame_image_slot_t& depth, Image* reactive) {
+    const VkDescriptorImageInfo color_info{state->sampler_nearest, color.view,
+                                           VK_IMAGE_LAYOUT_GENERAL};
+    const VkDescriptorImageInfo depth_info{state->sampler_nearest, depth.view,
+                                           VK_IMAGE_LAYOUT_GENERAL};
+    const VkDescriptorImageInfo mask_info{VK_NULL_HANDLE, reactive->view,
+                                          VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet writes[3]{};
+    for (uint32_t i = 0; i < 3; ++i) {
+        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[i].dstSet = state->reactive_sets[slot];
+        writes[i].dstBinding = i;
+        writes[i].descriptorCount = 1;
+    }
+    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[0].pImageInfo = &color_info;
+    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[1].pImageInfo = &depth_info;
+    writes[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    writes[2].pImageInfo = &mask_info;
+    state->update_descriptor_sets(state->device, 3, writes, 0, nullptr);
+    return true;
+}
+
+bool UpdateTemporalSet(State* state, uint32_t slot, const bine_frame_image_slot_t& color,
+                       const bine_frame_image_slot_t& depth, VkImageView motion_view,
+                       VkImageView reactive_view, Image* history_read, Image* history_write,
+                       const bine_frame_image_slot_t& output) {
+    const VkDescriptorImageInfo color_info{state->sampler_linear, color.view,
+                                           VK_IMAGE_LAYOUT_GENERAL};
+    const VkDescriptorImageInfo depth_info{state->sampler_nearest, depth.view,
+                                           VK_IMAGE_LAYOUT_GENERAL};
+    const VkDescriptorImageInfo motion_info{state->sampler_nearest, motion_view,
+                                            VK_IMAGE_LAYOUT_GENERAL};
+    const VkDescriptorImageInfo reactive_info{state->sampler_nearest, reactive_view,
+                                              VK_IMAGE_LAYOUT_GENERAL};
+    const VkDescriptorImageInfo history_info{state->sampler_linear, history_read->view,
+                                             VK_IMAGE_LAYOUT_GENERAL};
+    const VkDescriptorImageInfo output_info{VK_NULL_HANDLE, output.view,
+                                            VK_IMAGE_LAYOUT_GENERAL};
+    const VkDescriptorImageInfo history_write_info{VK_NULL_HANDLE, history_write->view,
+                                                   VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet writes[7]{};
+    const VkDescriptorImageInfo* infos[7] = {&color_info,     &depth_info,       &motion_info,
+                                             &reactive_info,  &history_info,     &output_info,
+                                             &history_write_info};
+    for (uint32_t i = 0; i < 7; ++i) {
+        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[i].dstSet = state->temporal_sets[slot];
+        writes[i].dstBinding = i;
+        writes[i].descriptorCount = 1;
+        writes[i].descriptorType =
+            i < 5 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                  : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        writes[i].pImageInfo = infos[i];
+    }
+    state->update_descriptor_sets(state->device, 7, writes, 0, nullptr);
+    return true;
+}
+
+struct Push {
+    float p0[4];
+    float p1[4];
+    float p2[4];
+    // x/y: motion-vector scale to texels (mv_scale, times the render extent for UV-space
+    // vectors); z/w: unused.
+    float p3[4];
+    // x/y: output-region origin; z/w: output-region extent. The whole output when the contract
+    // has no BINE_FRAME_FLAG_OUTPUT_REGION.
+    float p4[4];
+};
+
+bool EnsureFrame(State* state, uint32_t render_width, uint32_t render_height,
+                 uint32_t display_width, uint32_t display_height, VkFormat color_format,
+                 VkFormat depth_format, VkFormat output_format) {
+    FrameResources* frame = state->frame.get();
+    if (frame != nullptr && frame->render_width == render_width &&
+        frame->render_height == render_height && frame->display_width == display_width &&
+        frame->display_height == display_height && frame->color_format == color_format &&
+        frame->depth_format == depth_format && frame->output_format == output_format) {
+        return true;
+    }
+    std::unique_ptr<FrameResources> created =
+        CreateFrame(state, render_width, render_height, display_width, display_height,
+                    color_format, depth_format, output_format);
+    if (created == nullptr) {
+        Log(*state, "bine_upscaler: internal image allocation failed");
+        return false;
+    }
+    if (state->frame != nullptr) {
+        // A submitted frame may still read the old images; the SDK has no retirement fence.
+        state->retired.push_back(std::move(state->frame));
+    }
+    state->frame = std::move(created);
+    return true;
+}
+
+bine_upscaler_image_t ToBackendImage(const bine_frame_image_slot_t& slot, uint32_t flags) {
+    bine_upscaler_image_t image;
+    bine_upscaler_image_init(&image);
+    image.image = slot.image;
+    image.view = slot.view;
+    image.format = slot.format;
+    image.width = slot.width;
+    image.height = slot.height;
+    image.layout = VK_IMAGE_LAYOUT_GENERAL;
+    image.flags = flags;
+    return image;
+}
+
+/// A contract slot for an image the plugin owns (motion/reactive synthesized this frame).
+bine_frame_image_slot_t MakeInternalSlot(const Image& image, uint32_t width, uint32_t height) {
+    bine_frame_image_slot_t slot{};
+    slot.struct_size = sizeof(slot);
+    slot.abi_version = BINE_FRAME_PIPELINE_SDK_VERSION;
+    slot.image = image.image;
+    slot.view = image.view;
+    slot.format = image.format;
+    slot.width = width;
+    slot.height = height;
+    slot.layout_before = VK_IMAGE_LAYOUT_UNDEFINED;
+    slot.layout_after = VK_IMAGE_LAYOUT_GENERAL;
+    slot.quality = BINE_CHANNEL_ESTIMATED;
+    slot.slot_flags = BINE_FRAME_SLOT_READ;
+    return slot;
+}
+
+const char* kName = "bine_upscaler";
+
+VkResult QueryCaps(bine_frame_plugin_caps_t* caps) {
+    if (caps == nullptr || caps->struct_size < BINE_FRAME_PLUGIN_CAPS_MIN_V1_SIZE) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const uint32_t capacity = caps->struct_size;
+    const uint32_t filled = capacity < sizeof(*caps) ? capacity : (uint32_t)sizeof(*caps);
+    bine_frame_zero(caps, filled);
+    caps->struct_size = filled;
+    caps->abi_version = BINE_FRAME_PIPELINE_SDK_VERSION;
+    caps->roles = BINE_FRAME_ROLE_UPSCALER;
+    caps->required_channels = bine_frame_channel_bit(BINE_FRAME_CHANNEL_COLOR_UNRESOLVED) |
+                              bine_frame_channel_bit(BINE_FRAME_CHANNEL_DEPTH) |
+                              bine_frame_channel_bit(BINE_FRAME_CHANNEL_OUTPUT_COLOR);
+    caps->desired_channels = bine_frame_channel_bit(BINE_FRAME_CHANNEL_MOTION_VECTORS) |
+                             bine_frame_channel_bit(BINE_FRAME_CHANNEL_REACTIVE_MASK) |
+                             bine_frame_channel_bit(BINE_FRAME_CHANNEL_HISTORY_COLOR);
+    // Camera matrices recovered from a bound UBO are an exact observation; an ESTIMATED matrix is
+    // still usable for the depth reprojection (the plugin verifies the inversion itself).
+    caps->accept_estimated = 1;
+    return VK_SUCCESS;
+}
+
+VkResult Init(const bine_frame_host_v1_t* host, void** user_ctx) {
+    if (host == nullptr || user_ctx == nullptr ||
+        host->abi_version != BINE_FRAME_PIPELINE_SDK_VERSION ||
+        host->struct_size < offsetof(bine_frame_host_v1_t, user_data) + sizeof(host->user_data) ||
+        host->device == VK_NULL_HANDLE ||
+        host->get_instance_proc_addr == nullptr || host->get_device_proc_addr == nullptr) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    State& state = GetState();
+    state.host_copy = bine_frame_host_v1_t{};
+    const size_t copy_size =
+        host->struct_size < sizeof(state.host_copy) ? host->struct_size : sizeof(state.host_copy);
+    std::memcpy(&state.host_copy, host, copy_size);
+    state.host = &state.host_copy;
+    *user_ctx = &state;
+    return VK_SUCCESS;
+}
+
+void Shutdown(void* /*user_ctx*/) {
+    State& state = GetState();
+    if (state.device != VK_NULL_HANDLE) {
+        ShutdownBackend(&state);
+        if (state.frame != nullptr) {
+            DestroyFrame(&state, state.frame.get());
+            state.frame.reset();
+        }
+        for (auto& frame : state.retired) {
+            DestroyFrame(&state, frame.get());
+        }
+        state.retired.clear();
+        for (CameraBuffer& camera : state.cameras) {
+            DestroyCameraBuffer(&state, &camera);
+        }
+        for (VkPipeline& pipeline : state.temporal_pipelines) {
+            if (pipeline != VK_NULL_HANDLE) {
+                state.destroy_pipeline(state.device, pipeline, nullptr);
+            }
+        }
+        if (state.camera_pipeline != VK_NULL_HANDLE) {
+            state.destroy_pipeline(state.device, state.camera_pipeline, nullptr);
+        }
+        if (state.reactive_pipeline != VK_NULL_HANDLE) {
+            state.destroy_pipeline(state.device, state.reactive_pipeline, nullptr);
+        }
+        if (state.temporal_pipeline_layout != VK_NULL_HANDLE) {
+            state.destroy_pipeline_layout(state.device, state.temporal_pipeline_layout, nullptr);
+        }
+        if (state.reactive_pipeline_layout != VK_NULL_HANDLE) {
+            state.destroy_pipeline_layout(state.device, state.reactive_pipeline_layout, nullptr);
+        }
+        if (state.camera_pipeline_layout != VK_NULL_HANDLE) {
+            state.destroy_pipeline_layout(state.device, state.camera_pipeline_layout, nullptr);
+        }
+        if (state.temporal_layout != VK_NULL_HANDLE) {
+            state.destroy_descriptor_set_layout(state.device, state.temporal_layout, nullptr);
+        }
+        if (state.reactive_layout != VK_NULL_HANDLE) {
+            state.destroy_descriptor_set_layout(state.device, state.reactive_layout, nullptr);
+        }
+        if (state.camera_layout != VK_NULL_HANDLE) {
+            state.destroy_descriptor_set_layout(state.device, state.camera_layout, nullptr);
+        }
+        if (state.pool != VK_NULL_HANDLE) {
+            state.destroy_descriptor_pool(state.device, state.pool, nullptr);
+        }
+        if (state.sampler_linear != VK_NULL_HANDLE) {
+            state.destroy_sampler(state.device, state.sampler_linear, nullptr);
+        }
+        if (state.sampler_nearest != VK_NULL_HANDLE) {
+            state.destroy_sampler(state.device, state.sampler_nearest, nullptr);
+        }
+    }
+    state = State{};
+}
+
+bine_frame_eval_status_t Evaluate(void* user_ctx, VkCommandBuffer cmd,
+                                  const bine_frame_contract_t* contract) {
+    State& state = *static_cast<State*>(user_ctx != nullptr ? user_ctx : &GetState());
+    // Test hook: return FALLBACK_NATIVE before any recording so the layer's vkCmdBlitImage safety
+    // path can be exercised in isolation (no compute commands may reach the command buffer).
+    if (const char* forced = std::getenv("BINE_UPSCALER_TEST_FORCE_FALLBACK");
+        forced != nullptr && std::strcmp(forced, "1") == 0) {
+        return Fallback(state, "forced fallback (test)");
+    }
+    if (contract == nullptr || cmd == VK_NULL_HANDLE ||
+        contract->abi_version != BINE_FRAME_PIPELINE_SDK_VERSION ||
+        contract->struct_size < sizeof(bine_frame_contract_t)) {
+        return BINE_FRAME_EVAL_FALLBACK_NATIVE;
+    }
+    if ((contract->flags & BINE_FRAME_CONTRACT_IN_RENDER_PASS) != 0u) {
+        return Fallback(state, "inside a render pass");
+    }
+    const bine_frame_image_slot_t* color = Channel(contract, BINE_FRAME_CHANNEL_COLOR_UNRESOLVED);
+    const bine_frame_image_slot_t* depth = Channel(contract, BINE_FRAME_CHANNEL_DEPTH);
+    const bine_frame_image_slot_t* output = Channel(contract, BINE_FRAME_CHANNEL_OUTPUT_COLOR);
+    if (color == nullptr || depth == nullptr || output == nullptr) {
+        return Fallback(state, "missing colour/depth/output channel");
+    }
+    if (!SupportedColor(color->format) || !SupportedDepth(depth->format)) {
+        return Fallback(state, "unsupported input format");
+    }
+    const uint32_t render_width = color->width != 0 ? color->width : contract->render_width;
+    const uint32_t render_height = color->height != 0 ? color->height : contract->render_height;
+    if (render_width == 0 || render_height == 0 || depth->width != render_width ||
+        depth->height != render_height) {
+        return Fallback(state, "inconsistent render extents");
+    }
+    if ((output->width <= render_width && output->height <= render_height) ||
+        output->width < render_width || output->height < render_height) {
+        return Fallback(state, "output is not display-sized");
+    }
+    // A pillarboxed/letterboxed composite writes a sub-rectangle of the display target. The
+    // dispatch covers only that region so the game's bars keep their clear colour; the history is
+    // still display-sized and addressed in output pixels.
+    uint32_t output_x = 0;
+    uint32_t output_y = 0;
+    uint32_t output_width = output->width;
+    uint32_t output_height = output->height;
+    if ((contract->flags & BINE_FRAME_FLAG_OUTPUT_REGION) != 0u &&
+        contract->output_region_width != 0 && contract->output_region_height != 0) {
+        if (contract->output_region_x >= output->width ||
+            contract->output_region_y >= output->height ||
+            contract->output_region_width > output->width - contract->output_region_x ||
+            contract->output_region_height > output->height - contract->output_region_y) {
+            return Fallback(state, "output region outside the target");
+        }
+        output_x = contract->output_region_x;
+        output_y = contract->output_region_y;
+        output_width = contract->output_region_width;
+        output_height = contract->output_region_height;
+    }
+    if (!Initialize(&state)) {
+        return Fallback(state, "initialization failed");
+    }
+    // All built-in pipelines exist or none; a backend-only frame may run without the temporal
+    // pipelines, but the tiny camera/reactive passes are shared with it.
+    if (state.camera_pipeline == VK_NULL_HANDLE || state.reactive_pipeline == VK_NULL_HANDLE) {
+        return Fallback(state, "missing a pipeline");
+    }
+
+    bine_frame_image_slot_t motion_slot{};
+    const bine_frame_image_slot_t* motion = Channel(contract, BINE_FRAME_CHANNEL_MOTION_VECTORS);
+    const bool has_motion = motion != nullptr && SupportedMotion(motion->format) &&
+                            motion->width == render_width && motion->height == render_height;
+    // A 3D motion channel cannot be reprojected by a 2D temporal filter: the plugin falls back to
+    // camera-synthesized pixel-space motion (camera_mv.comp) instead of misreading it as 2D.
+    const bool motion_3d =
+        has_motion && (contract->flags & BINE_FRAME_FLAG_MV_IS_3D) != 0u;
+    const bool use_game_motion = has_motion && !motion_3d;
+    const bool has_camera = contract->camera_quality != (uint32_t)BINE_CHANNEL_MISSING;
+    const bool spatial_only = !use_game_motion && !has_camera;
+    const bool has_resolution_split =
+        render_width < output->width || render_height < output->height;
+    if (spatial_only && !has_resolution_split) {
+        return Fallback(state, "no usable 2D motion vectors and no camera matrices");
+    }
+    bine_frame_image_slot_t reactive_slot{};
+    const bine_frame_image_slot_t* reactive = Channel(contract, BINE_FRAME_CHANNEL_REACTIVE_MASK);
+    const bool has_reactive = reactive != nullptr && SupportedReactive(reactive->format) &&
+                              reactive->width == render_width &&
+                              reactive->height == render_height;
+    const int variant = OutputVariant(state, output->format);
+    bool backend = EnsureBackend(&state);
+    const bool partial_region = output_x != 0 || output_y != 0 ||
+                                output_width != output->width ||
+                                output_height != output->height;
+    if (backend && partial_region) {
+        // The backend ABI only tells the backend about output_* in an appended tail; a backend
+        // built against the older prefix ignores it and would stretch the scene over the bars.
+        // There is no capability flag to ask, so use the built-in temporal upscaler, which
+        // honours the region, instead of risking a full-frame overwrite.
+        if (!state.backend_region_warned) {
+            state.backend_region_warned = true;
+            Logf(state, "bine_upscaler: external backend skipped for a partial output region "
+                        "(built-in upscaler honours output_region)%s", "");
+        }
+        backend = false;
+    }
+    if (!backend && variant < 0) {
+        return Fallback(state, "unsupported output format");
+    }
+    // Internal motion/reactive/history images are needed by the built-in path; a backend frame
+    // still gets the plugin-synthesized motion/reactive images, so allocate them in both cases.
+    if (!EnsureFrame(&state, render_width, render_height, output->width, output->height,
+                     color->format, depth->format, output->format)) {
+        return Fallback(state, "frame allocation failed");
+    }
+    const uint32_t slot = static_cast<uint32_t>(state.frame_index % kFramesInFlight);
+    FrameResources& frame = *state.frame;
+    if (!use_game_motion) {
+        motion_slot = MakeInternalSlot(frame.motion, render_width, render_height);
+        motion = &motion_slot;
+    }
+    if (!has_reactive) {
+        reactive_slot = MakeInternalSlot(frame.reactive, render_width, render_height);
+        reactive = &reactive_slot;
+    }
+    const bool run_aux_passes = !spatial_only || (backend && state.backend.usable);
+    if (run_aux_passes) {
+        // Camera UBO (std140): inverse view-projection at 0, previous at 64, params at 128. The host
+        // allocation is HOST_COHERENT, so the dispatch sees the bytes without a flush.
+        std::memcpy(state.cameras[slot].mapped, contract->inv_view_proj,
+                    sizeof(contract->inv_view_proj));
+        std::memcpy(static_cast<unsigned char*>(state.cameras[slot].mapped) + 64,
+                    contract->prev_view_proj, sizeof(contract->prev_view_proj));
+        float* camera_params =
+            reinterpret_cast<float*>(static_cast<unsigned char*>(state.cameras[slot].mapped) + 128);
+        camera_params[0] = static_cast<float>(render_width);
+        camera_params[1] = static_cast<float>(render_height);
+        camera_params[2] = (contract->flags & BINE_FRAME_FLAG_REVERSED_Z) != 0u ? 1.0f : 0.0f;
+        camera_params[3] = 0.0f;
+        if (!use_game_motion) {
+            const VkDescriptorImageInfo depth_info{state.sampler_nearest, depth->view,
+                                                   VK_IMAGE_LAYOUT_GENERAL};
+            const VkDescriptorBufferInfo camera_info{state.cameras[slot].buffer, 0, VK_WHOLE_SIZE};
+            const VkDescriptorImageInfo motion_info{VK_NULL_HANDLE, frame.motion.view,
+                                                    VK_IMAGE_LAYOUT_GENERAL};
+            VkWriteDescriptorSet writes[3]{};
+            writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[0].dstSet = state.camera_sets[slot];
+            writes[0].dstBinding = 0;
+            writes[0].descriptorCount = 1;
+            writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            writes[0].pImageInfo = &depth_info;
+            writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[1].dstSet = state.camera_sets[slot];
+            writes[1].dstBinding = 1;
+            writes[1].descriptorCount = 1;
+            writes[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            writes[1].pBufferInfo = &camera_info;
+            writes[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[2].dstSet = state.camera_sets[slot];
+            writes[2].dstBinding = 2;
+            writes[2].descriptorCount = 1;
+            writes[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            writes[2].pImageInfo = &motion_info;
+            state.update_descriptor_sets(state.device, 3, writes, 0, nullptr);
+        }
+        if (!has_reactive && !UpdateReactiveSet(&state, slot, *color, *depth, &frame.reactive)) {
+            return Fallback(state, "reactive descriptor update failed");
+        }
+    }
+    const bool reset = spatial_only || !frame.history_valid ||
+                       (contract->flags & BINE_FRAME_FLAG_CAMERA_CUT) != 0u;
+    // The game's images return to the layouts the frame contract declared, on both the external
+    // backend and built-in paths. A backend must not change layouts itself. Defined before the
+    // first recorded command so every failure below can still restore the game's layouts before
+    // returning FALLBACK_NATIVE (the host then records the original pass).
+    const auto restore_game_layouts = [&]() {
+        std::vector<VkImageMemoryBarrier> restore;
+        const auto add_restore = [&](VkImage image, VkImageAspectFlags aspect,
+                                     VkImageLayout layout_after) {
+            for (const VkImageMemoryBarrier& existing : restore) {
+                if (existing.image == image) {
+                    return;
+                }
+            }
+            if (layout_after == VK_IMAGE_LAYOUT_UNDEFINED ||
+                layout_after == VK_IMAGE_LAYOUT_GENERAL) {
+                return;
+            }
+            restore.push_back(ImageBarrier(image, aspect, VK_IMAGE_LAYOUT_GENERAL, layout_after,
+                                           VK_ACCESS_SHADER_WRITE_BIT,
+                                           VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT));
+        };
+        for (const bine_frame_image_slot_t* input : {color, depth, output}) {
+            add_restore(input->image, AspectOf(static_cast<VkFormat>(input->format)),
+                        input->layout_after);
+        }
+        if (use_game_motion) {
+            add_restore(motion->image, AspectOf(static_cast<VkFormat>(motion->format)),
+                        motion->layout_after);
+        }
+        if (has_reactive) {
+            add_restore(reactive->image, AspectOf(static_cast<VkFormat>(reactive->format)),
+                        reactive->layout_after);
+        }
+        Barrier(&state, cmd, restore, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+    };
+    // All validation is done; from here on the plugin records commands.
+    std::vector<VkImageMemoryBarrier> barriers;
+    const auto add = [&](VkImage image, VkImageAspectFlags aspect, VkImageLayout old_layout,
+                         VkImageLayout new_layout, VkAccessFlags src, VkAccessFlags dst) {
+        for (const VkImageMemoryBarrier& existing : barriers) {
+            if (existing.image == image) {
+                return;
+            }
+        }
+        barriers.push_back(ImageBarrier(image, aspect, old_layout, new_layout, src, dst));
+    };
+    for (const bine_frame_image_slot_t* input : {color, depth, output}) {
+        if (input->layout_before == VK_IMAGE_LAYOUT_UNDEFINED) {
+            add(input->image, AspectOf(static_cast<VkFormat>(input->format)),
+                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        } else if (input->layout_before != VK_IMAGE_LAYOUT_GENERAL) {
+            add(input->image, AspectOf(static_cast<VkFormat>(input->format)),
+                input->layout_before, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        }
+    }
+    // Game-provided motion/reactive images are sampled but never written; still transition them
+    // to GENERAL because the shaders read them as combined-image-sampler descriptors.
+    if (use_game_motion && motion->layout_before != VK_IMAGE_LAYOUT_GENERAL) {
+        add(motion->image, AspectOf(static_cast<VkFormat>(motion->format)), motion->layout_before,
+            VK_IMAGE_LAYOUT_GENERAL,
+            motion->layout_before == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_SHADER_READ_BIT,
+            VK_ACCESS_SHADER_READ_BIT);
+    }
+    if (has_reactive && reactive->layout_before != VK_IMAGE_LAYOUT_GENERAL) {
+        add(reactive->image, AspectOf(static_cast<VkFormat>(reactive->format)),
+            reactive->layout_before, VK_IMAGE_LAYOUT_GENERAL,
+            reactive->layout_before == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_SHADER_READ_BIT,
+            VK_ACCESS_SHADER_READ_BIT);
+    }
+    for (Image* internal : {&frame.motion, &frame.reactive, &frame.history[0], &frame.history[1]}) {
+        add(internal->image, VK_IMAGE_ASPECT_COLOR_BIT,
+            frame.first_use ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL,
+            VK_IMAGE_LAYOUT_GENERAL, frame.first_use ? 0 : VK_ACCESS_SHADER_WRITE_BIT,
+            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    }
+    Barrier(&state, cmd, barriers, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+
+    if (run_aux_passes) {
+        const uint32_t render_groups_x = (render_width + 7) / 8;
+        const uint32_t render_groups_y = (render_height + 7) / 8;
+        if (!use_game_motion) {
+            state.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, state.camera_pipeline);
+            state.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                           state.camera_pipeline_layout, 0, 1,
+                                           &state.camera_sets[slot], 0, nullptr);
+            struct CameraPush {
+                float params[4];
+            } camera_push{};
+            camera_push.params[0] = static_cast<float>(render_width);
+            camera_push.params[1] = static_cast<float>(render_height);
+            camera_push.params[2] =
+                (contract->flags & BINE_FRAME_FLAG_REVERSED_Z) != 0u ? 1.0f : 0.0f;
+            state.cmd_push_constants(cmd, state.camera_pipeline_layout,
+                                     VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(camera_push),
+                                     &camera_push);
+            state.cmd_dispatch(cmd, render_groups_x, render_groups_y, 1);
+        }
+        if (!has_reactive) {
+            // The reactive descriptor set was already updated before the first barrier, so no
+            // failure can occur here with the game's images left in GENERAL.
+            struct ReactivePush {
+                float p0[4];
+                float p1[4];
+            } reactive_push{};
+            reactive_push.p0[0] = static_cast<float>(render_width);
+            reactive_push.p0[1] = static_cast<float>(render_height);
+            reactive_push.p0[2] =
+                (contract->flags & BINE_FRAME_FLAG_SKINNING_HINT) != 0u ? 0.2f : 0.0f;
+            reactive_push.p0[3] = 1.0f;
+            reactive_push.p1[0] = 0.6f;
+            reactive_push.p1[1] = 0.8f;
+            reactive_push.p1[2] =
+                ((contract->flags & BINE_FRAME_FLAG_SKINNING_HINT) != 0u ? 1.0f : 0.0f) +
+                ((contract->flags & BINE_FRAME_FLAG_CEL_SHADING_HINT) != 0u ? 2.0f : 0.0f);
+            reactive_push.p1[3] = 0.0f;
+            state.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, state.reactive_pipeline);
+            state.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                           state.reactive_pipeline_layout, 0, 1,
+                                           &state.reactive_sets[slot], 0, nullptr);
+            state.cmd_push_constants(cmd, state.reactive_pipeline_layout,
+                                     VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(reactive_push),
+                                     &reactive_push);
+            state.cmd_dispatch(cmd, render_groups_x, render_groups_y, 1);
+            VkMemoryBarrier memory{};
+            memory.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            memory.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            memory.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            state.cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &memory, 0,
+                                       nullptr, 0, nullptr);
+        }
+
+        // Make the camera_mv/reactive writes visible to the next consumer (external backend or the
+        // temporal pass); a no-op for the host but a real dependency on the device.
+        {
+            VkMemoryBarrier memory{};
+            memory.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            memory.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            memory.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            state.cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &memory, 0,
+                                       nullptr, 0, nullptr);
+        }
+    }
+
+    if (backend && state.backend.usable) {
+        bine_upscaler_dispatch_t dispatch;
+        bine_upscaler_dispatch_init(&dispatch);
+        dispatch.command_buffer = cmd;
+        dispatch.color = ToBackendImage(*color, BINE_UPSCALER_IMAGE_READ);
+        dispatch.depth = ToBackendImage(*depth, BINE_UPSCALER_IMAGE_READ | BINE_UPSCALER_IMAGE_DEPTH);
+        dispatch.motion = ToBackendImage(*motion, BINE_UPSCALER_IMAGE_READ);
+        dispatch.reactive = ToBackendImage(*reactive, BINE_UPSCALER_IMAGE_READ);
+        dispatch.output = ToBackendImage(*output, BINE_UPSCALER_IMAGE_WRITE);
+        dispatch.render_width = render_width;
+        dispatch.render_height = render_height;
+        dispatch.display_width = output->width;
+        dispatch.display_height = output->height;
+        dispatch.output_x = output_x;
+        dispatch.output_y = output_y;
+        dispatch.output_width = output_width;
+        dispatch.output_height = output_height;
+        dispatch.jitter_px[0] = contract->jitter_px[0];
+        dispatch.jitter_px[1] = contract->jitter_px[1];
+        dispatch.prev_jitter_px[0] = contract->prev_jitter_px[0];
+        dispatch.prev_jitter_px[1] = contract->prev_jitter_px[1];
+        // camera_mv.comp already writes render pixels (current - previous), so the game's own
+        // mv_scale must not be applied on top of it.
+        dispatch.mv_scale[0] = use_game_motion ? contract->mv_scale[0] : 1.0f;
+        dispatch.mv_scale[1] = use_game_motion ? contract->mv_scale[1] : 1.0f;
+        dispatch.flags = 0u;
+        if ((contract->flags & BINE_FRAME_FLAG_REVERSED_Z) != 0u) {
+            dispatch.flags |= BINE_UPSCALER_FLAG_REVERSED_Z;
+        }
+        if ((contract->flags & BINE_FRAME_FLAG_HDR) != 0u) {
+            dispatch.flags |= BINE_UPSCALER_FLAG_HDR;
+        }
+        if ((contract->flags & BINE_FRAME_FLAG_JITTER_IN_NDC) != 0u) {
+            dispatch.flags |= BINE_UPSCALER_FLAG_JITTER_IN_NDC;
+        }
+        if ((contract->flags & BINE_FRAME_FLAG_MV_IS_PIXEL_SPACE) != 0u || !use_game_motion) {
+            dispatch.flags |= BINE_UPSCALER_FLAG_MV_IS_PIXEL_SPACE;
+        }
+        if ((contract->flags & BINE_FRAME_FLAG_CAMERA_CUT) != 0u) {
+            dispatch.flags |= BINE_UPSCALER_FLAG_CAMERA_CUT;
+        }
+        if ((contract->flags & BINE_FRAME_FLAG_SKINNING_HINT) != 0u) {
+            dispatch.flags |= BINE_UPSCALER_FLAG_SKINNING_HINT;
+        }
+        if ((contract->flags & BINE_FRAME_FLAG_CEL_SHADING_HINT) != 0u) {
+            dispatch.flags |= BINE_UPSCALER_FLAG_CEL_SHADING_HINT;
+        }
+        dispatch.reset = reset ? 1u : 0u;
+        dispatch.assets_dir = state.backend.assets.c_str();
+        dispatch.frame_index = static_cast<uint32_t>(state.frame_index);
+        if (state.backend.api->dispatch(state.backend.context, &dispatch) ==
+            BINE_UPSCALER_RESULT_EXECUTED) {
+            state.external_ran = true;
+            frame.history_valid = false; // the built-in history is not the backend's history
+            frame.first_use = false;
+            restore_game_layouts();
+            ++state.frame_index;
+            return BINE_FRAME_EVAL_EXECUTED;
+        }
+        Log(state, "bine_upscaler: backend fell back, built-in upscaler runs");
+    }
+
+    if (variant < 0) {
+        // The backend claimed this output format but fell back after our transitions/commands
+        // were recorded; restore the game's layouts so its original pass stays valid.
+        restore_game_layouts();
+        return Fallback(state, "unsupported output format");
+    }
+    const uint32_t write_index = static_cast<uint32_t>(state.frame_index % 2u);
+    const uint32_t read_index = 1u - write_index;
+    if (!UpdateTemporalSet(&state, slot, *color, *depth, motion->view, reactive->view,
+                           &frame.history[read_index], &frame.history[write_index], *output)) {
+        restore_game_layouts();
+        return Fallback(state, "temporal descriptor update failed");
+    }
+    Push push{};
+    push.p0[0] = static_cast<float>(output->width);
+    push.p0[1] = static_cast<float>(output->height);
+    push.p0[2] = static_cast<float>(render_width);
+    push.p0[3] = static_cast<float>(render_height);
+    push.p1[0] = contract->jitter_px[0];
+    push.p1[1] = contract->jitter_px[1];
+    push.p1[2] = reset ? 1.0f : 0.0f;
+    push.p1[3] = 1.0f;
+    push.p2[0] = spatial_only ? 2.0f : 3.0f; // depth (+ motion when available)
+    if ((contract->flags & BINE_FRAME_FLAG_SKINNING_HINT) != 0u) {
+        push.p2[0] += 4.0f;
+    }
+    if ((contract->flags & BINE_FRAME_FLAG_CEL_SHADING_HINT) != 0u) {
+        push.p2[0] += 8.0f;
+    }
+    push.p2[1] = spatial_only ? 0.0f : 0.9f;
+    push.p2[2] = 1.0f;
+    // pc.p2.w carries JITTER_IN_NDC separately: the low bits of pc.p2.x are the motion/depth/
+    // skinning/cel flags, and reusing a bit there would disable unjitter for skinned games.
+    push.p2[3] = (contract->flags & BINE_FRAME_FLAG_JITTER_IN_NDC) != 0u ? 1.0f : 0.0f;
+    // The temporal shader needs a pixel offset. A game channel is scaled by mv_scale and, unless
+    // MV_IS_PIXEL_SPACE was declared, by the render extent (UV -> texels); motion synthesized by
+    // camera_mv.comp is already in render pixels.
+    push.p3[0] = use_game_motion ? contract->mv_scale[0] : 1.0f;
+    push.p3[1] = use_game_motion ? contract->mv_scale[1] : 1.0f;
+    if (use_game_motion && (contract->flags & BINE_FRAME_FLAG_MV_IS_PIXEL_SPACE) == 0u) {
+        push.p3[0] *= static_cast<float>(render_width);
+        push.p3[1] *= static_cast<float>(render_height);
+    }
+    push.p4[0] = static_cast<float>(output_x);
+    push.p4[1] = static_cast<float>(output_y);
+    push.p4[2] = static_cast<float>(output_width);
+    push.p4[3] = static_cast<float>(output_height);
+    const uint32_t display_groups_x = (output_width + 7) / 8;
+    const uint32_t display_groups_y = (output_height + 7) / 8;
+    state.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, state.temporal_pipelines[variant]);
+    state.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                   state.temporal_pipeline_layout, 0, 1,
+                                   &state.temporal_sets[slot], 0, nullptr);
+    state.cmd_push_constants(cmd, state.temporal_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                             sizeof(push), &push);
+    state.cmd_dispatch(cmd, display_groups_x, display_groups_y, 1);
+
+    restore_game_layouts();
+
+    frame.first_use = false;
+    frame.history_valid = !spatial_only;
+    ++state.frame_index;
+    return BINE_FRAME_EVAL_EXECUTED;
+}
+
+const bine_frame_plugin_v1_t kPlugin = {
+    sizeof(bine_frame_plugin_v1_t),
+    BINE_FRAME_PIPELINE_SDK_VERSION,
+    kName,
+    1,
+    0,
+    QueryCaps,
+    Init,
+    Shutdown,
+    Evaluate,
+};
+
+} // namespace
+
+BINE_PLUGIN_EXPORT const bine_frame_plugin_v1_t* bine_frame_plugin_get_v1(void) {
+    return &kPlugin;
+}

@@ -1,0 +1,37 @@
+#version 450
+// SPD-like mipmap pyramid downsample compute pass (negative test for upscaler/TAA):
+// 256x1x1 workgroup, shared LDS memory, SSBO atomic counter, barrier, 6 storage images.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D src_mip;
+layout(set = 0, binding = 1, rgba16f) writeonly uniform image2D mip1;
+layout(set = 0, binding = 2, rgba16f) writeonly uniform image2D mip2;
+layout(set = 0, binding = 3, rgba16f) writeonly uniform image2D mip3;
+layout(set = 0, binding = 4, rgba16f) writeonly uniform image2D mip4;
+layout(set = 0, binding = 5, rgba16f) writeonly uniform image2D mip5;
+layout(set = 0, binding = 6, rgba16f) writeonly uniform image2D mip6;
+
+layout(set = 0, binding = 7) buffer SpdCounter {
+    uint count;
+} spd;
+
+shared vec4 tile[64];
+
+void main() {
+    uint idx = gl_LocalInvocationIndex;
+    ivec2 p = ivec2(int(gl_GlobalInvocationID.x & 63u), int(gl_GlobalInvocationID.x >> 6u));
+    vec4 c = texelFetch(src_mip, p, 0);
+    tile[idx & 63u] = c;
+    barrier();
+
+    uint done = atomicAdd(spd.count, 1u);
+    vec4 avg = 0.25 * (tile[0] + tile[1] + tile[2] + tile[3]);
+    imageStore(mip1, p, avg);
+    if ((done & 1u) == 0u) {
+        imageStore(mip2, p >> 1, avg);
+        imageStore(mip3, p >> 2, avg);
+        imageStore(mip4, p >> 3, avg);
+        imageStore(mip5, p >> 4, avg);
+        imageStore(mip6, p >> 5, avg);
+    }
+}

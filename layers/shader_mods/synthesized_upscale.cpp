@@ -1,0 +1,1969 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: MIT
+//
+// bine shader mods: Scenario 4 split-resolution helpers (synthesized_upscale.h).
+
+#include "synthesized_upscale.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "implicit_profile.h"
+#include "layer_state.h"
+#include "shader_roles.h"
+
+namespace BineShaderMods::FramePipeline::Synthesized {
+
+namespace {
+
+thread_local bool drs_pre_ui_insertion = false;
+std::atomic<uint32_t> drs_patched_shaders{0};
+
+struct DeviceDrsTelemetry {
+    bool upscaled_current = false;
+    uint64_t upscaled_frame = UINT64_MAX;
+    uint32_t passes_in_frame = 0;
+};
+
+struct DrsTelemetryRegistry {
+    std::mutex mutex;
+    std::unordered_map<VkDevice, DeviceDrsTelemetry> per_device;
+    DeviceDrsTelemetry fallback;
+};
+
+DrsTelemetryRegistry& GetDrsTelemetry() {
+    static DrsTelemetryRegistry registry;
+    return registry;
+}
+
+} // namespace
+
+void SetDrsPreUiInsertion(bool active) { drs_pre_ui_insertion = active; }
+bool IsDrsPreUiInsertion() { return drs_pre_ui_insertion; }
+void SetDrsUpscaledInFrame(bool active, uint64_t frame, VkDevice device) {
+    DrsTelemetryRegistry& reg = GetDrsTelemetry();
+    std::scoped_lock guard{reg.mutex};
+    reg.fallback.upscaled_current = active;
+    reg.fallback.upscaled_frame = frame;
+    if (device != VK_NULL_HANDLE) {
+        DeviceDrsTelemetry& dt = reg.per_device[device];
+        dt.upscaled_current = active;
+        dt.upscaled_frame = frame;
+    } else if (!active && frame == UINT64_MAX) {
+        for (auto& [dev, dt] : reg.per_device) {
+            dt.upscaled_current = false;
+            dt.upscaled_frame = UINT64_MAX;
+        }
+    }
+}
+bool IsDrsUpscaledInFrame(uint64_t frame, VkDevice device) {
+    DrsTelemetryRegistry& reg = GetDrsTelemetry();
+    std::scoped_lock guard{reg.mutex};
+    if (device != VK_NULL_HANDLE) {
+        const auto it = reg.per_device.find(device);
+        if (it != reg.per_device.end()) {
+            return it->second.upscaled_current || it->second.upscaled_frame == frame;
+        }
+    }
+    return reg.fallback.upscaled_current || reg.fallback.upscaled_frame == frame;
+}
+void SetDrsPatchedShaders(uint32_t count) {
+    drs_patched_shaders.store(count, std::memory_order_relaxed);
+}
+uint32_t DrsPatchedShaders() { return drs_patched_shaders.load(std::memory_order_relaxed); }
+void SetDrsPassesInFrame(uint32_t count, VkDevice device) {
+    DrsTelemetryRegistry& reg = GetDrsTelemetry();
+    std::scoped_lock guard{reg.mutex};
+    reg.fallback.passes_in_frame = count;
+    if (device != VK_NULL_HANDLE) {
+        reg.per_device[device].passes_in_frame = count;
+    } else if (count == 0) {
+        for (auto& [dev, dt] : reg.per_device) {
+            dt.passes_in_frame = 0;
+        }
+    }
+}
+uint32_t DrsPassesInFrame(VkDevice device) {
+    DrsTelemetryRegistry& reg = GetDrsTelemetry();
+    std::scoped_lock guard{reg.mutex};
+    if (device != VK_NULL_HANDLE) {
+        const auto it = reg.per_device.find(device);
+        if (it != reg.per_device.end()) {
+            return it->second.passes_in_frame;
+        }
+    }
+    return reg.fallback.passes_in_frame;
+}
+
+namespace {
+
+struct SynthesizedFrameState {
+    std::mutex mutex;
+    uint64_t upscaled_frame = UINT64_MAX;
+    VkCommandBuffer upscaled_buffer = VK_NULL_HANDLE;
+};
+
+SynthesizedFrameState& GetSynthesizedFrameState() {
+    static SynthesizedFrameState state;
+    return state;
+}
+
+} // namespace
+
+void NoteUpscaleExecuted(uint64_t frame, VkCommandBuffer command_buffer) {
+    SynthesizedFrameState& state = GetSynthesizedFrameState();
+    std::scoped_lock guard{state.mutex};
+    state.upscaled_frame = frame;
+    state.upscaled_buffer = command_buffer;
+}
+
+bool UpscaleExecutedInFrame(uint64_t frame, VkCommandBuffer command_buffer) {
+    SynthesizedFrameState& state = GetSynthesizedFrameState();
+    std::scoped_lock guard{state.mutex};
+    return state.upscaled_frame == frame && state.upscaled_buffer == command_buffer;
+}
+
+namespace {
+
+using Frames::FrameImage;
+using Frames::FrameInterceptInput;
+using Frames::FrameUniform;
+
+const char* ProfileOrEnv(const char* env, const char* key) {
+    return ImplicitProfile::Lookup(env, key);
+}
+
+bool Equals(const char* value, const char* literal) {
+    return value != nullptr && std::strcmp(value, literal) == 0;
+}
+
+bool ParseResolution(const char* text, uint32_t* width, uint32_t* height) {
+    if (text == nullptr || text[0] == '\0') {
+        return false;
+    }
+    unsigned int w = 0;
+    unsigned int h = 0;
+    if (std::sscanf(text, "%ux%u", &w, &h) != 2 || w == 0 || h == 0) {
+        return false;
+    }
+    *width = w;
+    *height = h;
+    return true;
+}
+
+bool ParseUbo(const char* text, uint32_t* set, uint32_t* binding, uint32_t* offset) {
+    if (text == nullptr || text[0] == '\0' || Equals(text, "auto")) {
+        return false;
+    }
+    unsigned int s = 0;
+    unsigned int b = 0;
+    unsigned int o = 0;
+    const int fields = std::sscanf(text, "%u:%u:%u", &s, &b, &o);
+    if (fields < 2) {
+        return false;
+    }
+    *set = s;
+    *binding = b;
+    *offset = fields >= 3 ? o : 0;
+    return true;
+}
+
+bool IsColorImage(const FrameImage& image) {
+    return image.width != 0 && image.height != 0 &&
+           !IsDepthFormat(static_cast<uint32_t>(image.format));
+}
+
+} // namespace
+
+namespace {
+
+struct PassTracker {
+    std::mutex mutex;
+    uint64_t frame = UINT64_MAX;
+    bool ui_seen = false;         ///< ui_2d at display resolution, or a swapchain target
+    bool ui_at_render = false;    ///< ui_2d at render resolution (part of the low-res input)
+};
+
+PassTracker& GetPassTracker() {
+    static PassTracker tracker;
+    return tracker;
+}
+
+bool DisplayUiSeen(uint64_t frame) {
+    PassTracker& tracker = GetPassTracker();
+    std::scoped_lock guard{tracker.mutex};
+    return tracker.frame == frame && tracker.ui_seen;
+}
+
+bool IsUiRole(const FrameInterceptInput& input) {
+    if (input.roles.empty()) {
+        return false;
+    }
+    // Only the primary role matters: a tonemap/composite pass often carries a weak secondary
+    // ui_2d guess (the shader samples a texture and writes a full-screen quad) and must stay a
+    // candidate, while an actual HUD pass lists ui_2d first.
+    return input.roles[0].role == "ui_2d";
+}
+
+uint32_t PassWidth(const FrameInterceptInput& input) {
+    if (input.width != 0) {
+        return input.width;
+    }
+    uint32_t width = 0;
+    for (const FrameImage& image : input.colors) {
+        width = std::max(width, image.width);
+    }
+    return width;
+}
+
+uint32_t PassHeight(const FrameInterceptInput& input) {
+    if (input.height != 0) {
+        return input.height;
+    }
+    uint32_t height = 0;
+    for (const FrameImage& image : input.colors) {
+        height = std::max(height, image.height);
+    }
+    return height;
+}
+
+/// A UI pass is native only when it covers (nearly) the display target. A 1920x1080 HUD in a
+/// 2560x1080 frame is at the render/scene resolution and the game's own composite scales it; the
+/// layer inserting an upscaler there does not make the HUD worse than the game's bilinear scale.
+bool UiAtDisplayResolution(const FrameInterceptInput& input) {
+    const uint32_t display_w = input.swapchain_width;
+    const uint32_t display_h = input.swapchain_height;
+    if (display_w == 0 || display_h == 0) {
+        return false;
+    }
+    const uint64_t width = PassWidth(input);
+    const uint64_t height = PassHeight(input);
+    return width * 8u >= static_cast<uint64_t>(display_w) * 7u &&
+           height * 8u >= static_cast<uint64_t>(display_h) * 7u;
+}
+
+void NotePassImpl(const FrameInterceptInput& input) {
+    PassTracker& tracker = GetPassTracker();
+    std::scoped_lock guard{tracker.mutex};
+    if (tracker.frame != input.frame) {
+        tracker.frame = input.frame;
+        tracker.ui_seen = false;
+        tracker.ui_at_render = false;
+    }
+    if (input.swapchain_target) {
+        tracker.ui_seen = true;
+    }
+    if (IsUiRole(input) || input.swapchain_target) {
+        if (UiAtDisplayResolution(input) || input.swapchain_target) {
+            tracker.ui_seen = true;
+        } else if (PassWidth(input) != 0 && PassHeight(input) != 0) {
+            tracker.ui_at_render = true;
+        }
+    }
+}
+
+} // namespace
+
+void NotePass(const FrameInterceptInput& input) { NotePassImpl(input); }
+
+ScaleMode GetScaleMode() {
+    static const ScaleMode mode = [] {
+        const char* value = ProfileOrEnv("BINE_SCALE_MODE", "scale_mode");
+        if (value == nullptr || value[0] == '\0' || Equals(value, "native_split")) {
+            return ScaleMode::kNativeSplit;
+        }
+        if (Equals(value, "drs_viewport")) {
+            return ScaleMode::kDrsViewport;
+        }
+        if (Equals(value, "swapchain_upscale")) {
+            return ScaleMode::kSwapchainUpscale;
+        }
+        Log("bine-shader-mods: unknown scale_mode=%s, falling back to native_split\n", value);
+        return ScaleMode::kNativeSplit;
+    }();
+    return mode;
+}
+
+const char* ScaleModeName(ScaleMode mode) {
+    switch (mode) {
+    case ScaleMode::kDrsViewport:
+        return "drs_viewport";
+    case ScaleMode::kSwapchainUpscale:
+        return "swapchain_upscale";
+    default:
+        return "native_split";
+    }
+}
+
+float RenderScale() {
+    static const float scale = [] {
+        const char* value = ProfileOrEnv("BINE_RENDER_SCALE", "render_scale");
+        if (value == nullptr || value[0] == '\0') {
+            return 0.0f;
+        }
+        char* end = nullptr;
+        const float parsed = std::strtof(value, &end);
+        if (end == value || !std::isfinite(parsed) || parsed < 0.25f || parsed > 1.0f) {
+            Log("bine-shader-mods: invalid render_scale=%s (expected 0.25..1.0), ignored\n",
+                value);
+            return 0.0f;
+        }
+        return parsed;
+    }();
+    return scale;
+}
+
+uint32_t ScaledEven(uint32_t display_dim, float scale) {
+    if (display_dim == 0) {
+        return 0;
+    }
+    if (scale <= 0.0f || scale >= 1.0f) {
+        return display_dim;
+    }
+    const long rounded = std::lround(static_cast<double>(display_dim) * static_cast<double>(scale));
+    if (rounded <= 2) {
+        return 2;
+    }
+    const uint32_t even = static_cast<uint32_t>(rounded) & ~1u;
+    return even >= 2 ? even : 2;
+}
+
+bool ExplicitRenderResolution(uint32_t* width, uint32_t* height) {
+    return ParseResolution(ProfileOrEnv("BINE_RENDER_RESOLUTION", "render_resolution"), width,
+                           height);
+}
+
+bool ExplicitDisplayResolution(uint32_t* width, uint32_t* height) {
+    return ParseResolution(ProfileOrEnv("BINE_DISPLAY_RESOLUTION", "display_resolution"), width,
+                           height);
+}
+
+bool Active() {
+    static const bool active = [] {
+        if (GetScaleMode() != ScaleMode::kNativeSplit) {
+            return true;
+        }
+        const char* role = ProfileOrEnv("BINE_UPSCALER_ROLE", "upscaler_role");
+        if (role != nullptr &&
+            (Equals(role, "synthesized") || Equals(role, "layer") || Equals(role, "on") ||
+             Equals(role, "1"))) {
+            return true;
+        }
+        const char* scenario = ProfileOrEnv("BINE_FRAME_SCENARIO_HINT", "scenario");
+        return scenario != nullptr && (Equals(scenario, "synthesized") ||
+                                       Equals(scenario, "synthesized_layer"));
+    }();
+    return active;
+}
+
+bool UiBypass() {
+    static const bool bypass = [] {
+        const char* value = ProfileOrEnv("BINE_UPSCALER_UI_BYPASS", "ui_bypass");
+        return value == nullptr || value[0] == '\0' || !Equals(value, "0");
+    }();
+    return bypass;
+}
+
+Extents ResolveExtents(const FrameInterceptInput& input) {
+    Extents extents;
+    // The render resolution of a Scenario 4 frame is the size of the low-res colour the upscaler
+    // reads, not the size of the display pass that follows it. A composite pass often samples its
+    // scene through a bindless descriptor the layer cannot resolve; the previous pass's colour
+    // attachment (with depth) is then the exact render-sized scene.
+    uint64_t smallest = UINT64_MAX;
+    uint32_t sampled_w = 0;
+    uint32_t sampled_h = 0;
+    for (const FrameImage& image : input.sampled) {
+        if (!IsColorImage(image)) {
+            continue;
+        }
+        const uint64_t area = static_cast<uint64_t>(image.width) * image.height;
+        if (area < smallest) {
+            smallest = area;
+            sampled_w = image.width;
+            sampled_h = image.height;
+        }
+    }
+    uint32_t render_w = sampled_w;
+    uint32_t render_h = sampled_h;
+    if (input.has_scene_color && IsColorImage(input.scene_color) && !input.is_dispatch) {
+        // A graphics composite consumes the previous scene attachment. Other sampled images of
+        // the pass may be LUTs, font atlases or history buffers, so the smallest sample must not
+        // define the render resolution here (a 64x64 LUT would turn the whole frame into a
+        // "scene" and break the aspect or the plugin's colour/depth size check).
+        render_w = input.scene_color.width;
+        render_h = input.scene_color.height;
+    }
+    if (render_w == 0 || render_h == 0) {
+        render_w = input.width;
+        render_h = input.height;
+    }
+    uint32_t display_w = input.swapchain_width;
+    uint32_t display_h = input.swapchain_height;
+    if (display_w == 0 || display_h == 0) {
+        uint64_t largest = 0;
+        for (const FrameImage& image : input.storage) {
+            const uint64_t area = static_cast<uint64_t>(image.width) * image.height;
+            if (area > largest) {
+                largest = area;
+                display_w = image.width;
+                display_h = image.height;
+            }
+        }
+        for (const FrameImage& image : input.colors) {
+            const uint64_t area = static_cast<uint64_t>(image.width) * image.height;
+            if (area > largest) {
+                largest = area;
+                display_w = image.width;
+                display_h = image.height;
+            }
+        }
+        if (display_w == 0 || display_h == 0) {
+            display_w = input.width;
+            display_h = input.height;
+        }
+    }
+    uint32_t override_w = 0;
+    uint32_t override_h = 0;
+    if (ExplicitDisplayResolution(&override_w, &override_h)) {
+        display_w = override_w;
+        display_h = override_h;
+    } else if (GetScaleMode() == ScaleMode::kDrsViewport && !IsDrsPreUiInsertion()) {
+        const uint32_t att_w = !input.colors.empty()
+                                   ? input.colors[0].width
+                                   : (input.has_depth ? input.depth.width : 0);
+        const uint32_t att_h = !input.colors.empty()
+                                   ? input.colors[0].height
+                                   : (input.has_depth ? input.depth.height : 0);
+        const bool is_depth_only = input.colors.empty() && input.has_depth;
+        const bool is_pot_cascade =
+            is_depth_only && att_w != 0 && att_h != 0 &&
+            (((att_h & (att_h - 1)) == 0 && att_w >= att_h && (att_w % att_h) == 0) ||
+             ((att_w & (att_w - 1)) == 0 && att_h >= att_w && (att_h % att_w) == 0));
+        if (!is_pot_cascade && att_w >= 640 && att_h >= 360 && att_w != att_h &&
+            (att_w < display_w || att_h < display_h) &&
+            (att_w == display_w || att_h == display_h)) {
+            // Letterboxed/pillarboxed scene target inside a wider/taller swapchain (e.g. 1920x1080
+            // 3D scene target inside a 2560x1080 swapchain).
+            display_w = att_w;
+            display_h = att_h;
+        }
+    }
+    uint32_t oversized_storage_w = 0;
+    uint32_t oversized_storage_h = 0;
+    if (display_w != 0 && display_h != 0) {
+        for (const FrameImage& img : input.storage) {
+            if (img.width > display_w || img.height > display_h) {
+                oversized_storage_w = img.width;
+                oversized_storage_h = img.height;
+                break;
+            }
+        }
+    }
+    const bool drs_shadow_depth =
+        GetScaleMode() == ScaleMode::kDrsViewport && !IsDrsPreUiInsertion() &&
+        input.colors.empty() && input.has_depth && input.depth.width != 0 &&
+        input.depth.height != 0 &&
+        ((input.depth.width == input.depth.height &&
+          (input.depth.width & (input.depth.width - 1)) == 0) ||
+         (((input.depth.height & (input.depth.height - 1)) == 0 &&
+           input.depth.width >= input.depth.height &&
+           (input.depth.width % input.depth.height) == 0) ||
+          ((input.depth.width & (input.depth.width - 1)) == 0 &&
+           input.depth.height >= input.depth.width &&
+           (input.depth.height % input.depth.width) == 0)) ||
+         (display_w != 0 && display_h != 0 && input.depth.width < display_w &&
+          input.depth.height < display_h));
+    const bool drs_oversized_target =
+        GetScaleMode() == ScaleMode::kDrsViewport && !IsDrsPreUiInsertion() && display_w != 0 &&
+        display_h != 0 &&
+        ((!input.colors.empty() &&
+          (input.colors[0].width > display_w || input.colors[0].height > display_h)) ||
+         (input.colors.empty() && input.has_depth &&
+          (input.depth.width > display_w || input.depth.height > display_h)) ||
+         (oversized_storage_w != 0 && oversized_storage_h != 0));
+    const bool drs_post_upscale =
+        GetScaleMode() == ScaleMode::kDrsViewport &&
+        (IsDrsUpscaledInFrame(input.frame, input.device.device) || drs_oversized_target ||
+         drs_shadow_depth);
+    if (drs_post_upscale) {
+        // After the DRS upscaler ran in this frame (or for oversized/shadow non-DRS targets),
+        // passes run at 1:1 native target resolution.
+        if (drs_oversized_target || drs_shadow_depth) {
+            uint32_t target_w = display_w;
+            uint32_t target_h = display_h;
+            if (!input.colors.empty()) {
+                target_w = input.colors[0].width;
+                target_h = input.colors[0].height;
+            } else if (input.has_depth && input.depth.width != 0 && input.depth.height != 0) {
+                target_w = input.depth.width;
+                target_h = input.depth.height;
+            } else if (oversized_storage_w != 0 && oversized_storage_h != 0) {
+                target_w = oversized_storage_w;
+                target_h = oversized_storage_h;
+            }
+            display_w = target_w;
+            display_h = target_h;
+        }
+        render_w = display_w;
+        render_h = display_h;
+    } else if (ExplicitRenderResolution(&override_w, &override_h)) {
+        render_w = override_w;
+        render_h = override_h;
+    } else if (const float scale = RenderScale();
+               scale > 0.0f && scale < 1.0f && display_w != 0 && display_h != 0) {
+        render_w = ScaledEven(display_w, scale);
+        render_h = ScaledEven(display_h, scale);
+    }
+    if (render_w == 0 || render_h == 0 || display_w == 0 || display_h == 0) {
+        return Extents{};
+    }
+    extents.render_width = render_w;
+    extents.render_height = render_h;
+    extents.display_width = display_w;
+    extents.display_height = display_h;
+    extents.split = render_w < display_w || render_h < display_h;
+    return extents;
+}
+
+namespace {
+
+/// Shared role/UI checks. `primary` is the strongest role of the pass; a real upscaler/TAA/
+/// denoiser role means the game already has a pass for it and the synthesized layer must not
+/// relabel it.
+bool RejectByRole(const FrameInterceptInput& input, std::string* reason) {
+    if (IsUiRole(input) && UiBypass()) {
+        *reason = "primary role ui_2d";
+        return true;
+    }
+    for (const RoleVerdict& role : input.roles) {
+        if (role.role == "upscaler" || role.role == "compute_upscaler" || role.role == "taa" ||
+            role.role == "denoiser") {
+            *reason = "real upscaler/taa/denoiser role";
+            return true;
+        }
+    }
+    return false;
+}
+
+bool WritesLargerThan(const FrameInterceptInput& input, const Extents& extents,
+                      std::string* reason) {
+    for (const FrameImage& image : input.colors) {
+        if (image.width > extents.render_width || image.height > extents.render_height) {
+            return true;
+        }
+    }
+    for (const FrameImage& image : input.storage) {
+        if (image.width > extents.render_width || image.height > extents.render_height) {
+            return true;
+        }
+    }
+    *reason = "target is not larger than the render extent";
+    return false;
+}
+
+/// A sampled colour at (nearly) the render extent: the low-res scene the upscaler must read. A
+/// font atlas or LUT is much smaller and does not count.
+bool ReadsRenderSizedColor(const FrameInterceptInput& input, const Extents& extents) {
+    for (const FrameImage& image : input.sampled) {
+        if (IsColorImage(image) && image.width >= extents.render_width * 3u / 4u &&
+            image.height >= extents.render_height * 3u / 4u &&
+            image.width <= extents.render_width && image.height <= extents.render_height) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// A sampled colour at (nearly) the display extent: the pass consumes an already upscaled image
+/// (UI/post-FX after the game's own upscaler), not the scene.
+bool ReadsDisplaySizedColor(const FrameInterceptInput& input, const Extents& extents) {
+    for (const FrameImage& image : input.sampled) {
+        if (IsColorImage(image) && image.width >= extents.display_width * 3u / 4u &&
+            image.height >= extents.display_height * 3u / 4u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+bool IsInsertionPoint(const FrameInterceptInput& input) {
+    if (!Active() || !input.valid || input.is_ray_tracing) {
+        return false;
+    }
+    if (UpscaleExecutedInFrame(input.frame, input.owner_command_buffer)) {
+        return false;
+    }
+    if (GetScaleMode() == ScaleMode::kDrsViewport) {
+        return IsDrsPreUiInsertion();
+    }
+    // Native display-resolution UI already on screen: a later post-process dispatch must not be
+    // relabelled as the upscaler. With ui_bypass=0 the profile asks for the upscaler to run
+    // regardless, so the history is ignored.
+    if (UiBypass() && (DisplayUiSeen(input.frame) || input.final_pass || input.swapchain_target)) {
+        return false;
+    }
+    std::string reason;
+    if (RejectByRole(input, &reason)) {
+        return false;
+    }
+    for (const RoleVerdict& role : input.roles) {
+        // ui_bypass=0 only lifts the UI veto; a ui_2d pass still has to pass the dispatch,
+        // split-extent and low-res-read/display-write checks below.
+        if (role.role == "ui_2d" && UiBypass()) {
+            return false;
+        }
+        // A real game upscaler/TAA/denoiser pass is already handled by its own role; do not
+        // relabel it as the layer's synthesized insertion.
+        if (role.role == "upscaler" || role.role == "compute_upscaler" || role.role == "taa" ||
+            role.role == "denoiser" || role.role == "rt_raygen" || role.role == "rt_trace" ||
+            role.role == "rt_hit") {
+            return false;
+        }
+    }
+    const Extents extents = ResolveExtents(input);
+    if (!extents.split || extents.render_width == 0) {
+        return false;
+    }
+    // The pass must read a render-sized colour and write a display-sized target.
+    const bool reads_low_res = ReadsRenderSizedColor(input, extents);
+    if (!reads_low_res) {
+        return false;
+    }
+    const auto writes_display = [&](const std::vector<FrameImage>& images) {
+        for (const FrameImage& image : images) {
+            if (image.width >= extents.display_width * 3u / 4u &&
+                image.height >= extents.display_height * 3u / 4u) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (!input.is_dispatch) {
+        // A graphics draw inside a render pass cannot be replaced: the contract sets
+        // IN_RENDER_PASS and the plugin must not record a dispatch there. Do not label such a
+        // pass as the upscaler; the game's own pass stays authoritative.
+        return false;
+    }
+    return writes_display(input.storage);
+}
+
+bool GraphicsCompositeCandidate(const FrameInterceptInput& input) {
+    if (!Active() || !input.valid || input.is_dispatch) {
+        return false;
+    }
+    if (GetScaleMode() == ScaleMode::kDrsViewport) {
+        // drs_viewport already intercepts the scene/display boundary itself: the compressed scene
+        // is upscaled in place at the pre-UI pass (drs_viewport.cpp). Offering every
+        // display-sized full-screen draw to the deferred composite path would re-evaluate the
+        // same frame up to a dozen times, allocate secondary command buffers for nothing and,
+        // worse, could replace the game's own composite with a second upscale of an image that is
+        // already display-sized. Only the explicit pre-UI insertion point is valid in this mode.
+        return false;
+    }
+    if (UpscaleExecutedInFrame(input.frame, input.owner_command_buffer)) {
+        // This frame already went through a synthesized upscale. A later draw consumes the
+        // upscaled image (UI, post-processing), not the low-res scene; offering it again would
+        // write a second time into a target that is no longer the scene.
+        return false;
+    }
+    if (UiBypass() && (DisplayUiSeen(input.frame) || input.final_pass || input.swapchain_target)) {
+        return false;
+    }
+    std::string reason;
+    if (RejectByRole(input, &reason)) {
+        return false;
+    }
+    // A composite pass is a tiny full-screen draw that writes the display target from the scene
+    // colour. A scene pass with many draws or vertex buffers is not a composite.
+    if (input.draw_vertices != 0 && input.draw_vertices != 3 && input.draw_vertices != 4) {
+        return false;
+    }
+    if (input.draw_vertices != 0 && input.draw_instances > 1) {
+        return false;
+    }
+    const Extents extents = ResolveExtents(input);
+    if (!extents.split || extents.render_width == 0) {
+        return false;
+    }
+    if (!WritesLargerThan(input, extents, &reason)) {
+        return false;
+    }
+    // The pass must consume the scene, not an already upscaled image. A pass that samples only
+    // display-sized colour is the post-upscale UI/post-FX stage (a bindless composite may expose
+    // no sampled image at all; that case stays a candidate because the previous scene pass is
+    // recorded exactly).
+    if (ReadsDisplaySizedColor(input, extents) && !ReadsRenderSizedColor(input, extents)) {
+        return false;
+    }
+    // A composite reads colour; a pass that only renders geometry at display resolution (a
+    // re-render or ground-truth pass) has no colour input and is not a scene->output transition.
+    if (!input.fragment_reads_color && input.sampled.empty()) {
+        return false;
+    }
+    const bool has_depth = input.has_depth || input.has_scene_depth;
+    if (!has_depth) {
+        return false;
+    }
+    const bool has_scene = (input.has_scene_color && IsColorImage(input.scene_color)) ||
+                           !input.sampled.empty();
+    return has_scene;
+}
+
+OutputRegion ResolveOutputRegion(const FrameInterceptInput& input, const Extents& extents) {
+    OutputRegion region;
+    uint32_t target_w = extents.display_width;
+    uint32_t target_h = extents.display_height;
+    // The contract's OUTPUT_COLOR is attachment 0; the region must be expressed against the same
+    // image, otherwise the plugin validates the region against a different target. An MRT
+    // composite that writes the display image into attachment 1 is not supported (the plugin
+    // then rejects the render-sized target and the game's pass stays authoritative).
+    for (const FrameImage& image : input.colors) {
+        if (image.width != 0 && image.height != 0) {
+            target_w = image.width;
+            target_h = image.height;
+            break;
+        }
+    }
+    if (target_w == 0 || target_h == 0) {
+        return region;
+    }
+    bool from_state = false;
+    const auto take_rect = [&](int64_t x, int64_t y, int64_t width, int64_t height) {
+        if (width <= 0 || height <= 0) {
+            return false;
+        }
+        int64_t left = std::max<int64_t>(x, 0);
+        int64_t top = std::max<int64_t>(y, 0);
+        int64_t right = std::min<int64_t>(x + width, target_w);
+        int64_t bottom = std::min<int64_t>(y + height, target_h);
+        if (right <= left || bottom <= top) {
+            return false;
+        }
+        region.x = static_cast<uint32_t>(left);
+        region.y = static_cast<uint32_t>(top);
+        region.width = static_cast<uint32_t>(right - left);
+        region.height = static_cast<uint32_t>(bottom - top);
+        return true;
+    };
+    const bool full_state = input.scissor_known &&
+                            take_rect(input.scissor_x, input.scissor_y, input.scissor_width,
+                                      input.scissor_height) &&
+                            region.x == 0 && region.y == 0 && region.width == target_w &&
+                            region.height == target_h;
+    if (full_state) {
+        region = OutputRegion{};
+    }
+    // A scissor smaller than the target is the game's own statement of the covered area; a
+    // full-screen scissor is not (the actual bounds are in the viewport).
+    if (!full_state && input.scissor_known &&
+        take_rect(input.scissor_x, input.scissor_y, input.scissor_width, input.scissor_height)) {
+        from_state = true;
+    } else if (input.viewport_known && input.viewport_width > 0.0f &&
+               input.viewport_height > 0.0f) {
+        const int64_t x = static_cast<int64_t>(std::lround(input.viewport_x));
+        const int64_t y = static_cast<int64_t>(std::lround(input.viewport_y));
+        const int64_t width = static_cast<int64_t>(std::lround(input.viewport_width));
+        const int64_t height = static_cast<int64_t>(std::lround(input.viewport_height));
+        from_state = take_rect(x, y, width, height);
+    }
+    if (from_state) {
+        // A full-frame viewport/scissor with a different render aspect means the game encodes the
+        // bars in the shader/clear rather than in the viewport (a fullscreen composite that samples
+        // a 16:9 scene and blackens the sides). Treat the state as uninformative so the aspect fit
+        // below keeps the bars instead of stretching the scene across the 21:9 frame.
+        const bool full_frame = region.x == 0 && region.y == 0 && region.width == target_w &&
+                                region.height == target_h;
+        const bool aspect_differs =
+            static_cast<uint64_t>(extents.render_width) * target_h !=
+            static_cast<uint64_t>(extents.render_height) * target_w;
+        if (full_frame && aspect_differs) {
+            from_state = false;
+        }
+    }
+    if (!from_state) {
+        // No usable viewport/scissor state: fit the render aspect into the target instead of
+        // stretching.
+        if (extents.render_width == 0 || extents.render_height == 0) {
+            return region;
+        }
+        uint64_t width = target_w;
+        uint64_t height = static_cast<uint64_t>(target_w) * extents.render_height /
+                          extents.render_width;
+        if (height > target_h) {
+            height = target_h;
+            width = static_cast<uint64_t>(target_h) * extents.render_width / extents.render_height;
+        }
+        if (width == 0 || height == 0) {
+            return region;
+        }
+        region.x = static_cast<uint32_t>((target_w - width) / 2u);
+        region.y = static_cast<uint32_t>((target_h - height) / 2u);
+        region.width = static_cast<uint32_t>(width);
+        region.height = static_cast<uint32_t>(height);
+    }
+    region.valid = region.width != 0 && region.height != 0 &&
+                   (region.x != 0 || region.y != 0 || region.width != target_w ||
+                    region.height != target_h);
+    if (!region.valid) {
+        region = OutputRegion{};
+    }
+    return region;
+}
+
+std::string DescribeCandidate(const FrameInterceptInput& input, bool allow_deferred) {
+    std::string reasons;
+    const auto add = [&](const char* reason) {
+        if (!reasons.empty()) {
+            reasons += "; ";
+        }
+        reasons += reason;
+    };
+    if (!Active()) {
+        add("synthesized upscaler off");
+    } else if (!input.valid) {
+        add("invalid input");
+    } else if (UpscaleExecutedInFrame(input.frame, input.owner_command_buffer)) {
+        add("a synthesized upscale already ran in this frame");
+    } else if (allow_deferred && input.is_dispatch) {
+        add("dispatch is not a graphics composite");
+    } else if (!allow_deferred && !input.is_dispatch) {
+        add("graphics pass is not a compute insertion");
+    } else if (UiBypass() && input.swapchain_target) {
+        add("swapchain target");
+    } else if (UiBypass() && input.final_pass) {
+        add("final pass");
+    } else if (UiBypass() && DisplayUiSeen(input.frame)) {
+        add("native display-resolution ui_2d seen earlier in the frame");
+    } else if (RejectByRole(input, &reasons)) {
+    } else {
+        const Extents extents = ResolveExtents(input);
+        if (!extents.split || extents.render_width == 0 || extents.display_width == 0) {
+            add("no resolution split");
+        } else if (input.draw_vertices != 0 && input.draw_vertices != 3 &&
+                   input.draw_vertices != 4) {
+            add("first draw is not a full-screen triangle/quad");
+        } else if (input.draw_vertices != 0 && input.draw_instances > 1) {
+            add("first draw has more than one instance");
+        } else if (!WritesLargerThan(input, extents, &reasons)) {
+        } else if (allow_deferred && ReadsDisplaySizedColor(input, extents) &&
+                   !ReadsRenderSizedColor(input, extents)) {
+            add("pass consumes an already upscaled image");
+        } else if (allow_deferred && !input.fragment_reads_color && input.sampled.empty()) {
+            add("fragment shader reads no colour image");
+        } else if (allow_deferred && !input.has_depth && !input.has_scene_depth) {
+            add("no depth channel");
+        } else if (!(input.has_scene_color && IsColorImage(input.scene_color)) &&
+                   input.sampled.empty()) {
+            add("no scene colour");
+        } else if (allow_deferred) {
+            add("candidate");
+        } else if (input.is_dispatch) {
+            const bool reads_low_res = ReadsRenderSizedColor(input, extents);
+            bool writes_display = false;
+            for (const FrameImage& image : input.storage) {
+                if (image.width >= extents.display_width * 3u / 4u &&
+                    image.height >= extents.display_height * 3u / 4u) {
+                    writes_display = true;
+                    break;
+                }
+            }
+            if (!reads_low_res) {
+                add("compute pass does not read a render-sized colour");
+            } else if (!writes_display) {
+                add("compute pass does not write a display-sized target");
+            } else {
+                add("candidate");
+            }
+        }
+    }
+    if (reasons.empty()) {
+        reasons = "candidate";
+    }
+    std::string out = "pass=" + std::to_string(input.is_dispatch ? input.after_pass : input.pass) +
+                      "/" + std::to_string(input.passes) +
+                      (input.deferred ? " deferred" : "") + " ext=" +
+                      std::to_string(input.width) + "x" + std::to_string(input.height);
+    const Extents extents = ResolveExtents(input);
+    out += " render=" + std::to_string(extents.render_width) + "x" +
+           std::to_string(extents.render_height) + " display=" +
+           std::to_string(extents.display_width) + "x" +
+           std::to_string(extents.display_height);
+    out += " scene=" + std::to_string(input.scene_color.width) + "x" +
+           std::to_string(input.scene_color.height);
+    out += " depth=" + std::to_string(input.has_depth || input.has_scene_depth ? 1 : 0);
+    if (input.viewport_known) {
+        out += " viewport=" + std::to_string(static_cast<int>(input.viewport_x)) + "," +
+               std::to_string(static_cast<int>(input.viewport_y)) + "," +
+               std::to_string(static_cast<int>(input.viewport_width)) + "x" +
+               std::to_string(static_cast<int>(input.viewport_height));
+    }
+    if (input.scissor_known) {
+        out += " scissor=" + std::to_string(input.scissor_x) + "," +
+               std::to_string(input.scissor_y) + "," +
+               std::to_string(input.scissor_width) + "x" +
+               std::to_string(input.scissor_height);
+    }
+    out += " reason=" + reasons;
+    return out;
+}
+
+bool LogRejection(const FrameInterceptInput& input, const char* status) {
+    const char* value = ProfileOrEnv("BINE_UPSCALER_DIAGNOSTICS", "diagnostics");
+    // Rejections are the common per-pass path; stay silent unless diagnostics asks for them.
+    uint32_t interval = 0;
+    if (value != nullptr && value[0] != '\0') {
+        interval = static_cast<uint32_t>(std::strtoul(value, nullptr, 10));
+    }
+    if (interval == 0) {
+        return false;
+    }
+    struct LogState {
+        std::mutex mutex;
+        std::unordered_map<uint32_t, uint64_t> last_frame;
+    };
+    static LogState log_state;
+    const uint32_t pass = input.is_dispatch ? input.after_pass : input.pass;
+    {
+        std::scoped_lock guard{log_state.mutex};
+        const auto it = log_state.last_frame.find(pass);
+        if (it != log_state.last_frame.end() && input.frame >= it->second &&
+            input.frame - it->second < interval) {
+            return false;
+        }
+        log_state.last_frame[pass] = input.frame;
+    }
+    const std::string description = DescribeCandidate(input, !input.is_dispatch);
+    Log("bine-shader-mods: upscaler %s: frame %llu %s\n", status != nullptr ? status : "not_target",
+        static_cast<unsigned long long>(input.frame), description.c_str());
+    return true;
+}
+
+uint32_t HintFlags() {
+    static const uint32_t flags = [] {
+        const char* value = ProfileOrEnv("BINE_UPSCALER_HINTS", "hints");
+        if (value == nullptr) {
+            return 0u;
+        }
+        uint32_t result = 0u;
+        std::string text = value;
+        size_t begin = 0;
+        while (begin <= text.size()) {
+            const size_t comma = text.find(',', begin);
+            std::string name = text.substr(
+                begin, comma == std::string::npos ? std::string::npos : comma - begin);
+            const size_t first = name.find_first_not_of(" \t");
+            const size_t last = name.find_last_not_of(" \t");
+            name = first == std::string::npos ? std::string{} : name.substr(first, last - first + 1);
+            if (name == "skinning" || name == "skin") {
+                result |= BINE_FRAME_FLAG_SKINNING_HINT;
+            } else if (name == "cel_shading" || name == "cel" || name == "outline") {
+                result |= BINE_FRAME_FLAG_CEL_SHADING_HINT;
+            }
+            if (comma == std::string::npos) {
+                break;
+            }
+            begin = comma + 1;
+        }
+        return result;
+    }();
+    return flags;
+}
+
+bool JitterInjection() {
+    static const bool injection = [] {
+        const char* value = ProfileOrEnv("BINE_UPSCALER_JITTER_MODE", "jitter_mode");
+        return value != nullptr && Equals(value, "viewport");
+    }();
+    return injection;
+}
+
+namespace {
+
+float Halton(uint32_t index, uint32_t base) {
+    float result = 0.0f;
+    float fraction = 1.0f;
+    uint32_t value = index;
+    while (value != 0) {
+        fraction /= static_cast<float>(base);
+        result += fraction * static_cast<float>(value % base);
+        value /= base;
+    }
+    return result;
+}
+
+void HaltonOffset(uint64_t frame, uint32_t phases, float out[2]) {
+    const uint32_t index = phases != 0 ? static_cast<uint32_t>(frame % phases) + 1u : 1u;
+    out[0] = Halton(index, 2u) - 0.5f;
+    out[1] = Halton(index, 3u) - 0.5f;
+}
+
+} // namespace
+
+uint32_t JitterPhases(uint32_t render_width, uint32_t display_width) {
+    if (render_width == 0) {
+        return 8;
+    }
+    const double ratio = static_cast<double>(display_width) / static_cast<double>(render_width);
+    const double phases = std::ceil(8.0 * ratio * ratio);
+    if (phases < 8.0) {
+        return 8;
+    }
+    if (phases > 32.0) {
+        return 32;
+    }
+    return static_cast<uint32_t>(phases);
+}
+
+void JitterPixels(uint64_t frame, uint32_t phases, float out[2], float prev[2]) {
+    HaltonOffset(frame, phases, out);
+    if (frame == 0) {
+        prev[0] = out[0];
+        prev[1] = out[1];
+    } else {
+        HaltonOffset(frame - 1, phases, prev);
+    }
+}
+
+// --- camera bookkeeping ------------------------------------------------------
+
+namespace {
+
+constexpr size_t kMaxUniformBytes = 4096;
+
+struct BufferInfo {
+    VkDeviceSize size = 0;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkDeviceSize memory_offset = 0;
+    VkDevice device = VK_NULL_HANDLE;
+};
+
+struct MemoryMap {
+    void* pointer = nullptr;
+    VkDeviceSize offset = 0;
+    VkDeviceSize size = 0;
+    VkDevice device = VK_NULL_HANDLE;
+};
+
+struct UpdateBytes {
+    VkDeviceSize offset = 0;
+    std::vector<unsigned char> bytes;
+    VkDevice device = VK_NULL_HANDLE;
+};
+
+struct UniformBinding {
+    uint32_t binding = 0;
+    uint32_t element = 0;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceSize offset = 0;
+    VkDeviceSize range = 0;
+    bool dynamic = false;
+    /// A dynamic storage buffer: it consumes a dynamic offset but is not a camera UBO, so it is
+    /// counted for offset attribution and skipped when collecting uniforms.
+    bool storage = false;
+    VkDevice device = VK_NULL_HANDLE;
+};
+
+struct Registry {
+    std::mutex mutex;
+    std::unordered_map<VkBuffer, BufferInfo> buffers;
+    std::unordered_map<VkDeviceMemory, MemoryMap> maps;
+    std::unordered_map<VkBuffer, std::vector<UpdateBytes>> updates;
+    std::unordered_map<VkDescriptorSet, std::vector<UniformBinding>> sets;
+};
+
+Registry& GetRegistry() {
+    static Registry registry;
+    return registry;
+}
+
+bool UniformLess(const UniformBinding& left, const UniformBinding& right) {
+    if (left.binding != right.binding) {
+        return left.binding < right.binding;
+    }
+    return left.element < right.element;
+}
+
+void UpsertUniform(std::vector<UniformBinding>* bindings, const UniformBinding& entry) {
+    const auto position =
+        std::lower_bound(bindings->begin(), bindings->end(), entry, UniformLess);
+    if (position != bindings->end() && position->binding == entry.binding &&
+        position->element == entry.element) {
+        *position = entry;
+        return;
+    }
+    bindings->insert(position, entry);
+}
+
+void RemoveUniformRange(std::vector<UniformBinding>* bindings, uint32_t binding, uint32_t first,
+                        uint32_t count) {
+    if (count == 0) {
+        return;
+    }
+    const UniformBinding low{binding, first, VK_NULL_HANDLE, 0, 0, false, false,
+                             VK_NULL_HANDLE};
+    auto begin = std::lower_bound(bindings->begin(), bindings->end(), low, UniformLess);
+    auto end = begin;
+    while (end != bindings->end() && end->binding == binding && end->element - first < count) {
+        ++end;
+    }
+    bindings->erase(begin, end);
+}
+
+/// `*value += addend` with a uint64_t overflow check: a hostile or buggy offset must not wrap past
+/// the bounds checks below into an out-of-bounds read (same contract as descriptor_buffer_tracker).
+bool AddChecked(VkDeviceSize* value, VkDeviceSize addend) {
+    if (*value > UINT64_MAX - addend) {
+        return false;
+    }
+    *value += addend;
+    return true;
+}
+
+/// Fills `out` from the recorded vkCmdUpdateBuffer ranges of `buffer` (newest wins) and returns the
+/// length of the prefix of [begin, begin + bytes) they cover without a gap.
+size_t AssembleUpdates(const Registry& registry, VkBuffer buffer, VkDeviceSize begin, size_t bytes,
+                       unsigned char* out) {
+    const auto updates = registry.updates.find(buffer);
+    if (updates == registry.updates.end()) {
+        return 0;
+    }
+    VkDeviceSize end = begin;
+    if (!AddChecked(&end, bytes)) {
+        return 0;
+    }
+    std::vector<unsigned char> covered(bytes, 0);
+    for (auto update = updates->second.rbegin(); update != updates->second.rend(); ++update) {
+        VkDeviceSize update_end = update->offset;
+        if (!AddChecked(&update_end, update->bytes.size())) {
+            continue;
+        }
+        const VkDeviceSize low = std::max(begin, update->offset);
+        const VkDeviceSize high = std::min(end, update_end);
+        for (VkDeviceSize at = low; at < high; ++at) {
+            const size_t index = static_cast<size_t>(at - begin);
+            if (covered[index] == 0) {
+                out[index] = update->bytes[static_cast<size_t>(at - update->offset)];
+                covered[index] = 1;
+            }
+        }
+    }
+    size_t prefix = 0;
+    while (prefix < bytes && covered[prefix] != 0) {
+        ++prefix;
+    }
+    return prefix;
+}
+
+/// Reads `bytes` at `uniform.offset + relative_offset`. A live host mapping is preferred; the
+/// recorded updates are the fallback for device-local memory. With `got`, a gapless update prefix
+/// of at least `min_bytes` is also accepted (a game that updates view and projection separately
+/// writes less than the descriptor range).
+bool ReadRangeLocked(const FrameUniform& uniform, size_t relative_offset, void* out, size_t bytes,
+                     size_t min_bytes, size_t* got) {
+    if (out == nullptr || bytes == 0) {
+        return false;
+    }
+    Registry& registry = GetRegistry();
+    VkDeviceSize begin = uniform.offset;
+    VkDeviceSize end = 0;
+    if (!AddChecked(&begin, relative_offset)) {
+        return false;
+    }
+    end = begin;
+    if (!AddChecked(&end, bytes)) {
+        return false;
+    }
+    const auto buffer = registry.buffers.find(uniform.buffer);
+    if (buffer != registry.buffers.end() && buffer->second.size != 0 &&
+        end > buffer->second.size) {
+        return false;
+    }
+    // A mapped buffer is the live CPU view (a game that maps its ring each frame keeps writing
+    // it); the recorded vkCmdUpdateBuffer shadow is only a fallback for device-local memory.
+    if (buffer != registry.buffers.end() && buffer->second.memory != VK_NULL_HANDLE) {
+        const auto map = registry.maps.find(buffer->second.memory);
+        if (map != registry.maps.end() && map->second.pointer != nullptr &&
+            map->second.offset <= buffer->second.memory_offset) {
+            VkDeviceSize map_begin = buffer->second.memory_offset - map->second.offset;
+            if (AddChecked(&map_begin, begin) && map_begin < map->second.size) {
+                const VkDeviceSize avail = map->second.size - map_begin;
+                const size_t copy = avail < bytes ? static_cast<size_t>(avail) : bytes;
+                if (copy == bytes || (got != nullptr && copy >= min_bytes && copy != 0)) {
+                    std::memcpy(out,
+                                static_cast<const unsigned char*>(map->second.pointer) +
+                                    map_begin,
+                                copy);
+                    if (got != nullptr) {
+                        *got = copy;
+                    }
+                    return true;
+                }
+            }
+        }
+    }
+    const size_t prefix =
+        AssembleUpdates(registry, uniform.buffer, begin, bytes, static_cast<unsigned char*>(out));
+    if (prefix == bytes || (got != nullptr && prefix >= min_bytes && prefix != 0)) {
+        if (got != nullptr) {
+            *got = prefix;
+        }
+        return true;
+    }
+    return false;
+}
+
+bool ReadUniform(const FrameUniform& uniform, size_t relative_offset, void* out, size_t bytes,
+                 size_t min_bytes = 0, size_t* got = nullptr) {
+    Registry& registry = GetRegistry();
+    std::scoped_lock guard{registry.mutex};
+    return ReadRangeLocked(uniform, relative_offset, out, bytes, min_bytes, got);
+}
+
+/// How many bytes of the descriptor can be read from `relative_offset`: the bound range (0 and
+/// VK_WHOLE_SIZE mean "to the end of the buffer"), at most kMaxUniformBytes and never past the
+/// recorded buffer size, so a VK_WHOLE_SIZE range on a small UBO is not rejected as too large.
+size_t ReadableBytes(const FrameUniform& uniform, size_t relative_offset) {
+    VkDeviceSize size = kMaxUniformBytes;
+    if (uniform.range != 0 && uniform.range != VK_WHOLE_SIZE) {
+        if (relative_offset >= uniform.range) {
+            return 0;
+        }
+        size = std::min<VkDeviceSize>(size, uniform.range - relative_offset);
+    }
+    VkDeviceSize begin = uniform.offset;
+    if (!AddChecked(&begin, relative_offset)) {
+        return 0;
+    }
+    Registry& registry = GetRegistry();
+    std::scoped_lock guard{registry.mutex};
+    const auto buffer = registry.buffers.find(uniform.buffer);
+    if (buffer != registry.buffers.end() && buffer->second.size != 0) {
+        size = begin < buffer->second.size
+                   ? std::min<VkDeviceSize>(size, buffer->second.size - begin)
+                   : 0;
+    }
+    return static_cast<size_t>(size);
+}
+
+// --- matrix heuristics -------------------------------------------------------
+
+void Identity(float matrix[16]) {
+    std::memset(matrix, 0, sizeof(float) * 16);
+    matrix[0] = matrix[5] = matrix[10] = matrix[15] = 1.0f;
+}
+
+void Transpose(const float in[16], float out[16]) {
+    for (uint32_t column = 0; column < 4; ++column) {
+        for (uint32_t row = 0; row < 4; ++row) {
+            out[column * 4 + row] = in[row * 4 + column];
+        }
+    }
+}
+
+void Multiply(const float a[16], const float b[16], float out[16]) {
+    for (uint32_t column = 0; column < 4; ++column) {
+        for (uint32_t row = 0; row < 4; ++row) {
+            float sum = 0.0f;
+            for (uint32_t k = 0; k < 4; ++k) {
+                sum += a[k * 4 + row] * b[column * 4 + k];
+            }
+            out[column * 4 + row] = sum;
+        }
+    }
+}
+
+/// A perspective projection in column-major memory: no projective row term, a unit w column and
+/// the usual z row. Both OpenGL/Vulkan (-1) and reversed/D3D (+1) conventions are accepted.
+bool LooksProjection(const float m[16]) {
+    if (std::fabs(m[15]) > 0.01f) {
+        return false;
+    }
+    // The w column of a projection is exactly -1 (OpenGL/Vulkan) or +1 (D3D/reversed). A loose
+    // tolerance accepts a view matrix whose m[11] happens to be ~1 (projection x scale), so keep
+    // this tight: a false projection makes the inverse singular and the camera unusable.
+    if (std::fabs(std::fabs(m[11]) - 1.0f) > 0.01f) {
+        return false;
+    }
+    if (std::fabs(m[10]) < 1e-6f && std::fabs(m[14]) < 1e-6f) {
+        return false;
+    }
+    if (std::fabs(m[0]) < 1e-6f || std::fabs(m[5]) < 1e-6f) {
+        return false;
+    }
+    if (std::fabs(m[3]) > 0.1f || std::fabs(m[7]) > 0.1f) {
+        return false;
+    }
+    if (std::fabs(m[12]) > 0.5f || std::fabs(m[13]) > 0.5f) {
+        return false;
+    }
+    return std::fabs(m[10]) > 1e-6f || std::fabs(m[14]) > 1e-6f;
+}
+
+/// A rigid view matrix: the upper-left 3x3 is (nearly) orthonormal and the bottom row is 0 0 0 1.
+bool LooksView(const float m[16]) {
+    if (std::fabs(m[3]) > 1e-3f || std::fabs(m[7]) > 1e-3f || std::fabs(m[11]) > 1e-3f ||
+        std::fabs(m[15] - 1.0f) > 1e-3f) {
+        return false;
+    }
+    const float columns[3] = {m[0] * m[0] + m[1] * m[1] + m[2] * m[2],
+                              m[4] * m[4] + m[5] * m[5] + m[6] * m[6],
+                              m[8] * m[8] + m[9] * m[9] + m[10] * m[10]};
+    for (const float length : columns) {
+        if (std::fabs(length - 1.0f) > 0.05f) {
+            return false;
+        }
+    }
+    const float dot01 = m[0] * m[4] + m[1] * m[5] + m[2] * m[6];
+    const float dot02 = m[0] * m[8] + m[1] * m[9] + m[2] * m[10];
+    const float dot12 = m[4] * m[8] + m[5] * m[9] + m[6] * m[10];
+    return std::fabs(dot01) < 0.05f && std::fabs(dot02) < 0.05f && std::fabs(dot12) < 0.05f;
+}
+
+bool Invert(const float in[16], float out[16]) {
+    float inverse[16];
+    inverse[0] = in[5] * in[10] * in[15] - in[5] * in[11] * in[14] - in[9] * in[6] * in[15] +
+                 in[9] * in[7] * in[14] + in[13] * in[6] * in[11] - in[13] * in[7] * in[10];
+    inverse[4] = -in[4] * in[10] * in[15] + in[4] * in[11] * in[14] + in[8] * in[6] * in[15] -
+                 in[8] * in[7] * in[14] - in[12] * in[6] * in[11] + in[12] * in[7] * in[10];
+    inverse[8] = in[4] * in[9] * in[15] - in[4] * in[11] * in[13] - in[8] * in[5] * in[15] +
+                 in[8] * in[7] * in[13] + in[12] * in[5] * in[11] - in[12] * in[7] * in[9];
+    inverse[12] = -in[4] * in[9] * in[14] + in[4] * in[10] * in[13] + in[8] * in[5] * in[14] -
+                  in[8] * in[6] * in[13] - in[12] * in[5] * in[10] + in[12] * in[6] * in[9];
+    inverse[1] = -in[1] * in[10] * in[15] + in[1] * in[11] * in[14] + in[9] * in[2] * in[15] -
+                 in[9] * in[3] * in[14] - in[13] * in[2] * in[11] + in[13] * in[3] * in[10];
+    inverse[5] = in[0] * in[10] * in[15] - in[0] * in[11] * in[14] - in[8] * in[2] * in[15] +
+                 in[8] * in[3] * in[14] + in[12] * in[2] * in[11] - in[12] * in[3] * in[10];
+    inverse[9] = -in[0] * in[9] * in[15] + in[0] * in[11] * in[13] + in[8] * in[1] * in[15] -
+                 in[8] * in[3] * in[13] - in[12] * in[1] * in[11] + in[12] * in[3] * in[9];
+    inverse[13] = in[0] * in[9] * in[14] - in[0] * in[10] * in[13] - in[8] * in[1] * in[14] +
+                  in[8] * in[2] * in[13] + in[12] * in[1] * in[10] - in[12] * in[2] * in[9];
+    inverse[2] = in[1] * in[6] * in[15] - in[1] * in[7] * in[14] - in[5] * in[2] * in[15] +
+                 in[5] * in[3] * in[14] + in[13] * in[2] * in[7] - in[13] * in[3] * in[6];
+    inverse[6] = -in[0] * in[6] * in[15] + in[0] * in[7] * in[14] + in[4] * in[2] * in[15] -
+                 in[4] * in[3] * in[14] - in[12] * in[2] * in[7] + in[12] * in[3] * in[6];
+    inverse[10] = in[0] * in[5] * in[15] - in[0] * in[7] * in[13] - in[4] * in[1] * in[15] +
+                  in[4] * in[3] * in[13] + in[12] * in[1] * in[7] - in[12] * in[3] * in[5];
+    inverse[14] = -in[0] * in[5] * in[14] + in[0] * in[6] * in[13] + in[4] * in[1] * in[14] -
+                  in[4] * in[2] * in[13] - in[12] * in[1] * in[6] + in[12] * in[2] * in[5];
+    inverse[3] = -in[1] * in[6] * in[11] + in[1] * in[7] * in[10] + in[5] * in[2] * in[11] -
+                 in[5] * in[3] * in[10] - in[9] * in[2] * in[7] + in[9] * in[3] * in[6];
+    inverse[7] = in[0] * in[6] * in[11] - in[0] * in[7] * in[10] - in[4] * in[2] * in[11] +
+                 in[4] * in[3] * in[10] + in[8] * in[2] * in[7] - in[8] * in[3] * in[6];
+    inverse[11] = -in[0] * in[5] * in[11] + in[0] * in[7] * in[9] + in[4] * in[1] * in[11] -
+                  in[4] * in[3] * in[9] - in[8] * in[1] * in[7] + in[8] * in[3] * in[5];
+    inverse[15] = in[0] * in[5] * in[10] - in[0] * in[6] * in[9] - in[4] * in[1] * in[10] +
+                  in[4] * in[2] * in[9] + in[8] * in[1] * in[6] - in[8] * in[2] * in[5];
+    const float determinant = in[0] * inverse[0] + in[1] * inverse[4] + in[2] * inverse[8] +
+                              in[3] * inverse[12];
+    if (std::fabs(determinant) < 1e-12f) {
+        return false;
+    }
+    const float scale = 1.0f / determinant;
+    for (uint32_t i = 0; i < 16; ++i) {
+        out[i] = inverse[i] * scale;
+    }
+    return true;
+}
+
+/// Scans a uniform buffer for a projection, a view and the view-projection they form. Returns the
+/// column-major VP plus the optional separate matrices.
+bool ScanMatrices(const float* source, size_t bytes, float view[16], float proj[16],
+                  float vp[16], bool* has_view, bool* has_proj) {
+    const size_t floats = bytes / sizeof(float);
+    bool found_proj = false;
+    bool found_view = false;
+    float local_proj[16] = {0.0f};
+    float local_view[16] = {0.0f};
+    for (size_t offset = 0; offset + 16 <= floats; ++offset) {
+        const float* candidate = source + offset;
+        float transposed[16];
+        Transpose(candidate, transposed);
+        if (!found_proj) {
+            if (LooksProjection(candidate)) {
+                std::memcpy(local_proj, candidate, sizeof(local_proj));
+                found_proj = true;
+            } else if (LooksProjection(transposed)) {
+                std::memcpy(local_proj, transposed, sizeof(local_proj));
+                found_proj = true;
+            }
+        }
+        if (!found_view) {
+            if (LooksView(candidate)) {
+                std::memcpy(local_view, candidate, sizeof(local_view));
+                found_view = true;
+            } else if (LooksView(transposed)) {
+                std::memcpy(local_view, transposed, sizeof(local_view));
+                found_view = true;
+            }
+        }
+        if (found_view && found_proj) {
+            break;
+        }
+    }
+    if (!found_proj) {
+        // A view matrix alone cannot be inverted into a view-projection: the projection may live
+        // in push constants or another buffer. Refuse it instead of reporting a bogus camera.
+        return false;
+    }
+    Identity(view);
+    Identity(proj);
+    if (found_view) {
+        std::memcpy(view, local_view, sizeof(local_view));
+    }
+    std::memcpy(proj, local_proj, sizeof(local_proj));
+    if (found_view) {
+        Multiply(proj, view, vp);
+    } else {
+        std::memcpy(vp, proj, 16 * sizeof(float));
+    }
+    *has_view = found_view;
+    *has_proj = found_proj;
+    return true;
+}
+
+bool MatricesDiffer(const float current[16], const float previous[16]) {
+    float worst = 0.0f;
+    for (uint32_t i = 0; i < 16; ++i) {
+        const float delta = std::fabs(current[i] - previous[i]) / (1.0f + std::fabs(previous[i]));
+        worst = std::max(worst, delta);
+    }
+    return worst > 0.15f;
+}
+
+void DeriveNearFar(const float proj[16], Camera* camera) {
+    if (std::fabs(proj[10] - 1.0f) > 1e-5f) {
+        const float near_plane = proj[14] / (proj[10] - 1.0f);
+        const float far_plane = proj[14] / (proj[10] + 1.0f);
+        float low = std::min(near_plane, far_plane);
+        float high = std::max(near_plane, far_plane);
+        if (std::isfinite(low) && std::isfinite(high) && low > 0.0f && high > low) {
+            camera->near_plane = low;
+            camera->far_plane = high;
+        }
+    }
+    // Reversed Z: near maps to 1, far to 0 (D3D-style proj[10] == 0).
+    camera->reversed_z =
+        std::fabs(proj[10]) < 1e-5f && proj[14] > 0.0f && proj[11] > 0.5f;
+}
+
+struct CameraCache {
+    std::mutex mutex;
+    VkDevice device = VK_NULL_HANDLE;
+    uint64_t frame = 0;
+    bool evaluated = false;
+    bool has_history = false;
+    Camera current;
+    float previous_vp[16] = {0.0f};
+};
+
+CameraCache& GetCameraCache() {
+    static CameraCache cache;
+    return cache;
+}
+
+bool ReadCamera(const FrameInterceptInput& input, Camera* camera) {
+    uint32_t key_set = 0;
+    uint32_t key_binding = 0;
+    uint32_t key_offset = 0;
+    const bool explicit_key = ParseUbo(
+        ProfileOrEnv("BINE_CAMERA_UBO", "camera_ubo"), &key_set, &key_binding, &key_offset);
+    std::vector<float> bytes;
+    for (const FrameUniform& uniform : input.uniforms) {
+        if (explicit_key &&
+            (uniform.set != key_set || uniform.binding != key_binding)) {
+            continue;
+        }
+        const size_t relative = explicit_key ? key_offset : 0;
+        const size_t size = ReadableBytes(uniform, relative) & ~static_cast<size_t>(3);
+        if (size < 64) {
+            continue;
+        }
+        bytes.assign(size / sizeof(float), 0.0f);
+        size_t got = 0;
+        // A projection needs 64 bytes and a view another 64: accept an update history that covers
+        // less than the whole descriptor range, as long as it is gapless from the start.
+        const bool read_ok = ReadUniform(uniform, relative, bytes.data(),
+                                         bytes.size() * sizeof(float), 64, &got);
+        got &= ~static_cast<size_t>(3);
+        if (!read_ok || got < 64) {
+            continue;
+        }
+        bytes.resize(got / sizeof(float));
+        float view[16];
+        float proj[16];
+        float vp[16];
+        bool has_view = false;
+        bool has_proj = false;
+        const bool scanned = ScanMatrices(bytes.data(), bytes.size() * sizeof(float), view,
+                                          proj, vp, &has_view, &has_proj);
+        if (!scanned) {
+            continue;
+        }
+        const bool inverted = Invert(vp, camera->inv_view_proj);
+        if (!inverted) {
+            continue;
+        }
+        std::memcpy(camera->view, view, sizeof(view));
+        std::memcpy(camera->proj, proj, sizeof(proj));
+        DeriveNearFar(proj, camera);
+        camera->valid = true;
+        camera->quality = explicit_key ? BINE_CHANNEL_EXACT : BINE_CHANNEL_ESTIMATED;
+        return true;
+    }
+    return false;
+}
+
+} // namespace
+
+Camera CameraFor(const FrameInterceptInput& input) {
+    CameraCache& cache = GetCameraCache();
+    std::scoped_lock guard{cache.mutex};
+    if (cache.device != input.device.device) {
+        // A different VkDevice starts with no history: reprojecting across devices would smear
+        // one game's shot into another's.
+        cache.device = input.device.device;
+        cache.frame = 0;
+        cache.evaluated = false;
+        cache.has_history = false;
+        cache.current = Camera{};
+        std::memset(cache.previous_vp, 0, sizeof(cache.previous_vp));
+    }
+    if (cache.frame != input.frame) {
+        cache.frame = input.frame;
+        cache.evaluated = false;
+    }
+    if (cache.evaluated) {
+        return cache.current;
+    }
+    Camera camera;
+    if (!ReadCamera(input, &camera)) {
+        return camera; // a later pass in the same frame may carry the UBO
+    }
+    float current_vp[16];
+    const bool vp_valid = Invert(camera.inv_view_proj, current_vp);
+    if (cache.has_history) {
+        std::memcpy(camera.prev_view_proj, cache.previous_vp, sizeof(cache.previous_vp));
+        camera.cut = vp_valid && MatricesDiffer(current_vp, cache.previous_vp);
+    } else {
+        if (vp_valid) {
+            std::memcpy(camera.prev_view_proj, current_vp, sizeof(current_vp));
+        } else {
+            Identity(camera.prev_view_proj);
+        }
+        camera.cut = true; // first valid frame: no history to reproject yet
+    }
+    cache.current = camera;
+    cache.evaluated = true;
+    if (vp_valid) {
+        std::memcpy(cache.previous_vp, current_vp, sizeof(cache.previous_vp));
+        cache.has_history = true;
+    }
+    return camera;
+}
+
+void Reset() {
+    CameraCache& cache = GetCameraCache();
+    std::scoped_lock guard{cache.mutex};
+    cache.device = VK_NULL_HANDLE;
+    cache.frame = 0;
+    cache.evaluated = false;
+    cache.has_history = false;
+    cache.current = Camera{};
+    std::memset(cache.previous_vp, 0, sizeof(cache.previous_vp));
+    Registry& registry = GetRegistry();
+    std::scoped_lock registry_guard{registry.mutex};
+    registry.buffers.clear();
+    registry.maps.clear();
+    registry.updates.clear();
+    registry.sets.clear();
+    {
+        DrsTelemetryRegistry& reg = GetDrsTelemetry();
+        std::scoped_lock drs_guard{reg.mutex};
+        reg.per_device.clear();
+        reg.fallback = DeviceDrsTelemetry{};
+    }
+    {
+        SynthesizedFrameState& state = GetSynthesizedFrameState();
+        std::scoped_lock frame_guard{state.mutex};
+        state.upscaled_frame = UINT64_MAX;
+    }
+}
+
+// --- recording hooks ---------------------------------------------------------
+
+void NoteBuffer(VkDevice device, VkBuffer buffer, VkDeviceSize size) {
+    if (!Active() || buffer == VK_NULL_HANDLE) {
+        return;
+    }
+    Registry& registry = GetRegistry();
+    std::scoped_lock guard{registry.mutex};
+    BufferInfo info;
+    info.size = size;
+    info.device = device;
+    registry.buffers[buffer] = info;
+}
+
+void ForgetBuffer(VkBuffer buffer) {
+    if (!Active()) {
+        return;
+    }
+    Registry& registry = GetRegistry();
+    std::scoped_lock guard{registry.mutex};
+    registry.buffers.erase(buffer);
+    registry.updates.erase(buffer);
+}
+
+void NoteBufferMemory(VkDevice device, VkBuffer buffer, VkDeviceMemory memory,
+                      VkDeviceSize offset) {
+    if (!Active()) {
+        return;
+    }
+    Registry& registry = GetRegistry();
+    std::scoped_lock guard{registry.mutex};
+    const auto it = registry.buffers.find(buffer);
+    if (it != registry.buffers.end()) {
+        it->second.memory = memory;
+        it->second.memory_offset = offset;
+        it->second.device = device;
+    }
+}
+
+void NoteMemoryMap(VkDevice device, VkDeviceMemory memory, void* pointer, VkDeviceSize offset,
+                   VkDeviceSize size) {
+    if (!Active() || memory == VK_NULL_HANDLE || pointer == nullptr) {
+        return;
+    }
+    Registry& registry = GetRegistry();
+    std::scoped_lock guard{registry.mutex};
+    registry.maps[memory] = MemoryMap{pointer, offset, size, device};
+}
+
+void ForgetMemoryMap(VkDeviceMemory memory) {
+    if (!Active()) {
+        return;
+    }
+    Registry& registry = GetRegistry();
+    std::scoped_lock guard{registry.mutex};
+    registry.maps.erase(memory);
+}
+
+void NoteCmdUpdateBuffer(VkDevice device, VkBuffer buffer, VkDeviceSize offset, const void* data,
+                         VkDeviceSize size) {
+    if (!Active() || buffer == VK_NULL_HANDLE || data == nullptr || size == 0) {
+        return;
+    }
+    Registry& registry = GetRegistry();
+    std::scoped_lock guard{registry.mutex};
+    UpdateBytes update;
+    update.offset = offset;
+    update.device = device;
+    const size_t copy = static_cast<size_t>(std::min<VkDeviceSize>(size, kMaxUniformBytes));
+    update.bytes.resize(copy);
+    std::memcpy(update.bytes.data(), data, copy);
+    std::vector<UpdateBytes>& updates = registry.updates[buffer];
+    // Keep the latest few ranges: engines often update view and projection with separate
+    // vkCmdUpdateBuffer calls, and each range must stay readable.
+    if (updates.size() >= 8) {
+        updates.erase(updates.begin());
+    }
+    updates.push_back(std::move(update));
+}
+
+void NoteDescriptorWrites(VkDevice device, uint32_t count, const VkWriteDescriptorSet* writes) {
+    if (!Active() || writes == nullptr || count == 0) {
+        return;
+    }
+    Registry& registry = GetRegistry();
+    std::scoped_lock guard{registry.mutex};
+    for (uint32_t i = 0; i < count; ++i) {
+        const VkWriteDescriptorSet& write = writes[i];
+        const bool uniform = write.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+                             write.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+        const bool storage_dynamic =
+            write.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+        if (write.dstSet == VK_NULL_HANDLE) {
+            continue;
+        }
+        if (!uniform && !storage_dynamic) {
+            // A different descriptor type overwrites the slots: a stale uniform/dynamic entry
+            // must not survive it (it would skew DynamicDescriptorCount and pDynamicOffsets).
+            const auto existing = registry.sets.find(write.dstSet);
+            if (existing != registry.sets.end()) {
+                RemoveUniformRange(&existing->second, write.dstBinding, write.dstArrayElement,
+                                   write.descriptorCount);
+            }
+            continue;
+        }
+        const bool dynamic =
+            write.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC || storage_dynamic;
+        std::vector<UniformBinding>& bindings = registry.sets[write.dstSet];
+        RemoveUniformRange(&bindings, write.dstBinding, write.dstArrayElement,
+                           write.descriptorCount);
+        for (uint32_t element = 0; element < write.descriptorCount; ++element) {
+            VkBuffer buffer = VK_NULL_HANDLE;
+            VkDeviceSize offset = 0;
+            VkDeviceSize range = 0;
+            if (!storage_dynamic && write.pBufferInfo != nullptr) {
+                const VkDescriptorBufferInfo& info = write.pBufferInfo[element];
+                buffer = info.buffer;
+                offset = info.offset;
+                range = info.range;
+            }
+            if (buffer == VK_NULL_HANDLE && !dynamic) {
+                continue;
+            }
+            // A dynamic binding consumes a dynamic offset even when the layer could not read its
+            // buffer info; the placeholder keeps offset attribution correct and is not collected.
+            UpsertUniform(&bindings,
+                          UniformBinding{write.dstBinding, write.dstArrayElement + element, buffer,
+                                         offset, range, dynamic, storage_dynamic, device});
+        }
+    }
+}
+
+void NoteUniformTemplate(VkDevice device, VkDescriptorSet set, uint32_t binding, uint32_t first,
+                         uint32_t count, VkDescriptorType type, const void* data, size_t stride) {
+    const bool uniform =
+        type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+    const bool storage_dynamic = type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+    if (!Active() || set == VK_NULL_HANDLE || count == 0) {
+        return;
+    }
+    const bool dynamic = type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC || storage_dynamic;
+    Registry& registry = GetRegistry();
+    std::scoped_lock guard{registry.mutex};
+    if (!uniform && !storage_dynamic) {
+        const auto existing = registry.sets.find(set);
+        if (existing != registry.sets.end()) {
+            RemoveUniformRange(&existing->second, binding, first, count);
+        }
+        return;
+    }
+    std::vector<UniformBinding>& bindings = registry.sets[set];
+    RemoveUniformRange(&bindings, binding, first, count);
+    const unsigned char* base = static_cast<const unsigned char*>(data);
+    for (uint32_t element = 0; element < count; ++element) {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceSize offset = 0;
+        VkDeviceSize range = 0;
+        if (!storage_dynamic && base != nullptr) {
+            const auto* info = reinterpret_cast<const VkDescriptorBufferInfo*>(base + element * stride);
+            buffer = info->buffer;
+            offset = info->offset;
+            range = info->range;
+        }
+        if (buffer == VK_NULL_HANDLE && !dynamic) {
+            continue;
+        }
+        UpsertUniform(&bindings,
+                      UniformBinding{binding, first + element, buffer, offset, range, dynamic,
+                                     storage_dynamic, device});
+    }
+}
+
+void RemoveUniformRange(VkDescriptorSet set, uint32_t binding, uint32_t first, uint32_t count) {
+    if (!Active() || set == VK_NULL_HANDLE) {
+        return;
+    }
+    Registry& registry = GetRegistry();
+    std::scoped_lock guard{registry.mutex};
+    const auto it = registry.sets.find(set);
+    if (it != registry.sets.end()) {
+        RemoveUniformRange(&it->second, binding, first, count);
+    }
+}
+
+void CopyUniformSets(VkDevice device, uint32_t count, const VkCopyDescriptorSet* copies) {
+    if (!Active() || copies == nullptr) {
+        return;
+    }
+    Registry& registry = GetRegistry();
+    std::scoped_lock guard{registry.mutex};
+    for (uint32_t i = 0; i < count; ++i) {
+        const VkCopyDescriptorSet& copy = copies[i];
+        if (copy.srcSet == VK_NULL_HANDLE || copy.dstSet == VK_NULL_HANDLE ||
+            copy.descriptorCount == 0) {
+            continue;
+        }
+        std::vector<UniformBinding> source;
+        const auto source_it = registry.sets.find(copy.srcSet);
+        if (source_it != registry.sets.end()) {
+            for (const UniformBinding& entry : source_it->second) {
+                if (entry.binding != copy.srcBinding ||
+                    entry.element < copy.srcArrayElement ||
+                    entry.element - copy.srcArrayElement >= copy.descriptorCount) {
+                    continue;
+                }
+                source.push_back(entry);
+            }
+        }
+        const auto target_it = registry.sets.find(copy.dstSet);
+        if (target_it == registry.sets.end() && source.empty()) {
+            continue;
+        }
+        std::vector<UniformBinding>& target = registry.sets[copy.dstSet];
+        // The source was snapshotted above, so a self-copy with overlapping ranges is safe. The
+        // destination range is replaced as a whole: copying a non-uniform (or empty) descriptor
+        // over a uniform one must drop the old entry.
+        RemoveUniformRange(&target, copy.dstBinding, copy.dstArrayElement, copy.descriptorCount);
+        for (const UniformBinding& entry : source) {
+            UniformBinding moved = entry;
+            moved.binding = copy.dstBinding;
+            moved.element = copy.dstArrayElement + (entry.element - copy.srcArrayElement);
+            moved.device = device;
+            UpsertUniform(&target, moved);
+        }
+    }
+}
+
+void ForgetDescriptorSet(VkDescriptorSet set) {
+    if (!Active()) {
+        return;
+    }
+    Registry& registry = GetRegistry();
+    std::scoped_lock guard{registry.mutex};
+    registry.sets.erase(set);
+}
+
+uint32_t DynamicDescriptorCount(VkDescriptorSet set) {
+    if (!Active()) {
+        return 0;
+    }
+    Registry& registry = GetRegistry();
+    std::scoped_lock guard{registry.mutex};
+    const auto it = registry.sets.find(set);
+    if (it == registry.sets.end()) {
+        return 0;
+    }
+    uint32_t count = 0;
+    for (const UniformBinding& binding : it->second) {
+        if (binding.dynamic) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+void CollectUniforms(VkDevice device, const std::vector<VkDescriptorSet>& sets,
+                     const std::vector<std::vector<uint32_t>>& dynamic_offsets,
+                     std::vector<FrameUniform>* out) {
+    if (!Active() || out == nullptr) {
+        return;
+    }
+    Registry& registry = GetRegistry();
+    std::scoped_lock guard{registry.mutex};
+    for (size_t set_index = 0; set_index < sets.size(); ++set_index) {
+        const auto it = registry.sets.find(sets[set_index]);
+        if (it == registry.sets.end()) {
+            continue;
+        }
+        const std::vector<uint32_t>* offsets =
+            set_index < dynamic_offsets.size() ? &dynamic_offsets[set_index] : nullptr;
+        size_t offset_index = 0;
+        for (const UniformBinding& binding : it->second) {
+            if (binding.device != VK_NULL_HANDLE && binding.device != device) {
+                continue;
+            }
+            VkDeviceSize dynamic = 0;
+            if (binding.dynamic) {
+                // The dynamic-offset list is ordered exactly like the dynamic descriptors of the
+                // set. Without a recorded offset the base descriptor slice would be a different
+                // UBO, so the range is skipped instead of reporting a bogus camera.
+                if (offsets == nullptr || offset_index >= offsets->size()) {
+                    ++offset_index;
+                    continue;
+                }
+                dynamic = (*offsets)[offset_index++];
+            }
+            if (binding.storage || binding.buffer == VK_NULL_HANDLE) {
+                continue;
+            }
+            FrameUniform uniform;
+            uniform.set = static_cast<uint32_t>(set_index);
+            uniform.binding = binding.binding;
+            uniform.buffer = binding.buffer;
+            uniform.offset = binding.offset + dynamic;
+            uniform.range = binding.range;
+            uniform.dynamic = binding.dynamic;
+            out->push_back(uniform);
+        }
+    }
+}
+
+void ForgetDevice(VkDevice device) {
+    if (device == VK_NULL_HANDLE) {
+        return;
+    }
+    {
+        DrsTelemetryRegistry& reg = GetDrsTelemetry();
+        std::scoped_lock drs_guard{reg.mutex};
+        reg.per_device.erase(device);
+    }
+    {
+        CameraCache& cache = GetCameraCache();
+        std::scoped_lock guard{cache.mutex};
+        if (cache.device == device) {
+            cache.device = VK_NULL_HANDLE;
+            cache.frame = 0;
+            cache.evaluated = false;
+            cache.has_history = false;
+            cache.current = Camera{};
+            std::memset(cache.previous_vp, 0, sizeof(cache.previous_vp));
+        }
+    }
+    Registry& registry = GetRegistry();
+    std::scoped_lock guard{registry.mutex};
+    for (auto it = registry.buffers.begin(); it != registry.buffers.end();) {
+        if (it->second.device == device) {
+            registry.updates.erase(it->first);
+            it = registry.buffers.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = registry.maps.begin(); it != registry.maps.end();) {
+        if (it->second.device == device) {
+            it = registry.maps.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = registry.updates.begin(); it != registry.updates.end();) {
+        bool mine = false;
+        for (const UpdateBytes& update : it->second) {
+            mine = mine || update.device == device;
+        }
+        if (mine) {
+            it = registry.updates.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = registry.sets.begin(); it != registry.sets.end();) {
+        std::vector<UniformBinding>& bindings = it->second;
+        bindings.erase(std::remove_if(bindings.begin(), bindings.end(),
+                                      [device](const UniformBinding& binding) {
+                                          return binding.device == device;
+                                      }),
+                       bindings.end());
+        if (bindings.empty()) {
+            it = registry.sets.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+} // namespace BineShaderMods::FramePipeline::Synthesized

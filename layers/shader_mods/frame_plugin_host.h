@@ -1,0 +1,67 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: MIT
+//
+// bine shader mods: the frame plugin host (frame_pipeline_sdk.h, shader_frames.h). It loads one
+// external .so named by BINE_FRAME_PIPELINE_PLUGIN, checks its ABI (struct_size, abi_version) and
+// entry point, calls query_caps/init once, and wraps evaluate() for each intercepted pass.
+//
+// BINE_FRAME_PLUGIN_MODE=replace|observe|off (default replace when a plugin is named):
+//   replace  a BINE_FRAME_EVAL_EXECUTED pass suppresses the game's dispatch/draw
+//   observe  the plugin still sees the contract but the game's pass always runs; the layer cannot
+//            undo commands an observe plugin records, so it must record none
+//   off      the plugin is not loaded; an unknown value is logged and treated as off
+// BINE_FRAME_INTERCEPT_ROLES=denoiser,taa,... narrows when the plugin is called; by default the
+// roles in its caps decide.
+
+#pragma once
+
+#include <cstdint>
+#include <string>
+
+#include "bine/frame_pipeline_sdk.h"
+#include "shader_frames.h"
+
+namespace BineShaderMods::FramePipeline {
+
+enum class HostStatus {
+    kOff,
+    kNotLoaded,
+    kNotTarget,
+    kSkipChannels,
+    kObserve,
+    kExecuted,
+    kFallback,
+    kError
+};
+
+struct HostResult {
+    HostStatus status = HostStatus::kOff;
+    bool replace = false;
+    std::string plugin; ///< by value: the plugin may be unloaded while the log is being written
+};
+
+/// Whether BINE_FRAME_PIPELINE_PLUGIN names a plugin and the mode is not off.
+bool Requested();
+
+/// "replace", "observe" or "off" (BINE_FRAME_PLUGIN_MODE).
+const char* ModeName();
+
+/// BINE_FRAME_INTERCEPT_ROLES (or all roles when unset).
+bine_frame_role_bits_t InterceptRoles();
+bool RoleAllowed(bine_frame_role_bits_t role);
+
+/// Loads the plugin on first use, applies caps/required-channel checks, calls evaluate().
+HostResult Evaluate(const Frames::FrameDeviceInfo& device, VkCommandBuffer command_buffer,
+                    const bine_frame_contract_t& contract);
+
+const char* StatusName(HostStatus status);
+
+/// Calls shutdown() and dlclose(); a later use loads the plugin again.
+void ResetPlugin();
+
+/// Calls shutdown() when the plugin instance runs on `device` and clears a failed load/init, so
+/// shutdown's vkDestroy* calls still see a live VkDevice (Frames::ForgetDevice runs before the
+/// driver destroys it) and a later device can try again.
+void ForgetDevice(VkDevice device);
+
+} // namespace BineShaderMods::FramePipeline

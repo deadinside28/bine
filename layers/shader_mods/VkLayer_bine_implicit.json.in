@@ -1,0 +1,19 @@
+{
+    "file_format_version": "1.2.1",
+    "layer": {
+        "name": "VK_LAYER_BINE_implicit",
+        "type": "GLOBAL",
+        "library_path": "@LIBRARY@",
+        "library_arch": "@ARCH@",
+        "api_version": "1.4.0",
+        "implementation_version": "1",
+        "description": "bine: zero-launch-options layer for per-game profiles (BINE_MODS_CONFIG_DIR, ~/.config/bine/games)",
+        "functions": {
+            "vkGetInstanceProcAddr": "bine_implicit_GetInstanceProcAddr",
+            "vkGetDeviceProcAddr": "bine_implicit_GetDeviceProcAddr"
+        },
+        "disable_environment": {
+            "DISABLE_BINE_MODS": "1"
+        }
+    }
+}

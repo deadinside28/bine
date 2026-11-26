@@ -1,0 +1,32 @@
+#version 450
+// SPDX-License-Identifier: MIT
+// A game-side fullscreen upscale (the pass the Scenario 4 plugin replaces). It samples three 2D
+// inputs and writes one storage image, which the role table classifies as compute_upscaler.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D in_color;
+layout(set = 0, binding = 1) uniform sampler2D in_depth;
+layout(set = 0, binding = 2) uniform sampler2D in_history;
+layout(set = 0, binding = 4, rgba16f) writeonly uniform image2D out_color;
+layout(set = 0, binding = 5) uniform Camera {
+    mat4 view;
+    mat4 proj;
+} camera;
+
+layout(push_constant) uniform Params {
+    vec4 p0; // render width, render height, time, unused
+} pc;
+
+void main() {
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 size = imageSize(out_color);
+    if (p.x >= size.x || p.y >= size.y) {
+        return;
+    }
+    const vec2 uv = (vec2(p) + vec2(0.5)) / vec2(size);
+    const vec3 color = texture(in_color, uv).rgb;
+    const float depth = texture(in_depth, uv).r;
+    const vec3 history = texture(in_history, uv).rgb;
+    // The native game path is deliberately a plain bilinear tap: the comparison baseline.
+    imageStore(out_color, p, vec4(color + 0.001 * history + 0.0001 * depth, 1.0));
+}

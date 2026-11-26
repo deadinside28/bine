@@ -1,0 +1,1048 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+# SPDX-License-Identifier: MIT
+"""bine-mod-ctl: zero-config install and per-game profile helper for the bine Vulkan layer.
+
+The tool is deliberately plain Python 3 (standard library only) so it works on a fresh Linux
+install without the bine build tree. Commands:
+
+    install-layer [--out-dir DIR] [--portable]   install only the implicit layer manifest(s)
+    uninstall-layer                              remove the bine manifests again
+    discover-steam [--steam-root DIR] [--json]   enumerate Steam libraries and Proton prefixes
+    profile set|enable|disable|list|show         manage ~/.config/bine/games/*.conf atomically
+    proton-dll <pfx> --exe GAME.EXE ...          edit DllOverrides with three safety invariants
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import stat
+import sys
+import time
+from pathlib import Path
+
+PROGRAM = "bine-mod-ctl"
+
+# Wine's canonical override values. Anything else makes Wine ignore or misread the entry, so the
+# tool refuses it instead of writing a half-valid registry.
+CANONICAL_OVERRIDES = {"native", "builtin", "native,builtin", "builtin,native", "disabled", "*"}
+
+VALID_SCALE_MODES = {"native_split", "drs_viewport", "swapchain_upscale"}
+
+# System / graphics DLLs where an override silently breaks every game (or the whole prefix). The
+# user must pass --allow-protected, and --scan-dir never proposes them.
+PROTECTED_DLLS = {
+    "d3d9",
+    "d3d10",
+    "d3d10_1",
+    "d3d10core",
+    "d3d11",
+    "d3d12",
+    "d3d12core",
+    "dxgi",
+    "vulkan-1",
+    "ntdll",
+    "kernel32",
+    "kernelbase",
+    "user32",
+    "gdi32",
+}
+
+# DXVK/VKD3D ship under names the scan must not treat as a user mod: overriding them would replace
+# (or shadow) the compatibility layer itself.
+SCAN_IGNORE_PREFIXES = ("vkd3d", "libvkd3d", "d3dcompiler_", "nvapi", "nvngx", "amdvlk")
+SCAN_IGNORE_DLLS = PROTECTED_DLLS | {"winevulkan", "d3dcompiler_47", "libvulkan", "setupapi"}
+
+DLL_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+PROFILE_KEY_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+EXE_NAME_RE = re.compile(r"^[A-Za-z0-9_. -]+$")
+EXIT_USAGE = 1
+EXIT_ENVIRONMENT = 2
+EXIT_PROTECTED = 3
+EXIT_ACTIVE_WINESERVER = 4
+EXIT_REGISTRY = 5
+
+
+class ToolError(Exception):
+    def __init__(self, message: str, code: int = EXIT_USAGE):
+        super().__init__(message)
+        self.code = code
+
+
+def note(message: str) -> None:
+    print(message)
+
+
+def warn(message: str) -> None:
+    print(f"{PROGRAM}: {message}", file=sys.stderr)
+
+
+def config_home() -> Path:
+    value = os.environ.get("XDG_CONFIG_HOME")
+    return Path(value) if value else Path.home() / ".config"
+
+
+def data_home() -> Path:
+    value = os.environ.get("XDG_DATA_HOME")
+    return Path(value) if value else Path.home() / ".local" / "share"
+
+
+def profiles_dir() -> Path:
+    value = os.environ.get("BINE_MODS_CONFIG_DIR")
+    return Path(value) if value else config_home() / "bine" / "games"
+
+
+def layer_install_dir() -> Path:
+    return data_home() / "vulkan" / "implicit_layer.d"
+
+
+def script_root() -> Path:
+    # <repo>/layers/shader_mods/tools/bine-mod-ctl
+    return Path(__file__).resolve().parents[3]
+
+
+def default_layer_dir() -> Path:
+    value = os.environ.get("BINE_LAYER_DIR")
+    return Path(value) if value else script_root() / "out" / "layers"
+
+
+def atomic_write(path: Path, data: bytes, mode: int = 0o644) -> None:
+    """Write data through a same-directory temp file, fsync and os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    try:
+        descriptor = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp, mode)
+        os.replace(temp, path)
+        directory = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        if temp.exists():
+            temp.unlink()
+
+
+def copy_file(source: Path, destination: Path, mode: int | None = None) -> None:
+    data = source.read_bytes()
+    atomic_write(destination, data, mode if mode is not None else stat.S_IMODE(source.stat().st_mode))
+
+
+# ---------------------------------------------------------------------------------------------
+# install-layer / uninstall-layer
+
+
+def resolve_manifest_dir(out_dir: Path, portable: bool) -> Path:
+    candidates = [out_dir, out_dir / "implicit"] if portable else [out_dir / "implicit", out_dir]
+    for candidate in candidates:
+        if (candidate / "VkLayer_bine_implicit.json").is_file():
+            return candidate
+    raise ToolError(
+        f"no VkLayer_bine_implicit.json under {out_dir} (tried: "
+        + ", ".join(str(c) for c in candidates)
+        + "); run layers/shader_mods/build.sh first or pass --out-dir",
+        EXIT_ENVIRONMENT,
+    )
+
+
+def install_layer(args: argparse.Namespace) -> int:
+    out_dir = Path(args.out_dir).expanduser() if args.out_dir else default_layer_dir()
+    manifest_dir = resolve_manifest_dir(out_dir, args.portable)
+    manifests = sorted(manifest_dir.glob("VkLayer_bine_implicit*.json"))
+    if not manifests:
+        raise ToolError(f"no implicit manifest files in {manifest_dir}", EXIT_ENVIRONMENT)
+    destination = layer_install_dir()
+    installed: list[str] = []
+    for manifest in manifests:
+        try:
+            document = json.loads(manifest.read_text())
+        except (OSError, json.JSONDecodeError) as error:
+            raise ToolError(f"invalid manifest {manifest}: {error}", EXIT_ENVIRONMENT) from error
+        layer = document.get("layer") if isinstance(document, dict) else None
+        if not isinstance(layer, dict) or layer.get("name") != "VK_LAYER_BINE_implicit":
+            raise ToolError(
+                f"{manifest} is not the implicit bine manifest (name={layer.get('name') if isinstance(layer, dict) else None});"
+                " install-layer must never register an explicit manifest next to the implicit one",
+                EXIT_ENVIRONMENT,
+            )
+        library = Path(str(layer.get("library_path", ""))).expanduser()
+        if not library.is_absolute():
+            library = manifest_dir / library
+        library = library.resolve()
+        if not library.is_file():
+            raise ToolError(
+                f"layer library {library} referenced by {manifest.name} does not exist"
+                + ("; top up the portable bundle with the .so files" if args.portable else ""),
+                EXIT_ENVIRONMENT,
+            )
+        document["layer"]["library_path"] = str(library)
+        text = json.dumps(document, indent=4) + "\n"
+        target = destination / manifest.name
+        atomic_write(target, text.encode("utf-8"), 0o644)
+        installed.append(str(target))
+    # An explicit manifest in implicit_layer.d would insert the same library twice; the tool never
+    # writes one, and points at stale copies instead of silently deleting a user's file.
+    stale = sorted(destination.glob("VkLayer_bine_shader_mods*.json"))
+    for path in stale:
+        warn(
+            f"stale explicit manifest {path} sits in implicit_layer.d and would duplicate the layer; "
+            "run uninstall-layer to remove bine manifests from this directory"
+        )
+    profiles_dir().mkdir(parents=True, exist_ok=True)
+    if args.portable:
+        note(f"portable bundle: {manifest_dir}")
+    for path in installed:
+        note(f"installed {path}")
+    note(f"profiles: {profiles_dir()}")
+    return 0
+
+
+def uninstall_layer(_args: argparse.Namespace) -> int:
+    destination = layer_install_dir()
+    removed = 0
+    patterns = ("VkLayer_bine_implicit*.json", "VkLayer_bine_shader_mods*.json")
+    for pattern in patterns:
+        for path in sorted(destination.glob(pattern)):
+            path.unlink()
+            note(f"removed {path}")
+            removed += 1
+    if removed == 0:
+        note(f"nothing to remove in {destination}")
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------
+# discover-steam
+
+
+def _vdf_tokens(text: str) -> list[str]:
+    tokens: list[str] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        character = text[index]
+        if character in " \t\r\n":
+            index += 1
+        elif text.startswith("//", index):
+            newline = text.find("\n", index)
+            index = length if newline < 0 else newline + 1
+        elif character in "{}":
+            tokens.append(character)
+            index += 1
+        elif character == '"':
+            index += 1
+            chunk: list[str] = []
+            while index < length and text[index] != '"':
+                if text[index] == "\\" and index + 1 < length:
+                    escaped = text[index + 1]
+                    chunk.append({"n": "\n", "t": "\t", "\\": "\\", '"': '"'}.get(escaped, escaped))
+                    index += 2
+                else:
+                    chunk.append(text[index])
+                    index += 1
+            index += 1
+            tokens.append("".join(chunk))
+        else:
+            start = index
+            while index < length and text[index] not in ' \t\r\n{}"':
+                index += 1
+            tokens.append(text[start:index])
+    return tokens
+
+
+def parse_vdf(text: str) -> dict:
+    tokens = _vdf_tokens(text)
+    position = 0
+
+    def parse_object() -> dict:
+        nonlocal position
+        result: dict = {}
+        while position < len(tokens):
+            token = tokens[position]
+            if token == "}":
+                position += 1
+                return result
+            position += 1
+            if position >= len(tokens):
+                raise ValueError("truncated VDF")
+            value = tokens[position]
+            if value == "{":
+                position += 1
+                result[token] = parse_object()
+            elif value == "}":
+                result[token] = ""
+            else:
+                position += 1
+                result[token] = value
+        return result
+
+    root: dict = {}
+    while position < len(tokens):
+        if tokens[position] == "}":
+            position += 1
+            continue
+        key = tokens[position]
+        position += 1
+        if position < len(tokens) and tokens[position] == "{":
+            position += 1
+            root[key] = parse_object()
+        elif position < len(tokens):
+            root[key] = tokens[position]
+            position += 1
+    return root
+
+
+def _dict_get(mapping: dict, name: str, default: str = "") -> str:
+    for key, value in mapping.items():
+        if key.lower() == name.lower() and isinstance(value, str):
+            return value
+    return default
+
+
+def steam_roots(explicit: str | None) -> list[Path]:
+    if explicit:
+        root = Path(explicit).expanduser()
+        if not root.is_dir():
+            raise ToolError(f"Steam root {root} is not a directory", EXIT_ENVIRONMENT)
+        return [root.resolve()]
+    home = Path.home()
+    candidates = [
+        home / ".local/share/Steam",
+        home / ".steam/steam",
+        home / ".steam/root",
+        home / ".var/app/com.valvesoftware.Steam/data/Steam",
+        home / ".var/app/com.valvesoftware.Steam/.local/share/Steam",
+        home / "snap/steam/common/.local/share/Steam",
+    ]
+    roots: list[Path] = []
+    seen: set[Path] = set()
+    for candidate in candidates:
+        if not candidate.is_dir():
+            continue
+        resolved = candidate.resolve()
+        if resolved in seen:
+            continue
+        # .steam/steam is usually a symlink into .local/share/Steam.
+        if not (resolved / "steamapps").is_dir() and not resolved.is_dir():
+            continue
+        seen.add(resolved)
+        roots.append(resolved)
+    return roots
+
+
+def library_paths(root: Path) -> list[Path]:
+    libraries: list[Path] = [root]
+    vdf = root / "steamapps" / "libraryfolders.vdf"
+    if vdf.is_file():
+        try:
+            document = parse_vdf(vdf.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError) as error:
+            warn(f"cannot parse {vdf}: {error}")
+            document = {}
+        folders = None
+        for key, value in document.items():
+            if key.lower() == "libraryfolders" and isinstance(value, dict):
+                folders = value
+                break
+        if folders is None:
+            folders = document
+        for key, value in folders.items():
+            if isinstance(value, dict):
+                path = _dict_get(value, "path")
+            elif isinstance(value, str):
+                # Very old libraryfolders.vdf: "1" "/path"
+                path = value
+            else:
+                continue
+            if not path:
+                continue
+            candidate = Path(path).expanduser()
+            if candidate.is_dir():
+                libraries.append(candidate.resolve())
+    unique: list[Path] = []
+    seen: set[Path] = set()
+    for library in libraries:
+        if library in seen:
+            continue
+        seen.add(library)
+        unique.append(library)
+    return unique
+
+
+def discover_games(roots: list[Path]) -> list[dict]:
+    games: list[dict] = []
+    seen: set[str] = set()
+    for root in roots:
+        for library in library_paths(root):
+            steamapps = library / "steamapps"
+            if not steamapps.is_dir():
+                continue
+            for manifest in sorted(steamapps.glob("appmanifest_*.acf")):
+                try:
+                    document = parse_vdf(manifest.read_text(encoding="utf-8", errors="replace"))
+                except (OSError, ValueError) as error:
+                    warn(f"cannot parse {manifest}: {error}")
+                    continue
+                state = document.get("AppState")
+                if not isinstance(state, dict):
+                    continue
+                appid = _dict_get(state, "appid") or manifest.stem.split("_", 1)[-1]
+                if not appid or appid in seen:
+                    continue
+                seen.add(appid)
+                installdir = _dict_get(state, "installdir")
+                pfx = steamapps / "compatdata" / appid / "pfx"
+                games.append(
+                    {
+                        "appid": appid,
+                        "name": _dict_get(state, "name"),
+                        "installdir": installdir,
+                        "library_path": str(library),
+                        "game_path": str(steamapps / "common" / installdir)
+                        if installdir
+                        else "",
+                        "compatdata_pfx": str(pfx),
+                        "installed": bool(installdir) and (steamapps / "common" / installdir).is_dir(),
+                    }
+                )
+    return games
+
+
+def discover_steam(args: argparse.Namespace) -> int:
+    roots = steam_roots(args.steam_root)
+    if not roots:
+        raise ToolError(
+            "no Steam installation found (looked in ~/.local/share/Steam, ~/.steam/steam and the "
+            "Flatpak path); pass --steam-root DIR",
+            EXIT_ENVIRONMENT,
+        )
+    games = discover_games(roots)
+    if args.json:
+        print(json.dumps({"steam_roots": [str(r) for r in roots], "games": games}, indent=2))
+        return 0
+    for game in games:
+        marker = "" if game["installed"] else " (not installed)"
+        print(
+            f"appid={game['appid']} name={game['name']}{marker} "
+            f"installdir={game['installdir']} library={game['library_path']} "
+            f"pfx={game['compatdata_pfx']}"
+        )
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------
+# profile
+
+
+def profile_name(target: str) -> str:
+    target = target.strip()
+    if not target:
+        raise ToolError("empty profile target", EXIT_USAGE)
+    if target.startswith("steam:"):
+        target = "steam_" + target[len("steam:") :]
+    elif target.startswith("exe:"):
+        target = "exe_" + target[len("exe:") :]
+    elif re.fullmatch(r"[0-9]+", target):
+        target = "steam_" + target
+    if target.endswith(".conf"):
+        name = target
+    elif target.startswith(("steam_", "exe_")):
+        name = target + ".conf"
+    else:
+        name = "exe_" + target + ".conf"
+    if "/" in name or "\\" in name or name in (".conf", "..conf"):
+        raise ToolError(f"invalid profile target {target!r}", EXIT_USAGE)
+    return name
+
+
+def profile_path(target: str) -> Path:
+    return profiles_dir() / profile_name(target)
+
+
+def read_profile_lines(path: Path) -> list[str]:
+    if not path.is_file():
+        return []
+    return path.read_text(encoding="utf-8", errors="replace").splitlines()
+
+
+def profile_key(line: str) -> str | None:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        return None
+    key, separator, _ = stripped.partition("=")
+    if not separator:
+        return None
+    key = key.strip()
+    return key if PROFILE_KEY_RE.match(key) else None
+
+
+def write_profile(path: Path, updates: list[tuple[str, str]]) -> None:
+    lines = read_profile_lines(path)
+    pending = list(updates)
+    output: list[str] = []
+    for line in lines:
+        key = profile_key(line)
+        replacement = next((value for name, value in pending if name == key), None)
+        if replacement is not None:
+            output.append(f"{key}={replacement}")
+            pending = [(name, value) for name, value in pending if name != key]
+        else:
+            output.append(line)
+    for name, value in pending:
+        output.append(f"{name}={value}")
+    text = "\n".join(output).rstrip("\n") + "\n"
+    atomic_write(path, text.encode("utf-8"), 0o600)
+
+
+def parse_assignments(values: list[str]) -> list[tuple[str, str]]:
+    updates: list[tuple[str, str]] = []
+    for value in values:
+        key, separator, assignment = value.partition("=")
+        key = key.strip()
+        assignment = assignment.strip()
+        if not separator or not key or not assignment:
+            raise ToolError(f"expected key=value, got {value!r}", EXIT_USAGE)
+        if not PROFILE_KEY_RE.match(key):
+            raise ToolError(f"invalid profile key {key!r}", EXIT_USAGE)
+        if "\n" in assignment or "\r" in assignment:
+            raise ToolError(f"profile value for {key!r} must not contain a newline", EXIT_USAGE)
+        if key == "scale_mode" and assignment not in VALID_SCALE_MODES:
+            raise ToolError(
+                f"invalid scale_mode {assignment!r}; allowed: "
+                + ", ".join(sorted(VALID_SCALE_MODES)),
+                EXIT_USAGE,
+            )
+        if key == "render_scale":
+            try:
+                scale = float(assignment)
+            except ValueError as error:
+                raise ToolError(
+                    f"invalid render_scale {assignment!r}; expected float in 0.25..1.0",
+                    EXIT_USAGE,
+                ) from error
+            if not (0.25 <= scale <= 1.0):
+                raise ToolError(
+                    f"invalid render_scale {assignment!r}; must be in 0.25..1.0",
+                    EXIT_USAGE,
+                )
+        updates.append((key, assignment))
+    return updates
+
+
+def profile_command(args: argparse.Namespace) -> int:
+    action = args.profile_action
+    if action == "list":
+        directory = profiles_dir()
+        directory.mkdir(parents=True, exist_ok=True)
+        for path in sorted(directory.glob("*.conf")):
+            enabled = True
+            has_key = False
+            for line in read_profile_lines(path):
+                key = profile_key(line)
+                if key is None:
+                    continue
+                has_key = True
+                if key == "enabled":
+                    # Same strict, case-sensitive rule as implicit_profile.cpp ParseEnabled():
+                    # anything else (including a typo) leaves the layer off.
+                    value = line.split("=", 1)[1].strip()
+                    enabled = value in ("1", "true", "yes", "on")
+            if has_key:
+                note(f"{path.name}: enabled={1 if enabled else 0}")
+            else:
+                note(f"{path.name}: empty")
+        return 0
+    target = args.target
+    if not target:
+        raise ToolError(f"profile {action} needs a target", EXIT_USAGE)
+    path = profile_path(target)
+    if action == "show":
+        if not path.is_file():
+            raise ToolError(f"profile {path} does not exist", EXIT_ENVIRONMENT)
+        sys.stdout.write(path.read_text(encoding="utf-8", errors="replace"))
+        return 0
+    if action == "set":
+        if not args.values:
+            raise ToolError("profile set needs at least one key=value", EXIT_USAGE)
+        updates = parse_assignments(args.values)
+    elif action == "enable":
+        updates = [("enabled", "1")]
+    elif action == "disable":
+        updates = [("enabled", "0")]
+    else:
+        raise ToolError(f"unknown profile action {action}", EXIT_USAGE)
+    write_profile(path, updates)
+    note(f"profile {path}")
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------
+# proton-dll: prefix, backups, registry round-trip
+
+
+def normalize_dll(name: str) -> str:
+    base = name.strip().replace("\\", "/").rsplit("/", 1)[-1]
+    if base.lower().endswith(".dll"):
+        base = base[:-4]
+    if not DLL_NAME_RE.match(base):
+        raise ToolError(f"invalid DLL name {name!r}", EXIT_USAGE)
+    return base.lower()
+
+
+def normalize_override(value: str) -> str:
+    parts = [part.strip().lower() for part in value.split(",")]
+    if not all(parts):
+        raise ToolError(f"invalid DllOverride value {value!r}", EXIT_USAGE)
+    canonical = ",".join(parts)
+    if canonical not in CANONICAL_OVERRIDES:
+        raise ToolError(
+            f"invalid DllOverride value {value!r}; allowed: "
+            + ", ".join(sorted(CANONICAL_OVERRIDES)),
+            EXIT_USAGE,
+        )
+    return canonical
+
+
+def check_protected(name: str, allow_protected: bool) -> None:
+    if name in PROTECTED_DLLS and not allow_protected:
+        raise ToolError(
+            f"{name} is a protected system/graphics DLL; overriding it breaks the prefix. "
+            "Re-run with --allow-protected only if you know exactly why.",
+            EXIT_PROTECTED,
+        )
+
+
+def resolve_prefix(argument: str, steam_root: str | None) -> Path:
+    candidate = Path(argument).expanduser()
+    if candidate.is_dir():
+        return candidate.resolve()
+    if argument.lower().startswith("appid:"):
+        argument = argument.split(":", 1)[1]
+    if re.fullmatch(r"[0-9]+", argument):
+        roots = steam_roots(steam_root)
+        for game in discover_games(roots):
+            if game["appid"] == argument:
+                pfx = Path(game["compatdata_pfx"])
+                if pfx.is_dir():
+                    return pfx.resolve()
+                raise ToolError(
+                    f"Steam app {argument} has no Proton prefix yet ({pfx}); launch the game once",
+                    EXIT_ENVIRONMENT,
+                )
+        raise ToolError(f"Steam app {argument} not found", EXIT_ENVIRONMENT)
+    raise ToolError(f"WINEPREFIX {argument} does not exist", EXIT_ENVIRONMENT)
+
+
+def validate_prefix(prefix: Path) -> Path:
+    if not (prefix / "drive_c").is_dir() or not (prefix / "user.reg").is_file():
+        raise ToolError(
+            f"{prefix} does not look like a Wine/Proton prefix (need drive_c/ and user.reg)",
+            EXIT_ENVIRONMENT,
+        )
+    return prefix
+
+
+def wine_temp_root() -> Path:
+    value = os.environ.get("BINE_WINE_TMPDIR")
+    return Path(value) if value else Path("/tmp")
+
+
+def active_wineserver(prefix: Path) -> str | None:
+    """Return a description when a wineserver (socket dir or process) owns this prefix."""
+    try:
+        status = prefix.stat()
+    except OSError:
+        return None
+    identities = {status.st_dev, status.st_ino}
+    wine_root = wine_temp_root() / f".wine-{os.getuid()}"
+    if wine_root.is_dir():
+        for entry in wine_root.glob("server-*"):
+            if not entry.is_dir():
+                continue
+            numbers: set[int] = set()
+            for token in entry.name.split("-")[1:]:
+                for base in (10, 16):
+                    try:
+                        numbers.add(int(token, base))
+                    except ValueError:
+                        pass
+            if identities <= numbers:
+                return f"wineserver socket directory {entry}"
+    wanted = os.path.realpath(prefix)
+    proc = Path("/proc")
+    for process in proc.iterdir():
+        if not process.name.isdigit():
+            continue
+        # Any process with an open file inside the prefix is a live Wine client or wineserver: a
+        # wineserver keeps user.reg/system.reg and the socket mapped, a game keeps its DLLs open.
+        try:
+            descriptors = list((process / "fd").iterdir())
+        except OSError:
+            descriptors = []
+        for descriptor in descriptors:
+            try:
+                target = os.readlink(descriptor)
+            except OSError:
+                continue
+            if target.startswith(wanted + os.sep):
+                try:
+                    comm = (process / "comm").read_text(encoding="utf-8", errors="replace").strip()
+                except OSError:
+                    comm = ""
+                return f"process {process.name} ({comm}) holds {target}"
+        try:
+            environ = (process / "environ").read_bytes()
+        except OSError:
+            continue
+        match = False
+        for entry in environ.split(b"\0"):
+            if entry.startswith(b"WINEPREFIX="):
+                value = entry.split(b"=", 1)[1].decode("utf-8", "replace")
+                if os.path.realpath(os.path.expanduser(value)) == wanted:
+                    match = True
+                    break
+        if not match:
+            continue
+        try:
+            comm = (process / "comm").read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            comm = ""
+        try:
+            executable = os.readlink(process / "exe")
+        except OSError:
+            executable = ""
+        if "wine" in f"{comm} {executable}".lower():
+            return f"process {process.name} ({comm or executable}) uses WINEPREFIX {prefix}"
+    return None
+
+
+def guard_active_wineserver(prefix: Path, force: bool) -> None:
+    active = active_wineserver(prefix)
+    if active is None:
+        return
+    if force:
+        warn(f"active wineserver ignored because of --force: {active}")
+        return
+    raise ToolError(
+        f"the prefix is in use ({active}); close the game and wineserver, or pass --force. "
+        "Concurrent registry writes would be lost when wineserver flushes its in-memory hive.",
+        EXIT_ACTIVE_WINESERVER,
+    )
+
+
+def registry_key_for(exe: str) -> str:
+    return f"Software\\Wine\\AppDefaults\\{exe}\\DllOverrides"
+
+
+def split_registry(data: bytes) -> tuple[list[str], str]:
+    text = data.decode("latin-1")
+    newline = "\r\n" if "\r\n" in text else "\n"
+    # str.splitlines() also splits on 0x0B/0x0C/0x85 etc., which can appear inside a latin-1
+    # registry value; only the file's real line ending may split lines.
+    lines = text.split(newline)
+    if lines and lines[-1] == "":
+        lines.pop()
+    return lines, newline
+
+
+def registry_header_ok(lines: list[str]) -> bool:
+    return bool(lines) and lines[0].strip() == "WINE REGISTRY Version 2"
+
+
+def section_bounds(lines: list[str], key: str) -> tuple[int, int] | None:
+    target = key.replace("\\\\", "\\").lower()
+    start = None
+    for index, line in enumerate(lines):
+        match = re.match(r"^\[(.*)\](?:\s+\d+)?\s*$", line)
+        if not match:
+            continue
+        if start is not None:
+            return start, index
+        if match.group(1).replace("\\\\", "\\").lower() == target:
+            start = index
+    if start is not None:
+        return start, len(lines)
+    return None
+
+
+def registry_values(lines: list[str], bounds: tuple[int, int]) -> list[tuple[str, str, int]]:
+    values: list[tuple[str, str, int]] = []
+    for index in range(bounds[0] + 1, bounds[1]):
+        match = re.match(r'^"([^"\\]+)"="([^"]*)"\s*$', lines[index])
+        if match:
+            values.append((match.group(1), match.group(2), index))
+    return values
+
+
+def apply_override(lines: list[str], exe: str, name: str, value: str | None) -> list[str]:
+    key = registry_key_for(exe)
+    bounds = section_bounds(lines, key)
+    result = list(lines)
+    if value is None:
+        if bounds is None:
+            return result
+        values = registry_values(result, bounds)
+        for dll, _, index in reversed(values):
+            if dll.lower() == name:
+                del result[index]
+        # Removing the last override leaves an empty AppDefaults section; drop it (and the blank
+        # separator) so a add/remove round-trip leaves the rest of the file untouched.
+        remaining = section_bounds(result, key)
+        if remaining is not None and not registry_values(result, remaining):
+            start, end = remaining
+            if start > 0 and not result[start - 1].strip():
+                start -= 1
+            del result[start:end]
+        return result
+    line = f'"{name}"="{value}"'
+    if bounds is None:
+        while result and not result[-1].strip():
+            result.pop()
+        result.append("")
+        result.append(f"[{key.replace(chr(92), chr(92) * 2)}] {int(time.time())}")
+        result.append(line)
+        return result
+    values = registry_values(result, bounds)
+    for dll, _, index in values:
+        if dll.lower() == name:
+            result[index] = line
+            return result
+    insert_at = bounds[0] + 1
+    for _, _, index in values:
+        insert_at = max(insert_at, index + 1)
+    result.insert(insert_at, line)
+    return result
+
+
+def verify_registry(old_lines: list[str], new_lines: list[str], exe: str) -> None:
+    if not registry_header_ok(new_lines):
+        raise ToolError("refusing to write: the WINE REGISTRY Version 2 header would be lost",
+                        EXIT_REGISTRY)
+    key = registry_key_for(exe)
+    ignored = section_bounds(new_lines, key)
+    old_without = section_bounds(old_lines, key)
+    def collect(lines: list[str], skip: tuple[int, int] | None) -> list[str]:
+        kept = []
+        for index, line in enumerate(lines):
+            if skip is not None and skip[0] <= index < skip[1]:
+                continue
+            # Blank lines are layout, not registry data; the new section adds a separator line.
+            if not line.strip():
+                continue
+            kept.append(line)
+        return kept
+    if collect(old_lines, old_without) != collect(new_lines, ignored):
+        raise ToolError("refusing to write: a non-target registry section would change",
+                        EXIT_REGISTRY)
+
+
+def write_registry(prefix: Path, exe: str, new_lines: list[str], newline: str) -> None:
+    path = prefix / "user.reg"
+    original = path.read_bytes()
+    old_lines, _ = split_registry(original)
+    verify_registry(old_lines, new_lines, exe)
+    text = newline.join(new_lines)
+    if original.endswith(b"\n"):
+        text += newline
+    data = text.encode("latin-1")
+    mode = stat.S_IMODE(path.stat().st_mode)
+
+    primary = prefix / "user.reg.bine.orig"
+    if not primary.exists():
+        atomic_write(primary, original, mode)
+        note(f"created immutable backup {primary.name}")
+    backup = prefix / "user.reg.bine.bak"
+    atomic_write(backup, original, mode)
+    # The temp+fsync+replace happens inside atomic_write; the original stays untouched until then.
+    atomic_write(path, data, mode)
+
+
+def registry_command(args: argparse.Namespace) -> int:
+    prefix = validate_prefix(resolve_prefix(args.prefix, args.steam_root))
+    path = prefix / "user.reg"
+    original = path.read_bytes()
+    lines, newline = split_registry(original)
+    if not registry_header_ok(lines):
+        raise ToolError(f"{path} has no WINE REGISTRY Version 2 header; not touching it",
+                        EXIT_REGISTRY)
+    if args.list:
+        if args.exe:
+            exe = validate_exe(args.exe)
+            bounds = section_bounds(lines, registry_key_for(exe))
+            if bounds is not None:
+                for dll, value, _ in registry_values(lines, bounds):
+                    note(f"{exe}: {dll}={value}")
+            return 0
+        headers = [index for index, line in enumerate(lines) if line.startswith("[")]
+        for position, index in enumerate(headers):
+            match = re.match(r"^\[(.*\\DllOverrides)\](?:\s+\d+)?\s*$", lines[index])
+            if not match:
+                continue
+            end = headers[position + 1] if position + 1 < len(headers) else len(lines)
+            exe = match.group(1).replace("\\\\", "\\").split("\\")[-2]
+            note(exe)
+            for dll, value, _ in registry_values(lines, (index, end)):
+                note(f"  {dll}={value}")
+        return 0
+    if not args.exe:
+        raise ToolError("--exe is required for --add/--remove/--scan-dir", EXIT_USAGE)
+    exe = validate_exe(args.exe)
+    guard_active_wineserver(prefix, args.force)
+    changed = False
+    if args.add is not None:
+        name, separator, value = args.add.partition("=")
+        if not separator or not name.strip():
+            raise ToolError(f"expected dll=overrides, got {args.add!r}", EXIT_USAGE)
+        dll = normalize_dll(name)
+        override = normalize_override(value)
+        check_protected(dll, args.allow_protected)
+        lines = apply_override(lines, exe, dll, override)
+        note(f"override {dll}={override} for {exe}")
+        changed = True
+    if args.remove is not None:
+        dll = normalize_dll(args.remove)
+        check_protected(dll, args.allow_protected)
+        lines = apply_override(lines, exe, dll, None)
+        note(f"removed {dll} from {exe}")
+        changed = True
+    if args.scan_dir is not None:
+        candidates = scan_dlls(Path(args.scan_dir).expanduser())
+        if not candidates:
+            note(f"no user DLLs in {args.scan_dir}")
+        for dll in candidates:
+            note(f"candidate {dll}")
+        if args.apply and candidates:
+            for dll in candidates:
+                lines = apply_override(lines, exe, dll, "native,builtin")
+                note(f"override {dll}=native,builtin for {exe}")
+            changed = True
+    if not changed:
+        if args.scan_dir is not None:
+            return 0
+        raise ToolError("nothing to do: pass --add, --remove or --scan-dir", EXIT_USAGE)
+    write_registry(prefix, exe, lines, newline)
+    note(f"registry updated: {path}")
+    return 0
+
+
+def validate_exe(exe: str) -> str:
+    name = exe.strip()
+    if not name or not EXE_NAME_RE.match(name):
+        raise ToolError(f"invalid exe name {exe!r}", EXIT_USAGE)
+    return name
+
+
+def is_pe_file(path: Path) -> bool:
+    """MZ header whose e_lfanew points at a PE\\0\\0 signature (a lightweight sniff, not a parser)."""
+    try:
+        with path.open("rb") as handle:
+            head = handle.read(64)
+            if len(head) < 64 or head[:2] != b"MZ":
+                return False
+            offset = int.from_bytes(head[60:64], "little")
+            if offset < 64 or offset > 0x10000000:
+                return False
+            handle.seek(offset)
+            return handle.read(4) == b"PE\0\0"
+    except OSError:
+        return False
+
+
+def scan_dlls(directory: Path) -> list[str]:
+    if not directory.is_dir():
+        raise ToolError(f"{directory} is not a directory", EXIT_ENVIRONMENT)
+    found: list[str] = []
+    for entry in sorted(directory.iterdir()):
+        if not entry.is_file() or entry.suffix.lower() != ".dll":
+            continue
+        name = entry.stem.lower()
+        if name in SCAN_IGNORE_DLLS or name.startswith(SCAN_IGNORE_PREFIXES):
+            continue
+        if not is_pe_file(entry):
+            continue
+        found.append(name)
+    return found
+
+
+# ---------------------------------------------------------------------------------------------
+# CLI
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=PROGRAM,
+        description="Zero-config helper for the bine Vulkan layer and Proton DllOverrides.",
+    )
+    parser.add_argument("--version", action="version", version=f"{PROGRAM} 1.0")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    install = subparsers.add_parser("install-layer", help="install only the implicit layer manifest")
+    install.add_argument("--out-dir", help="layer build directory (default: <repo>/out/layers)")
+    install.add_argument(
+        "--portable",
+        action="store_true",
+        help="treat --out-dir as a self-contained bundle (manifest next to the .so files)",
+    )
+    install.set_defaults(handler=install_layer)
+
+    uninstall = subparsers.add_parser("uninstall-layer", help="remove bine implicit manifests")
+    uninstall.set_defaults(handler=uninstall_layer)
+
+    steam = subparsers.add_parser("discover-steam", help="list Steam games and Proton prefixes")
+    steam.add_argument("--steam-root", help="Steam root directory (default: common locations)")
+    steam.add_argument("--json", action="store_true", help="machine-readable output")
+    steam.set_defaults(handler=discover_steam)
+
+    profile = subparsers.add_parser(
+        "profile",
+        help="manage per-game profiles (keys include scale_mode=native_split|drs_viewport|swapchain_upscale, render_scale=0.25..1.0)",
+    )
+    profile.add_argument("profile_action", choices=["set", "enable", "disable", "list", "show"])
+    profile.add_argument("target", nargs="?", help="steam:APPID, exe:GAME.EXE or a profile name")
+    profile.add_argument(
+        "values",
+        nargs="*",
+        help="key=value for profile set (e.g. scale_mode=drs_viewport render_scale=0.67)",
+    )
+    profile.set_defaults(handler=profile_command)
+
+    registry = subparsers.add_parser("proton-dll", help="edit a Proton prefix DllOverrides section")
+    registry.add_argument("prefix", help="WINEPREFIX path or Steam appid")
+    registry.add_argument("--steam-root", help="Steam root used to resolve an appid")
+    registry.add_argument("--exe", help="game executable name (AppDefaults key)")
+    registry.add_argument("--add", metavar="DLL=OVERRIDES", help="add/replace one override")
+    registry.add_argument("--remove", metavar="DLL", help="remove one override")
+    registry.add_argument("--list", action="store_true", help="list current overrides")
+    registry.add_argument("--scan-dir", metavar="DIR", help="find user DLLs in an install dir")
+    registry.add_argument("--apply", action="store_true", help="with --scan-dir: add native,builtin")
+    registry.add_argument("--force", action="store_true", help="ignore an active wineserver")
+    registry.add_argument(
+        "--allow-protected",
+        action="store_true",
+        help="permit overrides for system/DXVK/VKD3D DLLs (dangerous)",
+    )
+    registry.set_defaults(handler=registry_command)
+    return parser
+
+
+def main(argv: list[str]) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.handler(args)
+    except ToolError as error:
+        warn(str(error))
+        return error.code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

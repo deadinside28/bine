@@ -1,0 +1,22 @@
+#version 450
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: MIT
+// Pre-UI compute post-FX pass authored at display resolution (dispatched with 640/8 x 360/8
+// groups). Under scale_mode=drs_viewport, group counts are scaled to cover (320, 180),
+// textureSize(in_postfx, 0) is scaled to (320, 180), and textureLod's normalized UV is scaled by
+// (0.5, 0.5) while imageStore's integer pixel coordinates write directly to (0..320, 0..180).
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D in_postfx;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D out_compute;
+
+void main() {
+    const ivec2 sz = textureSize(in_postfx, 0);
+    const ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= sz.x || gid.y >= sz.y) {
+        return;
+    }
+    const vec2 uv = (vec2(gid) + vec2(0.5)) / vec2(sz);
+    const vec4 color = textureLod(in_postfx, uv, 0.0);
+    imageStore(out_compute, gid, color);
+}

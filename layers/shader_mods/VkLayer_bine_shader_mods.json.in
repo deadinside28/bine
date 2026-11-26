@@ -1,0 +1,18 @@
+{
+    "file_format_version": "1.2.1",
+    "layer": {
+        "name": "VK_LAYER_BINE_shader_mods",
+        "type": "GLOBAL",
+        "library_path": "@LIBRARY@",
+        "library_arch": "@ARCH@",
+        "api_version": "1.4.0",
+        "implementation_version": "1",
+        "description": "bine: shader dumps and SPIR-V mods by module hash (BINE_SHADER_DUMP, BINE_SHADER_MODS)",
+        "enable_environment": {
+            "BINE_SHADER_MODS_LAYER": "1"
+        },
+        "disable_environment": {
+            "BINE_SHADER_MODS_LAYER_DISABLE": "1"
+        }
+    }
+}

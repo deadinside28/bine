@@ -1,0 +1,71 @@
+#version 460
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: MIT
+//
+// Bindless compute denoiser shaped like vkd3d-proton DXR 1.1: 2D, 3D and cube runtime_array
+// sampled images share (set=1, binding=1), while the kernel itself only filters 2D surfaces.
+#extension GL_EXT_nonuniform_qualifier : require
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 1, binding = 1) uniform sampler2D heap_2d[];
+layout(set = 1, binding = 1) uniform sampler3D heap_3d[];
+layout(set = 1, binding = 1) uniform samplerCube heap_cube[];
+
+layout(set = 0, binding = 0, rgba16f) writeonly uniform image2D out_denoised;
+
+layout(push_constant) uniform Params {
+    uvec4 indices_a; // depth, normals_roughness, specular_hit, diffuse_hit
+    uvec4 indices_b; // noisy_diffuse, noisy_specular, penumbra, history
+    vec4 temporal;   // x: history blend, y: depth tolerance, z: normal power, w: step
+} pc;
+
+float EdgeWeight(float d0, float d1, vec3 n0, vec3 n1, float h0, float h1) {
+    const float dw = exp(-abs(d0 - d1) / max(pc.temporal.y, 1e-4));
+    const float nw = pow(max(dot(n0, n1), 0.0), max(pc.temporal.z, 1.0));
+    const float hw = exp(-abs(h0 - h1));
+    return clamp(dw * nw * hw, 0.0, 1.0);
+}
+
+void main() {
+    const ivec2 size = imageSize(out_denoised);
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) {
+        return;
+    }
+
+    const float c_depth = texelFetch(heap_2d[nonuniformEXT(pc.indices_a.x)], p, 0).r;
+    const vec4 c_nr = texelFetch(heap_2d[nonuniformEXT(pc.indices_a.y)], p, 0);
+    const float c_sh = texelFetch(heap_2d[nonuniformEXT(pc.indices_a.z)], p, 0).r;
+    const float c_dh = texelFetch(heap_2d[nonuniformEXT(pc.indices_a.w)], p, 0).r;
+    const vec3 c_normal = normalize(c_nr.xyz * 2.0 - 1.0);
+
+    vec3 sum_color = vec3(0.0);
+    float sum_w = 0.0;
+    for (int iter = 0; iter < 2; ++iter) {
+        const int step = max(int(pc.temporal.w) << iter, 1);
+        for (int y = -1; y <= 1; ++y) {
+            for (int x = -1; x <= 1; ++x) {
+                const ivec2 q = clamp(p + ivec2(x, y) * step, ivec2(0), size - ivec2(1));
+                const float d = texelFetch(heap_2d[nonuniformEXT(pc.indices_a.x)], q, 0).r;
+                const vec4 nr = texelFetch(heap_2d[nonuniformEXT(pc.indices_a.y)], q, 0);
+                const float sh = texelFetch(heap_2d[nonuniformEXT(pc.indices_a.z)], q, 0).r;
+                const float dh = texelFetch(heap_2d[nonuniformEXT(pc.indices_a.w)], q, 0).r;
+                const vec3 diff = texelFetch(heap_2d[nonuniformEXT(pc.indices_b.x)], q, 0).rgb;
+                const vec3 spec = texelFetch(heap_2d[nonuniformEXT(pc.indices_b.y)], q, 0).rgb;
+                const float pen = texelFetch(heap_2d[nonuniformEXT(pc.indices_b.z)], q, 0).r;
+                const float w = EdgeWeight(c_depth, d, c_normal, normalize(nr.xyz * 2.0 - 1.0),
+                                           c_sh + c_dh, sh + dh) *
+                                clamp(pen + 0.5, 0.0, 1.0) *
+                                clamp(1.0 - nr.a * 0.5, 0.0, 1.0);
+                sum_color += (diff + spec) * w;
+                sum_w += w;
+            }
+        }
+    }
+
+    const vec3 hist = texelFetch(heap_2d[nonuniformEXT(pc.indices_b.w)], p, 0).rgb;
+    const float alpha = clamp(pc.temporal.x * max(sum_w, 1e-4) * 0.1, 0.0, 1.0);
+    const vec3 resolved = mix(hist, sum_color / max(sum_w, 1e-4), alpha);
+    imageStore(out_denoised, p, vec4(resolved, 1.0));
+}
