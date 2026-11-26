@@ -21,34 +21,34 @@
 // Covered: vkCreateShaderModule and the modules a pipeline carries inline (a
 // VkShaderModuleCreateInfo in a stage's pNext, as DXVK 2.x does with graphics pipeline libraries).
 
-#include <atomic>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <fstream>
-#include <memory>
-#include <mutex>
-#include <string>
-#include <unordered_map>
-#include <unordered_set>
-#include <vector>
-
-#include <vulkan/utility/vk_safe_struct.hpp>
-#include <vulkan/vk_layer.h>
-#include <vulkan/vulkan.h>
-#include <xxhash.h>
-
-#include "descriptor_buffer_tracker.h"
-#include "drs_viewport.h"
-#include "hidden_extensions.h"
-#include "hot_reload.h"
-#include "implicit_profile.h"
-#include "layer_state.h"
-#include "shader_catalog.h"
-#include "shader_frames.h"
-#include "shader_names.h"
-#include "swapchain_upscale.h"
 #include "synthesized_upscale.h"
+#include "swapchain_upscale.h"
+#include "shader_names.h"
+#include "shader_frames.h"
+#include "shader_catalog.h"
+#include "layer_state.h"
+#include "implicit_profile.h"
+#include "hot_reload.h"
+#include "hidden_extensions.h"
+#include "drs_viewport.h"
+#include "descriptor_buffer_tracker.h"
+
+#include <xxhash.h>
+#include <vulkan/vulkan.h>
+#include <vulkan/vk_layer.h>
+#include <vulkan/utility/vk_safe_struct.hpp>
+
+#include <vector>
+#include <unordered_set>
+#include <unordered_map>
+#include <string>
+#include <mutex>
+#include <memory>
+#include <fstream>
+#include <cstring>
+#include <cstdlib>
+#include <cstdio>
+#include <atomic>
 
 #if defined(_WIN32)
 #define BINE_EXPORT extern "C" __declspec(dllexport)
@@ -759,110 +759,84 @@ VKAPI_ATTR void VKAPI_CALL CmdBindPipeline(VkCommandBuffer cmdbuf, VkPipelineBin
 // These wrappers are only returned by vkGetDeviceProcAddr when the frame capture is on; with the
 // variable unset the frontend gets the next layer's function and pays nothing.
 
-VKAPI_ATTR void VKAPI_CALL CmdBeginRenderPass(VkCommandBuffer cmdbuf,
-                                              const VkRenderPassBeginInfo* info,
-                                              VkSubpassContents contents) {
-    VkRenderPassBeginInfo modified = info != nullptr ? *info : VkRenderPassBeginInfo{};
+const VkRenderPassBeginInfo* PrepareRenderPassBegin(VkCommandBuffer cmdbuf,
+                                                    const VkRenderPassBeginInfo* info,
+                                                    VkRenderPassBeginInfo* storage) {
     const VkRenderPassBeginInfo* pass_info = info;
     if (info != nullptr && (SwapchainUpscale::Active() || DrsViewport::Active())) {
+        *storage = *info;
         if (SwapchainUpscale::Active()) {
-            SwapchainUpscale::AdjustRenderPassBeginInfo(cmdbuf, &modified);
+            SwapchainUpscale::AdjustRenderPassBeginInfo(cmdbuf, storage);
         }
         if (DrsViewport::Active()) {
-            DrsViewport::BeginRenderPass(cmdbuf, &modified);
+            DrsViewport::BeginRenderPass(cmdbuf, storage);
         }
-        pass_info = &modified;
+        pass_info = storage;
     }
     if (Frames::Enabled()) {
         Frames::BeginRenderPass(cmdbuf, pass_info);
     }
-    Device(cmdbuf).cmd_begin_render_pass(cmdbuf, pass_info, contents);
+    return pass_info;
+}
+
+void NotifyAfterBeginRenderPass(VkCommandBuffer cmdbuf) {
     if (SwapchainUpscale::Active()) {
         SwapchainUpscale::AfterBeginRenderPass(cmdbuf);
     }
     if (DrsViewport::Active()) {
         DrsViewport::AfterBeginRenderPass(cmdbuf);
     }
+}
+
+void NotifyEndRenderPass(VkCommandBuffer cmdbuf) {
+    if (Frames::Enabled()) {
+        Frames::EndRenderPass(cmdbuf);
+    }
+    if (SwapchainUpscale::Active()) {
+        SwapchainUpscale::EndRenderPass(cmdbuf);
+    }
+    if (DrsViewport::Active()) {
+        DrsViewport::EndRenderPass(cmdbuf);
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL CmdBeginRenderPass(VkCommandBuffer cmdbuf,
+                                              const VkRenderPassBeginInfo* info,
+                                              VkSubpassContents contents) {
+    VkRenderPassBeginInfo storage{};
+    const VkRenderPassBeginInfo* pass_info = PrepareRenderPassBegin(cmdbuf, info, &storage);
+    Device(cmdbuf).cmd_begin_render_pass(cmdbuf, pass_info, contents);
+    NotifyAfterBeginRenderPass(cmdbuf);
 }
 
 VKAPI_ATTR void VKAPI_CALL CmdEndRenderPass(VkCommandBuffer cmdbuf) {
     // End the game's pass first: a deferred upscaler command buffer must be executed outside it.
     Device(cmdbuf).cmd_end_render_pass(cmdbuf);
-    if (Frames::Enabled()) {
-        Frames::EndRenderPass(cmdbuf);
-    }
-    if (SwapchainUpscale::Active()) {
-        SwapchainUpscale::EndRenderPass(cmdbuf);
-    }
-    if (DrsViewport::Active()) {
-        DrsViewport::EndRenderPass(cmdbuf);
-    }
+    NotifyEndRenderPass(cmdbuf);
 }
 
 VKAPI_ATTR void VKAPI_CALL CmdBeginRenderPass2(VkCommandBuffer cmdbuf,
                                                const VkRenderPassBeginInfo* info,
                                                const VkSubpassBeginInfo* subpass) {
-    VkRenderPassBeginInfo modified = info != nullptr ? *info : VkRenderPassBeginInfo{};
-    const VkRenderPassBeginInfo* pass_info = info;
-    if (info != nullptr && (SwapchainUpscale::Active() || DrsViewport::Active())) {
-        if (SwapchainUpscale::Active()) {
-            SwapchainUpscale::AdjustRenderPassBeginInfo(cmdbuf, &modified);
-        }
-        if (DrsViewport::Active()) {
-            DrsViewport::BeginRenderPass(cmdbuf, &modified);
-        }
-        pass_info = &modified;
-    }
-    if (Frames::Enabled()) {
-        Frames::BeginRenderPass(cmdbuf, pass_info);
-    }
+    VkRenderPassBeginInfo storage{};
+    const VkRenderPassBeginInfo* pass_info = PrepareRenderPassBegin(cmdbuf, info, &storage);
     Device(cmdbuf).cmd_begin_render_pass2(cmdbuf, pass_info, subpass);
-    if (SwapchainUpscale::Active()) {
-        SwapchainUpscale::AfterBeginRenderPass(cmdbuf);
-    }
-    if (DrsViewport::Active()) {
-        DrsViewport::AfterBeginRenderPass(cmdbuf);
-    }
+    NotifyAfterBeginRenderPass(cmdbuf);
 }
 
 VKAPI_ATTR void VKAPI_CALL CmdEndRenderPass2(VkCommandBuffer cmdbuf,
                                              const VkSubpassEndInfo* subpass) {
     Device(cmdbuf).cmd_end_render_pass2(cmdbuf, subpass);
-    if (Frames::Enabled()) {
-        Frames::EndRenderPass(cmdbuf);
-    }
-    if (SwapchainUpscale::Active()) {
-        SwapchainUpscale::EndRenderPass(cmdbuf);
-    }
-    if (DrsViewport::Active()) {
-        DrsViewport::EndRenderPass(cmdbuf);
-    }
+    NotifyEndRenderPass(cmdbuf);
 }
 
 VKAPI_ATTR void VKAPI_CALL CmdBeginRenderPass2KHR(VkCommandBuffer cmdbuf,
                                                   const VkRenderPassBeginInfo* info,
                                                   const VkSubpassBeginInfo* subpass) {
-    VkRenderPassBeginInfo modified = info != nullptr ? *info : VkRenderPassBeginInfo{};
-    const VkRenderPassBeginInfo* pass_info = info;
-    if (info != nullptr && (SwapchainUpscale::Active() || DrsViewport::Active())) {
-        if (SwapchainUpscale::Active()) {
-            SwapchainUpscale::AdjustRenderPassBeginInfo(cmdbuf, &modified);
-        }
-        if (DrsViewport::Active()) {
-            DrsViewport::BeginRenderPass(cmdbuf, &modified);
-        }
-        pass_info = &modified;
-    }
-    if (Frames::Enabled()) {
-        Frames::BeginRenderPass(cmdbuf, pass_info);
-    }
+    VkRenderPassBeginInfo storage{};
+    const VkRenderPassBeginInfo* pass_info = PrepareRenderPassBegin(cmdbuf, info, &storage);
     Device(cmdbuf).cmd_begin_render_pass2_khr(cmdbuf, pass_info, subpass);
-    if (SwapchainUpscale::Active()) {
-        SwapchainUpscale::AfterBeginRenderPass(cmdbuf);
-    }
-    if (DrsViewport::Active()) {
-        DrsViewport::AfterBeginRenderPass(cmdbuf);
-    }
+    NotifyAfterBeginRenderPass(cmdbuf);
 }
 
 VKAPI_ATTR void VKAPI_CALL CmdEndRenderPass2KHR(VkCommandBuffer cmdbuf,
@@ -1292,44 +1266,36 @@ VKAPI_ATTR void VKAPI_CALL CmdPipelineBarrier(
                                         image_memory_barrier_count, image_memory_barriers);
 }
 
-VKAPI_ATTR void VKAPI_CALL CmdPipelineBarrier2(VkCommandBuffer cmdbuf,
-                                               const VkDependencyInfo* dependency_info) {
-    if (Frames::Enabled() && dependency_info != nullptr) {
-        Frames::ImageBarriers2(dependency_info->imageMemoryBarrierCount,
-                               dependency_info->pImageMemoryBarriers);
-    }
-    if (DrsViewport::Active() && dependency_info != nullptr) {
-        DrsViewport::NotePipelineBarrier2(cmdbuf, dependency_info);
-    }
-    if (SwapchainUpscale::Active() && dependency_info != nullptr) {
-        VkDependencyInfo modified = *dependency_info;
-        std::vector<VkImageMemoryBarrier2> barriers;
-        if (SwapchainUpscale::RewriteDependencyInfo(&modified, &barriers)) {
-            Device(cmdbuf).cmd_pipeline_barrier2(cmdbuf, &modified);
-            return;
+void DispatchPipelineBarrier2(VkCommandBuffer cmdbuf, const VkDependencyInfo* dependency_info,
+                            PFN_vkCmdPipelineBarrier2 next_fn) {
+    if (dependency_info != nullptr) {
+        if (Frames::Enabled()) {
+            Frames::ImageBarriers2(dependency_info->imageMemoryBarrierCount,
+                                   dependency_info->pImageMemoryBarriers);
+        }
+        if (DrsViewport::Active()) {
+            DrsViewport::NotePipelineBarrier2(cmdbuf, dependency_info);
+        }
+        if (SwapchainUpscale::Active()) {
+            VkDependencyInfo rewritten = *dependency_info;
+            std::vector<VkImageMemoryBarrier2> barriers;
+            if (SwapchainUpscale::RewriteDependencyInfo(&rewritten, &barriers)) {
+                next_fn(cmdbuf, &rewritten);
+                return;
+            }
         }
     }
-    Device(cmdbuf).cmd_pipeline_barrier2(cmdbuf, dependency_info);
+    next_fn(cmdbuf, dependency_info);
+}
+
+VKAPI_ATTR void VKAPI_CALL CmdPipelineBarrier2(VkCommandBuffer cmdbuf,
+                                               const VkDependencyInfo* dependency_info) {
+    DispatchPipelineBarrier2(cmdbuf, dependency_info, Device(cmdbuf).cmd_pipeline_barrier2);
 }
 
 VKAPI_ATTR void VKAPI_CALL CmdPipelineBarrier2KHR(VkCommandBuffer cmdbuf,
                                                   const VkDependencyInfo* dependency_info) {
-    if (Frames::Enabled() && dependency_info != nullptr) {
-        Frames::ImageBarriers2(dependency_info->imageMemoryBarrierCount,
-                               dependency_info->pImageMemoryBarriers);
-    }
-    if (DrsViewport::Active() && dependency_info != nullptr) {
-        DrsViewport::NotePipelineBarrier2(cmdbuf, dependency_info);
-    }
-    if (SwapchainUpscale::Active() && dependency_info != nullptr) {
-        VkDependencyInfo modified = *dependency_info;
-        std::vector<VkImageMemoryBarrier2> barriers;
-        if (SwapchainUpscale::RewriteDependencyInfo(&modified, &barriers)) {
-            Device(cmdbuf).cmd_pipeline_barrier2_khr(cmdbuf, &modified);
-            return;
-        }
-    }
-    Device(cmdbuf).cmd_pipeline_barrier2_khr(cmdbuf, dependency_info);
+    DispatchPipelineBarrier2(cmdbuf, dependency_info, Device(cmdbuf).cmd_pipeline_barrier2_khr);
 }
 
 VKAPI_ATTR void VKAPI_CALL CmdUpdateBuffer(VkCommandBuffer cmdbuf, VkBuffer dst_buffer,
@@ -2372,37 +2338,34 @@ VKAPI_ATTR void VKAPI_CALL DestroyFramebuffer(VkDevice device, VkFramebuffer fra
     Device(device).destroy_framebuffer(device, framebuffer, allocator);
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL QueueSubmit(VkQueue queue, uint32_t count,
-                                           const VkSubmitInfo* submits, VkFence fence) {
+template <typename SubmitsPtr, typename NextFn, typename FrameFn, typename DrsFn>
+VkResult DispatchQueueSubmit(SubmitsPtr submits, uint32_t count, VkQueue queue, VkFence fence,
+                             NextFn next_fn, FrameFn frame_fn, DrsFn drs_fn) {
     if (Frames::Enabled()) {
-        Frames::Submit(count, submits);
+        frame_fn(count, submits);
     }
     if (DrsViewport::Active()) {
-        DrsViewport::OnQueueSubmit(count, submits);
+        drs_fn(count, submits);
     }
-    return Device(queue).queue_submit(queue, count, submits, fence);
+    return next_fn(queue, count, submits, fence);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL QueueSubmit(VkQueue queue, uint32_t count,
+                                           const VkSubmitInfo* submits, VkFence fence) {
+    return DispatchQueueSubmit(submits, count, queue, fence, Device(queue).queue_submit,
+                               Frames::Submit, DrsViewport::OnQueueSubmit);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL QueueSubmit2(VkQueue queue, uint32_t count,
                                             const VkSubmitInfo2* submits, VkFence fence) {
-    if (Frames::Enabled()) {
-        Frames::Submit2(count, submits);
-    }
-    if (DrsViewport::Active()) {
-        DrsViewport::OnQueueSubmit2(count, submits);
-    }
-    return Device(queue).queue_submit2(queue, count, submits, fence);
+    return DispatchQueueSubmit(submits, count, queue, fence, Device(queue).queue_submit2,
+                               Frames::Submit2, DrsViewport::OnQueueSubmit2);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL QueueSubmit2KHR(VkQueue queue, uint32_t count,
                                                const VkSubmitInfo2* submits, VkFence fence) {
-    if (Frames::Enabled()) {
-        Frames::Submit2(count, submits);
-    }
-    if (DrsViewport::Active()) {
-        DrsViewport::OnQueueSubmit2(count, submits);
-    }
-    return Device(queue).queue_submit2_khr(queue, count, submits, fence);
+    return DispatchQueueSubmit(submits, count, queue, fence, Device(queue).queue_submit2_khr,
+                               Frames::Submit2, DrsViewport::OnQueueSubmit2);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL QueuePresent(VkQueue queue, const VkPresentInfoKHR* info) {
@@ -2687,42 +2650,46 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical,
     // Pick a queue family that can actually take the frame plugin's commands: the first created
     // queue may be a transfer-only family (DXVK/vkd3d-proton create several). Prefer graphics,
     // then compute, among the families the frontend asked for.
-    uint32_t queue_family = 0;
-    VkDeviceQueueCreateFlags queue_flags = 0;
-    bool family_found = false;
-    if (instance != VK_NULL_HANDLE) {
-        const auto get_families = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(
-            next_gipa(instance, "vkGetPhysicalDeviceQueueFamilyProperties"));
-        uint32_t family_count = 0;
-        if (get_families != nullptr) {
-            get_families(physical, &family_count, nullptr);
-        }
-        std::vector<VkQueueFamilyProperties> families(family_count);
-        if (get_families != nullptr && family_count != 0) {
-            get_families(physical, &family_count, families.data());
-        }
-        int best_score = 0;
-        for (uint32_t i = 0; i < info->queueCreateInfoCount; ++i) {
-            const VkDeviceQueueCreateInfo& queues = info->pQueueCreateInfos[i];
-            if (queues.queueCount == 0 || queues.queueFamilyIndex >= families.size()) {
-                continue;
+    const auto [queue_family, queue_flags] = [&]() -> std::pair<uint32_t, VkDeviceQueueCreateFlags> {
+        if (instance != VK_NULL_HANDLE) {
+            const auto get_families =
+                reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(
+                    next_gipa(instance, "vkGetPhysicalDeviceQueueFamilyProperties"));
+            uint32_t family_count = 0;
+            if (get_families != nullptr) {
+                get_families(physical, &family_count, nullptr);
             }
-            const VkQueueFlags flags = families[queues.queueFamilyIndex].queueFlags;
-            const int score = (flags & VK_QUEUE_GRAPHICS_BIT) != 0   ? 2
-                              : (flags & VK_QUEUE_COMPUTE_BIT) != 0 ? 1
-                                                                    : 0;
-            if (score > best_score) {
-                best_score = score;
-                queue_family = queues.queueFamilyIndex;
-                queue_flags = queues.flags;
-                family_found = true;
+            std::vector<VkQueueFamilyProperties> families(family_count);
+            if (get_families != nullptr && family_count != 0) {
+                get_families(physical, &family_count, families.data());
+            }
+            int best_score = 0;
+            uint32_t chosen_family = 0;
+            VkDeviceQueueCreateFlags chosen_flags = 0;
+            for (uint32_t i = 0; i < info->queueCreateInfoCount; ++i) {
+                const VkDeviceQueueCreateInfo& q = info->pQueueCreateInfos[i];
+                if (q.queueCount == 0 || q.queueFamilyIndex >= families.size()) {
+                    continue;
+                }
+                const VkQueueFlags flags = families[q.queueFamilyIndex].queueFlags;
+                const int score = (flags & VK_QUEUE_GRAPHICS_BIT) != 0 ? 2
+                                  : (flags & VK_QUEUE_COMPUTE_BIT) != 0 ? 1
+                                                                        : 0;
+                if (score > best_score) {
+                    best_score = score;
+                    chosen_family = q.queueFamilyIndex;
+                    chosen_flags = q.flags;
+                }
+            }
+            if (best_score > 0) {
+                return {chosen_family, chosen_flags};
             }
         }
-    }
-    if (!family_found && info->queueCreateInfoCount > 0) {
-        queue_family = info->pQueueCreateInfos[0].queueFamilyIndex;
-        queue_flags = info->pQueueCreateInfos[0].flags;
-    }
+        if (info->queueCreateInfoCount > 0) {
+            return {info->pQueueCreateInfos[0].queueFamilyIndex, info->pQueueCreateInfos[0].flags};
+        }
+        return {0u, VkDeviceQueueCreateFlags{0}};
+    }();
     data.queue_family = queue_family;
     if (std::getenv("BINE_SHADER_MODS_VERBOSE") != nullptr) {
         Log("bine-shader-mods: device created\n");
@@ -2730,8 +2697,12 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical,
     data.get_device_queue = reinterpret_cast<PFN_vkGetDeviceQueue>(get("vkGetDeviceQueue"));
     data.get_device_queue2 = reinterpret_cast<PFN_vkGetDeviceQueue2>(get("vkGetDeviceQueue2"));
     if (queue_flags != 0 && data.get_device_queue2 != nullptr) {
-        const VkDeviceQueueInfo2 queue_info{VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2, nullptr,
-                                            queue_flags, queue_family, 0};
+        const VkDeviceQueueInfo2 queue_info{
+            .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2,
+            .flags = queue_flags,
+            .queueFamilyIndex = queue_family,
+            .queueIndex = 0,
+        };
         data.get_device_queue2(*device, &queue_info, &data.queue);
     } else if (queue_flags == 0 && data.get_device_queue != nullptr) {
         data.get_device_queue(*device, queue_family, 0, &data.queue);
@@ -3548,33 +3519,35 @@ PFN_vkVoidFunction GetInstanceProcAddrImpl(VkInstance instance, const char* name
     if (std::strcmp(name, "vkCreateDevice") == 0) {
         return reinterpret_cast<PFN_vkVoidFunction>(&CreateDevice<Slot>);
     }
-    if (std::strcmp(name, "vkEnumerateDeviceExtensionProperties") == 0) {
-        return reinterpret_cast<PFN_vkVoidFunction>(&EnumerateDeviceExtensionProperties<Slot>);
-    }
-    if (std::strcmp(name, "vkGetInstanceProcAddr") == 0) {
-        return SelfGipa<Slot>();
-    }
-    if (std::strcmp(name, "vkGetDeviceProcAddr") == 0) {
-        return SelfGdpa<Slot>();
-    }
-    if (instance != VK_NULL_HANDLE && std::strcmp(name, "vkDestroyDevice") == 0) {
-        return reinterpret_cast<PFN_vkVoidFunction>(&DestroyDevice<Slot>);
+    if (const auto fixed = [&]() -> PFN_vkVoidFunction {
+            const std::string_view fn_name{name};
+            if (fn_name == "vkEnumerateDeviceExtensionProperties") {
+                return reinterpret_cast<PFN_vkVoidFunction>(&EnumerateDeviceExtensionProperties<Slot>);
+            }
+            if (fn_name == "vkGetInstanceProcAddr") {
+                return SelfGipa<Slot>();
+            }
+            if (fn_name == "vkGetDeviceProcAddr") {
+                return SelfGdpa<Slot>();
+            }
+            if (instance != VK_NULL_HANDLE && fn_name == "vkDestroyDevice") {
+                return reinterpret_cast<PFN_vkVoidFunction>(&DestroyDevice<Slot>);
+            }
+            return nullptr;
+        }()) {
+        return fixed;
     }
     if (!ImplicitProfile::Active()) {
-        if (instance == VK_NULL_HANDLE) {
-            return nullptr; // only the global instance entry points are reachable without one
-        }
-        return ResolveGipa<Slot>(instance, name);
+        return instance == VK_NULL_HANDLE ? nullptr : ResolveGipa<Slot>(instance, name);
     }
-    if (std::strcmp(name, "vkGetPhysicalDeviceFeatures2") == 0 ||
-        std::strcmp(name, "vkGetPhysicalDeviceFeatures2KHR") == 0) {
+    if (const std::string_view fn_name{name};
+        fn_name == "vkGetPhysicalDeviceFeatures2" || fn_name == "vkGetPhysicalDeviceFeatures2KHR") {
         // Claim the wrapper only when an instance-level implementation exists: on a Vulkan 1.0
         // instance without VK_KHR_get_physical_device_properties2 the next layer returns null and
         // the wrapper would dereference a null get_features2.
-        if (instance == VK_NULL_HANDLE || ResolveGipa<Slot>(instance, name) == nullptr) {
-            return nullptr;
-        }
-        return reinterpret_cast<PFN_vkVoidFunction>(&GetPhysicalDeviceFeatures2<Slot>);
+        const bool backed = instance != VK_NULL_HANDLE && ResolveGipa<Slot>(instance, name) != nullptr;
+        return backed ? reinterpret_cast<PFN_vkVoidFunction>(&GetPhysicalDeviceFeatures2<Slot>)
+                      : nullptr;
     }
     if (PFN_vkVoidFunction own = Own(name)) {
         if (IsFrameHook(name)) {

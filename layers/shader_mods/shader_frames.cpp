@@ -5,34 +5,34 @@
 
 #include "shader_frames.h"
 
-#include <algorithm>
-#include <atomic>
-#include <cinttypes>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <map>
-#include <memory>
-#include <mutex>
-#include <string>
-#include <unordered_map>
-#include <unordered_set>
-#include <utility>
-#include <vector>
-
-#include "descriptor_bindings.h"
-#include "descriptor_buffer_tracker.h"
-#include "drs_viewport.h"
-#include "frame_intercept.h"
-#include "frame_plugin_host.h"
-#include "implicit_profile.h"
-#include "layer_state.h"
-#include "shader_catalog.h"
-#include "shader_json.h"
-#include "shader_roles.h"
-#include "spirv_info.h"
-#include "swapchain_upscale.h"
 #include "synthesized_upscale.h"
+#include "swapchain_upscale.h"
+#include "spirv_info.h"
+#include "shader_roles.h"
+#include "shader_json.h"
+#include "shader_catalog.h"
+#include "layer_state.h"
+#include "implicit_profile.h"
+#include "frame_plugin_host.h"
+#include "frame_intercept.h"
+#include "drs_viewport.h"
+#include "descriptor_buffer_tracker.h"
+#include "descriptor_bindings.h"
+
+#include <vector>
+#include <utility>
+#include <unordered_set>
+#include <unordered_map>
+#include <string>
+#include <mutex>
+#include <memory>
+#include <map>
+#include <cstring>
+#include <cstdlib>
+#include <cstdio>
+#include <cinttypes>
+#include <atomic>
+#include <algorithm>
 
 namespace BineShaderMods::Frames {
 
@@ -727,35 +727,33 @@ FrameFacts RecordingFactsLocked(const CommandRecord& record, bool is_dispatch,
 /// swapchain. A tonemap/composite pass often samples that colour through a bindless descriptor the
 /// layer cannot resolve; the producing pass attachments are still an exact observation.
 void SceneImagesBeforeLocked(const CommandRecord& record, size_t pass_index, FrameInterceptInput* input) {
+    const auto resolve_image = [](VkImageView view, uint32_t format, uint32_t layout_raw) {
+        FrameImage img = ImageOfViewLocked(view, format, static_cast<VkImageLayout>(layout_raw));
+        img.layout = ImageLayoutLocked(img.image, static_cast<VkImageLayout>(img.layout));
+        return img;
+    };
     for (size_t i = pass_index; i-- > 0;) {
         const PassRecord& pass = record.passes[i];
         if (pass.swapchain || pass.depth_view == VK_NULL_HANDLE || pass.color_views.empty()) {
             continue;
         }
-        const FrameImage color = ImageOfViewLocked(
-            pass.color_views[0], pass.colors.empty() ? 0 : pass.colors[0],
-            static_cast<VkImageLayout>(
-                pass.color_layouts.empty() ? static_cast<uint32_t>(VK_IMAGE_LAYOUT_UNDEFINED)
-                                           : pass.color_layouts[0]));
+        const uint32_t color_fmt = pass.colors.empty() ? 0u : pass.colors[0];
+        const uint32_t color_lay =
+            pass.color_layouts.empty() ? static_cast<uint32_t>(VK_IMAGE_LAYOUT_UNDEFINED)
+                                       : pass.color_layouts[0];
+        const FrameImage color = resolve_image(pass.color_views[0], color_fmt, color_lay);
         if (color.width == 0 || color.height == 0 || IsDepthFormat(static_cast<uint32_t>(color.format))) {
             continue;
         }
-        const FrameImage depth =
-            ImageOfViewLocked(pass.depth_view, pass.depth_format,
-                              static_cast<VkImageLayout>(pass.depth_after_layout != 0
-                                                             ? pass.depth_after_layout
-                                                             : pass.depth_layout));
+        const uint32_t depth_lay = pass.depth_after_layout != 0 ? pass.depth_after_layout : pass.depth_layout;
+        const FrameImage depth = resolve_image(pass.depth_view, pass.depth_format, depth_lay);
         if (depth.width != color.width || depth.height != color.height) {
             continue;
         }
         input->has_scene_color = true;
         input->scene_color = color;
-        input->scene_color.layout =
-            ImageLayoutLocked(color.image, static_cast<VkImageLayout>(color.layout));
         input->has_scene_depth = true;
         input->scene_depth = depth;
-        input->scene_depth.layout =
-            ImageLayoutLocked(depth.image, static_cast<VkImageLayout>(depth.layout));
         return;
     }
 }
@@ -906,33 +904,36 @@ FrameInterceptInput BuildDispatchInputLocked(CommandRecord& record,
 namespace {
 
 VkCommandBuffer AllocateDeferredLocked(CommandRecord* record) {
-    if (record->device.create_command_pool == nullptr ||
-        record->device.allocate_command_buffers == nullptr) {
+    if (!record->device.create_command_pool || !record->device.allocate_command_buffers) {
         return VK_NULL_HANDLE;
     }
     if (record->deferred_pool == VK_NULL_HANDLE) {
-        VkCommandPoolCreateInfo info{};
-        info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-        info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-        info.queueFamilyIndex = record->device.queue_family;
-        if (record->device.create_command_pool(record->device.device, &info, nullptr,
+        const VkCommandPoolCreateInfo pool_ci{
+            .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+            .queueFamilyIndex = record->device.queue_family,
+        };
+        if (record->device.create_command_pool(record->device.device, &pool_ci, nullptr,
                                                &record->deferred_pool) != VK_SUCCESS) {
             record->deferred_pool = VK_NULL_HANDLE;
             return VK_NULL_HANDLE;
         }
     }
-    VkCommandBufferAllocateInfo info{};
-    info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    info.commandPool = record->deferred_pool;
-    info.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
-    info.commandBufferCount = 1;
-    VkCommandBuffer buffer = VK_NULL_HANDLE;
-    if (record->device.allocate_command_buffers(record->device.device, &info, &buffer) !=
+    const VkCommandBufferAllocateInfo alloc_ci{
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .pNext = nullptr,
+        .commandPool = record->deferred_pool,
+        .level = VK_COMMAND_BUFFER_LEVEL_SECONDARY,
+        .commandBufferCount = 1,
+    };
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    if (record->device.allocate_command_buffers(record->device.device, &alloc_ci, &cmd) !=
         VK_SUCCESS) {
         return VK_NULL_HANDLE;
     }
-    record->deferred_buffers.push_back(buffer);
-    return buffer;
+    record->deferred_buffers.push_back(cmd);
+    return cmd;
 }
 
 } // namespace
@@ -1014,16 +1015,23 @@ bool DrawDecision(VkCommandBuffer command_buffer, FrameInterceptInput* input,
     bool replaced = false;
     bool begun = false;
     if (deferred != VK_NULL_HANDLE && input->device.begin_command_buffer != nullptr) {
-        VkCommandBufferBeginInfo begin{};
-        begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        VkCommandBufferInheritanceInfo inheritance{};
-        inheritance.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
-        // Executed outside a render pass; Vulkan still requires a valid inheritance struct.
-        inheritance.renderPass = VK_NULL_HANDLE;
-        inheritance.framebuffer = VK_NULL_HANDLE;
-        begin.pInheritanceInfo = &inheritance;
-        begun = input->device.begin_command_buffer(deferred, &begin) == VK_SUCCESS;
+        const VkCommandBufferInheritanceInfo inherit_ci{
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO,
+            .pNext = nullptr,
+            .renderPass = VK_NULL_HANDLE,
+            .subpass = 0,
+            .framebuffer = VK_NULL_HANDLE,
+            .occlusionQueryEnable = VK_FALSE,
+            .queryFlags = 0,
+            .pipelineStatistics = 0,
+        };
+        const VkCommandBufferBeginInfo begin_ci{
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            .pNext = nullptr,
+            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+            .pInheritanceInfo = &inherit_ci,
+        };
+        begun = input->device.begin_command_buffer(deferred, &begin_ci) == VK_SUCCESS;
     }
     if (begun) {
         replaced = FramePipeline::InterceptDeferred(*input, deferred);
@@ -1805,7 +1813,8 @@ void SetScissor(VkCommandBuffer command_buffer, uint32_t first, uint32_t count,
     it->second.scissor[3] = static_cast<int32_t>(scissors[0].extent.height);
 }
 
-void ImageBarriers(uint32_t count, const VkImageMemoryBarrier* barriers) {
+template <typename BarrierT>
+void RecordBarrierLayouts(uint32_t count, const BarrierT* barriers) {
     if (!Recording() || barriers == nullptr || count == 0) {
         return;
     }
@@ -1815,14 +1824,12 @@ void ImageBarriers(uint32_t count, const VkImageMemoryBarrier* barriers) {
     }
 }
 
+void ImageBarriers(uint32_t count, const VkImageMemoryBarrier* barriers) {
+    RecordBarrierLayouts(count, barriers);
+}
+
 void ImageBarriers2(uint32_t count, const VkImageMemoryBarrier2* barriers) {
-    if (!Recording() || barriers == nullptr || count == 0) {
-        return;
-    }
-    std::scoped_lock guard{mutex};
-    for (uint32_t i = 0; i < count; ++i) {
-        SetImageLayoutLocked(barriers[i].image, barriers[i].newLayout);
-    }
+    RecordBarrierLayouts(count, barriers);
 }
 
 void BindPipeline(VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point,
@@ -2173,6 +2180,17 @@ void ForgetImageView(VkImageView view) {
     view_images.erase(view);
 }
 
+namespace {
+
+bool IsImageDescriptorType(VkDescriptorType type, bool* storage) {
+    *storage = type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    return *storage || type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+           type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+           type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+}
+
+} // namespace
+
 void NoteDescriptorWrites(VkDevice device, uint32_t count, const VkWriteDescriptorSet* writes) {
     if (writes == nullptr || finished.load(std::memory_order_relaxed)) {
         return;
@@ -2186,20 +2204,10 @@ void NoteDescriptorWrites(VkDevice device, uint32_t count, const VkWriteDescript
     std::scoped_lock guard{mutex};
     for (uint32_t i = 0; i < count; ++i) {
         const VkWriteDescriptorSet& write = writes[i];
-        if (write.pImageInfo == nullptr || write.descriptorCount == 0 ||
-            write.dstSet == VK_NULL_HANDLE) {
-            continue;
-        }
         bool storage = false;
-        switch (write.descriptorType) {
-        case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
-        case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
-        case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
-            break;
-        case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
-            storage = true;
-            break;
-        default:
+        if (write.pImageInfo == nullptr || write.descriptorCount == 0 ||
+            write.dstSet == VK_NULL_HANDLE ||
+            !IsImageDescriptorType(write.descriptorType, &storage)) {
             continue;
         }
         diag_desc_image_writes.fetch_add(write.descriptorCount, std::memory_order_relaxed);
@@ -2246,20 +2254,7 @@ void NoteDescriptorImages(VkDevice device, VkDescriptorSet set, uint32_t binding
     FramePipeline::Synthesized::NoteUniformTemplate(device, set, binding, first, count, type,
                                                     image_info, stride);
     bool storage = false;
-    bool image = false;
-    switch (type) {
-    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
-    case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
-    case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
-        image = true;
-        break;
-    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
-        image = true;
-        storage = true;
-        break;
-    default:
-        break;
-    }
+    const bool image = IsImageDescriptorType(type, &storage);
     // The template's pData is only valid during the call; copy what the contract needs now. A zero
     // stride repeats the same element for every array index (vkUpdateDescriptorSetWithTemplate
     // addresses pData + offset + element * stride).
@@ -2593,17 +2588,7 @@ namespace {
 /// Whether a descriptor type carries an image and whether it is a storage image. Non-image types
 /// still need their binding range removed from the pushed record.
 bool ImageBindingType(VkDescriptorType type, bool* storage) {
-    switch (type) {
-    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
-    case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
-    case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
-        return true;
-    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
-        *storage = true;
-        return true;
-    default:
-        return false;
-    }
+    return IsImageDescriptorType(type, storage);
 }
 
 /// The pushed binding list for `set`, after applying the shared descriptor-set-slot bookkeeping.

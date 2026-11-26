@@ -4,11 +4,11 @@
 // register values a program has on entry. SGPR entry values are ordinary wave-uniform loads
 // from the user-data block; VGPR entry values are vertex attributes, an unresolved VINTRP input,
 // or undef in a fragment program.
-#include <algorithm>
-#include <bit>
-#include <cstring>
-
 #include "shader/v2/spirv/spirv_builder.h"
+
+#include <cstring>
+#include <bit>
+#include <algorithm>
 
 namespace GcnV2::Spirv {
 
@@ -85,40 +85,30 @@ Sirit::Id Builder::Ptr(spv::StorageClass storage, Sirit::Id type) {
 }
 
 Sirit::Id Builder::TypeOf(Ir::Type type) {
-    switch (type) {
-    case Ir::Type::U1:
-        return T(Basic::Bool);
-    case Ir::Type::B32:
-        return T(Basic::U32);
-    case Ir::Type::B64:
-        return T(Basic::U64);
-    case Ir::Type::F16:
-        return T(Basic::F16);
-    case Ir::Type::F32:
-        return T(Basic::F32);
-    case Ir::Type::F64:
-        return T(Basic::F64);
-    case Ir::Type::Undefined:
-        break;
-    }
-    return T(Basic::U32);
+    constexpr Basic kUnsignedMap[] = {
+        Basic::U32, // Undefined
+        Basic::Bool, // U1
+        Basic::U32, // B32
+        Basic::U64, // B64
+        Basic::F16, // F16
+        Basic::F32, // F32
+        Basic::F64, // F64
+    };
+    const auto idx = static_cast<std::size_t>(type);
+    return T(idx < std::size(kUnsignedMap) ? kUnsignedMap[idx] : Basic::U32);
 }
 
 Sirit::Id Builder::SignedTypeOf(Ir::Type type) {
-    switch (type) {
-    case Ir::Type::B32:
+    if (type == Ir::Type::B32) {
         return T(Basic::I32);
-    case Ir::Type::B64:
-        return T(Basic::I64);
-    case Ir::Type::F16:
-        return T(Basic::F16);
-    case Ir::Type::F32:
-        return T(Basic::F32);
-    case Ir::Type::F64:
-        return T(Basic::F64);
-    default:
-        return T(Basic::Bool);
     }
+    if (type == Ir::Type::B64) {
+        return T(Basic::I64);
+    }
+    if (type == Ir::Type::F16 || type == Ir::Type::F32 || type == Ir::Type::F64) {
+        return TypeOf(type);
+    }
+    return T(Basic::Bool);
 }
 
 Sirit::Id Builder::Undef(Sirit::Id type) {
@@ -514,95 +504,73 @@ bool Builder::EntryReachesLiveInst(u32 entry_id) const {
     if (entry_id >= program_.values.size()) {
         return true;
     }
-    const auto is_control_var = [this](u32 var_id) noexcept {
-        if (var_id == Ir::NoVar || program_.reg_model == nullptr) {
-            return false;
-        }
-        return program_.reg_model->IsControlVar(u16(var_id));
+    std::vector<u8> tainted(program_.values.size(), 0);
+    tainted[entry_id] = 1;
+    const auto is_tainted = [&](u32 v) noexcept { return v < tainted.size() && tainted[v] != 0; };
+    const auto mark_if_live_control = [this](u32 var_id) noexcept {
+        return var_id != Ir::NoVar && program_.reg_model != nullptr &&
+               program_.reg_model->IsControlVar(u16(var_id));
     };
-    std::vector<u8> visited(program_.values.size(), 0);
-    visited[entry_id] = 1;
-    bool changed = true;
-    while (changed) {
-        changed = false;
-        for (const auto& block : program_.blocks) {
-            for (const auto& phi : block.phis) {
-                bool hits = false;
-                for (const u32 inc : program_.Incoming(phi)) {
-                    if (inc < visited.size() && visited[inc] != 0) {
-                        hits = true;
-                        break;
+    const auto inst_consumes_tainted = [&](const Ir::Inst& inst) -> bool {
+        const auto args = program_.Args(inst);
+        if (!Ir::IsMemoryOp(inst.op) || inst.imm >= program_.mem.size() ||
+            !IsLoweredStageInst(inst, program_.mem[inst.imm])) {
+            return std::any_of(args.begin(), args.end(), is_tainted);
+        }
+        // Lowered stage I/O (HS factor stores, ES/GS ring loads & stores) never
+        // evaluates its elided V# resource or system-SGPR soffset via Value().
+        const Ir::MemInfo& mem = program_.mem[inst.imm];
+        if (mem.kind == Ir::MemKind::BufferStore) {
+            if (mem.data_arg != Ir::NoArg) {
+                const u32 end = std::min<u32>(mem.data_arg + mem.data_words, u32(args.size()));
+                for (u32 w = mem.data_arg; w < end; ++w) {
+                    if (is_tainted(args[w])) {
+                        return true;
                     }
                 }
-                if (!hits) {
+            }
+            return stage_ == Core::ShaderStage::TessControl && mem.address_arg != Ir::NoArg &&
+                   mem.address_arg < args.size() && is_tainted(args[mem.address_arg]);
+        }
+        if (mem.kind == Ir::MemKind::BufferLoad && stage_ == Core::ShaderStage::Geometry) {
+            const u32 varg = (mem.flags & Ir::MemIdxen) != 0   ? mem.index_arg
+                             : (mem.flags & Ir::MemOffen) != 0 ? mem.address_arg
+                                                               : Ir::NoArg;
+            return varg != Ir::NoArg && varg < args.size() && is_tainted(args[varg]);
+        }
+        return false;
+    };
+    for (bool progress = true; progress;) {
+        progress = false;
+        for (const auto& block : program_.blocks) {
+            for (const auto& phi : block.phis) {
+                const auto inc = program_.Incoming(phi);
+                if (!std::any_of(inc.begin(), inc.end(), is_tainted)) {
                     continue;
                 }
-                if (is_control_var(phi.var)) {
+                if (mark_if_live_control(phi.var)) {
                     return true;
                 }
-                if (phi.result != Ir::NoValue && phi.result < visited.size() &&
-                    visited[phi.result] == 0) {
-                    visited[phi.result] = 1;
-                    changed = true;
+                if (phi.result != Ir::NoValue && phi.result < tainted.size() &&
+                    tainted[phi.result] == 0) {
+                    tainted[phi.result] = 1;
+                    progress = true;
                 }
             }
             for (const auto& inst : block.insts) {
-                bool hits = false;
-                const auto args = program_.Args(inst);
-                if (Ir::IsMemoryOp(inst.op) && inst.imm < program_.mem.size() &&
-                    IsLoweredStageInst(inst, program_.mem[inst.imm])) {
-                    // Lowered stage I/O (HS factor stores, ES/GS ring loads & stores) never
-                    // evaluates its elided V# resource or system-SGPR soffset via Value().
-                    const Ir::MemInfo& mem = program_.mem[inst.imm];
-                    if (mem.kind == Ir::MemKind::BufferStore) {
-                        for (u32 w = 0; mem.data_arg != Ir::NoArg && w < mem.data_words &&
-                                        mem.data_arg + w < args.size();
-                             ++w) {
-                            const u32 arg = args[mem.data_arg + w];
-                            if (arg < visited.size() && visited[arg] != 0) {
-                                hits = true;
-                                break;
-                            }
-                        }
-                        if (!hits && stage_ == Core::ShaderStage::TessControl &&
-                            mem.address_arg != Ir::NoArg && mem.address_arg < args.size()) {
-                            const u32 arg = args[mem.address_arg];
-                            if (arg < visited.size() && visited[arg] != 0) {
-                                hits = true;
-                            }
-                        }
-                    } else if (mem.kind == Ir::MemKind::BufferLoad &&
-                               stage_ == Core::ShaderStage::Geometry) {
-                        const u32 vertex_arg = (mem.flags & Ir::MemIdxen) != 0 ? mem.index_arg
-                                             : (mem.flags & Ir::MemOffen) != 0 ? mem.address_arg
-                                                                               : Ir::NoArg;
-                        if (vertex_arg != Ir::NoArg && vertex_arg < args.size() &&
-                            args[vertex_arg] < visited.size() &&
-                            visited[args[vertex_arg]] != 0) {
-                            hits = true;
-                        }
-                    }
-                } else {
-                    for (const u32 arg : args) {
-                        if (arg < visited.size() && visited[arg] != 0) {
-                            hits = true;
-                            break;
-                        }
-                    }
-                }
-                if (!hits) {
+                if (!inst_consumes_tainted(inst)) {
                     continue;
                 }
                 if (inst.op != Ir::Op::Copy && inst.op != Ir::Op::Bitcast) {
                     return true;
                 }
                 if (inst.result == Ir::NoValue ||
-                    is_control_var(program_.Value(inst.result).var)) {
+                    mark_if_live_control(program_.Value(inst.result).var)) {
                     return true;
                 }
-                if (inst.result < visited.size() && visited[inst.result] == 0) {
-                    visited[inst.result] = 1;
-                    changed = true;
+                if (inst.result < tainted.size() && tainted[inst.result] == 0) {
+                    tainted[inst.result] = 1;
+                    progress = true;
                 }
             }
         }
@@ -651,49 +619,43 @@ void Builder::MaterializeEntry(u32 id) {
             SetValue(id, ConstU32(0u), type);
             return;
         }
+        const auto emit_shifted_vertex_index = [&](spv::BuiltIn raw_idx, spv::BuiltIn base_idx,
+                                                   bool subtract_base) {
+            const Sirit::Id raw = VertexBuiltin(raw_idx);
+            return subtract_base ? module_.OpISub(type, raw, VertexBuiltin(base_idx)) : raw;
+        };
         switch (sys.kind) {
-        case Core::SystemValueKind::BaseVertex:
-            SetValue(id, VertexBuiltin(spv::BuiltIn::BaseVertex), type);
-            return;
-        case Core::SystemValueKind::BaseInstance:
-            SetValue(id, VertexBuiltin(spv::BuiltIn::BaseInstance), type);
-            return;
-        case Core::SystemValueKind::VertexId: {
-            const Sirit::Id vertex_id = VertexBuiltin(spv::BuiltIn::VertexIndex);
-            if (!stage_interface_.subtract_base_vertex) {
-                SetValue(id, vertex_id, type);
-            } else {
-                SetValue(id,
-                         module_.OpISub(type, vertex_id, VertexBuiltin(spv::BuiltIn::BaseVertex)),
-                         type);
-            }
-            return;
-        }
-        case Core::SystemValueKind::InstanceId: {
-            const Sirit::Id instance_id = VertexBuiltin(spv::BuiltIn::InstanceIndex);
-            if (!stage_interface_.subtract_base_instance) {
-                SetValue(id, instance_id, type);
-            } else {
-                SetValue(id,
-                         module_.OpISub(type, instance_id,
-                                        VertexBuiltin(spv::BuiltIn::BaseInstance)),
-                         type);
-            }
-            return;
-        }
         case Core::SystemValueKind::WorkgroupId:
             SetValue(id, ComputeBuiltin(spv::BuiltIn::WorkgroupId, sys.component), type);
             return;
         case Core::SystemValueKind::LocalInvocationId:
             SetValue(id, ComputeBuiltin(spv::BuiltIn::LocalInvocationId, sys.component), type);
             return;
+        case Core::SystemValueKind::BaseVertex:
+            SetValue(id, VertexBuiltin(spv::BuiltIn::BaseVertex), type);
+            return;
+        case Core::SystemValueKind::BaseInstance:
+            SetValue(id, VertexBuiltin(spv::BuiltIn::BaseInstance), type);
+            return;
+        case Core::SystemValueKind::VertexId:
+            SetValue(id,
+                     emit_shifted_vertex_index(spv::BuiltIn::VertexIndex, spv::BuiltIn::BaseVertex,
+                                               stage_interface_.subtract_base_vertex),
+                     type);
+            return;
+        case Core::SystemValueKind::InstanceId:
+            SetValue(id,
+                     emit_shifted_vertex_index(spv::BuiltIn::InstanceIndex,
+                                               spv::BuiltIn::BaseInstance,
+                                               stage_interface_.subtract_base_instance),
+                     type);
+            return;
         case Core::SystemValueKind::FragCoord:
             if (sys.component == 3) {
-                SetValue(id,
-                         AsU32(NoteType(module_.OpFDiv(T(Basic::F32), ConstF32(1.0f),
-                                                       FragCoordComponent(3)),
-                                        T(Basic::F32))),
-                         type);
+                const Sirit::Id inv_w = NoteType(
+                    module_.OpFDiv(T(Basic::F32), ConstF32(1.0f), FragCoordComponent(3)),
+                    T(Basic::F32));
+                SetValue(id, AsU32(inv_w), type);
             } else {
                 SetValue(id, AsU32(FragCoordComponent(sys.component)), type);
             }
@@ -701,16 +663,13 @@ void Builder::MaterializeEntry(u32 id) {
         case Core::SystemValueKind::FrontFacing: {
             const Sirit::Id front = module_.OpLoad(
                 T(Basic::Bool), FragmentBuiltin(spv::BuiltIn::FrontFacing, T(Basic::Bool)));
-            if (stage_interface_.front_face_all_bits) {
-                SetValue(id, module_.OpSelect(T(Basic::U32), front, ConstU32(1u), ConstU32(0u)),
-                         type);
-            } else {
-                SetValue(id,
-                         AsU32(NoteType(module_.OpSelect(T(Basic::F32), front, ConstF32(1.0f),
-                                                         ConstF32(-1.0f)),
-                                        T(Basic::F32))),
-                         type);
-            }
+            const Sirit::Id selected =
+                stage_interface_.front_face_all_bits
+                    ? module_.OpSelect(T(Basic::U32), front, ConstU32(1u), ConstU32(0u))
+                    : AsU32(NoteType(
+                          module_.OpSelect(T(Basic::F32), front, ConstF32(1.0f), ConstF32(-1.0f)),
+                          T(Basic::F32)));
+            SetValue(id, selected, type);
             return;
         }
         case Core::SystemValueKind::Ancillary: {
@@ -728,39 +687,38 @@ void Builder::MaterializeEntry(u32 id) {
             return;
         }
         case Core::SystemValueKind::SampleMask: {
-            const u32 samples = std::clamp<u32>(stage_interface_.num_samples, 1u, 16u);
+            const Sirit::Id t_u32 = T(Basic::U32);
+            const u32 active_samples = std::clamp<u32>(stage_interface_.num_samples, 1u, 16u);
             Sirit::Id coverage = ConstU32(1u);
-            if (samples > 1) {
-                const Sirit::Id mask_type = module_.TypeArray(T(Basic::U32), ConstU32(1u));
-                const Sirit::Id var = FragmentBuiltin(spv::BuiltIn::SampleMask, mask_type);
-                const Sirit::Id pointer = module_.OpAccessChain(
-                    Ptr(spv::StorageClass::Input, T(Basic::U32)), var, ConstU32(0u));
-                coverage = module_.OpBitwiseAnd(
-                    T(Basic::U32), module_.OpLoad(T(Basic::U32), pointer),
-                    ConstU32((1u << samples) - 1u));
+            if (active_samples > 1u) {
+                const Sirit::Id mask_var = FragmentBuiltin(
+                    spv::BuiltIn::SampleMask, module_.TypeArray(t_u32, ConstU32(1u)));
+                const Sirit::Id raw_mask = module_.OpLoad(
+                    t_u32,
+                    module_.OpAccessChain(Ptr(spv::StorageClass::Input, t_u32), mask_var,
+                                          ConstU32(0u)));
+                coverage = module_.OpBitwiseAnd(t_u32, raw_mask,
+                                                ConstU32((1u << active_samples) - 1u));
             }
-            const Sirit::Id helper = module_.OpLoad(
+            const Sirit::Id helper_flag = module_.OpLoad(
                 T(Basic::Bool), FragmentBuiltin(spv::BuiltIn::HelperInvocation, T(Basic::Bool)));
-            SetValue(id, module_.OpSelect(T(Basic::U32), helper, ConstU32(0u), coverage), type);
+            SetValue(id, module_.OpSelect(t_u32, helper_flag, ConstU32(0u), coverage), type);
             return;
         }
         case Core::SystemValueKind::PrimitiveId:
             SetValue(id, module_.OpLoad(T(Basic::U32), TessPrimitiveIdVar()), type);
             return;
-        case Core::SystemValueKind::InvocationId:
-            SetValue(id,
-                     module_.OpShiftLeftLogical(
-                         T(Basic::U32), module_.OpLoad(T(Basic::U32), TessInvocationIdVar()),
-                         ConstU32(8u)),
-                     type);
+        case Core::SystemValueKind::InvocationId: {
+            const Sirit::Id t_u32 = T(Basic::U32);
+            const Sirit::Id inv = module_.OpLoad(t_u32, TessInvocationIdVar());
+            SetValue(id, module_.OpShiftLeftLogical(t_u32, inv, ConstU32(8u)), type);
             return;
+        }
         case Core::SystemValueKind::TessCoord: {
-            const Sirit::Id pointer = module_.OpAccessChain(
-                Ptr(spv::StorageClass::Input, T(Basic::F32)), TessCoordVar(),
-                ConstU32(sys.component));
-            SetValue(id,
-                     module_.OpBitcast(T(Basic::U32), module_.OpLoad(T(Basic::F32), pointer)),
-                     type);
+            const Sirit::Id elem_ptr = module_.OpAccessChain(
+                Ptr(spv::StorageClass::Input, T(Basic::F32)), TessCoordVar(), ConstU32(sys.component));
+            const Sirit::Id coord_f = module_.OpLoad(T(Basic::F32), elem_ptr);
+            SetValue(id, module_.OpBitcast(T(Basic::U32), coord_f), type);
             return;
         }
         default:
