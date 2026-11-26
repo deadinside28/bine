@@ -952,6 +952,121 @@ int TestBindlessMapStress() {
     return 0;
 }
 
+int TestForgetImageViewAndGplAndUniforms() {
+    using namespace BineShaderMods::Descriptors;
+    Reset();
+    VkPhysicalDeviceDescriptorBufferPropertiesEXT properties{};
+    properties.sampledImageDescriptorSize = 16;
+    properties.uniformBufferDescriptorSize = 16;
+    NoteDescriptorSizes(properties);
+
+    const VkDevice device = Handle<VkDevice>(1);
+    const VkBuffer desc_buf = Handle<VkBuffer>(0x9100);
+    const VkBuffer ubo_buf = Handle<VkBuffer>(0x9200);
+    const VkDeviceMemory memory = Handle<VkDeviceMemory>(0x9300);
+    const VkDescriptorSetLayout set_layout0 = Handle<VkDescriptorSetLayout>(0x9400);
+    const VkDescriptorSetLayout set_layout1 = Handle<VkDescriptorSetLayout>(0x9401);
+    const VkPipelineLayout pipe_layout0 = Handle<VkPipelineLayout>(0x9500);
+    const VkPipelineLayout pipe_layout1 = Handle<VkPipelineLayout>(0x9501);
+    const VkCommandBuffer cmd = Handle<VkCommandBuffer>(0x9600);
+    const VkImageView view_a = Handle<VkImageView>(0x9700);
+    const VkImageView view_b = Handle<VkImageView>(0x9701);
+
+    VkBufferCreateInfo desc_ci{};
+    desc_ci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    desc_ci.size = 4096;
+    desc_ci.usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT;
+    NoteBuffer(device, desc_buf, &desc_ci);
+    NoteBufferAddress(desc_buf, Address(0x100000));
+    NoteBufferMemory(desc_buf, memory, 0);
+
+    VkBufferCreateInfo ubo_ci{};
+    ubo_ci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    ubo_ci.size = 1024;
+    ubo_ci.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    NoteBuffer(device, ubo_buf, &ubo_ci);
+    NoteBufferAddress(ubo_buf, Address(0x200000));
+
+    std::vector<unsigned char> mapped(4096, 0);
+    NoteMemoryMap(memory, mapped.data(), 0, mapped.size());
+
+    // 1. ForgetImageView invalidates only the destroyed view's descriptor hash.
+    mapped[0] = 0xAA;
+    mapped[16] = 0xBB;
+    NoteDescriptor(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, mapped.data(), 16, view_a,
+                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    NoteDescriptor(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, mapped.data() + 16, 16, view_b,
+                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    VkImageView resolved_view = VK_NULL_HANDLE;
+    VkImageLayout resolved_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    CHECK(ResolveDescriptor(mapped.data(), 16, &resolved_view, &resolved_layout) &&
+          resolved_view == view_a);
+    ForgetImageView(device, view_a);
+    CHECK(!ResolveDescriptor(mapped.data(), 16, &resolved_view, &resolved_layout));
+    CHECK(ResolveDescriptor(mapped.data() + 16, 16, &resolved_view, &resolved_layout) &&
+          resolved_view == view_b);
+
+    // 2. GPL multi-layout: binding set 0 with pipe_layout0 and set 1 with pipe_layout1 keeps set 0.
+    //    Also test uniform buffer descriptor resolution at set 1, binding 0.
+    const VkDescriptorSetLayoutBinding b0{0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1,
+                                           VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    const VkDescriptorSetLayoutBinding b1{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
+                                           VK_SHADER_STAGE_VERTEX_BIT, nullptr};
+    VkDescriptorSetLayoutCreateInfo lci0{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                         nullptr,
+                                         VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT,
+                                         1, &b0};
+    VkDescriptorSetLayoutCreateInfo lci1{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                         nullptr,
+                                         VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT,
+                                         1, &b1};
+    NoteDescriptorSetLayout(device, set_layout0, &lci0);
+    NoteDescriptorSetLayout(device, set_layout1, &lci1);
+    NoteSetLayoutBindingOffset(set_layout0, 0, 0);
+    NoteSetLayoutBindingOffset(set_layout1, 0, 0);
+
+    const VkDescriptorSetLayout layouts0[1] = {set_layout0};
+    const VkDescriptorSetLayout layouts1[2] = {set_layout0, set_layout1};
+    VkPipelineLayoutCreateInfo pci0{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr,
+                                    VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT, 1,
+                                    layouts0, 0, nullptr};
+    VkPipelineLayoutCreateInfo pci1{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr,
+                                    VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT, 2,
+                                    layouts1, 0, nullptr};
+    NotePipelineLayout(device, pipe_layout0, &pci0);
+    NotePipelineLayout(device, pipe_layout1, &pci1);
+
+    mapped[32] = 0xCC;
+    NoteUniformDescriptor(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, mapped.data() + 32, 16,
+                          Address(0x200100), 256);
+
+    BeginCommandBuffer(cmd);
+    const VkDescriptorBufferBindingInfoEXT buf_bind{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT, nullptr, Address(0x100000),
+        VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT};
+    BindDescriptorBuffers(cmd, 1, &buf_bind);
+    const uint32_t buf_idx = 0;
+    const VkDeviceSize off0 = 16; // view_b
+    const VkDeviceSize off1 = 32; // uniform
+    SetDescriptorBufferOffsets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_layout0, 0, 1, &buf_idx,
+                               &off0);
+    SetDescriptorBufferOffsets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_layout1, 1, 1, &buf_idx,
+                               &off1);
+
+    std::vector<BoundImage> imgs;
+    DescriptorBufferImages(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_layout1, &imgs);
+    CHECK(imgs.size() == 1 && imgs[0].view == view_b && imgs[0].set == 0);
+
+    std::vector<BoundUniform> ubo_out;
+    DescriptorBufferUniforms(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_layout1, &ubo_out);
+    CHECK(ubo_out.size() == 1 && ubo_out[0].buffer == ubo_buf && ubo_out[0].offset == 0x100 &&
+          ubo_out[0].range == 256 && ubo_out[0].set == 1 && ubo_out[0].binding == 0);
+
+    Reset();
+    std::printf("descriptor_buffer ForgetImageView + GPL + UBO: OK\n");
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -971,6 +1086,9 @@ int main() {
         return result;
     }
     if (const int result = TestPushConstantBindless(); result != 0) {
+        return result;
+    }
+    if (const int result = TestForgetImageViewAndGplAndUniforms(); result != 0) {
         return result;
     }
     if (const int result = TestTrackerLive(); result != 0) {

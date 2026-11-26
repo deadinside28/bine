@@ -109,6 +109,11 @@ void ForgetPipelineLayout(VkPipelineLayout pipeline_layout);
 /// The bytes of one descriptor as vkGetDescriptorEXT wrote them and the image they encode.
 void NoteDescriptor(VkDescriptorType type, const void* bytes, size_t size, VkImageView view,
                     VkImageLayout layout);
+/// The bytes of one uniform-buffer descriptor as vkGetDescriptorEXT wrote them and its GPU VA.
+void NoteUniformDescriptor(VkDescriptorType type, const void* bytes, size_t size,
+                           VkDeviceAddress address, VkDeviceSize range);
+/// Removes any cached descriptor entries referencing `view` (vkDestroyImageView).
+void ForgetImageView(VkDevice device, VkImageView view);
 bool ResolveDescriptor(const void* bytes, size_t size, VkImageView* view, VkImageLayout* layout);
 
 void BeginCommandBuffer(VkCommandBuffer command_buffer);
@@ -142,6 +147,19 @@ struct BoundImage {
 /// VK_DESCRIPTOR_TYPE_MUTABLE_EXT bindings whose list allows images are both resolved.
 void DescriptorBufferImages(VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point,
                             VkPipelineLayout layout, std::vector<BoundImage>* images);
+
+/// One uniform buffer resolved from the descriptor buffers bound at `bind_point`.
+struct BoundUniform {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceSize offset = 0;
+    VkDeviceSize range = 0;
+    uint32_t set = 0;
+    uint32_t binding = 0;
+};
+
+/// Resolves uniform-buffer descriptors from the descriptor-buffer sets bound for `bind_point`.
+void DescriptorBufferUniforms(VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point,
+                              VkPipelineLayout layout, std::vector<BoundUniform>* uniforms);
 
 /// BINE_DESC_BUFFER_STATS=1 diagnostics: a one-line counter block of the descriptor-buffer path
 /// (plus the first unique compute-miss push dwords and mutable bindings) written through Log().

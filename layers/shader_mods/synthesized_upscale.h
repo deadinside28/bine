@@ -42,6 +42,7 @@
 #include <vulkan/vulkan.h>
 
 #include "bine/frame_pipeline_sdk.h"
+#include "descriptor_buffer_tracker.h"
 #include "shader_frames.h"
 
 namespace BineShaderMods::FramePipeline::Synthesized {
@@ -200,6 +201,9 @@ void NoteCmdUpdateBuffer(VkDevice device, VkBuffer buffer, VkDeviceSize offset, 
 void NoteDescriptorWrites(VkDevice device, uint32_t count, const VkWriteDescriptorSet* writes);
 void NoteUniformTemplate(VkDevice device, VkDescriptorSet set, uint32_t binding, uint32_t first,
                          uint32_t count, VkDescriptorType type, const void* data, size_t stride);
+void NoteUniformTemplateBatch(VkDevice device, VkDescriptorSet set,
+                              const Descriptors::UpdateTemplateEntry* entries, size_t entry_count,
+                              const void* data);
 void RemoveUniformRange(VkDescriptorSet set, uint32_t binding, uint32_t first, uint32_t count);
 void CopyUniformSets(VkDevice device, uint32_t count, const VkCopyDescriptorSet* copies);
 void ForgetDescriptorSet(VkDescriptorSet set);
