@@ -25,8 +25,10 @@
 #include "capture/binecap.h"
 #include "capture/btrace.h"
 #include "capture/image_diff.h"
+#ifdef BINE_HAS_PS4_FRONTEND
 #include "gcn/sharps.h"
 #include "shader/v2/pipeline.h"
+#endif
 
 #ifdef BB_HAVE_SPIRV_TOOLS
 #include <spirv-tools/libspirv.h>
@@ -36,9 +38,11 @@ namespace {
 
 namespace Cap = BineCap;
 namespace Trace = BineTrace;
+#ifdef BINE_HAS_PS4_FRONTEND
 using GcnV2::Ps4Abi::CameraLayout;
 using GcnV2::Ps4Abi::MotionPlan;
 using GcnV2::Ps4Abi::UpscaleHints;
+#endif
 
 int failures = 0;
 
@@ -129,6 +133,7 @@ void PrintImages(const std::vector<Trace::ReferenceImage>& images) {
     }
 }
 
+#ifdef BINE_HAS_PS4_FRONTEND
 GcnV2::Spirv::Stage V2Stage(Cap::Stage stage) {
     using Stage = GcnV2::Spirv::Stage;
     switch (stage) {
@@ -306,6 +311,7 @@ Compiled Compile(const Cap::Record& record) {
     }
     return out;
 }
+#endif // BINE_HAS_PS4_FRONTEND
 
 void PrintRecord(const Cap::Record& record, size_t index) {
     u32 buffers = 0, images = 0, samplers = 0;
@@ -338,6 +344,7 @@ void PrintRecord(const Cap::Record& record, size_t index) {
                 images, samplers, record.constants.size(), constant_bytes, mrts);
 }
 
+#ifdef BINE_HAS_PS4_FRONTEND
 void PrintPlan(const Compiled& compiled) {
     const auto& plan = compiled.translation;
     std::printf("     motion: camera=%s valid=%d slot=%u offset=%u projection=%u+%u "
@@ -376,12 +383,22 @@ void CompileAndPrint(const Cap::Record& record, size_t index) {
     PrintPlan(compiled);
 }
 
-int CompileAll(const Cap::File& file) {
+int CompileAll(const Cap::File& file, bool allow_without_frontend = false) {
+    (void)allow_without_frontend;
     for (size_t i = 0; i < file.records.size(); ++i) {
         CompileAndPrint(file.records[i], i);
     }
     return failures == 0 ? 0 : 1;
 }
+#else
+int CompileAll(const Cap::File& file, bool allow_without_frontend = false) {
+    for (size_t i = 0; i < file.records.size(); ++i) {
+        PrintRecord(file.records[i], i);
+        std::printf("     compile: skipped (built without PS4 GCN frontend)\n");
+    }
+    return allow_without_frontend ? 0 : 1;
+}
+#endif
 
 int Inspect(const std::string& path) {
     Container container;
@@ -432,7 +449,7 @@ int Inspect(const std::string& path) {
     }
     PrintImages(trace.images);
     std::printf("  shaders: records=%zu\n", trace.shaders.records.size());
-    return CompileAll(trace.shaders);
+    return CompileAll(trace.shaders, true);
 }
 
 int CompileFile(const std::string& path) {
@@ -465,7 +482,7 @@ int CompileFile(const std::string& path) {
     }
     PrintImages(trace.images);
     std::printf("  shaders: records=%zu\n", trace.shaders.records.size());
-    return CompileAll(trace.shaders);
+    return CompileAll(trace.shaders, true);
 }
 
 bool SameRecord(const Cap::Record& a, const Cap::Record& b, std::string& what) {
@@ -506,6 +523,7 @@ int DiffShaders(const Cap::File& a, const Cap::File& b) {
             ++failures;
             continue;
         }
+#ifdef BINE_HAS_PS4_FRONTEND
         const Compiled left = Compile(a.records[i]);
         const Compiled right = Compile(b.records[i]);
         if (left.translation.ok != right.translation.ok ||
@@ -536,6 +554,9 @@ int DiffShaders(const Cap::File& a, const Cap::File& b) {
         } else {
             std::printf("[%zu] identical refusal (%s)\n", i, left.translation.reason.c_str());
         }
+#else
+        std::printf("[%zu] capture identical (GCN compile skipped without PS4 frontend)\n", i);
+#endif
     }
     return failures == 0 ? 0 : 1;
 }

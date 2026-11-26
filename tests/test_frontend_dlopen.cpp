@@ -5,8 +5,11 @@
 #include <cstring>
 
 #include "bine/frontend.h"
+#include "bine/shader_frontend_abi.h"
 #include "shim/bine_frontend_loader.h"
 #include "shim/bine_host_bridge.h"
+
+extern "C" const BineShaderCoreApi* bine_shader_core_get_api(void);
 
 namespace {
 
@@ -21,7 +24,7 @@ void Check(bool cond, const char* msg) {
 
 int main(int argc, char** argv) {
     const char* path = (argc > 1 && argv[1] && *argv[1]) ? argv[1] : BINE_PS4_MODULE_PATH;
-    const BineCoreApi* core_api = BineHost::CoreApi();
+    const BineCoreApi* core_api = BineHost::EnsureStandaloneCoreApi(bine_shader_core_get_api());
     Check(core_api != nullptr, "BineHost::CoreApi() must be populated");
     Check(core_api->shader_core_api != nullptr, "BineCoreApi::shader_core_api must be non-null");
 
