@@ -36,9 +36,9 @@ namespace {
 
 namespace Cap = BineCap;
 namespace Trace = BineTrace;
-using GcnV2::Plan::CameraLayout;
-using GcnV2::Plan::MotionPlan;
-using GcnV2::Plan::UpscaleHints;
+using GcnV2::Ps4Abi::CameraLayout;
+using GcnV2::Ps4Abi::MotionPlan;
+using GcnV2::Ps4Abi::UpscaleHints;
 
 int failures = 0;
 
@@ -342,7 +342,7 @@ void PrintPlan(const Compiled& compiled) {
     const auto& plan = compiled.translation;
     std::printf("     motion: camera=%s valid=%d slot=%u offset=%u projection=%u+%u "
                 "bones=%d(%u+%u/%u) instance=%d(%u+%u/%u/4x4=%d) procedural=%d\n",
-                GcnV2::Plan::CameraLayoutName(plan.motion.camera_layout),
+                GcnV2::Ps4Abi::CameraLayoutName(plan.motion.camera_layout),
                 plan.motion.Valid() ? 1 : 0, plan.motion.camera_slot, plan.motion.camera_offset,
                 plan.motion.projection_slot, plan.motion.projection_offset,
                 plan.motion.has_bone_palette ? 1 : 0, plan.motion.bone_slot,
@@ -352,8 +352,8 @@ void PrintPlan(const Compiled& compiled) {
                 plan.motion.instance_4x4 ? 1 : 0, plan.motion.has_procedural_vertex_offset ? 1 : 0);
     std::printf("     upscale: vs_role=%s ps_class=%s screen_sampling=%u surface_images=%u "
                 "surface_samplers=%u\n",
-                GcnV2::Plan::VsRoleName(plan.upscale.vs_role),
-                GcnV2::Plan::PsMaterialClassName(plan.upscale.ps_class),
+                GcnV2::Ps4Abi::VsRoleName(plan.upscale.vs_role),
+                GcnV2::Ps4Abi::PsMaterialClassName(plan.upscale.ps_class),
                 plan.upscale.screen_sampling, MaskBits(plan.upscale.surface_uv_mask),
                 MaskBits(plan.upscale.sampler_surface_mask));
 }

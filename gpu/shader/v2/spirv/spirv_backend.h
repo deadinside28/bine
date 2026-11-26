@@ -13,11 +13,14 @@
 
 namespace GcnV2::Spirv {
 
+#ifndef BINE_GCNV2_SPIRV_ERROR_DEFINED
+#define BINE_GCNV2_SPIRV_ERROR_DEFINED 1
 struct Error {
     std::string reason;
     std::string detail;
     bool uses_flat_ud = false;
 };
+#endif
 
 [[nodiscard]] bool GenerateNeutral(const Ir::Program& program, const Cfg::Program& cfg,
                                    const Cfg::Dominators& dominators, const Cfg::Tree& tree,
