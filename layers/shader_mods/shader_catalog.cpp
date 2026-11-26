@@ -21,7 +21,9 @@
 #include <unordered_set>
 #include <unordered_map>
 #include <string>
+#include <shared_mutex>
 #include <mutex>
+#include <memory>
 #include <cstring>
 #include <cstdlib>
 #include <cstdio>
@@ -51,9 +53,32 @@ struct PipelineRecord {
     int32_t scissor[4] = {0, 0, 0, 0};
     bool dynamic_viewport = false;
     bool dynamic_scissor = false;
+    std::shared_ptr<const PipelineSnapshot> snapshot;
 };
 
-std::mutex mutex;
+std::shared_ptr<const PipelineSnapshot> BuildSnapshot(const PipelineRecord& rec) {
+    auto snap = std::make_shared<PipelineSnapshot>(PipelineSnapshot{
+        .id = rec.id,
+        .compute = rec.compute,
+        .ray_tracing = rec.ray_tracing,
+        .layout = rec.layout,
+        .local_size = {rec.local_size[0], rec.local_size[1], rec.local_size[2]},
+        .stages = rec.stages,
+        .library_stages = rec.library_stages,
+        .all_stages = rec.all,
+        .facts = rec.facts,
+        .viewport_known = rec.viewport_known,
+        .viewport = {rec.viewport[0], rec.viewport[1], rec.viewport[2], rec.viewport[3]},
+        .scissor_known = rec.scissor_known,
+        .scissor = {rec.scissor[0], rec.scissor[1], rec.scissor[2], rec.scissor[3]},
+        .dynamic_viewport = rec.dynamic_viewport,
+        .dynamic_scissor = rec.dynamic_scissor,
+    });
+    snap->facts.frame = nullptr;
+    return snap;
+}
+
+std::shared_mutex mutex;
 std::unordered_set<uint64_t> written;
 std::unordered_map<uint64_t, ModuleInfo> infos;
 std::unordered_map<uint64_t, std::string> earlier_names;
@@ -781,6 +806,7 @@ void NotePipelines(uint32_t count, const VkGraphicsPipelineCreateInfo* infos,
             record.dynamic_viewport = record.dynamic_viewport || library.dynamic_viewport;
             record.dynamic_scissor = record.dynamic_scissor || library.dynamic_scissor;
         }
+        record.snapshot = BuildSnapshot(record);
         pipelines[pipelines_created[i]] = std::move(record);
     }
 }
@@ -819,6 +845,7 @@ void NotePipelines(uint32_t count, const VkComputePipelineCreateInfo* infos,
         record.stages = stages;
         record.all = stages;
         record.facts = facts;
+        record.snapshot = BuildSnapshot(record);
         pipelines[pipelines_created[i]] = std::move(record);
     }
 }
@@ -855,6 +882,7 @@ void NotePipelines(uint32_t count, const VkRayTracingPipelineCreateInfoKHR* info
         record.library_stages = library_stages;
         record.all = std::move(all);
         record.facts = std::move(facts);
+        record.snapshot = BuildSnapshot(record);
         pipelines[pipelines_created[i]] = std::move(record);
     }
 }
@@ -878,7 +906,7 @@ bool LookupRenderPass(VkRenderPass pass, uint32_t subpass, RenderPassFacts* fact
     if (!TrackingEnabled() || pass == VK_NULL_HANDLE || facts == nullptr) {
         return false;
     }
-    std::scoped_lock guard{mutex};
+    std::shared_lock guard{mutex};
     const auto it = render_passes.find(pass);
     if (it == render_passes.end() || it->second.empty()) {
         return false;
@@ -891,10 +919,14 @@ bool LookupPipeline(VkPipeline pipeline, PipelineSnapshot* snapshot) {
     if (!TrackingEnabled() || pipeline == VK_NULL_HANDLE || snapshot == nullptr) {
         return false;
     }
-    std::scoped_lock guard{mutex};
+    std::shared_lock guard{mutex};
     const auto it = pipelines.find(pipeline);
     if (it == pipelines.end()) {
         return false;
+    }
+    if (it->second.snapshot != nullptr) {
+        *snapshot = *it->second.snapshot;
+        return true;
     }
     const PipelineRecord& rec = it->second;
     *snapshot = PipelineSnapshot{
@@ -916,6 +948,15 @@ bool LookupPipeline(VkPipeline pipeline, PipelineSnapshot* snapshot) {
     };
     snapshot->facts.frame = nullptr;
     return true;
+}
+
+std::shared_ptr<const PipelineSnapshot> LookupPipelineShared(VkPipeline pipeline) {
+    if (!TrackingEnabled() || pipeline == VK_NULL_HANDLE) {
+        return nullptr;
+    }
+    std::shared_lock guard{mutex};
+    const auto it = pipelines.find(pipeline);
+    return it != pipelines.end() ? it->second.snapshot : nullptr;
 }
 
 std::vector<RoleVerdict> ClassifyStages(const std::vector<StageRef>& stages,

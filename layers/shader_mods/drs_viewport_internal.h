@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -57,6 +58,7 @@ struct InternalImage {
 struct InternalPair {
     InternalImage color;
     InternalImage depth;
+    InternalImage display_staging;
 };
 
 struct RetiredImage {
@@ -85,6 +87,7 @@ struct DeviceInternalPool {
     DeviceCleanupFns fns;
     InternalPair slots[kInternalSlots]{};
     std::vector<RetiredImage> retired;
+    std::unordered_map<uint32_t, VkFormatProperties> format_props;
     uint32_t slot_cursor = 0;
     uint64_t generation = 0;
 };
@@ -228,6 +231,8 @@ struct CommandState {
     std::vector<VkRect2D> app_scissors_with_count;
     bool scissor_with_count_ext = false;
     bool vp_sc_dirty = true;
+    bool ds_had_drs_scene_cached = false;
+    bool bound_pipe_skip_non_drs = false;
     uint32_t pass_display_w = 0;
     uint32_t pass_display_h = 0;
     uint32_t pass_render_w = 0;
@@ -312,8 +317,18 @@ struct DeviceFrameState {
     std::vector<Frames::FrameUniform> last_scene_uniforms;
 };
 
-struct GlobalState {
+constexpr size_t kDrsCmdShardCount = 64;
+
+struct alignas(64) DrsCmdShard {
     std::mutex mutex;
+    std::unordered_map<VkCommandBuffer, std::unique_ptr<CommandState>> commands;
+};
+
+struct GlobalState {
+    std::shared_mutex mutex;
+    std::mutex pool_mutex;
+    DrsCmdShard cmd_shards[kDrsCmdShardCount];
+    std::atomic<uint64_t> cmd_epoch{1};
     std::unordered_map<VkDevice, DeviceInternalPool> devices;
     std::unordered_map<VkDevice, DeviceFrameState> device_frames;
     std::unordered_map<VkImage, ImageExtent> images;
@@ -323,7 +338,6 @@ struct GlobalState {
         drs_module_cache;
     std::unordered_map<VkPipeline, GraphicsPipelineRecord> graphics_pipelines;
     std::unordered_map<VkPipeline, ComputePipelineRecord> compute_pipelines;
-    std::unordered_map<VkCommandBuffer, CommandState> commands;
     std::unordered_map<VkCommandPool, std::unordered_set<VkCommandBuffer>> command_pool_buffers;
     std::unordered_map<VkImage, VkImageLayout> image_layouts;
 
@@ -332,6 +346,9 @@ struct GlobalState {
     mutable uint32_t last_swapchain_w = 0;
     mutable uint32_t last_swapchain_h = 0;
 };
+
+CommandState* LockCommandState(GlobalState& state, VkCommandBuffer cmd,
+                               std::unique_lock<std::mutex>* guard, bool create_if_missing);
 
 struct PassEntryInputs {
     std::vector<Frames::FrameImage> color_targets;
@@ -359,10 +376,13 @@ extern thread_local bool in_pre_ui_insertion;
 // Format, extent, and geometry helpers (defined in drs_pass_common.cpp).
 bool IsSdrDisplayFormat(VkFormat format);
 bool SupportsStorageAugment(VkFormat format);
+bool IsCompressibleDrsColorFormat(VkFormat format);
+bool IsFinalSceneColorFormat(VkFormat format);
 bool IsSupportedUpscalerColorFormat(VkFormat format);
 bool IsSupportedUpscalerDepthFormat(VkFormat format);
 bool IsPowerOfTwoExtent(uint32_t value);
 bool IsImageEligibleForDrsLocked(const GlobalState& state, VkImage image, bool is_depth);
+bool IsImageEligibleForStorageOutputLocked(const GlobalState& state, VkImage image);
 bool IsImageEligibleForBlitDrsLocked(const GlobalState& state, VkImage image);
 bool HasMatchingEligibleSceneColorImageLocked(const GlobalState& state, VkDevice device,
                                               uint32_t target_w, uint32_t target_h);
@@ -385,9 +405,12 @@ VkViewport ScaleViewport(const VkViewport& vp, float scale_x, float scale_y, flo
 // Internal target pool (defined in drs_target_pool.cpp).
 DeviceCleanupFns CaptureDeviceFns(VkDevice device);
 void EnsureDevicePoolLocked(GlobalState& state, VkDevice device);
+bool FormatSupportsBlitLocked(GlobalState& state, VkDevice device, VkFormat format, bool need_src,
+                              bool need_dst);
 void DestroyInternalImage(const DeviceCleanupFns& fns, InternalImage* img);
 bool AcquireCroppedPair(VkDevice device, uint32_t render_w, uint32_t render_h,
-                        VkFormat color_format, VkFormat depth_format, InternalPair* out_pair);
+                        uint32_t display_w, uint32_t display_h, VkFormat color_format,
+                        VkFormat depth_format, bool need_display_staging, InternalPair* out_pair);
 void DestroyDevicePoolResources(DeviceInternalPool& pool);
 
 // Pipeline & shader variant cache (defined in drs_pipeline_cache.cpp).

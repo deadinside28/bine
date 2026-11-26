@@ -30,8 +30,11 @@
 #include "implicit_profile.h"
 #include "hot_reload.h"
 #include "hidden_extensions.h"
+#include "frame_plugin_host.h"
 #include "drs_viewport.h"
 #include "descriptor_buffer_tracker.h"
+#include "overlay_model.h"
+#include "overlay_render.h"
 
 #include <xxhash.h>
 #include <vulkan/vulkan.h>
@@ -49,6 +52,8 @@
 #include <cstdlib>
 #include <cstdio>
 #include <atomic>
+#include <memory>
+#include <shared_mutex>
 
 #if defined(_WIN32)
 #define BINE_EXPORT extern "C" __declspec(dllexport)
@@ -81,17 +86,26 @@ struct InstanceData {
     PFN_vkGetPhysicalDeviceFeatures2 get_features2 = nullptr;
 };
 
-std::mutex lock;
+std::shared_mutex lock;
+std::mutex dump_lock;
+std::atomic<uint64_t> device_map_epoch{1};
 // Per-dispatch-key state indexed by manifest entry slot (0 = explicit VK_LAYER_BINE_shader_mods,
 // 1 = implicit VK_LAYER_BINE_implicit via its own vkGet*ProcAddr exports). Keeping explicit and
 // implicit dispatch tables in separate slots means even if the loader sandwiches another layer
 // between both insertions (explicit -> layer_B -> implicit -> driver), calls arriving from layer_B
 // into slot 1 always forward down slot 1's chain instead of looping back into slot 0.
 std::unordered_map<void*, InstanceData> instances[kLayerSlotCount];
-std::unordered_map<void*, DeviceData> devices[kLayerSlotCount];
+std::unordered_map<void*, std::unique_ptr<DeviceData>> devices[kLayerSlotCount];
 std::unordered_set<std::string> dumped; // dump file names written
 thread_local int instance_create_depth = 0;
 thread_local int device_create_depth = 0;
+
+struct DeviceTlsCache {
+    void* key = nullptr;
+    DeviceData* ptr = nullptr;
+    uint64_t epoch = 0;
+};
+thread_local DeviceTlsCache cached_device;
 
 struct DepthGuard {
     int& depth;
@@ -136,12 +150,19 @@ std::string FileName(uint64_t hash) {
 } // namespace
 
 DeviceData& Device(const void* handle) {
-    std::scoped_lock guard{lock};
     void* const key = Key(handle);
+    const uint64_t epoch = device_map_epoch.load(std::memory_order_acquire);
+    if (cached_device.epoch == epoch && cached_device.key == key &&
+        cached_device.ptr != nullptr) {
+        return *cached_device.ptr;
+    }
+    std::shared_lock guard{lock};
+    const uint64_t cur_epoch = device_map_epoch.load(std::memory_order_acquire);
     for (size_t slot = 0; slot < kLayerSlotCount; ++slot) {
         const auto it = devices[slot].find(key);
         if (it != devices[slot].end()) {
-            return it->second;
+            cached_device = DeviceTlsCache{key, it->second.get(), cur_epoch};
+            return *it->second;
         }
     }
     static DeviceData none; // a lookup during/after teardown: callers check the pointers
@@ -200,7 +221,7 @@ void Dump(const std::string& file_name, const void* code, size_t size) {
         return;
     }
     {
-        std::scoped_lock guard{lock};
+        std::scoped_lock guard{dump_lock};
         if (!dumped.insert(file_name).second) {
             return;
         }
@@ -1417,8 +1438,11 @@ VKAPI_ATTR void VKAPI_CALL GetDeviceQueue(VkDevice device, uint32_t queue_family
     if (Device(device).get_device_queue != nullptr) {
         Device(device).get_device_queue(device, queue_family_index, queue_index, queue);
     }
-    if (queue != nullptr && *queue != VK_NULL_HANDLE && SwapchainUpscale::Active()) {
-        SwapchainUpscale::NoteQueue(*queue, queue_family_index);
+    if (queue != nullptr && *queue != VK_NULL_HANDLE) {
+        Overlay::NoteQueue(*queue, device, queue_family_index);
+        if (SwapchainUpscale::Active()) {
+            SwapchainUpscale::NoteQueue(*queue, queue_family_index);
+        }
     }
 }
 
@@ -1427,9 +1451,11 @@ VKAPI_ATTR void VKAPI_CALL GetDeviceQueue2(VkDevice device, const VkDeviceQueueI
     if (Device(device).get_device_queue2 != nullptr) {
         Device(device).get_device_queue2(device, queue_info, queue);
     }
-    if (queue != nullptr && *queue != VK_NULL_HANDLE && queue_info != nullptr &&
-        SwapchainUpscale::Active()) {
-        SwapchainUpscale::NoteQueue(*queue, queue_info->queueFamilyIndex);
+    if (queue != nullptr && *queue != VK_NULL_HANDLE && queue_info != nullptr) {
+        Overlay::NoteQueue(*queue, device, queue_info->queueFamilyIndex);
+        if (SwapchainUpscale::Active()) {
+            SwapchainUpscale::NoteQueue(*queue, queue_info->queueFamilyIndex);
+        }
     }
 }
 
@@ -1438,17 +1464,31 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice device,
                                                   const VkAllocationCallbacks* allocator,
                                                   VkSwapchainKHR* swapchain) {
     if (SwapchainUpscale::Active()) {
-        return SwapchainUpscale::CreateSwapchainKHR(device, info, allocator, swapchain);
+        const VkResult result =
+            SwapchainUpscale::CreateSwapchainKHR(device, info, allocator, swapchain);
+        if (result == VK_SUCCESS && info != nullptr && DrsViewport::Active()) {
+            DrsViewport::NoteSwapchain(device, info->imageExtent.width, info->imageExtent.height);
+        }
+        return result;
     }
     const VkResult result = Device(device).create_swapchain(device, info, allocator, swapchain);
-    if (result == VK_SUCCESS && Frames::Enabled()) {
-        Frames::NoteSwapchain(*swapchain, info);
+    if (result == VK_SUCCESS) {
+        if (Frames::Enabled()) {
+            Frames::NoteSwapchain(*swapchain, info);
+        }
+        Overlay::NoteSwapchain(device, info, *swapchain);
+        if (info != nullptr && DrsViewport::Active()) {
+            DrsViewport::NoteSwapchain(device, info->imageExtent.width, info->imageExtent.height);
+        }
     }
     return result;
 }
 
 VKAPI_ATTR void VKAPI_CALL DestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapchain,
                                                const VkAllocationCallbacks* allocator) {
+    // Overlay views/framebuffers/semaphores point at the app's swapchain images: destroy them
+    // while the images are still alive, before SwapchainUpscale tears the real swapchain down.
+    Overlay::ForgetSwapchain(device, swapchain);
     if (SwapchainUpscale::Active()) {
         SwapchainUpscale::DestroySwapchainKHR(device, swapchain, allocator);
         return;
@@ -1465,8 +1505,11 @@ VKAPI_ATTR VkResult VKAPI_CALL GetSwapchainImagesKHR(VkDevice device, VkSwapchai
         return SwapchainUpscale::GetSwapchainImagesKHR(device, swapchain, count, images);
     }
     const VkResult result = Device(device).get_swapchain_images(device, swapchain, count, images);
-    if (result == VK_SUCCESS && images != nullptr && count != nullptr && Frames::Enabled()) {
-        Frames::NoteSwapchainImages(swapchain, *count, images);
+    if (result == VK_SUCCESS && images != nullptr && count != nullptr) {
+        if (Frames::Enabled()) {
+            Frames::NoteSwapchainImages(swapchain, *count, images);
+        }
+        Overlay::NoteSwapchainImages(swapchain, *count, images);
     }
     return result;
 }
@@ -2383,7 +2426,7 @@ VKAPI_ATTR VkResult VKAPI_CALL QueuePresent(VkQueue queue, const VkPresentInfoKH
         }
         return result;
     }
-    const VkResult result = data.queue_present(queue, info);
+    const VkResult result = Overlay::Present(queue, info, data.queue_present);
     if (Frames::Enabled()) {
         Frames::Present();
     }
@@ -2424,10 +2467,10 @@ template <size_t Slot>
 PFN_vkVoidFunction ResolveGdpa(VkDevice device, const char* name) {
     PFN_vkGetDeviceProcAddr next = nullptr;
     {
-        std::scoped_lock guard{lock};
+        std::shared_lock guard{lock};
         const auto it = devices[Slot].find(Key(device));
         if (it != devices[Slot].end()) {
-            next = it->second.next_gdpa;
+            next = it->second->next_gdpa;
         }
     }
     if (next == nullptr) {
@@ -2527,6 +2570,8 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo* info,
     if (result != VK_SUCCESS) {
         return result;
     }
+    // The Insert menu can change the frame plugin at runtime; resetting it is the layer's own job.
+    Overlay::SetPluginResetHook(&FramePipeline::ResetPlugin);
     // The functions are taken through the next layer as a real dispatch so any layer below this
     // insertion is part of the chain.
     const auto forward = [&](const char* name) {
@@ -2643,8 +2688,9 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical,
         // Passthrough (or nested copy under duplicate insertion): only track vkDestroyDevice so
         // the per-slot dispatch entry is released cleanly on teardown.
         data.destroy = reinterpret_cast<PFN_vkDestroyDevice>(get("vkDestroyDevice"));
-        std::scoped_lock guard{lock};
-        devices[Slot][Key(*device)] = std::move(data);
+        std::unique_lock guard{lock};
+        devices[Slot][Key(*device)] = std::make_unique<DeviceData>(std::move(data));
+        device_map_epoch.fetch_add(1, std::memory_order_acq_rel);
         return VK_SUCCESS;
     }
     // Pick a queue family that can actually take the frame plugin's commands: the first created
@@ -2707,8 +2753,11 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical,
     } else if (queue_flags == 0 && data.get_device_queue != nullptr) {
         data.get_device_queue(*device, queue_family, 0, &data.queue);
     }
-    if (data.queue != VK_NULL_HANDLE && SwapchainUpscale::Active()) {
-        SwapchainUpscale::NoteQueue(data.queue, queue_family);
+    if (data.queue != VK_NULL_HANDLE) {
+        Overlay::NoteQueue(data.queue, *device, queue_family);
+        if (SwapchainUpscale::Active()) {
+            SwapchainUpscale::NoteQueue(data.queue, queue_family);
+        }
     }
     data.destroy = reinterpret_cast<PFN_vkDestroyDevice>(get("vkDestroyDevice"));
     data.create_shader_module = reinterpret_cast<PFN_vkCreateShaderModule>(get("vkCreateShaderModule"));
@@ -3124,8 +3173,9 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical,
         data.queue_submit2_khr =
             reinterpret_cast<PFN_vkQueueSubmit2KHR>(data.queue_submit2);
     }
-    std::scoped_lock guard{lock};
-    devices[Slot][Key(*device)] = std::move(data);
+    std::unique_lock guard{lock};
+    devices[Slot][Key(*device)] = std::make_unique<DeviceData>(std::move(data));
+    device_map_epoch.fetch_add(1, std::memory_order_acq_rel);
     return VK_SUCCESS;
 }
 
@@ -3139,10 +3189,10 @@ VKAPI_ATTR void VKAPI_CALL DestroyDevice(VkDevice device, const VkAllocationCall
     bool last_device = false;
     void* const key = Key(device);
     {
-        std::scoped_lock guard{lock};
+        std::shared_lock guard{lock};
         const auto it = devices[Slot].find(key);
         if (it != devices[Slot].end()) {
-            destroy = it->second.destroy;
+            destroy = it->second->destroy;
         }
         device_gone = true;
         for (size_t s = 0; s < kLayerSlotCount; ++s) {
@@ -3156,12 +3206,14 @@ VKAPI_ATTR void VKAPI_CALL DestroyDevice(VkDevice device, const VkAllocationCall
         // before erasing devices[Slot][key] so Device(device) stays resolvable while internal
         // Vulkan resources are destroyed.
         Descriptors::PrintStats();
+        Overlay::ForgetDevice(device);
         DrsViewport::ForgetDevice(device);
         Frames::ForgetDevice(device);
         Descriptors::ForgetDevice(device);
     }
     {
-        std::scoped_lock guard{lock};
+        std::unique_lock guard{lock};
+        device_map_epoch.fetch_add(1, std::memory_order_acq_rel);
         devices[Slot].erase(key);
         last_device = true;
         for (size_t s = 0; s < kLayerSlotCount; ++s) {
@@ -3179,6 +3231,15 @@ VKAPI_ATTR void VKAPI_CALL DestroyDevice(VkDevice device, const VkAllocationCall
     if (destroy != nullptr) {
         destroy(device, allocator);
     }
+}
+
+/// Commands the Insert menu needs even when frame capture is off: it has to see the swapchain and
+/// own vkQueuePresentKHR to draw over the presented image. They stay cheap wrappers that forward.
+bool IsOverlayHook(const char* name) {
+    return std::strcmp(name, "vkCreateSwapchainKHR") == 0 ||
+           std::strcmp(name, "vkDestroySwapchainKHR") == 0 ||
+           std::strcmp(name, "vkGetSwapchainImagesKHR") == 0 ||
+           std::strcmp(name, "vkQueuePresentKHR") == 0;
 }
 
 bool IsFrameHook(const char* name) {
@@ -3492,7 +3553,8 @@ PFN_vkVoidFunction GetDeviceProcAddrImpl(VkDevice device, const char* name) {
             // Do not claim a command the next layer/ICD does not have; with the capture off the
             // hook is not ours at all.
             const PFN_vkVoidFunction next = ResolveGdpa<Slot>(device, name);
-            if (next == nullptr || !Frames::Enabled()) {
+            const bool overlay_needs = IsOverlayHook(name) && Overlay::Enabled();
+            if (next == nullptr || (!Frames::Enabled() && !overlay_needs)) {
                 return next;
             }
         } else if (std::strcmp(name, "vkCreateRayTracingPipelinesKHR") == 0) {
@@ -3555,7 +3617,8 @@ PFN_vkVoidFunction GetInstanceProcAddrImpl(VkInstance instance, const char* name
                 return nullptr; // device-level commands are not reachable through a null instance
             }
             const PFN_vkVoidFunction next_fn = ResolveGipa<Slot>(instance, name);
-            if (next_fn == nullptr || !Frames::Enabled()) {
+            const bool overlay_needs = IsOverlayHook(name) && Overlay::Enabled();
+            if (next_fn == nullptr || (!Frames::Enabled() && !overlay_needs)) {
                 return next_fn;
             }
         } else if (std::strcmp(name, "vkCreateRayTracingPipelinesKHR") == 0) {

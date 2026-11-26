@@ -20,6 +20,8 @@
 
 #include "frame_contract.h"
 #include "frame_plugin_host.h"
+#include "overlay_model.h"
+#include "overlay_render.h"
 #include "shader_catalog.h"
 #include "synthesized_upscale.h"
 
@@ -123,11 +125,15 @@ bool InterceptImpl(const Frames::FrameInterceptInput& input, VkCommandBuffer com
     const BuiltContract built = Build(input, role, scenario);
 
     HostResult result;
+    // The menu's "upscaler off" disables the layer's own upscaler plugin through
+    // Overlay::SuppressFramePlugin(), not every third-party plugin that happens to claim the
+    // upscaler role: a profile's denoiser/custom plugin keeps its roles.
     if (RoleAllowed(role_bits)) {
         result = Evaluate(input.device, command_buffer, built.contract);
     } else {
         result.status = Requested() ? HostStatus::kNotTarget : HostStatus::kOff;
     }
+    Overlay::NotePluginStatus(static_cast<int>(result.status));
     if (result.replace && scenario == BINE_FRAME_SCENARIO_SYNTHESIZED_LAYER) {
         // One synthesized upscale per frame: every later pass reads its output, not the scene.
         Synthesized::NoteUpscaleExecuted(input.frame, input.owner_command_buffer);
