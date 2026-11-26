@@ -2,23 +2,23 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "shader/v2/inject.h"
 
-#include <algorithm>
-#include <atomic>
-#include <chrono>
-#include <cmath>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <filesystem>
-#include <fstream>
-#include <map>
-#include <memory>
-#include <mutex>
-#include <set>
-#include <sstream>
-#include <unordered_map>
-
 #include "shader/v2/host.h"
+
+#include <unordered_map>
+#include <sstream>
+#include <set>
+#include <mutex>
+#include <memory>
+#include <map>
+#include <fstream>
+#include <filesystem>
+#include <cstring>
+#include <cstdlib>
+#include <cstdio>
+#include <cmath>
+#include <chrono>
+#include <atomic>
+#include <algorithm>
 
 namespace GcnV2::Inject {
 namespace {
@@ -47,29 +47,27 @@ u64 SourceHash(std::string_view source, const std::array<float, 16>& params) {
 }
 
 bool SkipSpace(std::string_view text, size_t& pos) {
-    while (pos < text.size()) {
-        if (std::isspace(static_cast<unsigned char>(text[pos]))) {
+    for (; pos < text.size();) {
+        const char ch = text[pos];
+        if (std::isspace(static_cast<unsigned char>(ch))) {
             ++pos;
             continue;
         }
-        if (text[pos] == '#' ||
-            (text[pos] == '/' && pos + 1 < text.size() && text[pos + 1] == '/')) {
-            while (pos < text.size() && text[pos] != '\n') {
-                ++pos;
-            }
+        const bool is_line_comment =
+            (ch == '#') || (ch == '/' && pos + 1 < text.size() && text[pos + 1] == '/');
+        if (is_line_comment) {
+            const size_t nl = text.find('\n', pos);
+            pos = (nl == std::string_view::npos) ? text.size() : nl;
             continue;
         }
-        if (text[pos] == '/' && pos + 1 < text.size() && text[pos + 1] == '*') {
-            pos += 2;
-            while (pos + 1 < text.size() && !(text[pos] == '*' && text[pos + 1] == '/')) {
-                ++pos;
-            }
-            pos = pos + 1 < text.size() ? pos + 2 : text.size();
+        if (ch == '/' && pos + 1 < text.size() && text[pos + 1] == '*') {
+            const size_t close = text.find("*/", pos + 2);
+            pos = (close == std::string_view::npos) ? text.size() : (close + 2);
             continue;
         }
-        break;
+        return true;
     }
-    return pos < text.size();
+    return false;
 }
 
 struct Token {
@@ -621,64 +619,64 @@ private:
         if (!Arguments(args)) {
             return false;
         }
-        if (name == "sin" || name == "cos" || name == "abs" || name == "sqrt" || name == "floor" ||
-            name == "fract") {
-            const Call call = name == "sin" ? Call::Sin
-                              : name == "cos" ? Call::Cos
-                              : name == "abs" ? Call::Abs
-                              : name == "sqrt" ? Call::Sqrt
-                              : name == "floor" ? Call::Floor
-                                                : Call::Fract;
-            if (args.size() != 1) {
-                return Fail(name + "() takes one argument");
+        struct UnaryEntry {
+            std::string_view fn;
+            Call op;
+        };
+        constexpr std::array<UnaryEntry, 6> kUnaryOps{{
+            {"sin", Call::Sin},
+            {"cos", Call::Cos},
+            {"abs", Call::Abs},
+            {"sqrt", Call::Sqrt},
+            {"floor", Call::Floor},
+            {"fract", Call::Fract},
+        }};
+        for (const auto& entry : kUnaryOps) {
+            if (name == entry.fn) {
+                if (args.size() != 1) {
+                    return Fail(name + "() takes one argument");
+                }
+                out.op = ExprOp::Call;
+                out.type = args[0].type;
+                out.call = entry.op;
+                out.args = std::move(args);
+                return true;
             }
+        }
+        const auto emit_call = [&](Call kind, Type ret_type) {
             out.op = ExprOp::Call;
-            out.type = args[0].type;
-            out.call = call;
+            out.type = ret_type;
+            out.call = kind;
             out.args = std::move(args);
             return true;
-        }
+        };
         if (name == "dot") {
             if (args.size() != 2 || args[0].type != args[1].type ||
                 args[0].type == Type::Float) {
                 return Fail("dot() takes two vectors of the same size");
             }
-            out.op = ExprOp::Call;
-            out.type = Type::Float;
-            out.call = Call::Dot;
-            out.args = std::move(args);
-            return true;
+            return emit_call(Call::Dot, Type::Float);
         }
         if (name == "length" || name == "normalize") {
             if (args.size() != 1 || args[0].type == Type::Float) {
                 return Fail(name + "() takes one vector");
             }
-            out.op = ExprOp::Call;
-            out.type = name == "length" ? Type::Float : args[0].type;
-            out.call = name == "length" ? Call::Length : Call::Normalize;
-            out.args = std::move(args);
-            return true;
+            const bool is_len = (name == "length");
+            return emit_call(is_len ? Call::Length : Call::Normalize,
+                             is_len ? Type::Float : args[0].type);
         }
         if (name == "min" || name == "max") {
             if (args.size() != 2 || args[0].type != args[1].type) {
                 return Fail(name + "() takes two values of the same type");
             }
-            out.op = ExprOp::Call;
-            out.type = args[0].type;
-            out.call = name == "min" ? Call::Min : Call::Max;
-            out.args = std::move(args);
-            return true;
+            return emit_call(name == "min" ? Call::Min : Call::Max, args[0].type);
         }
         if (name == "mix") {
             if (args.size() != 3 || args[0].type != args[1].type ||
                 (args[2].type != Type::Float && args[2].type != args[0].type)) {
                 return Fail("mix() takes two equal values and a float or the same vector");
             }
-            out.op = ExprOp::Call;
-            out.type = args[0].type;
-            out.call = Call::Mix;
-            out.args = std::move(args);
-            return true;
+            return emit_call(Call::Mix, args[0].type);
         }
         if (name == "clamp") {
             if (args.size() != 3 || args[0].type != args[1].type ||
