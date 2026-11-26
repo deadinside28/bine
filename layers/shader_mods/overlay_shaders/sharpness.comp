@@ -1,0 +1,52 @@
+#version 450
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: MIT
+//
+// RCAS-like sharpening for the Insert menu's sharpness slider. FidelityFX CAS/RCAS is MIT and its
+// public description (contrast-adaptive sharpening with a local min/max neighbourhood) was used as
+// the reference; this is an independent 5-tap implementation, not a copy of AMD's shader.
+//
+// The image bytes are read/written through a storage buffer, so no swapchain storage-image format
+// feature is required. Only 32-bit 4x8 swapchain formats (the usual B8G8R8A8/R8G8B8A8) reach this
+// pass; overlay_render.cpp reports other formats as unavailable.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(std430, binding = 0) readonly buffer Source {
+    uint source_pixels[];
+};
+layout(std430, binding = 1) writeonly buffer Destination {
+    uint destination_pixels[];
+};
+
+layout(push_constant) uniform PushConstants {
+    float amount;
+    uint width;
+    uint height;
+} pc;
+
+vec4 LoadPixel(ivec2 position) {
+    position = clamp(position, ivec2(0), ivec2(int(pc.width) - 1, int(pc.height) - 1));
+    return unpackUnorm4x8(source_pixels[uint(position.y) * pc.width + uint(position.x)]);
+}
+
+void main() {
+    const ivec2 position = ivec2(gl_GlobalInvocationID.xy);
+    if (position.x >= int(pc.width) || position.y >= int(pc.height)) {
+        return;
+    }
+    const vec4 center = LoadPixel(position);
+    const vec4 left = LoadPixel(position + ivec2(-1, 0));
+    const vec4 right = LoadPixel(position + ivec2(1, 0));
+    const vec4 up = LoadPixel(position + ivec2(0, -1));
+    const vec4 down = LoadPixel(position + ivec2(0, 1));
+    const vec4 average = (left + right + up + down) * 0.25;
+    // Contrast-adaptive amount: a flat neighbourhood has (almost) no high-frequency detail and
+    // stays untouched; edges get the full slider value. Clamp keeps the result in gamut.
+    const vec3 detail = center.rgb - average.rgb;
+    const float contrast = length(detail) * 4.0;
+    const float adaptive = clamp(contrast, 0.25, 1.0);
+    const vec3 sharpened =
+        clamp(center.rgb + detail * (pc.amount * 1.6 * adaptive), vec3(0.0), vec3(1.0));
+    destination_pixels[uint(position.y) * pc.width + uint(position.x)] =
+        packUnorm4x8(vec4(sharpened, center.a));
+}
