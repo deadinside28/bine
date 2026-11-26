@@ -34,6 +34,55 @@ bool SupportsStorageAugment(VkFormat format) {
            format == VK_FORMAT_R32G32B32A32_SFLOAT;
 }
 
+bool IsCompressibleDrsColorFormat(VkFormat format) {
+    switch (format) {
+    case VK_FORMAT_R16G16B16A16_SFLOAT:
+    case VK_FORMAT_R16G16B16A16_UNORM:
+    case VK_FORMAT_R16G16B16A16_SNORM:
+    case VK_FORMAT_R32G32B32A32_SFLOAT:
+    case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+    case VK_FORMAT_R8G8B8A8_UNORM:
+    case VK_FORMAT_R8G8B8A8_SRGB:
+    case VK_FORMAT_B8G8R8A8_UNORM:
+    case VK_FORMAT_B8G8R8A8_SRGB:
+    case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
+    case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+    case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+    case VK_FORMAT_R16G16_SFLOAT:
+    case VK_FORMAT_R16G16_UNORM:
+    case VK_FORMAT_R16G16_SNORM:
+    case VK_FORMAT_R32G32_SFLOAT:
+    case VK_FORMAT_R16_SFLOAT:
+    case VK_FORMAT_R32_SFLOAT:
+    case VK_FORMAT_R8G8_UNORM:
+    case VK_FORMAT_R8_UNORM:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool IsFinalSceneColorFormat(VkFormat format) {
+    switch (format) {
+    case VK_FORMAT_R16G16B16A16_SFLOAT:
+    case VK_FORMAT_R16G16B16A16_UNORM:
+    case VK_FORMAT_R32G32B32A32_SFLOAT:
+    case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+    case VK_FORMAT_R8G8B8A8_UNORM:
+    case VK_FORMAT_R8G8B8A8_SRGB:
+    case VK_FORMAT_B8G8R8A8_UNORM:
+    case VK_FORMAT_B8G8R8A8_SRGB:
+    case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
+    case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+    case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+        return true;
+    default:
+        return false;
+    }
+}
+
 bool IsSupportedUpscalerColorFormat(VkFormat format) {
     return format == VK_FORMAT_R16G16B16A16_SFLOAT || format == VK_FORMAT_R8G8B8A8_UNORM;
 }
@@ -54,7 +103,7 @@ bool IsSupportedUpscalerDepthFormat(VkFormat format) {
 
 bool IsPowerOfTwoExtent(uint32_t value) { return value != 0 && (value & (value - 1)) == 0; }
 
-bool IsImageEligibleForDrsLocked(const GlobalState& state, VkImage image, bool is_depth) {
+bool IsImageEligibleForDrsLocked(const GlobalState& state, VkImage image, bool /*is_depth*/) {
     if (image == VK_NULL_HANDLE) {
         return false;
     }
@@ -69,10 +118,18 @@ bool IsImageEligibleForDrsLocked(const GlobalState& state, VkImage image, bool i
     if ((it->second.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) == 0) {
         return false;
     }
-    if (!is_depth && (it->second.usage & VK_IMAGE_USAGE_STORAGE_BIT) == 0) {
+    return true;
+}
+
+bool IsImageEligibleForStorageOutputLocked(const GlobalState& state, VkImage image) {
+    if (!IsImageEligibleForDrsLocked(state, image, false)) {
         return false;
     }
-    return true;
+    const auto it = state.images.find(image);
+    if (it == state.images.end()) {
+        return true;
+    }
+    return (it->second.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
 }
 
 bool IsImageEligibleForBlitDrsLocked(const GlobalState& state, VkImage image) {
@@ -92,13 +149,9 @@ bool IsImageEligibleForBlitDrsLocked(const GlobalState& state, VkImage image) {
            (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
 }
 
-/// True when a depth-only pass is allowed to enter DRS: a same-size upscaler-compatible colour
-/// image is already known (DXVK creates scene targets during swapchain/device init), or no
-/// same-size colour attachment with an unsupported or ineligible format has been observed yet
-/// (a game may create its HDR target after the first Z-prepass). An eligible scene colour wins
-/// over unrelated same-size targets (UI/present/bloom buffers must not block the prepass); the
-/// residual risk is a game whose actual colour pass uses an unsupported format while another
-/// eligible same-size image exists, which no pass-target evidence can disambiguate here.
+/// True when a depth-only pass is allowed to enter DRS: a same-size final scene colour image is
+/// already known (DXVK/vkd3d-proton create scene targets during swapchain/device init), or no
+/// same-size non-compressible colour attachment has been observed yet.
 bool HasMatchingEligibleSceneColorImageLocked(const GlobalState& state, VkDevice device,
                                               uint32_t target_w, uint32_t target_h) {
     if (target_w == 0 || target_h == 0) {
@@ -118,11 +171,14 @@ bool HasMatchingEligibleSceneColorImageLocked(const GlobalState& state, VkDevice
             (ext.usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) != 0) {
             continue;
         }
-        if (IsSupportedUpscalerColorFormat(ext.format) &&
+        if (IsFinalSceneColorFormat(ext.format) &&
             IsImageEligibleForDrsLocked(state, img, false)) {
             return true;
         }
-        contradicting = true;
+        if (!IsCompressibleDrsColorFormat(ext.format) ||
+            !IsImageEligibleForDrsLocked(state, img, false)) {
+            contradicting = true;
+        }
     }
     return !contradicting;
 }
@@ -306,20 +362,34 @@ VkViewport ScaleViewport(const VkViewport& vp, float scale_x, float scale_y, flo
 void ApplyActiveViewportScissor(VkCommandBuffer cmd) {
     struct ViewportSpan {
         uint32_t first = 0;
-        std::vector<VkViewport> items;
+        uint32_t count = 0;
+        VkViewport items[16]{};
+        std::vector<VkViewport> overflow;
     };
     struct ScissorSpan {
         uint32_t first = 0;
-        std::vector<VkRect2D> items;
+        uint32_t count = 0;
+        VkRect2D items[16]{};
+        std::vector<VkRect2D> overflow;
     };
-    std::vector<ViewportSpan> vp_spans;
-    std::vector<VkViewport> vp_with_count;
+    ViewportSpan vp_spans_stack[4];
+    std::vector<ViewportSpan> vp_spans_extra;
+    uint32_t vp_span_count = 0;
+    VkViewport vp_with_count_stack[16]{};
+    std::vector<VkViewport> vp_with_count_extra;
+    uint32_t vp_with_count_n = 0;
     bool use_vp_count = false;
     bool use_vp_count_ext = false;
-    std::vector<ScissorSpan> sc_spans;
-    std::vector<VkRect2D> sc_with_count;
+
+    ScissorSpan sc_spans_stack[4];
+    std::vector<ScissorSpan> sc_spans_extra;
+    uint32_t sc_span_count = 0;
+    VkRect2D sc_with_count_stack[16]{};
+    std::vector<VkRect2D> sc_with_count_extra;
+    uint32_t sc_with_count_n = 0;
     bool use_sc_count = false;
     bool use_sc_count_ext = false;
+
     bool in_drs = false;
     bool is_3d_scene = false;
     uint32_t render_w = 0;
@@ -330,94 +400,165 @@ void ApplyActiveViewportScissor(VkCommandBuffer cmd) {
     float scale_y = 1.0f;
     {
         GlobalState& state = State();
-        std::scoped_lock guard{state.mutex};
-        const auto cmd_it = state.commands.find(cmd);
-        if (cmd_it == state.commands.end() || !cmd_it->second.in_pass) {
+        std::shared_lock guard{state.mutex};
+        std::unique_lock<std::mutex> cmd_guard;
+        CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false);
+        if (cs == nullptr || !cs->in_pass) {
             return;
         }
-        CommandState& cs = cmd_it->second;
-        cs.vp_sc_dirty = false;
-        in_drs = cs.in_drs_pass;
-        is_3d_scene = cs.pass_is_3d_scene;
-        ResolveExtentsLocked(state, cs.pass_display_w, cs.pass_display_h, &render_w, &render_h,
-                             &display_w, &display_h, &scale_x, &scale_y);
-        if (cs.pass_display_w != 0 && cs.pass_display_h != 0 && cs.pass_render_w != 0 &&
-            cs.pass_render_h != 0) {
-            display_w = cs.pass_display_w;
-            display_h = cs.pass_display_h;
-            render_w = cs.pass_render_w;
-            render_h = cs.pass_render_h;
+        cs->vp_sc_dirty = false;
+        in_drs = cs->in_drs_pass;
+        is_3d_scene = cs->pass_is_3d_scene;
+        if (cs->pass_display_w != 0 && cs->pass_display_h != 0 && cs->pass_render_w != 0 &&
+            cs->pass_render_h != 0) {
+            display_w = cs->pass_display_w;
+            display_h = cs->pass_display_h;
+            render_w = cs->pass_render_w;
+            render_h = cs->pass_render_h;
             scale_x = static_cast<float>(render_w) / static_cast<float>(display_w);
             scale_y = static_cast<float>(render_h) / static_cast<float>(display_h);
+        } else {
+            ResolveExtentsLocked(state, cs->pass_display_w, cs->pass_display_h, &render_w,
+                                 &render_h, &display_w, &display_h, &scale_x, &scale_y);
         }
 
-        if (cs.bound_graphics == VK_NULL_HANDLE) {
+        if (cs->bound_graphics == VK_NULL_HANDLE) {
             return;
         }
-        const auto pipe_it = state.graphics_pipelines.find(cs.bound_graphics);
+        const auto pipe_it = state.graphics_pipelines.find(cs->bound_graphics);
         if (pipe_it == state.graphics_pipelines.end()) {
             return;
         }
         const GraphicsPipelineRecord& pipe = pipe_it->second;
         const bool using_drs_clone =
-            cs.active_hw_graphics != VK_NULL_HANDLE && cs.active_hw_graphics != pipe.original;
+            cs->active_hw_graphics != VK_NULL_HANDLE && cs->active_hw_graphics != pipe.original;
+
+        auto alloc_vp_span = [&]() -> ViewportSpan& {
+            if (vp_span_count < 4) {
+                ViewportSpan& s = vp_spans_stack[vp_span_count++];
+                s.first = 0;
+                s.count = 0;
+                return s;
+            }
+            vp_spans_extra.emplace_back();
+            ++vp_span_count;
+            return vp_spans_extra.back();
+        };
+        auto alloc_sc_span = [&]() -> ScissorSpan& {
+            if (sc_span_count < 4) {
+                ScissorSpan& s = sc_spans_stack[sc_span_count++];
+                s.first = 0;
+                s.count = 0;
+                return s;
+            }
+            sc_spans_extra.emplace_back();
+            ++sc_span_count;
+            return sc_spans_extra.back();
+        };
+        auto push_vp_item = [&](ViewportSpan& span, const VkViewport& item) {
+            if (span.overflow.empty() && span.count < 16) {
+                span.items[span.count++] = item;
+            } else {
+                if (span.overflow.empty()) {
+                    span.overflow.assign(span.items, span.items + span.count);
+                }
+                span.overflow.push_back(item);
+                span.count = static_cast<uint32_t>(span.overflow.size());
+            }
+        };
+        auto push_sc_item = [&](ScissorSpan& span, const VkRect2D& item) {
+            if (span.overflow.empty() && span.count < 16) {
+                span.items[span.count++] = item;
+            } else {
+                if (span.overflow.empty()) {
+                    span.overflow.assign(span.items, span.items + span.count);
+                }
+                span.overflow.push_back(item);
+                span.count = static_cast<uint32_t>(span.overflow.size());
+            }
+        };
 
         if (pipe.has_dynamic_viewport_with_count) {
-            if (!cs.app_viewports_with_count.empty()) {
+            if (!cs->app_viewports_with_count.empty()) {
                 use_vp_count = true;
-                use_vp_count_ext = cs.viewport_with_count_ext;
-                vp_with_count = cs.app_viewports_with_count;
+                use_vp_count_ext = cs->viewport_with_count_ext;
+                vp_with_count_n = static_cast<uint32_t>(cs->app_viewports_with_count.size());
+                if (vp_with_count_n <= 16) {
+                    std::memcpy(vp_with_count_stack, cs->app_viewports_with_count.data(),
+                                vp_with_count_n * sizeof(VkViewport));
+                } else {
+                    vp_with_count_extra = cs->app_viewports_with_count;
+                }
             }
         } else if (pipe.has_dynamic_viewport) {
             size_t idx = 0;
-            while (idx < cs.app_viewports.size() && idx < cs.app_viewport_set.size()) {
-                if (!cs.app_viewport_set[idx]) {
+            while (idx < cs->app_viewports.size() && idx < cs->app_viewport_set.size()) {
+                if (!cs->app_viewport_set[idx]) {
                     ++idx;
                     continue;
                 }
-                ViewportSpan span;
+                ViewportSpan& span = alloc_vp_span();
                 span.first = static_cast<uint32_t>(idx);
-                while (idx < cs.app_viewports.size() && idx < cs.app_viewport_set.size() &&
-                       cs.app_viewport_set[idx]) {
-                    span.items.push_back(cs.app_viewports[idx]);
+                while (idx < cs->app_viewports.size() && idx < cs->app_viewport_set.size() &&
+                       cs->app_viewport_set[idx]) {
+                    push_vp_item(span, cs->app_viewports[idx]);
                     ++idx;
                 }
-                vp_spans.push_back(std::move(span));
             }
         } else if (in_drs && using_drs_clone && !pipe.static_viewports.empty()) {
-            // Original pipeline has static viewports; drs_viewport_only/drs_variant added
-            // VK_DYNAMIC_STATE_VIEWPORT, so emit pipe.static_viewports (never stale app_viewports).
-            vp_spans.push_back(ViewportSpan{0, pipe.static_viewports});
+            ViewportSpan& span = alloc_vp_span();
+            span.first = 0;
+            for (const VkViewport& vp : pipe.static_viewports) {
+                push_vp_item(span, vp);
+            }
         }
 
         if (pipe.has_dynamic_scissor_with_count) {
-            if (!cs.app_scissors_with_count.empty()) {
+            if (!cs->app_scissors_with_count.empty()) {
                 use_sc_count = true;
-                use_sc_count_ext = cs.scissor_with_count_ext;
-                sc_with_count = cs.app_scissors_with_count;
+                use_sc_count_ext = cs->scissor_with_count_ext;
+                sc_with_count_n = static_cast<uint32_t>(cs->app_scissors_with_count.size());
+                if (sc_with_count_n <= 16) {
+                    std::memcpy(sc_with_count_stack, cs->app_scissors_with_count.data(),
+                                sc_with_count_n * sizeof(VkRect2D));
+                } else {
+                    sc_with_count_extra = cs->app_scissors_with_count;
+                }
             }
         } else if (pipe.has_dynamic_scissor) {
             size_t idx = 0;
-            while (idx < cs.app_scissors.size() && idx < cs.app_scissor_set.size()) {
-                if (!cs.app_scissor_set[idx]) {
+            while (idx < cs->app_scissors.size() && idx < cs->app_scissor_set.size()) {
+                if (!cs->app_scissor_set[idx]) {
                     ++idx;
                     continue;
                 }
-                ScissorSpan span;
+                ScissorSpan& span = alloc_sc_span();
                 span.first = static_cast<uint32_t>(idx);
-                while (idx < cs.app_scissors.size() && idx < cs.app_scissor_set.size() &&
-                       cs.app_scissor_set[idx]) {
-                    span.items.push_back(cs.app_scissors[idx]);
+                while (idx < cs->app_scissors.size() && idx < cs->app_scissor_set.size() &&
+                       cs->app_scissor_set[idx]) {
+                    push_sc_item(span, cs->app_scissors[idx]);
                     ++idx;
                 }
-                sc_spans.push_back(std::move(span));
             }
         } else if (in_drs && using_drs_clone && !pipe.static_scissors.empty()) {
-            sc_spans.push_back(ScissorSpan{0, pipe.static_scissors});
+            ScissorSpan& span = alloc_sc_span();
+            span.first = 0;
+            for (const VkRect2D& sc : pipe.static_scissors) {
+                push_sc_item(span, sc);
+            }
         }
     }
 
     const DeviceData& d = Device(cmd);
+    VkViewport* vp_wc_ptr = vp_with_count_n <= 16 ? vp_with_count_stack : vp_with_count_extra.data();
+    VkRect2D* sc_wc_ptr = sc_with_count_n <= 16 ? sc_with_count_stack : sc_with_count_extra.data();
+    auto span_vp_ptr = [](ViewportSpan& s) {
+        return s.overflow.empty() ? s.items : s.overflow.data();
+    };
+    auto span_sc_ptr = [](ScissorSpan& s) {
+        return s.overflow.empty() ? s.items : s.overflow.data();
+    };
+
     if (in_drs) {
         float jitter[2] = {0.0f, 0.0f};
         float prev_jitter[2] = {0.0f, 0.0f};
@@ -428,48 +569,53 @@ void ApplyActiveViewportScissor(VkCommandBuffer cmd) {
             FramePipeline::Synthesized::JitterPixels(Frames::CurrentFrame(), phases, jitter,
                                                      prev_jitter);
         }
-        for (VkViewport& vp : vp_with_count) {
-            vp = ScaleViewport(vp, scale_x, scale_y, jitter[0], jitter[1]);
+        for (uint32_t i = 0; i < vp_with_count_n; ++i) {
+            vp_wc_ptr[i] = ScaleViewport(vp_wc_ptr[i], scale_x, scale_y, jitter[0], jitter[1]);
         }
-        for (ViewportSpan& span : vp_spans) {
-            for (VkViewport& vp : span.items) {
-                vp = ScaleViewport(vp, scale_x, scale_y, jitter[0], jitter[1]);
+        for (uint32_t si = 0; si < vp_span_count; ++si) {
+            ViewportSpan& span = si < 4 ? vp_spans_stack[si] : vp_spans_extra[si - 4];
+            VkViewport* p = span_vp_ptr(span);
+            for (uint32_t j = 0; j < span.count; ++j) {
+                p[j] = ScaleViewport(p[j], scale_x, scale_y, jitter[0], jitter[1]);
             }
         }
-        for (VkRect2D& sc : sc_with_count) {
-            sc = ScaleRect(sc, scale_x, scale_y, render_w, render_h, display_w, display_h);
+        for (uint32_t i = 0; i < sc_with_count_n; ++i) {
+            sc_wc_ptr[i] =
+                ScaleRect(sc_wc_ptr[i], scale_x, scale_y, render_w, render_h, display_w, display_h);
         }
-        for (ScissorSpan& span : sc_spans) {
-            for (VkRect2D& sc : span.items) {
-                sc = ScaleRect(sc, scale_x, scale_y, render_w, render_h, display_w, display_h);
+        for (uint32_t si = 0; si < sc_span_count; ++si) {
+            ScissorSpan& span = si < 4 ? sc_spans_stack[si] : sc_spans_extra[si - 4];
+            VkRect2D* p = span_sc_ptr(span);
+            for (uint32_t j = 0; j < span.count; ++j) {
+                p[j] = ScaleRect(p[j], scale_x, scale_y, render_w, render_h, display_w, display_h);
             }
         }
     }
-    if (use_vp_count && !vp_with_count.empty()) {
+    if (use_vp_count && vp_with_count_n > 0) {
         const auto fn = use_vp_count_ext ? d.cmd_set_viewport_with_count_ext
                                          : d.cmd_set_viewport_with_count;
         if (fn != nullptr) {
-            fn(cmd, static_cast<uint32_t>(vp_with_count.size()), vp_with_count.data());
+            fn(cmd, vp_with_count_n, vp_wc_ptr);
         }
     } else if (d.cmd_set_viewport != nullptr) {
-        for (const ViewportSpan& span : vp_spans) {
-            if (!span.items.empty()) {
-                d.cmd_set_viewport(cmd, span.first, static_cast<uint32_t>(span.items.size()),
-                                   span.items.data());
+        for (uint32_t si = 0; si < vp_span_count; ++si) {
+            ViewportSpan& span = si < 4 ? vp_spans_stack[si] : vp_spans_extra[si - 4];
+            if (span.count > 0) {
+                d.cmd_set_viewport(cmd, span.first, span.count, span_vp_ptr(span));
             }
         }
     }
-    if (use_sc_count && !sc_with_count.empty()) {
+    if (use_sc_count && sc_with_count_n > 0) {
         const auto fn = use_sc_count_ext ? d.cmd_set_scissor_with_count_ext
                                          : d.cmd_set_scissor_with_count;
         if (fn != nullptr) {
-            fn(cmd, static_cast<uint32_t>(sc_with_count.size()), sc_with_count.data());
+            fn(cmd, sc_with_count_n, sc_wc_ptr);
         }
     } else if (d.cmd_set_scissor != nullptr) {
-        for (const ScissorSpan& span : sc_spans) {
-            if (!span.items.empty()) {
-                d.cmd_set_scissor(cmd, span.first, static_cast<uint32_t>(span.items.size()),
-                                  span.items.data());
+        for (uint32_t si = 0; si < sc_span_count; ++si) {
+            ScissorSpan& span = si < 4 ? sc_spans_stack[si] : sc_spans_extra[si - 4];
+            if (span.count > 0) {
+                d.cmd_set_scissor(cmd, span.first, span.count, span_sc_ptr(span));
             }
         }
     }
@@ -570,15 +716,17 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd) {
     uint32_t drs_passes = 0;
     bool had_hdr = false;
     bool can_run_plugin = false;
+    bool use_staging_blit = false;
     VkDevice device = VK_NULL_HANDLE;
     {
         GlobalState& state = State();
         std::scoped_lock guard{state.mutex};
-        const auto cmd_it = state.commands.find(cmd);
-        if (cmd_it == state.commands.end()) {
+        std::unique_lock<std::mutex> cmd_guard;
+        const CommandState* cs_ptr = LockCommandState(state, cmd, &cmd_guard, false);
+        if (cs_ptr == nullptr) {
             return;
         }
-        const CommandState& cs = cmd_it->second;
+        const CommandState& cs = *cs_ptr;
         device = cs.device != VK_NULL_HANDLE ? cs.device : Device(cmd).device;
         if (device == VK_NULL_HANDLE) {
             return;
@@ -594,9 +742,8 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd) {
         color_src =
             cs.last_drs_color.image != VK_NULL_HANDLE ? cs.last_drs_color : ds.last_drs_color;
         if (color_src.image == VK_NULL_HANDLE && !last_pass_mrt) {
-            // The any-colour fallback exists for SDR/sRGB targets the plugin cannot sample but a
-            // blit can still upscale. An MRT G-buffer must not use it: its attachment 0 is not the
-            // final scene colour and would end up display-sized while the other targets are not.
+            // The any-colour fallback exists for sRGB/packed/non-storage final scene targets.
+            // An MRT G-buffer must not use it: its attachment 0 is not the final scene colour.
             color_src = cs.last_drs_any_color.image != VK_NULL_HANDLE ? cs.last_drs_any_color
                                                                       : ds.last_drs_any_color;
         }
@@ -610,21 +757,31 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd) {
             }
             return;
         }
+        const bool final_scene_fmt = IsFinalSceneColorFormat(color_src.format);
         // Validate format compatibility, sample count and non-transient usage BEFORE recording any
-        // barriers or vkCmdCopyImage commands.
-        const bool color_plugin_eligible =
+        // barriers or copy/blit commands.
+        const bool direct_storage_eligible =
             color_src.view != VK_NULL_HANDLE && depth_src.view != VK_NULL_HANDLE &&
             IsSupportedUpscalerColorFormat(color_src.format) &&
-            IsImageEligibleForDrsLocked(state, color_src.image, false);
-        const bool color_blit_eligible = IsImageEligibleForBlitDrsLocked(state, color_src.image);
-        if ((!color_plugin_eligible && !color_blit_eligible) ||
+            IsImageEligibleForStorageOutputLocked(state, color_src.image);
+        const bool blit_formats_ok =
+            FormatSupportsBlitLocked(state, device, color_src.format, true, true) &&
+            FormatSupportsBlitLocked(state, device, VK_FORMAT_R16G16B16A16_SFLOAT, true, true);
+        const bool staging_blit_eligible =
+            !direct_storage_eligible && final_scene_fmt && depth_src.view != VK_NULL_HANDLE &&
+            IsImageEligibleForBlitDrsLocked(state, color_src.image) && blit_formats_ok;
+        const bool color_blit_eligible =
+            final_scene_fmt && IsImageEligibleForBlitDrsLocked(state, color_src.image) &&
+            (direct_storage_eligible || blit_formats_ok);
+        if ((!direct_storage_eligible && !staging_blit_eligible && !color_blit_eligible) ||
             !IsSupportedUpscalerDepthFormat(depth_src.format) ||
             !IsImageEligibleForDrsLocked(state, depth_src.image, true)) {
             Verdict::NoteUnresolved(device, Verdict::Reason::BoundaryFailed, color_src.width,
                                     color_src.height, color_src.format);
             return;
         }
-        can_run_plugin = color_plugin_eligible;
+        can_run_plugin = direct_storage_eligible || staging_blit_eligible;
+        use_staging_blit = !direct_storage_eligible;
         float raw_scale_x = 1.0f, raw_scale_y = 1.0f;
         ResolveExtentsLocked(state, color_src.width, color_src.height, &render_w, &render_h,
                              &display_w, &display_h, &scale_x, &scale_y, &raw_scale_x,
@@ -682,14 +839,21 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd) {
         return;
     }
 
-    InternalPair cropped;
-    if (!AcquireCroppedPair(device, render_w, render_h, color_src.format, depth_src.format,
-                            &cropped)) {
-        return;
-    }
-
     const DeviceData& d = Device(cmd);
     if (d.cmd_pipeline_barrier == nullptr || d.cmd_copy_image == nullptr) {
+        return;
+    }
+    const bool use_blit_input = use_staging_blit;
+    if (use_blit_input && d.cmd_blit_image == nullptr) {
+        return;
+    }
+    const VkFormat internal_color_fmt =
+        use_blit_input ? VK_FORMAT_R16G16B16A16_SFLOAT : color_src.format;
+    const bool need_display_staging = use_staging_blit && can_run_plugin && d.cmd_blit_image != nullptr;
+
+    InternalPair cropped;
+    if (!AcquireCroppedPair(device, render_w, render_h, display_w, display_h, internal_color_fmt,
+                            depth_src.format, need_display_staging, &cropped)) {
         return;
     }
 
@@ -733,15 +897,32 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd) {
     d.cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                            0, 0, nullptr, 0, nullptr, 4, pre_barriers);
 
-    // 2. Copy the (0, 0, render_w, render_h) DRS subregion into the render-sized inputs.
-    VkImageCopy color_copy{};
-    color_copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    color_copy.srcOffset = {0, 0, 0};
-    color_copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    color_copy.dstOffset = {0, 0, 0};
-    color_copy.extent = {copy_color_w, copy_color_h, 1};
-    d.cmd_copy_image(cmd, color_src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                     cropped.color.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &color_copy);
+    // 2. Copy/blit the (0, 0, render_w, render_h) DRS subregion into the render-sized inputs.
+    if (use_blit_input) {
+        // Non-storage / sRGB scene targets (e.g. R8G8B8A8_SRGB, B10G11R11) convert cleanly to
+        // linear R16G16B16A16_SFLOAT via 1:1 nearest blit without MUTABLE_FORMAT or STORAGE VUIDs.
+        VkImageBlit color_blit{};
+        color_blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        color_blit.srcOffsets[0] = {0, 0, 0};
+        color_blit.srcOffsets[1] = {static_cast<int32_t>(copy_color_w),
+                                    static_cast<int32_t>(copy_color_h), 1};
+        color_blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        color_blit.dstOffsets[0] = {0, 0, 0};
+        color_blit.dstOffsets[1] = {static_cast<int32_t>(copy_color_w),
+                                    static_cast<int32_t>(copy_color_h), 1};
+        d.cmd_blit_image(cmd, color_src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                         cropped.color.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &color_blit,
+                         VK_FILTER_NEAREST);
+    } else {
+        VkImageCopy color_copy{};
+        color_copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        color_copy.srcOffset = {0, 0, 0};
+        color_copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        color_copy.dstOffset = {0, 0, 0};
+        color_copy.extent = {copy_color_w, copy_color_h, 1};
+        d.cmd_copy_image(cmd, color_src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                         cropped.color.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &color_copy);
+    }
 
     VkImageCopy depth_copy{};
     depth_copy.srcSubresource = {depth_barrier_aspect, 0, 0, 1};
@@ -840,9 +1021,18 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd) {
         cropped_depth_slot.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
         Frames::FrameImage output_color_slot = color_src;
-        output_color_slot.width = display_w;
-        output_color_slot.height = display_h;
-        output_color_slot.layout = color_old_layout;
+        if (need_display_staging) {
+            output_color_slot.image = cropped.display_staging.image;
+            output_color_slot.view = cropped.display_staging.view;
+            output_color_slot.format = cropped.display_staging.format;
+            output_color_slot.width = display_w;
+            output_color_slot.height = display_h;
+            output_color_slot.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        } else {
+            output_color_slot.width = display_w;
+            output_color_slot.height = display_h;
+            output_color_slot.layout = color_old_layout;
+        }
 
         input.sampled.push_back(cropped_color_slot);
         input.sampled.push_back(cropped_depth_slot);
@@ -857,6 +1047,58 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd) {
         executed = FramePipeline::Intercept(input);
         FramePipeline::Synthesized::SetDrsPreUiInsertion(false);
         in_pre_ui_insertion = false;
+
+        if (executed && need_display_staging) {
+            VkImageMemoryBarrier stage_pre[2]{};
+            for (int i = 0; i < 2; ++i) {
+                stage_pre[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                stage_pre[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                stage_pre[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                stage_pre[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            }
+            stage_pre[0].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+            stage_pre[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            stage_pre[0].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+            stage_pre[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            stage_pre[0].image = cropped.display_staging.image;
+
+            stage_pre[1].srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+            stage_pre[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            stage_pre[1].oldLayout = color_old_layout;
+            stage_pre[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            stage_pre[1].image = color_src.image;
+
+            d.cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                   VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2,
+                                   stage_pre);
+
+            VkImageBlit region{};
+            region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.srcOffsets[0] = {0, 0, 0};
+            region.srcOffsets[1] = {static_cast<int32_t>(display_w),
+                                    static_cast<int32_t>(display_h), 1};
+            region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.dstOffsets[0] = {0, 0, 0};
+            region.dstOffsets[1] = {static_cast<int32_t>(display_w),
+                                    static_cast<int32_t>(display_h), 1};
+            d.cmd_blit_image(cmd, cropped.display_staging.image,
+                             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, color_src.image,
+                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, VK_FILTER_NEAREST);
+
+            VkImageMemoryBarrier stage_post{};
+            stage_post.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            stage_post.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            stage_post.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            stage_post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            stage_post.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+            stage_post.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            stage_post.newLayout = color_old_layout;
+            stage_post.image = color_src.image;
+            stage_post.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            d.cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                                   &stage_post);
+        }
     }
 
     bool blit_fallback = false;
@@ -925,11 +1167,12 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd) {
     if (executed || blit_fallback) {
         GlobalState& state = State();
         std::scoped_lock guard{state.mutex};
-        const auto cmd_it = state.commands.find(cmd);
-        if (cmd_it != state.commands.end()) {
-            cmd_it->second.upscaled_in_cmd = true;
-            cmd_it->second.drs_scaled_images.erase(color_src.image);
-            cmd_it->second.last_scene_pass_mrt = false;
+        std::unique_lock<std::mutex> cmd_guard;
+        CommandState* cs_ptr = LockCommandState(state, cmd, &cmd_guard, false);
+        if (cs_ptr != nullptr) {
+            cs_ptr->upscaled_in_cmd = true;
+            cs_ptr->drs_scaled_images.erase(color_src.image);
+            cs_ptr->last_scene_pass_mrt = false;
         }
         DeviceFrameState& ds = FrameStateForLocked(state, device);
         ds.upscaled_in_current_frame = true;
@@ -963,7 +1206,8 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
     {
         GlobalState& state = State();
         std::scoped_lock guard{state.mutex};
-        auto& cs = state.commands[cmd];
+        std::unique_lock<std::mutex> cmd_guard;
+        CommandState& cs = *LockCommandState(state, cmd, &cmd_guard, true);
         if (cs.device == VK_NULL_HANDLE) {
             cs.device = Device(cmd).device;
         }
@@ -971,6 +1215,7 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
         const uint64_t submit_frame = Frames::CurrentFrame();
         DeviceFrameState& ds = FrameStateForLocked(state, device);
         SyncFrameNumberLocked(ds, device, submit_frame);
+        cs.ds_had_drs_scene_cached = ds.had_drs_scene_in_frame;
 
         bool bound_pipe_is_ui = false;
         bool bound_pipe_is_shadow = false;
@@ -1122,12 +1367,11 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
 
         const bool targets_eligible =
             !inputs.color_targets.empty() && targets_within_display &&
+            IsCompressibleDrsColorFormat(inputs.color_targets[0].format) &&
             IsImageEligibleForDrsLocked(state, inputs.color_targets[0].image, false) &&
             (!inputs.has_depth ||
              (IsSupportedUpscalerDepthFormat(inputs.depth_target.format) &&
-              IsImageEligibleForDrsLocked(state, inputs.depth_target.image, true))) &&
-            (eff_last_color.image != VK_NULL_HANDLE ||
-             IsSupportedUpscalerColorFormat(inputs.color_targets[0].format));
+              IsImageEligibleForDrsLocked(state, inputs.depth_target.image, true)));
 
         // A depth-only pass is only a 3D Z-prepass if it covers the main scene target. Shadow
         // maps/cascaded atlases are depth-only too: square power-of-two targets, shadow pipelines,
@@ -1226,22 +1470,36 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
             // An MRT G-buffer is compressed by the viewport like any scene pass, but only a
             // single-target lighting/tonemap/composite can be the pre-UI upscale source: writing
             // display-size pixels into attachment 0 would desync the other attachments and depth.
+            // Intermediate 1/2-channel G-buffer/velocity/normal passes keep DRS active without
+            // replacing the main scene colour target.
             const bool mrt_scene_target = inputs.color_targets.size() > 1;
-            cs.last_scene_pass_mrt = mrt_scene_target;
-            ds.last_scene_pass_mrt_in_frame = mrt_scene_target;
-            if (!mrt_scene_target &&
-                IsSupportedUpscalerColorFormat(inputs.color_targets[0].format)) {
-                cs.last_drs_color = inputs.color_targets[0];
-                ds.last_drs_color = inputs.color_targets[0];
-            } else if (mrt_scene_target) {
+            const bool final_scene_fmt =
+                IsFinalSceneColorFormat(inputs.color_targets[0].format);
+            if (mrt_scene_target) {
+                cs.last_scene_pass_mrt = true;
+                ds.last_scene_pass_mrt_in_frame = true;
                 // The MRT attachments and the depth stay at render size. A colour captured by an
                 // earlier single-target pass must not be paired with this pass's depth at the
                 // next boundary: wait for a fresh single-target lighting/tonemap/composite.
                 cs.last_drs_color = Frames::FrameImage{};
                 ds.last_drs_color = Frames::FrameImage{};
+                cs.last_drs_any_color = inputs.color_targets[0];
+                ds.last_drs_any_color = inputs.color_targets[0];
+            } else if (final_scene_fmt) {
+                cs.last_scene_pass_mrt = false;
+                ds.last_scene_pass_mrt_in_frame = false;
+                if (IsSupportedUpscalerColorFormat(inputs.color_targets[0].format) &&
+                    IsImageEligibleForStorageOutputLocked(state,
+                                                          inputs.color_targets[0].image)) {
+                    cs.last_drs_color = inputs.color_targets[0];
+                    ds.last_drs_color = inputs.color_targets[0];
+                } else {
+                    cs.last_drs_color = Frames::FrameImage{};
+                    ds.last_drs_color = Frames::FrameImage{};
+                }
+                cs.last_drs_any_color = inputs.color_targets[0];
+                ds.last_drs_any_color = inputs.color_targets[0];
             }
-            cs.last_drs_any_color = inputs.color_targets[0];
-            ds.last_drs_any_color = inputs.color_targets[0];
             if (inputs.has_depth && inputs.depth_target.image != VK_NULL_HANDLE) {
                 cs.drs_scaled_images.insert(inputs.depth_target.image);
                 ds.drs_scaled_images.insert(inputs.depth_target.image);

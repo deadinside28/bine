@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -126,6 +127,8 @@ void ResetDeviceState();
 /// A pipeline for a frame record; false when the game's pipeline is unknown (already destroyed or
 /// created before the catalog was on).
 bool LookupPipeline(VkPipeline pipeline, PipelineSnapshot* snapshot);
+/// Returns the immutable shared snapshot for `pipeline` without deep-copying vectors/strings.
+std::shared_ptr<const PipelineSnapshot> LookupPipelineShared(VkPipeline pipeline);
 
 /// The roles of `stages` with pipeline facts (and, when set, `facts.frame`), merged by role name.
 std::vector<RoleVerdict> ClassifyStages(const std::vector<StageRef>& stages,

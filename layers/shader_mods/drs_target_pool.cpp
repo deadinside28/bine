@@ -37,7 +37,7 @@ uint32_t FindMemoryType(const DeviceCleanupFns& fns, uint32_t type_bits,
 }
 
 bool CreateInternalImage(const DeviceCleanupFns& fns, VkFormat format, uint32_t width,
-                         uint32_t height, bool is_depth, InternalImage* out) {
+                         uint32_t height, bool is_depth, bool need_storage, InternalImage* out) {
     if (fns.create_image == nullptr || fns.get_image_memory_requirements == nullptr ||
         fns.allocate_memory == nullptr || fns.bind_image_memory == nullptr ||
         fns.create_image_view == nullptr) {
@@ -54,6 +54,9 @@ bool CreateInternalImage(const DeviceCleanupFns& fns, VkFormat format, uint32_t 
     info.tiling = VK_IMAGE_TILING_OPTIMAL;
     info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                  VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (need_storage && !is_depth) {
+        info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    }
     info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (fns.create_image(fns.device, &info, nullptr, &out->image) != VK_SUCCESS) {
@@ -127,6 +130,38 @@ void EnsureDevicePoolLocked(GlobalState& state, VkDevice device) {
     }
 }
 
+bool FormatSupportsBlitLocked(GlobalState& state, VkDevice device, VkFormat format, bool need_src,
+                              bool need_dst) {
+    if (device == VK_NULL_HANDLE || format == VK_FORMAT_UNDEFINED) {
+        return false;
+    }
+    EnsureDevicePoolLocked(state, device);
+    DeviceInternalPool& pool = state.devices[device];
+    const uint32_t key = static_cast<uint32_t>(format);
+    auto it = pool.format_props.find(key);
+    if (it == pool.format_props.end()) {
+        VkFormatProperties props{};
+        const DeviceCleanupFns& fns = pool.fns;
+        if (fns.next_gipa != nullptr && fns.instance != VK_NULL_HANDLE &&
+            fns.physical != VK_NULL_HANDLE) {
+            const auto get_fmt = reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties>(
+                fns.next_gipa(fns.instance, "vkGetPhysicalDeviceFormatProperties"));
+            if (get_fmt != nullptr) {
+                get_fmt(fns.physical, format, &props);
+            }
+        }
+        it = pool.format_props.emplace(key, props).first;
+    }
+    const VkFormatFeatureFlags feat = it->second.optimalTilingFeatures;
+    if (need_src && (feat & VK_FORMAT_FEATURE_BLIT_SRC_BIT) == 0) {
+        return false;
+    }
+    if (need_dst && (feat & VK_FORMAT_FEATURE_BLIT_DST_BIT) == 0) {
+        return false;
+    }
+    return true;
+}
+
 void DestroyInternalImage(const DeviceCleanupFns& fns, InternalImage* img) {
     if (img->view != VK_NULL_HANDLE) {
         Frames::ForgetImageView(img->view);
@@ -147,11 +182,13 @@ void DestroyInternalImage(const DeviceCleanupFns& fns, InternalImage* img) {
 }
 
 bool AcquireCroppedPair(VkDevice device, uint32_t render_w, uint32_t render_h,
-                        VkFormat color_format, VkFormat depth_format, InternalPair* out_pair) {
+                        uint32_t display_w, uint32_t display_h, VkFormat color_format,
+                        VkFormat depth_format, bool need_display_staging, InternalPair* out_pair) {
     DeviceCleanupFns fns;
     uint32_t slot = 0;
     bool need_color = false;
     bool need_depth = false;
+    bool need_staging = false;
     std::vector<InternalImage> matured_retired;
     {
         GlobalState& state = State();
@@ -174,6 +211,13 @@ bool AcquireCroppedPair(VkDevice device, uint32_t render_w, uint32_t render_h,
             pool.retired.push_back(RetiredImage{pair.depth, gen});
             pair.depth = InternalImage{};
         }
+        const VkFormat staging_fmt = VK_FORMAT_R16G16B16A16_SFLOAT;
+        if (need_display_staging && pair.display_staging.image != VK_NULL_HANDLE &&
+            (pair.display_staging.width != display_w || pair.display_staging.height != display_h ||
+             pair.display_staging.format != staging_fmt)) {
+            pool.retired.push_back(RetiredImage{pair.display_staging, gen});
+            pair.display_staging = InternalImage{};
+        }
         for (auto it = pool.retired.begin(); it != pool.retired.end();) {
             if (gen >= it->retire_generation + kInternalSlots) {
                 matured_retired.push_back(it->image);
@@ -184,33 +228,46 @@ bool AcquireCroppedPair(VkDevice device, uint32_t render_w, uint32_t render_h,
         }
         need_color = pair.color.image == VK_NULL_HANDLE;
         need_depth = pair.depth.image == VK_NULL_HANDLE;
-        if (!need_color && !need_depth) {
+        need_staging = need_display_staging && pair.display_staging.image == VK_NULL_HANDLE;
+        if (!need_color && !need_depth && !need_staging) {
             *out_pair = pair;
         }
     }
     for (InternalImage& img : matured_retired) {
         DestroyInternalImage(fns, &img);
     }
-    if (!need_color && !need_depth) {
+    if (!need_color && !need_depth && !need_staging) {
         return true;
     }
 
     InternalImage new_color;
     InternalImage new_depth;
+    InternalImage new_staging;
     if (need_color &&
-        !CreateInternalImage(fns, color_format, render_w, render_h, false, &new_color)) {
+        !CreateInternalImage(fns, color_format, render_w, render_h, false, false, &new_color)) {
         return false;
     }
     if (need_depth &&
-        !CreateInternalImage(fns, depth_format, render_w, render_h, true, &new_depth)) {
+        !CreateInternalImage(fns, depth_format, render_w, render_h, true, false, &new_depth)) {
         if (need_color) {
             DestroyInternalImage(fns, &new_color);
+        }
+        return false;
+    }
+    if (need_staging && !CreateInternalImage(fns, VK_FORMAT_R16G16B16A16_SFLOAT, display_w,
+                                             display_h, false, true, &new_staging)) {
+        if (need_color) {
+            DestroyInternalImage(fns, &new_color);
+        }
+        if (need_depth) {
+            DestroyInternalImage(fns, &new_depth);
         }
         return false;
     }
 
     InternalImage orphan_color;
     InternalImage orphan_depth;
+    InternalImage orphan_staging;
     bool ok = false;
     {
         GlobalState& state = State();
@@ -219,6 +276,7 @@ bool AcquireCroppedPair(VkDevice device, uint32_t render_w, uint32_t render_h,
         if (dit == state.devices.end()) {
             orphan_color = new_color;
             orphan_depth = new_depth;
+            orphan_staging = new_staging;
         } else {
             InternalPair& pair = dit->second.slots[slot];
             if (need_color) {
@@ -235,8 +293,16 @@ bool AcquireCroppedPair(VkDevice device, uint32_t render_w, uint32_t render_h,
                     orphan_depth = new_depth;
                 }
             }
+            if (need_staging) {
+                if (pair.display_staging.image == VK_NULL_HANDLE) {
+                    pair.display_staging = new_staging;
+                } else {
+                    orphan_staging = new_staging;
+                }
+            }
             *out_pair = pair;
-            ok = pair.color.image != VK_NULL_HANDLE && pair.depth.image != VK_NULL_HANDLE;
+            ok = pair.color.image != VK_NULL_HANDLE && pair.depth.image != VK_NULL_HANDLE &&
+                 (!need_display_staging || pair.display_staging.image != VK_NULL_HANDLE);
         }
     }
     if (orphan_color.image != VK_NULL_HANDLE) {
@@ -244,6 +310,9 @@ bool AcquireCroppedPair(VkDevice device, uint32_t render_w, uint32_t render_h,
     }
     if (orphan_depth.image != VK_NULL_HANDLE) {
         DestroyInternalImage(fns, &orphan_depth);
+    }
+    if (orphan_staging.image != VK_NULL_HANDLE) {
+        DestroyInternalImage(fns, &orphan_staging);
     }
     return ok;
 }
@@ -253,6 +322,7 @@ void DestroyDevicePoolResources(DeviceInternalPool& pool) {
     for (InternalPair& pair : pool.slots) {
         DestroyInternalImage(fns, &pair.color);
         DestroyInternalImage(fns, &pair.depth);
+        DestroyInternalImage(fns, &pair.display_staging);
     }
     for (RetiredImage& entry : pool.retired) {
         DestroyInternalImage(fns, &entry.image);

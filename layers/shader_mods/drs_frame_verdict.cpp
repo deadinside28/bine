@@ -4,6 +4,7 @@
 #include "drs_frame_verdict.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -14,8 +15,34 @@
 namespace BineShaderMods::DrsViewport::Verdict {
 namespace {
 
-constexpr uint32_t kInitialVetoFrames = 300;
-constexpr uint32_t kMaxVetoFrames = 3600;
+constexpr uint32_t kDefaultInitialVetoFrames = 60;
+constexpr uint32_t kDefaultMaxVetoFrames = 480;
+constexpr uint32_t kCleanStreakToResetBackoff = 8;
+
+uint32_t ParsePositiveEnv(const char* name, uint32_t fallback) {
+    const char* env = std::getenv(name);
+    if (env == nullptr || *env == '\0') {
+        return fallback;
+    }
+    char* end = nullptr;
+    const unsigned long val = std::strtoul(env, &end, 10);
+    if (end == env || val == 0 || val > 1000000ul) {
+        return fallback;
+    }
+    return static_cast<uint32_t>(val);
+}
+
+uint32_t InitialVetoFrames() {
+    static const uint32_t val =
+        ParsePositiveEnv("BINE_DRS_VETO_INITIAL_FRAMES", kDefaultInitialVetoFrames);
+    return val;
+}
+
+uint32_t MaxVetoFrames() {
+    static const uint32_t val = std::max(
+        InitialVetoFrames(), ParsePositiveEnv("BINE_DRS_VETO_MAX_FRAMES", kDefaultMaxVetoFrames));
+    return val;
+}
 
 struct DeviceVerdictState {
     bool has_unresolved = false;
@@ -23,16 +50,32 @@ struct DeviceVerdictState {
     uint32_t reason_w = 0;
     uint32_t reason_h = 0;
     VkFormat reason_fmt = VK_FORMAT_UNDEFINED;
+    Reason last_veto_reason = Reason::MrtBoundary;
     uint32_t logged_mask = 0;
 
     uint32_t veto_remaining = 0;
-    uint32_t next_veto_duration = kInitialVetoFrames;
+    uint32_t next_veto_duration = 0;
+    uint32_t clean_upscaled_streak = 0;
+    uint32_t swapchain_w = 0;
+    uint32_t swapchain_h = 0;
 };
 
 struct VerdictStore {
     std::mutex mutex;
     std::unordered_map<VkDevice, DeviceVerdictState> devices;
 };
+
+std::atomic<uint32_t> g_vetoed_device_count{0};
+
+void UpdateVetoedCountLocked(const VerdictStore& store) {
+    uint32_t count = 0;
+    for (const auto& [dev, st] : store.devices) {
+        if (dev != VK_NULL_HANDLE && st.veto_remaining > 0) {
+            ++count;
+        }
+    }
+    g_vetoed_device_count.store(count, std::memory_order_release);
+}
 
 VerdictStore& Store() {
     static VerdictStore store;
@@ -89,7 +132,8 @@ void NoteUnresolved(VkDevice device, Reason reason, uint32_t w, uint32_t h, VkFo
 }
 
 bool Vetoed(VkDevice device) {
-    if (device == VK_NULL_HANDLE || !VetoEnabled()) {
+    if (device == VK_NULL_HANDLE || g_vetoed_device_count.load(std::memory_order_acquire) == 0 ||
+        !VetoEnabled()) {
         return false;
     }
     VerdictStore& store = Store();
@@ -114,9 +158,13 @@ void OnPresent(VkDevice device, bool upscaled, bool had_drs_scene) {
         VerdictStore& store = Store();
         std::scoped_lock guard{store.mutex};
         DeviceVerdictState& st = store.devices[device];
+        const uint32_t initial_frames = InitialVetoFrames();
+        const uint32_t max_frames = MaxVetoFrames();
+        if (st.next_veto_duration < initial_frames) {
+            st.next_veto_duration = initial_frames;
+        }
         const bool unresolved = st.has_unresolved || (had_drs_scene && !upscaled);
-        const Reason reason =
-            st.has_unresolved ? st.reason : Reason::BoundaryFailed;
+        const Reason reason = st.has_unresolved ? st.reason : Reason::BoundaryFailed;
         const uint32_t w = st.reason_w;
         const uint32_t h = st.reason_h;
         const VkFormat fmt = st.reason_fmt;
@@ -128,6 +176,7 @@ void OnPresent(VkDevice device, bool upscaled, bool had_drs_scene) {
 
         if (!VetoEnabled()) {
             st.veto_remaining = 0;
+            UpdateVetoedCountLocked(store);
             return;
         }
 
@@ -138,14 +187,24 @@ void OnPresent(VkDevice device, bool upscaled, bool had_drs_scene) {
             }
         } else if (unresolved) {
             st.veto_remaining = st.next_veto_duration;
-            st.next_veto_duration = std::min<uint32_t>(st.next_veto_duration * 2u, kMaxVetoFrames);
+            st.last_veto_reason = reason;
+            st.next_veto_duration = std::min<uint32_t>(st.next_veto_duration * 2u, max_frames);
+            st.clean_upscaled_streak = 0;
             log_enabled = true;
             enabled_frames = st.veto_remaining;
             enabled_reason = reason;
             enabled_w = w;
             enabled_h = h;
             enabled_fmt = fmt;
+        } else if (upscaled) {
+            ++st.clean_upscaled_streak;
+            if (st.clean_upscaled_streak >= kCleanStreakToResetBackoff &&
+                st.next_veto_duration > initial_frames) {
+                st.next_veto_duration = initial_frames;
+                st.logged_mask = 0;
+            }
         }
+        UpdateVetoedCountLocked(store);
     }
 
     if (log_enabled) {
@@ -157,6 +216,79 @@ void OnPresent(VkDevice device, bool upscaled, bool had_drs_scene) {
     }
 }
 
+void OnSwapchainChanged(VkDevice device, uint32_t width, uint32_t height) {
+    if (device == VK_NULL_HANDLE) {
+        return;
+    }
+    bool cleared_veto = false;
+    {
+        VerdictStore& store = Store();
+        std::scoped_lock guard{store.mutex};
+        DeviceVerdictState& st = store.devices[device];
+        const bool same_extent =
+            st.swapchain_w != 0 && st.swapchain_h != 0 && st.swapchain_w == width &&
+            st.swapchain_h == height;
+        if (width != 0 && height != 0) {
+            st.swapchain_w = width;
+            st.swapchain_h = height;
+        }
+        // Always clear active veto/backoff on swapchain recreation or resize so scene/menu/mode
+        // transitions immediately re-probe DRS cleanly instead of waiting out a stale veto.
+        if (st.veto_remaining > 0) {
+            cleared_veto = true;
+        }
+        st.veto_remaining = 0;
+        st.next_veto_duration = InitialVetoFrames();
+        st.clean_upscaled_streak = 0;
+        if (!same_extent) {
+            st.logged_mask = 0;
+        }
+        st.has_unresolved = false;
+        UpdateVetoedCountLocked(store);
+    }
+    if (cleared_veto) {
+        Log("bine-shader-mods: drs_viewport: drs veto reset on swapchain change (%ux%u)\n", width,
+            height);
+    }
+}
+
+void GetSummary(VkDevice device, bool* out_vetoed, uint32_t* out_veto_remaining,
+                uint32_t* out_next_duration, const char** out_reason) {
+    if (out_vetoed != nullptr) {
+        *out_vetoed = false;
+    }
+    if (out_veto_remaining != nullptr) {
+        *out_veto_remaining = 0;
+    }
+    if (out_next_duration != nullptr) {
+        *out_next_duration = InitialVetoFrames();
+    }
+    if (out_reason != nullptr) {
+        *out_reason = "none";
+    }
+    VerdictStore& store = Store();
+    std::scoped_lock guard{store.mutex};
+    auto it = device != VK_NULL_HANDLE ? store.devices.find(device) : store.devices.begin();
+    if (it == store.devices.end()) {
+        return;
+    }
+    const DeviceVerdictState& st = it->second;
+    const bool vetoed = VetoEnabled() && st.veto_remaining > 0;
+    if (out_vetoed != nullptr) {
+        *out_vetoed = vetoed;
+    }
+    if (out_veto_remaining != nullptr) {
+        *out_veto_remaining = st.veto_remaining;
+    }
+    if (out_next_duration != nullptr) {
+        *out_next_duration =
+            st.next_veto_duration != 0 ? st.next_veto_duration : InitialVetoFrames();
+    }
+    if (out_reason != nullptr && vetoed) {
+        *out_reason = ReasonName(st.last_veto_reason);
+    }
+}
+
 void ClearDevice(VkDevice device) {
     if (device == VK_NULL_HANDLE) {
         return;
@@ -164,6 +296,7 @@ void ClearDevice(VkDevice device) {
     VerdictStore& store = Store();
     std::scoped_lock guard{store.mutex};
     store.devices.erase(device);
+    UpdateVetoedCountLocked(store);
 }
 
 } // namespace BineShaderMods::DrsViewport::Verdict
