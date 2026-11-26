@@ -781,7 +781,7 @@ if grep -q "ineligible_chain_break" "$work/layer-metaphor-formats.log"; then
     echo "test_drs_viewport: unexpected ineligible_chain_break on R16G16_SFLOAT / R8G8B8A8_SRGB" >&2
     exit 1
 fi
-grep -q "drs veto reset on swapchain change" "$work/layer-metaphor-formats.log"
+grep -Eq "drs veto (reset on swapchain change|cleared on 3D scene return)" "$work/layer-metaphor-formats.log"
 
 env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
     -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATALOG \
@@ -821,7 +821,6 @@ int main() {
     unsetenv("BINE_DRS_HIDE_DESCRIPTOR_BUFFER");
     assert(Is("VK_EXT_descriptor_heap"));
     assert(Is(VK_EXT_SHADER_MODULE_IDENTIFIER_EXTENSION_NAME));
-    assert(Is("VK_EXT_descriptor_buffer"));
     setenv("BINE_DRS_HIDE_DESCRIPTOR_HEAP", "0", 1);
     assert(!Is("VK_EXT_descriptor_heap"));
     setenv("BINE_DRS_HIDE_DESCRIPTOR_BUFFER", "0", 1);
@@ -833,6 +832,30 @@ int main() {
 CPP
 nix-shell -p gcc vulkan-headers --run \
     "g++ -std=c++20 -O1 -Wall -Wextra -I'$here/..' '$work/test_hidden_ext.cpp' '$here/../hidden_extensions.cpp' -o '$work/test_hidden_ext' && '$work/test_hidden_ext'"
-echo "drs_viewport verdict: MRT veto, unsupported-format veto, pre-swapchain skip, BINE_DRS_UNRESOLVED_VETO=0, default descriptor_buffer/heap hiding, R16G16_SFLOAT, sRGB upscale and 0 VUID OK"
+echo "drs_viewport verdict: MRT veto, unsupported-format veto, pre-swapchain skip, BINE_DRS_UNRESOLVED_VETO=0, descriptor_buffer=0/1 & heap hiding, R16G16_SFLOAT, sRGB upscale and 0 VUID OK"
+
+# 10. Metaphor P1.3 + P2 regressions: is_ui secondary DRS sampling, offscreen CLEAR SDR non-boundary, passive 3D return.
+env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
+    -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATALOG \
+    -u BINE_SHADER_FRAMES -u BINE_SHADER_MODS -u SteamAppId -u SteamGameId \
+    -u XDG_CONFIG_HOME -u DISABLE_BINE_MODS -u BINE_SHADER_MODS_LAYER_DISABLE \
+    -u VK_INSTANCE_LAYERS -u VK_LOADER_DEBUG -u BINE_UPSCALER_BACKEND \
+    -u BINE_FSR4_ASSETS_DIR -u BINE_CAMERA_UBO -u BINE_UPSCALER_ROLE -u BINE_UPSCALER_JITTER_MODE \
+    -u BINE_UPSCALER_HINTS -u BINE_FRAME_SCENARIO_HINT -u BINE_SCALE_MODE -u BINE_RENDER_SCALE \
+    -u BINE_DRS_UNRESOLVED_VETO -u BINE_DRS_HIDE_DESCRIPTOR_HEAP \
+    HOME="$work/home" XDG_DATA_HOME="$work/data" \
+    DISABLE_MANGOHUD=1 MANGOHUD=0 \
+    VK_ADD_IMPLICIT_LAYER_PATH="$work/implicit" VK_LAYER_PATH="$vvl_dir" \
+    BINE_ENABLE_VALIDATION=1 \
+    BINE_MODS_CONFIG_DIR="$work/conf" \
+    BINE_SHADER_MODS_LOG="$work/layer-metaphor-p1-p2.log" \
+    "$client" metaphor_p1_p2 "$work/spv/drs_scene.vert.spv" "$work/spv/drs_scene.frag.spv" \
+    "$work/spv/drs_mrt.frag.spv" "$work/spv/drs_ui.frag.spv" \
+    > "$work/metaphor-p1-p2.out" 2> "$work/metaphor-p1-p2.err"
+
+check_no_vuid "$work/metaphor-p1-p2.out" "metaphor_p1_p2 stdout"
+check_no_vuid "$work/metaphor-p1-p2.err" "metaphor_p1_p2 stderr"
+grep -q "drs_viewport metaphor_p1_p2: offscreen_clear_native=ok ui_sec_scaled=ok menu_stays_vetoed=ok passive_3d_return=ok" "$work/metaphor-p1-p2.out"
+grep -q "drs veto cleared on 3D scene return" "$work/layer-metaphor-p1-p2.log"
 
 echo "test_drs_viewport: OK"

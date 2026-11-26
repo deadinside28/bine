@@ -118,6 +118,7 @@ struct GraphicsPipelineRecord {
     VkDevice device = VK_NULL_HANDLE;
     VkPipeline original = VK_NULL_HANDLE;
     VkPipeline drs_viewport_only = VK_NULL_HANDLE;
+    VkPipeline last_scaled_variant = VK_NULL_HANDLE;
     /// Layer-private pipeline states for lazy per-mask shader variants. `create_info` keeps the
     /// game's state; `scaled_create_info` the same state with the DRS viewport/scissor applied.
     std::unique_ptr<vku::safe_VkGraphicsPipelineCreateInfo> create_info;
@@ -233,10 +234,15 @@ struct CommandState {
     bool vp_sc_dirty = true;
     bool ds_had_drs_scene_cached = false;
     bool bound_pipe_skip_non_drs = false;
+    bool jitter_suppressed = false;
     uint32_t pass_display_w = 0;
     uint32_t pass_display_h = 0;
     uint32_t pass_render_w = 0;
     uint32_t pass_render_h = 0;
+    std::vector<Frames::FrameImage> scratch_sampled;
+    std::vector<Frames::FrameImage> scratch_storage;
+    std::vector<Frames::FrameUniform> scratch_uniforms;
+    DrsBindingMask scratch_mask;
 };
 
 struct DrsModuleCacheKey {
@@ -287,6 +293,11 @@ struct DrsModuleCacheEntry {
     std::shared_ptr<const std::vector<uint32_t>> words;
 };
 
+struct SceneColorExtentCounts {
+    uint32_t eligible_final_count = 0;
+    uint32_t contradicting_count = 0;
+};
+
 struct DeviceFrameState {
     uint64_t current_frame = 0;
     uint64_t upscaled_frame = UINT64_MAX;
@@ -295,6 +306,10 @@ struct DeviceFrameState {
     bool early_next_frame_active = false;
     bool had_drs_scene_in_frame = false;
     bool had_hdr_in_frame = false;
+    bool prev_frame_spatial_only = false;
+    bool passive_saw_single_hdr_in_frame = false;
+    bool passive_saw_3d_scene_in_frame = false;
+    std::unordered_map<uint64_t, SceneColorExtentCounts> scene_color_extents;
     /// A command buffer with a swapchain pass was submitted in this frame: a fresh command buffer
     /// that starts a 3D pass after that is the next frame, even before vkQueuePresentKHR.
     bool swapchain_submitted_in_frame = false;
