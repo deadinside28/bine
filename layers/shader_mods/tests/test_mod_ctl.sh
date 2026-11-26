@@ -7,6 +7,8 @@
 #      manifest that sits next to the .so files.
 #   2. discover-steam: libraryfolders.vdf + appmanifest_*.acf -> appid/name/installdir/pfx (JSON).
 #   3. profile set/enable/disable/list/show, written atomically to the XDG config directory.
+#   3b. overlay: command file for the Insert menu (validated values, status, --ctl), atomically
+#       written; the layer replays exactly one command per file change.
 #   4. proton-dll: add/list/remove round-trip with WINE REGISTRY Version 2 and every other section
 #      preserved, immutable user.reg.bine.orig, refreshed user.reg.bine.bak.
 #   5. Refusals: protected DLLs (dxgi, d3d11, ntdll) and non-canonical override values.
@@ -206,6 +208,50 @@ if compgen -G "$BINE_MODS_CONFIG_DIR/.*.tmp.*" > /dev/null; then
     echo "profile writer left a temp file" >&2; exit 1
 fi
 echo "mod_ctl: profile set/enable/disable/list/show OK"
+
+# 3b. overlay: one command per file, validated, read back through status.
+export BINE_OVERLAY_CTL="$work/overlay.ctl"
+export BINE_OVERLAY_STATUS="$work/overlay.status"
+"$tool" overlay toggle > /dev/null
+[[ "$(cat "$BINE_OVERLAY_CTL")" = "toggle" ]]
+"$tool" overlay preset=quality > /dev/null
+[[ "$(cat "$BINE_OVERLAY_CTL")" = "preset=quality" ]]
+"$tool" overlay preset=0.59 > /dev/null
+[[ "$(cat "$BINE_OVERLAY_CTL")" = "preset=0.59" ]]
+"$tool" overlay sharpness=0.55 > /dev/null
+[[ "$(cat "$BINE_OVERLAY_CTL")" = "sharpness=0.55" ]]
+"$tool" overlay render_scale=0.67 > /dev/null
+[[ "$(cat "$BINE_OVERLAY_CTL")" = "render_scale=0.67" ]]
+"$tool" overlay upscaler=external > /dev/null
+[[ "$(cat "$BINE_OVERLAY_CTL")" = "upscaler=external" ]]
+"$tool" overlay scale_mode=swapchain_upscale > /dev/null
+[[ "$(cat "$BINE_OVERLAY_CTL")" = "scale_mode=swapchain_upscale" ]]
+# The layer replays every line of the file, so a command must replace the previous one.
+[[ "$(wc -l < "$BINE_OVERLAY_CTL")" -eq 1 ]]
+for bad in preset=bogus preset=0.1 sharpness=1.5 sharpness=abc render_scale=2.0 \
+           upscaler=nope scale_mode=stretched nonsense; do
+    if "$tool" overlay "$bad" 2> "$work/overlay_bad.err"; then
+        echo "overlay accepted invalid command $bad" >&2; exit 1
+    fi
+done
+# status without a running game is an environment error, not a silent success.
+if "$tool" overlay status > "$work/overlay_status.out" 2> "$work/overlay_status.err"; then
+    echo "overlay status succeeded without an overlay.status file" >&2; exit 1
+fi
+grep -q "no overlay status" "$work/overlay_status.err"
+printf 'open=1\npreset=0.50\nrender_scale=0.50\nsharpness=0.25\n' > "$BINE_OVERLAY_STATUS"
+"$tool" overlay status > "$work/overlay_status.out"
+grep -q '^render_scale=0.50$' "$work/overlay_status.out"
+grep -q '^sharpness=0.25$' "$work/overlay_status.out"
+# --ctl overrides the environment; the default path follows XDG_RUNTIME_DIR.
+"$tool" overlay --ctl "$work/other.ctl" close > /dev/null
+[[ "$(cat "$work/other.ctl")" = "close" ]]
+env -u BINE_OVERLAY_CTL XDG_RUNTIME_DIR="$work/run" "$tool" overlay escape > /dev/null
+[[ "$(cat "$work/run/bine/overlay.ctl")" = "escape" ]]
+if compgen -G "$work/.*.tmp.*" > /dev/null; then
+    echo "overlay writer left a temp file" >&2; exit 1
+fi
+echo "mod_ctl: overlay commands, validation, status and --ctl OK"
 
 # 4. proton-dll add/list/remove with a realistic user.reg (CRLF, other sections).
 pfx="$work/pfx"

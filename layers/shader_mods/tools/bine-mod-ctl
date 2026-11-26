@@ -586,6 +586,97 @@ def profile_command(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------------------------
+# overlay: drive the Insert menu of a running game through its control file
+
+
+def overlay_ctl_path(argument: str | None) -> Path:
+    if argument:
+        return Path(argument).expanduser()
+    value = os.environ.get("BINE_OVERLAY_CTL")
+    if value:
+        return Path(value)
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime:
+        return Path(runtime) / "bine" / "overlay.ctl"
+    return Path.home() / ".cache" / "bine" / "overlay.ctl"
+
+
+def validate_overlay_command(action: str) -> str:
+    plain = {"toggle", "open", "close", "up", "down", "left", "right", "enter", "escape", "save"}
+    if action in plain:
+        return action
+    key, separator, value = action.partition("=")
+    key = key.strip()
+    value = value.strip()
+    if not separator or not key or not value:
+        raise ToolError(f"unknown overlay command {action!r}", EXIT_USAGE)
+    if key == "preset":
+        allowed = ("quality", "balanced", "performance", "ultra", "ultra-performance", "native")
+        if value.lower() not in allowed:
+            try:
+                scale = float(value)
+            except ValueError as error:
+                raise ToolError(
+                    "preset expects quality|balanced|performance|ultra|native or a scale in "
+                    "0.25..1.0",
+                    EXIT_USAGE,
+                ) from error
+            if not (0.25 <= scale <= 1.0):
+                raise ToolError(f"preset scale {value!r} must be in 0.25..1.0", EXIT_USAGE)
+        return f"preset={value.lower() if value[0].isalpha() else value}"
+    if key == "sharpness":
+        try:
+            sharpness = float(value)
+        except ValueError as error:
+            raise ToolError(f"invalid sharpness {value!r}; expected 0.0..1.0", EXIT_USAGE) from error
+        if not (0.0 <= sharpness <= 1.0):
+            raise ToolError(f"invalid sharpness {value!r}; must be in 0.0..1.0", EXIT_USAGE)
+        return f"sharpness={sharpness:.2f}"
+    if key == "render_scale":
+        try:
+            scale = float(value)
+        except ValueError as error:
+            raise ToolError(
+                f"invalid render_scale {value!r}; expected 0.25..1.0", EXIT_USAGE
+            ) from error
+        if not (0.25 <= scale <= 1.0):
+            raise ToolError(f"invalid render_scale {value!r}; must be in 0.25..1.0", EXIT_USAGE)
+        return f"render_scale={scale:.2f}"
+    if key == "upscaler":
+        if value.lower() not in ("off", "builtin", "external"):
+            raise ToolError("upscaler expects off|builtin|external", EXIT_USAGE)
+        return f"upscaler={value.lower()}"
+    if key == "scale_mode":
+        if value not in VALID_SCALE_MODES:
+            raise ToolError(
+                "scale_mode expects " + "|".join(sorted(VALID_SCALE_MODES)), EXIT_USAGE
+            )
+        return f"scale_mode={value}"
+    raise ToolError(f"unknown overlay key {key!r}", EXIT_USAGE)
+
+
+def overlay_command(args: argparse.Namespace) -> int:
+    ctl = overlay_ctl_path(args.ctl)
+    if args.action == "status":
+        status = Path(os.environ.get("BINE_OVERLAY_STATUS", "")) if os.environ.get(
+            "BINE_OVERLAY_STATUS"
+        ) else ctl.with_name("overlay.status")
+        if not status.is_file():
+            raise ToolError(
+                f"no overlay status at {status}; the menu writes it while a game presents",
+                EXIT_ENVIRONMENT,
+            )
+        sys.stdout.write(status.read_text(encoding="utf-8", errors="replace"))
+        return 0
+    command = validate_overlay_command(args.action)
+    # The layer re-reads the whole file when its mtime/size changes and replays every line, so the
+    # control file holds exactly one command instead of accumulating history.
+    atomic_write(ctl, (command + "\n").encode("utf-8"), 0o644)
+    note(f"overlay {command} -> {ctl}")
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------
 # proton-dll: prefix, backups, registry round-trip
 
 
@@ -1014,6 +1105,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="key=value for profile set (e.g. scale_mode=drs_viewport render_scale=0.67)",
     )
     profile.set_defaults(handler=profile_command)
+
+    overlay_parser = subparsers.add_parser("overlay", help="drive the Insert menu of a running game")
+    overlay_parser.add_argument(
+        "action",
+        help="toggle|open|close|up|down|left|right|enter|escape|save|status or "
+        "preset=quality|balanced|performance|ultra|native, sharpness=0..1, render_scale=0.25..1, "
+        "upscaler=off|builtin|external, scale_mode=native_split|drs_viewport|swapchain_upscale",
+    )
+    overlay_parser.add_argument("--ctl", help="overlay control file (default: $BINE_OVERLAY_CTL or "
+                                              "$XDG_RUNTIME_DIR/bine/overlay.ctl)")
+    overlay_parser.set_defaults(handler=overlay_command)
 
     registry = subparsers.add_parser("proton-dll", help="edit a Proton prefix DllOverrides section")
     registry.add_argument("prefix", help="WINEPREFIX path or Steam appid")

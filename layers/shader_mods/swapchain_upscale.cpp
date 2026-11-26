@@ -16,6 +16,7 @@
 
 #include "frame_intercept.h"
 #include "layer_state.h"
+#include "overlay_render.h"
 #include "shader_frames.h"
 #include "shader_roles.h"
 #include "synthesized_upscale.h"
@@ -45,6 +46,7 @@ struct SwapchainRecord {
     uint32_t render_h = 0;
     uint32_t display_w = 0;
     uint32_t display_h = 0;
+    VkImageUsageFlags real_usage = 0;
     bool scaled = false;
     uint32_t pool_family = 0;
     VkCommandPool pool = VK_NULL_HANDLE;
@@ -347,19 +349,28 @@ VkResult CreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR* inf
     }
 
     const VkImageUsageFlags transfer_dst = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    const VkImageUsageFlags transfer_src = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     const bool can_blit_into_swapchain =
         !have_surface_caps || (surface_caps.supportedUsageFlags & transfer_dst) != 0;
+    // The Insert menu's sharpness pass copies the presented image through a storage buffer; it
+    // needs TRANSFER_SRC on the real image. Only ask for it when the surface advertises it.
+    const bool can_read_swapchain =
+        !have_surface_caps || (surface_caps.supportedUsageFlags & transfer_src) != 0;
 
     VkSwapchainCreateInfoKHR real_info = *info;
     real_info.imageExtent = {display_w, display_h};
     if (can_blit_into_swapchain) {
         real_info.imageUsage |= transfer_dst;
     }
+    if (can_read_swapchain) {
+        real_info.imageUsage |= transfer_src;
+    }
 
     const VkResult res = d.create_swapchain(device, &real_info, allocator, swapchain);
     if (res != VK_SUCCESS) {
         return res;
     }
+    Overlay::NoteSwapchain(device, &real_info, *swapchain);
     if (Frames::Enabled()) {
         Frames::NoteSwapchain(*swapchain, &real_info);
     }
@@ -397,6 +408,7 @@ VkResult CreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR* inf
     rec.render_h = render_h;
     rec.display_w = display_w;
     rec.display_h = display_h;
+    rec.real_usage = real_info.imageUsage;
     rec.scaled = true;
     rec.pool_family = d.queue_family;
     rec.destroy_image_view = d.destroy_image_view;
@@ -599,8 +611,13 @@ VkResult GetSwapchainImagesKHR(VkDevice device, VkSwapchainKHR swapchain, uint32
     }
     if (virt_images.empty()) {
         const VkResult res = d.get_swapchain_images(device, swapchain, count, images);
-        if (res == VK_SUCCESS && images != nullptr && Frames::Enabled()) {
-            Frames::NoteSwapchainImages(swapchain, *count, images);
+        if (res == VK_SUCCESS && images != nullptr && count != nullptr) {
+            if (Frames::Enabled()) {
+                Frames::NoteSwapchainImages(swapchain, *count, images);
+            }
+            // Not a virtual swapchain (render_scale=1.0 or no virtual images): the Insert menu
+            // draws straight over the real images.
+            Overlay::NoteSwapchainImages(swapchain, *count, images);
         }
         return res;
     }
@@ -1609,6 +1626,7 @@ VkResult QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
     VkFence fence_to_wait = VK_NULL_HANDLE;
     uint32_t render_w = 0, render_h = 0, display_w = 0, display_h = 0;
     VkFormat format = VK_FORMAT_UNDEFINED;
+    VkImageUsageFlags real_usage = 0;
     VkImageLayout virt_old_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     uint64_t frame_num = 0;
     bool is_virtual = false;
@@ -1648,6 +1666,7 @@ VkResult QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
             display_w = rec.display_w;
             display_h = rec.display_h;
             format = rec.format;
+            real_usage = rec.real_usage;
             const auto lit = state.virtual_image_layouts.find(slot_copy.virtual_image);
             if (lit != state.virtual_image_layouts.end() &&
                 lit->second != VK_IMAGE_LAYOUT_UNDEFINED) {
@@ -1718,7 +1737,9 @@ VkResult QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
     if (!is_virtual || d.begin_command_buffer == nullptr || d.end_command_buffer == nullptr ||
         d.cmd_pipeline_barrier == nullptr || d.cmd_blit_image == nullptr ||
         d.queue_submit == nullptr || slot_copy.cmd == VK_NULL_HANDLE) {
-        return d.queue_present(queue, info);
+        // Not a virtual swapchain (render_scale=1.0 or no blit path): the Insert menu still owns
+        // vkQueuePresentKHR and draws over the real image.
+        return Overlay::Present(queue, info, d.queue_present);
     }
 
     if (d.reset_command_buffer != nullptr) {
@@ -1878,7 +1899,11 @@ VkResult QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
     VkPresentInfoKHR modified_present = *info;
     modified_present.waitSemaphoreCount = 1;
     modified_present.pWaitSemaphores = &slot_copy.semaphore;
-    return d.queue_present(queue, &modified_present);
+    // The real image is already in PRESENT_SRC_KHR here. The overlay submits its own command
+    // buffer waiting on the blit semaphore and presents with its own semaphore.
+    return Overlay::PresentImage(queue, &modified_present, slot_copy.real_image, format,
+                                 display_w, display_h, real_usage, target_swapchain,
+                                 d.queue_present);
 }
 
 void ForgetDevice(VkDevice device) {

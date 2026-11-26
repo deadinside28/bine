@@ -24,6 +24,7 @@
 #include <unordered_set>
 #include <unordered_map>
 #include <string>
+#include <shared_mutex>
 #include <mutex>
 #include <memory>
 #include <map>
@@ -174,6 +175,8 @@ struct PassRecord {
     int32_t scissor[4] = {0, 0, 0, 0};
     std::vector<PipelineUse> uses;
     std::unordered_map<VkPipeline, size_t> use_index;
+    VkPipeline last_use_pipeline = VK_NULL_HANDLE;
+    size_t last_use_idx = 0;
     uint64_t draws = 0;
     uint64_t vertices = 0;
     uint64_t indices = 0;
@@ -247,8 +250,55 @@ struct ViewInfo {
     VkFormat format = VK_FORMAT_UNDEFINED;
 };
 
-std::mutex mutex;
-std::unordered_map<VkCommandBuffer, CommandRecord> commands;
+std::shared_mutex mutex;
+std::mutex pool_mutex;
+constexpr size_t kCmdShardCount = 64;
+struct alignas(64) CommandShard {
+    std::mutex mutex;
+    std::unordered_map<VkCommandBuffer, std::unique_ptr<CommandRecord>> commands;
+};
+CommandShard cmd_shards[kCmdShardCount];
+std::atomic<uint64_t> cmd_map_epoch{1};
+
+struct CmdTlsCache {
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    CommandRecord* ptr = nullptr;
+    uint64_t epoch = 0;
+};
+thread_local CmdTlsCache tls_cmd_cache;
+
+size_t CmdShardIndex(VkCommandBuffer cmd) {
+    return (reinterpret_cast<uintptr_t>(cmd) >> 4) * 0x9e3779b97f4a7c15ull >> 58;
+}
+
+CommandShard& ShardOf(VkCommandBuffer cmd) { return cmd_shards[CmdShardIndex(cmd)]; }
+
+CommandRecord* LockCommandLocked(VkCommandBuffer cmd, std::unique_lock<std::mutex>* guard) {
+    CommandShard& shard = ShardOf(cmd);
+    *guard = std::unique_lock<std::mutex>(shard.mutex);
+    const uint64_t ep = cmd_map_epoch.load(std::memory_order_acquire);
+    if (tls_cmd_cache.epoch == ep && tls_cmd_cache.cmd == cmd && tls_cmd_cache.ptr != nullptr) {
+        return tls_cmd_cache.ptr;
+    }
+    const auto it = shard.commands.find(cmd);
+    if (it == shard.commands.end()) {
+        return nullptr;
+    }
+    CommandRecord* rec = it->second.get();
+    tls_cmd_cache = CmdTlsCache{cmd, rec, ep};
+    return rec;
+}
+
+void ClearAllCommandShards() {
+    for (size_t i = 0; i < kCmdShardCount; ++i) {
+        std::scoped_lock guard{cmd_shards[i].mutex};
+        if (!cmd_shards[i].commands.empty()) {
+            cmd_map_epoch.fetch_add(1, std::memory_order_acq_rel);
+            cmd_shards[i].commands.clear();
+        }
+    }
+}
+
 std::vector<PassRecord> pending_passes;
 std::vector<DispatchRecord> pending_dispatches;
 std::unordered_set<VkImage> swapchain_images; ///< union of the live swapchains' images
@@ -320,14 +370,22 @@ bool HasVertexBuffers(const CommandRecord& record) {
 
 PipelineUse& UseOf(PassRecord& pass, VkPipeline pipeline,
                    const std::shared_ptr<const Catalog::PipelineSnapshot>& snapshot) {
+    if (pass.last_use_pipeline == pipeline && pass.last_use_idx < pass.uses.size()) {
+        return pass.uses[pass.last_use_idx];
+    }
     const auto it = pass.use_index.find(pipeline);
     if (it != pass.use_index.end()) {
+        pass.last_use_pipeline = pipeline;
+        pass.last_use_idx = it->second;
         return pass.uses[it->second];
     }
-    pass.use_index[pipeline] = pass.uses.size();
+    const size_t idx = pass.uses.size();
+    pass.use_index[pipeline] = idx;
     pass.uses.push_back(PipelineUse{});
     pass.uses.back().pipeline = pipeline;
     pass.uses.back().snapshot = snapshot;
+    pass.last_use_pipeline = pipeline;
+    pass.last_use_idx = idx;
     return pass.uses.back();
 }
 
@@ -940,72 +998,95 @@ VkCommandBuffer AllocateDeferredLocked(CommandRecord* record) {
 
 /// The first draw of a pass asks the frame pipeline; a replaced pass then suppresses all of its
 /// draws. Returns true when the layer must not record the original draw.
-bool DrawDecision(VkCommandBuffer command_buffer, FrameInterceptInput* input,
-                  uint32_t vertex_count, uint32_t instance_count) {
+bool RunFirstDrawIntercept(VkCommandBuffer command_buffer, uint32_t vertex_count,
+                           uint32_t instance_count, uint64_t inc_draws, bool indexed,
+                           bool indirect, uint64_t inc_count, uint64_t inc_indices,
+                           bool check_fullscreen) {
+    FrameInterceptInput input;
     bool first = false;
-    {
-        std::scoped_lock guard{mutex};
-        const auto it = commands.find(command_buffer);
-        if (it == commands.end() || !it->second.in_pass || it->second.passes.empty()) {
-            return false;
-        }
-        PassRecord& pass = it->second.passes.back();
-        if (pass.suppressed) {
-            return true;
-        }
-        if (pass.draws != 0) {
-            return false;
-        }
-        *input = BuildPassInputLocked(it->second, it->second.passes.size() - 1, command_buffer);
-        input->draw_vertices = vertex_count;
-        input->draw_instances = instance_count;
-        first = true;
-    }
-    if (!first) {
-        return false;
-    }
-    // A graphics composite must record its dispatch outside the game's render pass. Give the
-    // plugin a secondary command buffer and run it after the pass; the game's draw is suppressed
-    // only when the plugin really executed. Every other graphics pass still goes through the
-    // normal entry point so its contract is logged and its roles update the frame tracker.
-    // A deferred dispatch needs vkCmdExecuteCommands after the pass and a known final layout of
-    // every image the plugin will touch: transitioning from UNDEFINED discards the clear colour
-    // the game wrote into the bars, and leaving a frame without its composite is worse than
-    // keeping the game's own pass.
-    const bool try_deferred = FramePipeline::Synthesized::GraphicsCompositeCandidate(*input) &&
-                              input->device.cmd_execute_commands != nullptr;
+    bool already_suppressed = false;
     VkCommandBuffer deferred = VK_NULL_HANDLE;
+    {
+        std::unique_lock<std::mutex> cmd_guard;
+        CommandRecord* record = LockCommandLocked(command_buffer, &cmd_guard);
+        if (record == nullptr || !record->in_pass || record->passes.empty()) {
+            return false;
+        }
+        PassRecord& pass = record->passes.back();
+        if (pass.suppressed) {
+            already_suppressed = true;
+        } else if (pass.draws == 0) {
+            first = true;
+            std::shared_lock data_guard{mutex};
+            input = BuildPassInputLocked(*record, record->passes.size() - 1, command_buffer);
+            input.draw_vertices = vertex_count;
+            input.draw_instances = instance_count;
+        }
+        if (!first) {
+            PipelineUse& use =
+                UseOf(pass, record->graphics.pipeline, record->graphics.snapshot);
+            use.draws += inc_draws;
+            pass.draws += inc_draws;
+            if (indirect) {
+                ++use.indirect;
+                ++pass.indirect;
+                if (indexed) {
+                    use.indexed += inc_draws;
+                    pass.indexed += inc_draws;
+                }
+            } else {
+                use.vertices += inc_count;
+                pass.vertices += inc_count;
+                use.indices += inc_indices;
+                pass.indices += inc_indices;
+                use.instances += instance_count;
+                pass.instances += instance_count;
+                if (indexed) {
+                    ++use.indexed;
+                    ++pass.indexed;
+                }
+                if (check_fullscreen && !HasVertexBuffers(*record)) {
+                    ++use.fullscreen;
+                    ++pass.fullscreen;
+                }
+            }
+            return already_suppressed;
+        }
+    }
+
+    const bool try_deferred = FramePipeline::Synthesized::GraphicsCompositeCandidate(input) &&
+                              input.device.cmd_execute_commands != nullptr;
     if (try_deferred) {
-        std::scoped_lock guard{mutex};
-        const auto it = commands.find(command_buffer);
-        if (it != commands.end() && !it->second.passes.empty()) {
-            PassRecord& pass = it->second.passes.back();
-            for (size_t i = 0;
-                 i < input->colors.size() && i < pass.color_after_layouts.size(); ++i) {
-                input->colors[i].layout =
+        std::unique_lock<std::mutex> cmd_guard;
+        CommandRecord* record = LockCommandLocked(command_buffer, &cmd_guard);
+        if (record != nullptr && !record->passes.empty()) {
+            PassRecord& pass = record->passes.back();
+            for (size_t i = 0; i < input.colors.size() && i < pass.color_after_layouts.size();
+                 ++i) {
+                input.colors[i].layout =
                     static_cast<VkImageLayout>(pass.color_after_layouts[i]);
             }
-            if (input->has_depth) {
-                input->depth.layout = static_cast<VkImageLayout>(pass.depth_after_layout);
+            if (input.has_depth) {
+                input.depth.layout = static_cast<VkImageLayout>(pass.depth_after_layout);
             }
             bool layouts_known = true;
-            for (const FrameImage& image : input->colors) {
+            for (const FrameImage& image : input.colors) {
                 layouts_known = layouts_known && image.layout != VK_IMAGE_LAYOUT_UNDEFINED;
             }
-            if (input->has_depth) {
-                layouts_known = layouts_known && input->depth.layout != VK_IMAGE_LAYOUT_UNDEFINED;
+            if (input.has_depth) {
+                layouts_known = layouts_known && input.depth.layout != VK_IMAGE_LAYOUT_UNDEFINED;
             }
-            if (input->has_scene_color) {
+            if (input.has_scene_color) {
                 layouts_known =
-                    layouts_known && input->scene_color.layout != VK_IMAGE_LAYOUT_UNDEFINED;
+                    layouts_known && input.scene_color.layout != VK_IMAGE_LAYOUT_UNDEFINED;
             }
-            if (input->has_scene_depth) {
+            if (input.has_scene_depth) {
                 layouts_known =
-                    layouts_known && input->scene_depth.layout != VK_IMAGE_LAYOUT_UNDEFINED;
+                    layouts_known && input.scene_depth.layout != VK_IMAGE_LAYOUT_UNDEFINED;
             }
             if (layouts_known) {
-                input->deferred = true;
-                deferred = AllocateDeferredLocked(&it->second);
+                input.deferred = true;
+                deferred = AllocateDeferredLocked(record);
                 if (deferred != VK_NULL_HANDLE) {
                     pass.deferred_cb = deferred;
                 }
@@ -1014,7 +1095,7 @@ bool DrawDecision(VkCommandBuffer command_buffer, FrameInterceptInput* input,
     }
     bool replaced = false;
     bool begun = false;
-    if (deferred != VK_NULL_HANDLE && input->device.begin_command_buffer != nullptr) {
+    if (deferred != VK_NULL_HANDLE && input.device.begin_command_buffer != nullptr) {
         const VkCommandBufferInheritanceInfo inherit_ci{
             .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO,
             .pNext = nullptr,
@@ -1031,33 +1112,54 @@ bool DrawDecision(VkCommandBuffer command_buffer, FrameInterceptInput* input,
             .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
             .pInheritanceInfo = &inherit_ci,
         };
-        begun = input->device.begin_command_buffer(deferred, &begin_ci) == VK_SUCCESS;
+        begun = input.device.begin_command_buffer(deferred, &begin_ci) == VK_SUCCESS;
     }
     if (begun) {
-        replaced = FramePipeline::InterceptDeferred(*input, deferred);
-        if (input->device.end_command_buffer != nullptr &&
-            input->device.end_command_buffer(deferred) != VK_SUCCESS) {
+        replaced = FramePipeline::InterceptDeferred(input, deferred);
+        if (input.device.end_command_buffer != nullptr &&
+            input.device.end_command_buffer(deferred) != VK_SUCCESS) {
             replaced = false;
         }
     }
     if (!begun) {
-        // No deferred command buffer: this is a normal graphics pass. The plugin cannot record
-        // inside the game's pass (the contract carries IN_RENDER_PASS), so this call only logs
-        // the contract and lets the frame tracker see the pass's role.
-        input->deferred = false;
-        replaced = FramePipeline::Intercept(*input);
+        input.deferred = false;
+        replaced = FramePipeline::Intercept(input);
     }
-    if (replaced) {
-        std::scoped_lock guard{mutex};
-        const auto it = commands.find(command_buffer);
-        if (it != commands.end() && !it->second.passes.empty()) {
-            it->second.passes.back().suppressed = true;
+
+    std::unique_lock<std::mutex> cmd_guard;
+    CommandRecord* record = LockCommandLocked(command_buffer, &cmd_guard);
+    if (record != nullptr && record->in_pass && !record->passes.empty()) {
+        PassRecord& pass = record->passes.back();
+        if (replaced) {
+            pass.suppressed = true;
+        } else if (deferred != VK_NULL_HANDLE) {
+            pass.deferred_cb = VK_NULL_HANDLE;
         }
-    } else if (deferred != VK_NULL_HANDLE) {
-        std::scoped_lock guard{mutex};
-        const auto it = commands.find(command_buffer);
-        if (it != commands.end() && !it->second.passes.empty()) {
-            it->second.passes.back().deferred_cb = VK_NULL_HANDLE;
+        PipelineUse& use = UseOf(pass, record->graphics.pipeline, record->graphics.snapshot);
+        use.draws += inc_draws;
+        pass.draws += inc_draws;
+        if (indirect) {
+            ++use.indirect;
+            ++pass.indirect;
+            if (indexed) {
+                use.indexed += inc_draws;
+                pass.indexed += inc_draws;
+            }
+        } else {
+            use.vertices += inc_count;
+            pass.vertices += inc_count;
+            use.indices += inc_indices;
+            pass.indices += inc_indices;
+            use.instances += instance_count;
+            pass.instances += instance_count;
+            if (indexed) {
+                ++use.indexed;
+                ++pass.indexed;
+            }
+            if (check_fullscreen && !HasVertexBuffers(*record)) {
+                ++use.fullscreen;
+                ++pass.fullscreen;
+            }
         }
     }
     return replaced;
@@ -1370,7 +1472,7 @@ void ClearPendingLocked() { // mutex held
     pending_dispatches.clear();
 }
 
-void FinishFrameLocked() { // mutex held
+bool FinishFrameLocked() { // mutex held
     const uint64_t frame = FrameNumber();
     const Capture& capture = Settings();
     const bool keep_live_tracking =
@@ -1393,22 +1495,24 @@ void FinishFrameLocked() { // mutex held
         presents.load(std::memory_order_relaxed) >=
             uint64_t{capture.start} + capture.count) {
         finished.store(true, std::memory_order_relaxed);
-        commands.clear(); // no more recording: release command-buffer contexts
         Descriptors::PrintStats();
+        return true;
     }
+    return false;
 }
 
-void AppendSnapshotLocked(VkCommandBuffer command_buffer) { // mutex held
-    const auto it = commands.find(command_buffer);
-    if (it == commands.end()) {
+void CopySubmittedCommandSnapshot(VkCommandBuffer command_buffer, std::vector<PassRecord>* out_passes,
+                                  std::vector<DispatchRecord>* out_dispatches) {
+    std::unique_lock<std::mutex> cmd_guard;
+    CommandRecord* rec = LockCommandLocked(command_buffer, &cmd_guard);
+    if (rec == nullptr) {
         return;
     }
-    const uint32_t base_passes = static_cast<uint32_t>(pending_passes.size());
-    pending_passes.insert(pending_passes.end(), it->second.passes.begin(),
-                          it->second.passes.end());
-    for (DispatchRecord dispatch : it->second.dispatches) {
+    const uint32_t base_passes = static_cast<uint32_t>(out_passes->size());
+    out_passes->insert(out_passes->end(), rec->passes.begin(), rec->passes.end());
+    for (DispatchRecord dispatch : rec->dispatches) {
         dispatch.after_pass += base_passes;
-        pending_dispatches.push_back(std::move(dispatch));
+        out_dispatches->push_back(std::move(dispatch));
     }
 }
 
@@ -1487,24 +1591,32 @@ void BeginCommandBuffer(VkCommandBuffer command_buffer) {
     }
     const FrameDeviceInfo device = DeviceInfoOf(command_buffer);
     {
-        std::scoped_lock guard{mutex};
-        const auto existing = commands.find(command_buffer);
-        if (existing != commands.end()) {
-            DestroyDeferredLocked(&existing->second);
+        CommandShard& shard = ShardOf(command_buffer);
+        std::scoped_lock guard{shard.mutex};
+        cmd_map_epoch.fetch_add(1, std::memory_order_acq_rel);
+        const auto existing = shard.commands.find(command_buffer);
+        if (existing != shard.commands.end()) {
+            DestroyDeferredLocked(existing->second.get());
+            *existing->second = CommandRecord{};
+            existing->second->device = device;
+        } else {
+            auto rec = std::make_unique<CommandRecord>();
+            rec->device = device;
+            shard.commands.emplace(command_buffer, std::move(rec));
         }
-        commands[command_buffer] = CommandRecord{};
-        commands[command_buffer].device = device;
     }
     Descriptors::BeginCommandBuffer(command_buffer);
 }
 
 void ResetCommandBuffer(VkCommandBuffer command_buffer) {
     {
-        std::scoped_lock guard{mutex};
-        const auto it = commands.find(command_buffer);
-        if (it != commands.end()) {
-            DestroyDeferredLocked(&it->second);
-            commands.erase(it);
+        CommandShard& shard = ShardOf(command_buffer);
+        std::scoped_lock guard{shard.mutex};
+        const auto it = shard.commands.find(command_buffer);
+        if (it != shard.commands.end()) {
+            cmd_map_epoch.fetch_add(1, std::memory_order_acq_rel);
+            DestroyDeferredLocked(it->second.get());
+            shard.commands.erase(it);
         }
     }
     Descriptors::ForgetCommandBuffer(command_buffer);
@@ -1512,11 +1624,13 @@ void ResetCommandBuffer(VkCommandBuffer command_buffer) {
 
 void ForgetCommandBuffer(VkCommandBuffer command_buffer) {
     {
-        std::scoped_lock guard{mutex};
-        const auto it = commands.find(command_buffer);
-        if (it != commands.end()) {
-            DestroyDeferredLocked(&it->second);
-            commands.erase(it);
+        CommandShard& shard = ShardOf(command_buffer);
+        std::scoped_lock guard{shard.mutex};
+        const auto it = shard.commands.find(command_buffer);
+        if (it != shard.commands.end()) {
+            cmd_map_epoch.fetch_add(1, std::memory_order_acq_rel);
+            DestroyDeferredLocked(it->second.get());
+            shard.commands.erase(it);
         }
     }
     Descriptors::ForgetCommandBuffer(command_buffer);
@@ -1546,6 +1660,11 @@ void BeginRenderPass(VkCommandBuffer command_buffer, const VkRenderPassBeginInfo
         pass.depth_store = facts.depth_store_op;
         pass.depth_attachments = facts.depth_format != 0 ? 1u : 0u;
         pass.formats_known = true;
+    }
+    std::unique_lock<std::mutex> cmd_guard;
+    CommandRecord* record = LockCommandLocked(command_buffer, &cmd_guard);
+    if (record == nullptr) {
+        return;
     }
     std::scoped_lock guard{mutex};
     const auto framebuffer = framebuffer_views.find(info->framebuffer);
@@ -1620,37 +1739,34 @@ void BeginRenderPass(VkCommandBuffer command_buffer, const VkRenderPassBeginInfo
                                  static_cast<VkImageLayout>(pass.depth_layout));
         }
     }
-    const auto it = commands.find(command_buffer);
-    if (it == commands.end()) {
-        return;
-    }
-    if (it->second.in_pass && !it->second.passes.empty()) {
+    if (record->in_pass && !record->passes.empty()) {
         // A render pass cannot nest; close the stale record instead of growing forever.
-        it->second.passes.pop_back();
+        record->passes.pop_back();
     }
-    it->second.passes.push_back(std::move(pass));
-    it->second.in_pass = true;
+    record->passes.push_back(std::move(pass));
+    record->in_pass = true;
 }
 
 void EndRenderPass(VkCommandBuffer command_buffer) {
     if (!Recording()) {
         return;
     }
-    std::scoped_lock guard{mutex};
-    const auto it = commands.find(command_buffer);
-    if (it != commands.end()) {
-        it->second.in_pass = false;
-        if (!it->second.passes.empty()) {
-            PassRecord& pass = it->second.passes.back();
+    std::unique_lock<std::mutex> cmd_guard;
+    CommandRecord* record = LockCommandLocked(command_buffer, &cmd_guard);
+    if (record != nullptr) {
+        record->in_pass = false;
+        if (!record->passes.empty()) {
+            PassRecord& pass = record->passes.back();
             if (pass.deferred_cb != VK_NULL_HANDLE) {
                 // The game's render pass has ended; this is the first point where the plugin's
                 // dispatch may legally run. The attachments are now in finalLayout, which is what
                 // the contract declared as layout_after.
-                if (it->second.device.cmd_execute_commands != nullptr) {
-                    it->second.device.cmd_execute_commands(command_buffer, 1, &pass.deferred_cb);
+                if (record->device.cmd_execute_commands != nullptr) {
+                    record->device.cmd_execute_commands(command_buffer, 1, &pass.deferred_cb);
                 }
                 pass.deferred_cb = VK_NULL_HANDLE;
             }
+            std::scoped_lock guard{mutex};
             for (size_t i = 0; i < pass.color_views.size() &&
                                i < pass.color_after_layouts.size();
                  ++i) {
@@ -1709,6 +1825,11 @@ void BeginRendering(VkCommandBuffer command_buffer, const VkRenderingInfo* info)
         pass.depth_layout = depth->imageLayout;
         pass.depth_after_layout = depth->imageLayout;
     }
+    std::unique_lock<std::mutex> cmd_guard;
+    CommandRecord* record = LockCommandLocked(command_buffer, &cmd_guard);
+    if (record == nullptr) {
+        return;
+    }
     std::scoped_lock guard{mutex};
     pass.swapchain = PassHitsSwapchain(pass);
     for (size_t i = 0; i < pass.color_views.size(); ++i) {
@@ -1725,44 +1846,40 @@ void BeginRendering(VkCommandBuffer command_buffer, const VkRenderingInfo* info)
                                  static_cast<VkImageLayout>(pass.depth_layout));
         }
     }
-    const auto it = commands.find(command_buffer);
-    if (it == commands.end()) {
-        return;
-    }
-    if (it->second.graphics.snapshot != nullptr) {
-        FillDynamicFormats(pass, it->second.graphics.pipeline, *it->second.graphics.snapshot,
-                           false);
+    if (record->graphics.snapshot != nullptr) {
+        FillDynamicFormats(pass, record->graphics.pipeline, *record->graphics.snapshot, false);
         pass.swapchain = pass.swapchain || PassHitsSwapchain(pass);
     }
-    if (it->second.in_pass && !it->second.passes.empty()) {
-        it->second.passes.pop_back();
+    if (record->in_pass && !record->passes.empty()) {
+        record->passes.pop_back();
     }
-    it->second.passes.push_back(std::move(pass));
-    it->second.in_pass = true;
+    record->passes.push_back(std::move(pass));
+    record->in_pass = true;
 }
 
 void EndRendering(VkCommandBuffer command_buffer) {
     if (!Recording()) {
         return;
     }
-    std::scoped_lock guard{mutex};
-    const auto it = commands.find(command_buffer);
-    if (it == commands.end()) {
+    std::unique_lock<std::mutex> cmd_guard;
+    CommandRecord* record = LockCommandLocked(command_buffer, &cmd_guard);
+    if (record == nullptr) {
         return;
     }
-    it->second.in_pass = false;
-    if (it->second.passes.empty()) {
+    record->in_pass = false;
+    if (record->passes.empty()) {
         return;
     }
-    PassRecord& pass = it->second.passes.back();
+    PassRecord& pass = record->passes.back();
     if (pass.deferred_cb != VK_NULL_HANDLE) {
         // Dynamic rendering leaves the attachments in imageLayout; the plugin recorded its
         // transitions from that layout and this is now the correct moment to run them.
-        if (it->second.device.cmd_execute_commands != nullptr) {
-            it->second.device.cmd_execute_commands(command_buffer, 1, &pass.deferred_cb);
+        if (record->device.cmd_execute_commands != nullptr) {
+            record->device.cmd_execute_commands(command_buffer, 1, &pass.deferred_cb);
         }
         pass.deferred_cb = VK_NULL_HANDLE;
     }
+    std::scoped_lock guard{mutex};
     for (size_t i = 0; i < pass.color_views.size() && i < pass.color_after_layouts.size(); ++i) {
         const auto view = view_images.find(pass.color_views[i]);
         if (view != view_images.end()) {
@@ -1784,16 +1901,16 @@ void SetViewport(VkCommandBuffer command_buffer, uint32_t first, uint32_t count,
     if (!Recording() || viewports == nullptr || count == 0 || first != 0) {
         return;
     }
-    std::scoped_lock guard{mutex};
-    const auto it = commands.find(command_buffer);
-    if (it == commands.end()) {
+    std::unique_lock<std::mutex> cmd_guard;
+    CommandRecord* record = LockCommandLocked(command_buffer, &cmd_guard);
+    if (record == nullptr) {
         return;
     }
-    it->second.viewport_known = true;
-    it->second.viewport[0] = viewports[0].x;
-    it->second.viewport[1] = viewports[0].y;
-    it->second.viewport[2] = viewports[0].width;
-    it->second.viewport[3] = viewports[0].height;
+    record->viewport_known = true;
+    record->viewport[0] = viewports[0].x;
+    record->viewport[1] = viewports[0].y;
+    record->viewport[2] = viewports[0].width;
+    record->viewport[3] = viewports[0].height;
 }
 
 void SetScissor(VkCommandBuffer command_buffer, uint32_t first, uint32_t count,
@@ -1801,16 +1918,16 @@ void SetScissor(VkCommandBuffer command_buffer, uint32_t first, uint32_t count,
     if (!Recording() || scissors == nullptr || count == 0 || first != 0) {
         return;
     }
-    std::scoped_lock guard{mutex};
-    const auto it = commands.find(command_buffer);
-    if (it == commands.end()) {
+    std::unique_lock<std::mutex> cmd_guard;
+    CommandRecord* record = LockCommandLocked(command_buffer, &cmd_guard);
+    if (record == nullptr) {
         return;
     }
-    it->second.scissor_known = true;
-    it->second.scissor[0] = scissors[0].offset.x;
-    it->second.scissor[1] = scissors[0].offset.y;
-    it->second.scissor[2] = static_cast<int32_t>(scissors[0].extent.width);
-    it->second.scissor[3] = static_cast<int32_t>(scissors[0].extent.height);
+    record->scissor_known = true;
+    record->scissor[0] = scissors[0].offset.x;
+    record->scissor[1] = scissors[0].offset.y;
+    record->scissor[2] = static_cast<int32_t>(scissors[0].extent.width);
+    record->scissor[3] = static_cast<int32_t>(scissors[0].extent.height);
 }
 
 template <typename BarrierT>
@@ -1837,50 +1954,39 @@ void BindPipeline(VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point
     if (!Recording()) {
         return;
     }
-    Catalog::PipelineSnapshot snapshot;
-    const bool known = Catalog::LookupPipeline(pipeline, &snapshot);
-    std::shared_ptr<const Catalog::PipelineSnapshot> held;
-    if (known) {
-        held = std::make_shared<const Catalog::PipelineSnapshot>(std::move(snapshot));
-    }
-    std::scoped_lock guard{mutex};
-    const auto it = commands.find(command_buffer);
-    if (it == commands.end()) {
+    std::shared_ptr<const Catalog::PipelineSnapshot> held = Catalog::LookupPipelineShared(pipeline);
+    std::unique_lock<std::mutex> cmd_guard;
+    CommandRecord* record = LockCommandLocked(command_buffer, &cmd_guard);
+    if (record == nullptr) {
         return;
     }
     BoundPipeline* bound = nullptr;
     VkPipelineLayout* desc_layout = nullptr;
     if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
-        bound = &it->second.graphics;
-        desc_layout = &it->second.graphics_layout;
+        bound = &record->graphics;
+        desc_layout = &record->graphics_layout;
     } else if (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) {
-        bound = &it->second.compute;
-        desc_layout = &it->second.compute_layout;
+        bound = &record->compute;
+        desc_layout = &record->compute_layout;
     } else if (bind_point == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR) {
-        bound = &it->second.ray;
-        desc_layout = &it->second.ray_layout;
+        bound = &record->ray;
+        desc_layout = &record->ray_layout;
     }
     if (bound == nullptr) {
         return;
     }
     if (held != nullptr && held->layout != VK_NULL_HANDLE && *desc_layout != VK_NULL_HANDLE &&
         held->layout != *desc_layout) {
-        // Descriptor sets bound for the previous layout are not this pipeline's bindings (Vulkan
-        // only reuses them when the layouts are compatible; a conservative clear makes the
-        // contract miss those channels instead of attaching a stale image). Compare with the
-        // layout the sets were bound with, not the previous pipeline: Vulkan allows the legal
-        // order BindDescriptorSets(layoutB) -> BindPipeline(pipeB) and those sets must survive.
-        ClearBindPointLocked(&it->second, bind_point);
+        ClearBindPointLocked(record, bind_point);
     }
     bound->pipeline = pipeline;
-    bound->snapshot = held;
-    if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS && it->second.in_pass &&
-        !it->second.passes.empty() && held != nullptr) {
-        PassRecord& pass = it->second.passes.back();
-        // A pipeline from the previous pass may have prefilled the formats at BeginRendering;
-        // the pipeline bound inside this pass is the one the draws use.
+    bound->snapshot = std::move(held);
+    if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS && record->in_pass &&
+        !record->passes.empty() && bound->snapshot != nullptr) {
+        PassRecord& pass = record->passes.back();
         if (pass.dynamic && pass.formats_pipeline != pipeline) {
-            FillDynamicFormats(pass, pipeline, *held, true);
+            std::shared_lock data_guard{mutex};
+            FillDynamicFormats(pass, pipeline, *bound->snapshot, true);
             pass.swapchain = pass.swapchain || PassHitsSwapchain(pass);
         }
     }
@@ -1891,16 +1997,16 @@ void BindVertexBuffers(VkCommandBuffer command_buffer, uint32_t first, uint32_t 
     if (!Recording() || count == 0) {
         return;
     }
-    std::scoped_lock guard{mutex};
-    const auto it = commands.find(command_buffer);
-    if (it == commands.end()) {
+    std::unique_lock<std::mutex> cmd_guard;
+    CommandRecord* record = LockCommandLocked(command_buffer, &cmd_guard);
+    if (record == nullptr) {
         return;
     }
-    if (it->second.vertex_buffers.size() < first + count) {
-        it->second.vertex_buffers.resize(first + count, VK_NULL_HANDLE);
+    if (record->vertex_buffers.size() < first + count) {
+        record->vertex_buffers.resize(first + count, VK_NULL_HANDLE);
     }
     for (uint32_t i = 0; i < count; ++i) {
-        it->second.vertex_buffers[first + i] = buffers[i];
+        record->vertex_buffers[first + i] = buffers[i];
     }
 }
 
@@ -1909,59 +2015,18 @@ bool Draw(VkCommandBuffer command_buffer, uint32_t vertex_count, uint32_t instan
     if (!Recording()) {
         return false;
     }
-    FrameInterceptInput input;
-    const bool suppress = DrawDecision(command_buffer, &input, vertex_count, instance_count);
-    std::scoped_lock guard{mutex};
-    const auto it = commands.find(command_buffer);
-    if (it == commands.end() || !it->second.in_pass || it->second.passes.empty()) {
-        return suppress;
-    }
-    CommandRecord& record = it->second;
-    PassRecord& pass = record.passes.back();
-    PipelineUse& use = UseOf(pass, record.graphics.pipeline, record.graphics.snapshot);
     const uint64_t count = indexed ? 0 : vertex_count;
     const uint64_t indices = indexed ? vertex_count : 0;
-    ++use.draws;
-    ++pass.draws;
-    use.vertices += count;
-    pass.vertices += count;
-    use.indices += indices;
-    pass.indices += indices;
-    use.instances += instance_count;
-    pass.instances += instance_count;
-    if (indexed) {
-        ++use.indexed;
-        ++pass.indexed;
-    }
-    if (vertex_count == 3 && instance_count == 1 && !HasVertexBuffers(record)) {
-        ++use.fullscreen;
-        ++pass.fullscreen;
-    }
-    return suppress;
+    const bool check_fullscreen = vertex_count == 3 && instance_count == 1;
+    return RunFirstDrawIntercept(command_buffer, vertex_count, instance_count, 1, indexed, false,
+                                 count, indices, check_fullscreen);
 }
 
 bool DrawIndirect(VkCommandBuffer command_buffer, bool indexed, uint32_t draw_count) {
     if (!Recording() || draw_count == 0) {
         return false;
     }
-    FrameInterceptInput input;
-    const bool suppress = DrawDecision(command_buffer, &input, 0, 1);
-    std::scoped_lock guard{mutex};
-    const auto it = commands.find(command_buffer);
-    if (it == commands.end() || !it->second.in_pass || it->second.passes.empty()) {
-        return suppress;
-    }
-    PassRecord& pass = it->second.passes.back();
-    PipelineUse& use = UseOf(pass, it->second.graphics.pipeline, it->second.graphics.snapshot);
-    use.draws += draw_count;
-    pass.draws += draw_count;
-    ++use.indirect;
-    ++pass.indirect;
-    if (indexed) {
-        use.indexed += draw_count;
-        pass.indexed += draw_count;
-    }
-    return suppress;
+    return RunFirstDrawIntercept(command_buffer, 0, 1, draw_count, indexed, true, 0, 0, false);
 }
 
 bool DrawIndirectCount(VkCommandBuffer command_buffer, bool indexed) {
@@ -1969,24 +2034,7 @@ bool DrawIndirectCount(VkCommandBuffer command_buffer, bool indexed) {
     if (!Recording()) {
         return false;
     }
-    FrameInterceptInput input;
-    const bool suppress = DrawDecision(command_buffer, &input, 0, 1);
-    std::scoped_lock guard{mutex};
-    const auto it = commands.find(command_buffer);
-    if (it == commands.end() || !it->second.in_pass || it->second.passes.empty()) {
-        return suppress;
-    }
-    PassRecord& pass = it->second.passes.back();
-    PipelineUse& use = UseOf(pass, it->second.graphics.pipeline, it->second.graphics.snapshot);
-    ++use.draws;
-    ++pass.draws;
-    ++use.indirect;
-    ++pass.indirect;
-    if (indexed) {
-        ++use.indexed;
-        ++pass.indexed;
-    }
-    return suppress;
+    return RunFirstDrawIntercept(command_buffer, 0, 1, 1, indexed, true, 0, 0, false);
 }
 
 bool Dispatch(VkCommandBuffer command_buffer, uint32_t group_x, uint32_t group_y,
@@ -1996,20 +2044,21 @@ bool Dispatch(VkCommandBuffer command_buffer, uint32_t group_x, uint32_t group_y
     }
     FrameInterceptInput input;
     {
-        std::scoped_lock guard{mutex};
-        const auto it = commands.find(command_buffer);
-        if (it == commands.end() || it->second.in_pass) {
+        std::unique_lock<std::mutex> cmd_guard;
+        CommandRecord* record = LockCommandLocked(command_buffer, &cmd_guard);
+        if (record == nullptr || record->in_pass) {
             return false;
         }
         DispatchRecord dispatch;
-        dispatch.pipeline = it->second.compute.pipeline;
-        dispatch.snapshot = it->second.compute.snapshot;
-        dispatch.after_pass = static_cast<uint32_t>(it->second.passes.size());
+        dispatch.pipeline = record->compute.pipeline;
+        dispatch.snapshot = record->compute.snapshot;
+        dispatch.after_pass = static_cast<uint32_t>(record->passes.size());
         dispatch.groups[0] = group_x;
         dispatch.groups[1] = group_y;
         dispatch.groups[2] = group_z;
-        it->second.dispatches.push_back(std::move(dispatch));
-        input = BuildDispatchInputLocked(it->second, it->second.dispatches.back(), command_buffer);
+        record->dispatches.push_back(std::move(dispatch));
+        std::shared_lock data_guard{mutex};
+        input = BuildDispatchInputLocked(*record, record->dispatches.back(), command_buffer);
     }
     return FramePipeline::Intercept(input);
 }
@@ -2020,18 +2069,19 @@ bool DispatchIndirect(VkCommandBuffer command_buffer) {
     }
     FrameInterceptInput input;
     {
-        std::scoped_lock guard{mutex};
-        const auto it = commands.find(command_buffer);
-        if (it == commands.end() || it->second.in_pass) {
+        std::unique_lock<std::mutex> cmd_guard;
+        CommandRecord* record = LockCommandLocked(command_buffer, &cmd_guard);
+        if (record == nullptr || record->in_pass) {
             return false;
         }
         DispatchRecord dispatch;
-        dispatch.pipeline = it->second.compute.pipeline;
-        dispatch.snapshot = it->second.compute.snapshot;
-        dispatch.after_pass = static_cast<uint32_t>(it->second.passes.size());
+        dispatch.pipeline = record->compute.pipeline;
+        dispatch.snapshot = record->compute.snapshot;
+        dispatch.after_pass = static_cast<uint32_t>(record->passes.size());
         dispatch.indirect = true;
-        it->second.dispatches.push_back(std::move(dispatch));
-        input = BuildDispatchInputLocked(it->second, it->second.dispatches.back(), command_buffer);
+        record->dispatches.push_back(std::move(dispatch));
+        std::shared_lock data_guard{mutex};
+        input = BuildDispatchInputLocked(*record, record->dispatches.back(), command_buffer);
     }
     return FramePipeline::Intercept(input);
 }
@@ -2042,21 +2092,22 @@ bool TraceRays(VkCommandBuffer command_buffer, uint32_t width, uint32_t height, 
     }
     FrameInterceptInput input;
     {
-        std::scoped_lock guard{mutex};
-        const auto it = commands.find(command_buffer);
-        if (it == commands.end() || it->second.in_pass) {
+        std::unique_lock<std::mutex> cmd_guard;
+        CommandRecord* record = LockCommandLocked(command_buffer, &cmd_guard);
+        if (record == nullptr || record->in_pass) {
             return false;
         }
         DispatchRecord dispatch;
-        dispatch.pipeline = it->second.ray.pipeline;
-        dispatch.snapshot = it->second.ray.snapshot;
-        dispatch.after_pass = static_cast<uint32_t>(it->second.passes.size());
+        dispatch.pipeline = record->ray.pipeline;
+        dispatch.snapshot = record->ray.snapshot;
+        dispatch.after_pass = static_cast<uint32_t>(record->passes.size());
         dispatch.groups[0] = width;
         dispatch.groups[1] = height;
         dispatch.groups[2] = depth;
         dispatch.ray_tracing = true;
-        it->second.dispatches.push_back(std::move(dispatch));
-        input = BuildDispatchInputLocked(it->second, it->second.dispatches.back(), command_buffer);
+        record->dispatches.push_back(std::move(dispatch));
+        std::shared_lock data_guard{mutex};
+        input = BuildDispatchInputLocked(*record, record->dispatches.back(), command_buffer);
     }
     return FramePipeline::Intercept(input);
 }
@@ -2067,19 +2118,20 @@ bool TraceRaysIndirect(VkCommandBuffer command_buffer) {
     }
     FrameInterceptInput input;
     {
-        std::scoped_lock guard{mutex};
-        const auto it = commands.find(command_buffer);
-        if (it == commands.end() || it->second.in_pass) {
+        std::unique_lock<std::mutex> cmd_guard;
+        CommandRecord* record = LockCommandLocked(command_buffer, &cmd_guard);
+        if (record == nullptr || record->in_pass) {
             return false;
         }
         DispatchRecord dispatch;
-        dispatch.pipeline = it->second.ray.pipeline;
-        dispatch.snapshot = it->second.ray.snapshot;
-        dispatch.after_pass = static_cast<uint32_t>(it->second.passes.size());
+        dispatch.pipeline = record->ray.pipeline;
+        dispatch.snapshot = record->ray.snapshot;
+        dispatch.after_pass = static_cast<uint32_t>(record->passes.size());
         dispatch.indirect = true;
         dispatch.ray_tracing = true;
-        it->second.dispatches.push_back(std::move(dispatch));
-        input = BuildDispatchInputLocked(it->second, it->second.dispatches.back(), command_buffer);
+        record->dispatches.push_back(std::move(dispatch));
+        std::shared_lock data_guard{mutex};
+        input = BuildDispatchInputLocked(*record, record->dispatches.back(), command_buffer);
     }
     return FramePipeline::Intercept(input);
 }
@@ -2375,59 +2427,77 @@ void NoteCommandBuffers(VkCommandPool pool, uint32_t count, const VkCommandBuffe
     if (buffers == nullptr || count == 0) {
         return;
     }
-    std::scoped_lock guard{mutex};
+    std::scoped_lock pool_guard{pool_mutex};
     std::unordered_set<VkCommandBuffer>& children = command_pool_buffers[pool];
     for (uint32_t i = 0; i < count; ++i) {
         children.insert(buffers[i]);
-        commands.erase(buffers[i]); // a reused handle starts empty
+        CommandShard& shard = ShardOf(buffers[i]);
+        std::scoped_lock shard_guard{shard.mutex};
+        if (shard.commands.erase(buffers[i]) != 0) {
+            cmd_map_epoch.fetch_add(1, std::memory_order_acq_rel);
+        }
     }
 }
 
 void ResetCommandPool(VkCommandPool pool) {
-    std::scoped_lock guard{mutex};
+    std::scoped_lock pool_guard{pool_mutex};
     const auto it = command_pool_buffers.find(pool);
     if (it == command_pool_buffers.end()) {
         return;
     }
     for (const VkCommandBuffer command_buffer : it->second) {
-        const auto command = commands.find(command_buffer);
-        if (command != commands.end()) {
-            DestroyDeferredLocked(&command->second);
-            commands.erase(command);
+        {
+            CommandShard& shard = ShardOf(command_buffer);
+            std::scoped_lock shard_guard{shard.mutex};
+            const auto command = shard.commands.find(command_buffer);
+            if (command != shard.commands.end()) {
+                cmd_map_epoch.fetch_add(1, std::memory_order_acq_rel);
+                DestroyDeferredLocked(command->second.get());
+                shard.commands.erase(command);
+            }
         }
         Descriptors::ForgetCommandBuffer(command_buffer);
     }
-    // The command buffers stay allocated in the pool until vkAllocateCommandBuffers is called.
 }
 
 void ReleaseCommandBuffers(VkCommandPool pool, uint32_t count, const VkCommandBuffer* buffers) {
     if (buffers == nullptr || count == 0) {
         return;
     }
-    std::scoped_lock guard{mutex};
+    std::scoped_lock pool_guard{pool_mutex};
     const auto it = command_pool_buffers.find(pool);
     for (uint32_t i = 0; i < count; ++i) {
-        commands.erase(buffers[i]);
+        {
+            CommandShard& shard = ShardOf(buffers[i]);
+            std::scoped_lock shard_guard{shard.mutex};
+            if (shard.commands.erase(buffers[i]) != 0) {
+                cmd_map_epoch.fetch_add(1, std::memory_order_acq_rel);
+            }
+        }
         Descriptors::ForgetCommandBuffer(buffers[i]);
         if (it != command_pool_buffers.end()) {
             it->second.erase(buffers[i]);
         }
     }
-    // A freed handle can be handed out by another pool later; keeping it in this pool's child set
-    // would let a reset of this pool erase the other pool's live record.
     if (it != command_pool_buffers.end() && it->second.empty()) {
         command_pool_buffers.erase(it);
     }
 }
 
 void ForgetCommandPool(VkCommandPool pool) {
-    std::scoped_lock guard{mutex};
+    std::scoped_lock pool_guard{pool_mutex};
     const auto it = command_pool_buffers.find(pool);
     if (it == command_pool_buffers.end()) {
         return;
     }
     for (const VkCommandBuffer command_buffer : it->second) {
-        commands.erase(command_buffer);
+        {
+            CommandShard& shard = ShardOf(command_buffer);
+            std::scoped_lock shard_guard{shard.mutex};
+            if (shard.commands.erase(command_buffer) != 0) {
+                cmd_map_epoch.fetch_add(1, std::memory_order_acq_rel);
+            }
+        }
         Descriptors::ForgetCommandBuffer(command_buffer);
     }
     command_pool_buffers.erase(it);
@@ -2507,9 +2577,9 @@ void BindDescriptorSets(VkCommandBuffer command_buffer, VkPipelineBindPoint bind
         return;
     }
     diag_desc_binds.fetch_add(1, std::memory_order_relaxed);
-    std::scoped_lock guard{mutex};
-    const auto it = commands.find(command_buffer);
-    if (it == commands.end()) {
+    std::unique_lock<std::mutex> cmd_guard;
+    CommandRecord* record = LockCommandLocked(command_buffer, &cmd_guard);
+    if (record == nullptr) {
         diag_desc_cmd_misses.fetch_add(1, std::memory_order_relaxed);
         return;
     }
@@ -2517,23 +2587,23 @@ void BindDescriptorSets(VkCommandBuffer command_buffer, VkPipelineBindPoint bind
     std::vector<std::vector<uint32_t>>* bound_dynamic = nullptr;
     VkPipelineLayout* bound_layout = nullptr;
     if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
-        bound = &it->second.graphics_sets;
-        bound_dynamic = &it->second.graphics_dynamic;
-        bound_layout = &it->second.graphics_layout;
+        bound = &record->graphics_sets;
+        bound_dynamic = &record->graphics_dynamic;
+        bound_layout = &record->graphics_layout;
     } else if (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) {
-        bound = &it->second.compute_sets;
-        bound_dynamic = &it->second.compute_dynamic;
-        bound_layout = &it->second.compute_layout;
+        bound = &record->compute_sets;
+        bound_dynamic = &record->compute_dynamic;
+        bound_layout = &record->compute_layout;
     } else if (bind_point == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR) {
-        bound = &it->second.ray_sets;
-        bound_dynamic = &it->second.ray_dynamic;
-        bound_layout = &it->second.ray_layout;
+        bound = &record->ray_sets;
+        bound_dynamic = &record->ray_dynamic;
+        bound_layout = &record->ray_layout;
     }
     if (bound == nullptr) {
         return;
     }
     if (layout != VK_NULL_HANDLE && *bound_layout != VK_NULL_HANDLE && *bound_layout != layout) {
-        ClearBindPointFromSetLocked(&it->second, bind_point, first_set);
+        ClearBindPointFromSetLocked(record, bind_point, first_set);
     }
     if (layout != VK_NULL_HANDLE) {
         *bound_layout = layout;
@@ -2544,27 +2614,48 @@ void BindDescriptorSets(VkCommandBuffer command_buffer, VkPipelineBindPoint bind
     }
     for (uint32_t i = 0; i < count; ++i) {
         (*bound)[first_set + i] = sets[i];
-        // vkCmdBindDescriptorSets overrides a set pushed earlier at the same index; keeping both
-        // would feed stale images of the earlier pass into the contract.
         if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
-            it->second.push_graphics.erase(first_set + i);
+            if (!record->push_graphics.empty()) {
+                record->push_graphics.erase(first_set + i);
+            }
         } else if (bind_point == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR) {
-            it->second.push_ray.erase(first_set + i);
+            if (!record->push_ray.empty()) {
+                record->push_ray.erase(first_set + i);
+            }
         } else {
-            it->second.push_compute.erase(first_set + i);
+            if (!record->push_compute.empty()) {
+                record->push_compute.erase(first_set + i);
+            }
         }
     }
-    // Dynamic offsets belong to the sets of this call, in the dynamic-descriptor order of each
-    // set. Attribute them through the tracked uniform/storage-buffer bindings; a set whose
-    // composition the layer did not observe keeps no offsets rather than reading a wrong slice.
-    std::vector<uint32_t> begins(count, 0);
+    if (dynamic_offset_count == 0) {
+        for (uint32_t i = 0; i < count; ++i) {
+            std::vector<uint32_t>& offsets = (*bound_dynamic)[first_set + i];
+            if (!offsets.empty()) {
+                offsets.clear();
+            }
+        }
+        return;
+    }
+    // Dynamic offsets present: query DynamicDescriptorCount at most once per set on stack for <=16 sets.
+    uint32_t stack_begins[16];
+    uint32_t stack_dyn[16];
+    std::vector<uint32_t> heap_begins;
+    std::vector<uint32_t> heap_dyn;
+    uint32_t* begins = stack_begins;
+    uint32_t* dyn_counts = stack_dyn;
+    if (count > 16) {
+        heap_begins.resize(count, 0);
+        heap_dyn.resize(count, 0);
+        begins = heap_begins.data();
+        dyn_counts = heap_dyn.data();
+    }
     uint32_t cursor = 0;
-    bool belongs = dynamic_offsets != nullptr || dynamic_offset_count == 0;
+    bool belongs = dynamic_offsets != nullptr;
     for (uint32_t i = 0; i < count && belongs; ++i) {
         begins[i] = cursor;
         const uint32_t dynamic = FramePipeline::Synthesized::DynamicDescriptorCount(sets[i]);
-        // cursor <= dynamic_offset_count always holds here, so the subtraction cannot wrap while
-        // `cursor + dynamic` could.
+        dyn_counts[i] = dynamic;
         if (dynamic > dynamic_offset_count - cursor) {
             belongs = false;
         } else {
@@ -2575,11 +2666,10 @@ void BindDescriptorSets(VkCommandBuffer command_buffer, VkPipelineBindPoint bind
     for (uint32_t i = 0; i < count; ++i) {
         std::vector<uint32_t>& offsets = (*bound_dynamic)[first_set + i];
         offsets.clear();
-        if (!belongs) {
-            continue;
+        if (belongs && dyn_counts[i] > 0) {
+            offsets.assign(dynamic_offsets + begins[i],
+                           dynamic_offsets + begins[i] + dyn_counts[i]);
         }
-        const uint32_t dynamic = FramePipeline::Synthesized::DynamicDescriptorCount(sets[i]);
-        offsets.assign(dynamic_offsets + begins[i], dynamic_offsets + begins[i] + dynamic);
     }
 }
 
@@ -2645,14 +2735,13 @@ void PushDescriptorSet(VkCommandBuffer command_buffer, VkPipelineBindPoint bind_
         return;
     }
     diag_desc_pushes.fetch_add(1, std::memory_order_relaxed);
-    std::scoped_lock guard{mutex};
-    const auto it = commands.find(command_buffer);
-    if (it == commands.end()) {
+    std::unique_lock<std::mutex> cmd_guard;
+    CommandRecord* record = LockCommandLocked(command_buffer, &cmd_guard);
+    if (record == nullptr) {
         diag_desc_cmd_misses.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    std::vector<DescriptorBinding>* bindings =
-        PushSetLocked(&it->second, bind_point, layout, set);
+    std::vector<DescriptorBinding>* bindings = PushSetLocked(record, bind_point, layout, set);
     if (bindings == nullptr) {
         return;
     }
@@ -2690,14 +2779,13 @@ void PushDescriptorSetWithTemplate(VkCommandBuffer command_buffer,
         return;
     }
     diag_desc_push_templates.fetch_add(1, std::memory_order_relaxed);
-    std::scoped_lock guard{mutex};
-    const auto it = commands.find(command_buffer);
-    if (it == commands.end()) {
+    std::unique_lock<std::mutex> cmd_guard;
+    CommandRecord* record = LockCommandLocked(command_buffer, &cmd_guard);
+    if (record == nullptr) {
         diag_desc_cmd_misses.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    std::vector<DescriptorBinding>* bindings =
-        PushSetLocked(&it->second, bind_point, layout, set);
+    std::vector<DescriptorBinding>* bindings = PushSetLocked(record, bind_point, layout, set);
     if (bindings == nullptr) {
         return;
     }
@@ -2755,17 +2843,36 @@ void Submit(uint32_t count, const VkSubmitInfo* infos) {
         return;
     }
     const Capture& capture = Settings();
-    std::scoped_lock guard{mutex};
     const uint64_t frame = FrameNumber();
+    std::vector<PassRecord> batch_passes;
+    std::vector<DispatchRecord> batch_dispatches;
     if (InWindow(capture, frame)) {
         for (uint32_t i = 0; i < count; ++i) {
             for (uint32_t c = 0; c < infos[i].commandBufferCount; ++c) {
-                AppendSnapshotLocked(infos[i].pCommandBuffers[c]);
+                CopySubmittedCommandSnapshot(infos[i].pCommandBuffers[c], &batch_passes,
+                                             &batch_dispatches);
             }
         }
     }
-    if (capture.fallback_last && swapchain_images.empty()) {
-        FinishFrameLocked();
+    bool clear_cmds = false;
+    {
+        std::scoped_lock guard{mutex};
+        if (!batch_passes.empty() || !batch_dispatches.empty()) {
+            const uint32_t base_passes = static_cast<uint32_t>(pending_passes.size());
+            pending_passes.insert(pending_passes.end(),
+                                  std::make_move_iterator(batch_passes.begin()),
+                                  std::make_move_iterator(batch_passes.end()));
+            for (DispatchRecord& d : batch_dispatches) {
+                d.after_pass += base_passes;
+                pending_dispatches.push_back(std::move(d));
+            }
+        }
+        if (capture.fallback_last && swapchain_images.empty()) {
+            clear_cmds = FinishFrameLocked();
+        }
+    }
+    if (clear_cmds) {
+        ClearAllCommandShards();
     }
 }
 
@@ -2774,19 +2881,36 @@ void Submit2(uint32_t count, const VkSubmitInfo2* infos) {
         return;
     }
     const Capture& capture = Settings();
-    std::scoped_lock guard{mutex};
-    // One lock and one frame number for the whole call: a concurrent present on another queue
-    // must not split one vkQueueSubmit2 batch between two captured frames.
     const uint64_t frame = FrameNumber();
+    std::vector<PassRecord> batch_passes;
+    std::vector<DispatchRecord> batch_dispatches;
     if (InWindow(capture, frame)) {
         for (uint32_t i = 0; i < count; ++i) {
             for (uint32_t c = 0; c < infos[i].commandBufferInfoCount; ++c) {
-                AppendSnapshotLocked(infos[i].pCommandBufferInfos[c].commandBuffer);
+                CopySubmittedCommandSnapshot(infos[i].pCommandBufferInfos[c].commandBuffer,
+                                             &batch_passes, &batch_dispatches);
             }
         }
     }
-    if (capture.fallback_last && swapchain_images.empty()) {
-        FinishFrameLocked();
+    bool clear_cmds = false;
+    {
+        std::scoped_lock guard{mutex};
+        if (!batch_passes.empty() || !batch_dispatches.empty()) {
+            const uint32_t base_passes = static_cast<uint32_t>(pending_passes.size());
+            pending_passes.insert(pending_passes.end(),
+                                  std::make_move_iterator(batch_passes.begin()),
+                                  std::make_move_iterator(batch_passes.end()));
+            for (DispatchRecord& d : batch_dispatches) {
+                d.after_pass += base_passes;
+                pending_dispatches.push_back(std::move(d));
+            }
+        }
+        if (capture.fallback_last && swapchain_images.empty()) {
+            clear_cmds = FinishFrameLocked();
+        }
+    }
+    if (clear_cmds) {
+        ClearAllCommandShards();
     }
 }
 
@@ -2795,14 +2919,19 @@ void Present() {
     if (!capture.enabled || finished.load(std::memory_order_relaxed)) {
         return;
     }
-    std::scoped_lock guard{mutex};
-    FinishFrameLocked();
+    bool clear_cmds = false;
+    {
+        std::scoped_lock guard{mutex};
+        clear_cmds = FinishFrameLocked();
+    }
+    if (clear_cmds) {
+        ClearAllCommandShards();
+    }
 }
 
 void Reset() {
     {
         std::scoped_lock guard{mutex};
-        commands.clear();
         pending_passes.clear();
         pending_dispatches.clear();
         previous_scene = RecordingScene{};
@@ -2817,11 +2946,15 @@ void Reset() {
         image_layouts.clear();
         framebuffer_views.clear();
         descriptor_writes.clear();
-        command_pool_buffers.clear();
         descriptor_pool_sets.clear();
         presents.store(0, std::memory_order_relaxed);
         finished.store(false, std::memory_order_relaxed);
     }
+    {
+        std::scoped_lock pool_guard{pool_mutex};
+        command_pool_buffers.clear();
+    }
+    ClearAllCommandShards();
     Descriptors::Reset();
     DrsViewport::Reset();
     SwapchainUpscale::Reset();
@@ -2830,35 +2963,34 @@ void Reset() {
 }
 
 void ForgetDevice(VkDevice device) {
-    {
-        std::scoped_lock guard{mutex};
-        for (auto it = commands.begin(); it != commands.end();) {
-            if (it->second.device.device == device) {
-                Descriptors::ForgetCommandBuffer(it->first);
-                it = commands.erase(it);
-            } else {
-                ++it;
+    for (size_t i = 0; i < kCmdShardCount; ++i) {
+        std::vector<VkCommandBuffer> erased;
+        {
+            std::scoped_lock shard_guard{cmd_shards[i].mutex};
+            for (auto it = cmd_shards[i].commands.begin(); it != cmd_shards[i].commands.end();) {
+                if (it->second->device.device == device) {
+                    erased.push_back(it->first);
+                    cmd_map_epoch.fetch_add(1, std::memory_order_acq_rel);
+                    it = cmd_shards[i].commands.erase(it);
+                } else {
+                    ++it;
+                }
             }
         }
+        for (VkCommandBuffer cmd : erased) {
+            Descriptors::ForgetCommandBuffer(cmd);
+        }
     }
-    // The plugin instance is tied to a VkDevice: shut it down here, while `device` is still valid.
-    // When the plugin was loaded on this device and another device stays alive, the next evaluate()
-    // on that device reloads it; without this the later dlclose would run vkDestroy* on the
-    // already-destroyed handle.
     DrsViewport::ForgetDevice(device);
     SwapchainUpscale::ForgetDevice(device);
     FramePipeline::ForgetDevice(device);
     FramePipeline::Synthesized::ForgetDevice(device);
-    // Command buffers/descriptor sets of the destroyed device: the pool maps do not carry a
-    // device id, but a VkDevice handle is never shared with another live device, so the records
-    // that only exist through the command map are gone; the remaining maps are content-addressed
-    // by handles and are dropped by Reset() when the last device goes.
 }
 
 uint64_t CurrentFrame() { return FrameNumber(); }
 
 void SwapchainExtent(uint32_t* width, uint32_t* height) {
-    std::scoped_lock guard{mutex};
+    std::shared_lock guard{mutex};
     if (width != nullptr) {
         *width = swapchain_width;
     }
@@ -2868,17 +3000,17 @@ void SwapchainExtent(uint32_t* width, uint32_t* height) {
 }
 
 bool IsSwapchainView(VkImageView view) {
-    std::scoped_lock guard{mutex};
+    std::shared_lock guard{mutex};
     return IsSwapchainViewLocked(view);
 }
 
 FrameImage LookupView(VkImageView view, uint32_t fallback_format, VkImageLayout layout) {
-    std::scoped_lock guard{mutex};
+    std::shared_lock guard{mutex};
     return ImageOfViewLocked(view, fallback_format, layout);
 }
 
 std::vector<VkImageView> LookupFramebuffer(VkFramebuffer framebuffer) {
-    std::scoped_lock guard{mutex};
+    std::shared_lock guard{mutex};
     const auto it = framebuffer_views.find(framebuffer);
     return it != framebuffer_views.end() ? it->second : std::vector<VkImageView>{};
 }
@@ -2891,27 +3023,27 @@ void QueryBoundResources(VkCommandBuffer command_buffer, bool is_dispatch,
     std::vector<VkDescriptorSet> sets;
     std::vector<std::vector<uint32_t>> dynamic;
     {
-        std::scoped_lock guard{mutex};
-        const auto it = commands.find(command_buffer);
-        if (it == commands.end()) {
+        std::unique_lock<std::mutex> cmd_guard;
+        CommandRecord* record = LockCommandLocked(command_buffer, &cmd_guard);
+        if (record == nullptr) {
             return;
         }
         if (pass_count != nullptr) {
-            *pass_count = static_cast<uint32_t>(it->second.passes.size());
+            *pass_count = static_cast<uint32_t>(record->passes.size());
         }
         if (had_hdr_scene != nullptr) {
             *had_hdr_scene =
-                SceneBeforeLocked(it->second.passes, it->second.passes.size()).had_hdr;
+                SceneBeforeLocked(record->passes, record->passes.size()).had_hdr;
         }
         const VkPipelineBindPoint bind_point =
             is_dispatch ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS;
         if (sampled != nullptr && storage != nullptr) {
-            CollectDescriptorImagesLocked(it->second, command_buffer, bind_point, sampled,
-                                          storage);
+            std::shared_lock data_guard{mutex};
+            CollectDescriptorImagesLocked(*record, command_buffer, bind_point, sampled, storage);
         }
-        dev = it->second.device.device;
-        sets = is_dispatch ? it->second.compute_sets : it->second.graphics_sets;
-        dynamic = is_dispatch ? it->second.compute_dynamic : it->second.graphics_dynamic;
+        dev = record->device.device;
+        sets = is_dispatch ? record->compute_sets : record->graphics_sets;
+        dynamic = is_dispatch ? record->compute_dynamic : record->graphics_dynamic;
     }
     if (uniforms != nullptr && dev != VK_NULL_HANDLE) {
         FramePipeline::Synthesized::CollectUniforms(dev, sets, dynamic, uniforms);
@@ -2944,14 +3076,14 @@ void GetDescriptorDiagnostics(VkCommandBuffer command_buffer, bool is_dispatch,
     out->get_descriptor = diag_desc_get_descriptor.load(std::memory_order_relaxed);
     out->set_buffer_offsets = diag_desc_set_buffer_offsets.load(std::memory_order_relaxed);
     out->db_images_resolved = diag_desc_db_images_resolved.load(std::memory_order_relaxed);
-    std::scoped_lock guard{mutex};
-    const auto it = commands.find(command_buffer);
-    if (it != commands.end()) {
+    std::unique_lock<std::mutex> cmd_guard;
+    CommandRecord* record = LockCommandLocked(command_buffer, &cmd_guard);
+    if (record != nullptr) {
         out->cmd_found = true;
         out->cmd_sets = static_cast<uint32_t>(
-            is_dispatch ? it->second.compute_sets.size() : it->second.graphics_sets.size());
+            is_dispatch ? record->compute_sets.size() : record->graphics_sets.size());
         out->cmd_pushed_sets = static_cast<uint32_t>(
-            is_dispatch ? it->second.push_compute.size() : it->second.push_graphics.size());
+            is_dispatch ? record->push_compute.size() : record->push_graphics.size());
     }
 }
 

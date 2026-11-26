@@ -17,6 +17,7 @@
 #include "frame_contract.h"
 #include "implicit_profile.h"
 #include "layer_state.h"
+#include "overlay_model.h"
 
 namespace BineShaderMods::FramePipeline {
 
@@ -43,6 +44,11 @@ PluginState& State() {
 }
 
 const char* PluginPath() {
+    // The Insert menu can point the host at the bundled libbine_upscaler.so without touching the
+    // profile; null means "keep the profile's plugin=".
+    if (const char* runtime = Overlay::RuntimePluginPath(); runtime != nullptr) {
+        return runtime[0] != '\0' ? runtime : nullptr;
+    }
     static const std::string path = [] {
         const char* value = ImplicitProfile::Lookup("BINE_FRAME_PIPELINE_PLUGIN", "plugin");
         return value != nullptr ? std::string{value} : std::string{};
@@ -184,6 +190,22 @@ void UnloadLocked(PluginState* state) {
     state->name.clear();
 }
 
+/// The plugin's images and buffers may still be in flight when the menu switches the upscaler or
+/// the layer moves to another device: wait for that device before shutdown/dlclose.
+void WaitIdleLocked(PluginState* state) {
+    if (!state->loaded || state->device == VK_NULL_HANDLE) {
+        return;
+    }
+    BineShaderMods::DeviceData& data = BineShaderMods::Device(state->device);
+    const auto wait_idle = data.next_gdpa != nullptr
+                               ? reinterpret_cast<PFN_vkDeviceWaitIdle>(
+                                     data.next_gdpa(state->device, "vkDeviceWaitIdle"))
+                               : nullptr;
+    if (wait_idle != nullptr) {
+        wait_idle(state->device);
+    }
+}
+
 bool LoadLocked(PluginState* state, const Frames::FrameDeviceInfo& device) {
     if (state->loaded && state->device == device.device) {
         return true;
@@ -191,7 +213,8 @@ bool LoadLocked(PluginState* state, const Frames::FrameDeviceInfo& device) {
     if (state->failed.load()) {
         return false; // one failed load is not retried for every pass; ResetPlugin retries
     }
-    UnloadLocked(state); // a different device: shutdown the old instance first
+    WaitIdleLocked(state); // a different device: the old instance may still have GPU work
+    UnloadLocked(state);
     const char* path = PluginPath();
     if (path == nullptr) {
         return false;
@@ -224,8 +247,11 @@ bool LoadLocked(PluginState* state, const Frames::FrameDeviceInfo& device) {
     }
     state->caps = caps;
 
+    const char* overlay_backend = Overlay::HostBackendPath();
     const char* upscaler_backend =
-        ImplicitProfile::Lookup("BINE_UPSCALER_BACKEND", "upscaler_backend");
+        overlay_backend != nullptr
+            ? overlay_backend
+            : ImplicitProfile::Lookup("BINE_UPSCALER_BACKEND", "upscaler_backend");
     const char* upscaler_assets_dir =
         ImplicitProfile::Lookup("BINE_FSR4_ASSETS_DIR", "fsr4_assets_dir");
     void* user_ctx = nullptr;
@@ -401,6 +427,9 @@ BineFrameEvalStatus DispatchVtable(const PluginState& state, VkCommandBuffer com
 } // namespace
 
 bool Requested() {
+    if (Overlay::SuppressFramePlugin()) {
+        return false;
+    }
     if (PluginPath() == nullptr || std::strcmp(Mode(), "off") == 0) {
         return false;
     }
@@ -521,6 +550,9 @@ const char* StatusName(HostStatus status) {
 void ResetPlugin() {
     PluginState& state = State();
     std::scoped_lock guard{state.mutex};
+    // Switching the upscaler from the menu can shut the plugin down while the GPU still reads its
+    // images/buffers; wait for the device before shutdown/dlclose.
+    WaitIdleLocked(&state);
     UnloadLocked(&state);
     state.failed.store(false);
 }

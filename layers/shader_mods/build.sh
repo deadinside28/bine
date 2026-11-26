@@ -21,9 +21,10 @@ rm -f "$out/VkLayer_bine_implicit.json" "$out/VkLayer_bine_implicit.x86.json"
 include="-I'$here/../../include'"
 common="'$here/spirv_info.cpp' '$here/shader_roles.cpp' '$here/shader_json.cpp'"
 pipeline="'$here/frame_contract.cpp' '$here/frame_plugin_host.cpp' '$here/frame_intercept.cpp'"
-sources="$common $pipeline '$here/bine_shader_mods.cpp' '$here/shader_catalog.cpp' '$here/shader_frames.cpp' '$here/descriptor_buffer_tracker.cpp' '$here/synthesized_upscale.cpp' '$here/drs_spirv.cpp' '$here/drs_frame_verdict.cpp' '$here/drs_target_pool.cpp' '$here/drs_pipeline_cache.cpp' '$here/drs_pass_common.cpp' '$here/drs_viewport.cpp' '$here/swapchain_upscale.cpp' '$here/hot_reload.cpp' '$here/shader_names.cpp' '$here/hidden_extensions.cpp' '$here/implicit_profile.cpp' '$here/log.cpp'"
+sources="$common $pipeline '$here/bine_shader_mods.cpp' '$here/shader_catalog.cpp' '$here/shader_frames.cpp' '$here/descriptor_buffer_tracker.cpp' '$here/synthesized_upscale.cpp' '$here/drs_spirv.cpp' '$here/drs_frame_verdict.cpp' '$here/drs_target_pool.cpp' '$here/drs_pipeline_cache.cpp' '$here/drs_pass_common.cpp' '$here/drs_viewport.cpp' '$here/swapchain_upscale.cpp' '$here/hot_reload.cpp' '$here/shader_names.cpp' '$here/hidden_extensions.cpp' '$here/implicit_profile.cpp' '$here/overlay_model.cpp' '$here/overlay_input.cpp' '$here/overlay_ui.cpp' '$here/overlay_render.cpp' '$here/log.cpp'"
 tool_sources="$common '$here/catalog_main.cpp'"
-flags="-std=c++20 -O2 -fPIC -shared -fvisibility=hidden -Wall -Wextra $include"
+overlay_spv="$out/overlay"
+flags="-std=c++20 -O2 -fPIC -shared -fvisibility=hidden -Wall -Wextra $include -I'$overlay_spv'"
 if [[ ${BINE_LAYER_PORTABLE:-0} = 1 ]]; then
     # SteamOS/pressure-vessel: link the C++ runtime into the layer so the host's container does not
     # have to provide the exact libstdc++ of the build machine. Explicitly not the default.
@@ -45,6 +46,18 @@ if [[ ${BINE_FRAME_SDK_CHECK:-1} = 1 ]]; then
              '$here/../../include/bine/upscaler_backend_abi.h'"
     echo "checked include/bine/{frame_plugin,frame_pipeline_sdk,upscaler_backend_abi}.h as C99/C11 and C++20"
 fi
+nix-shell -p gcc glslang python3 vulkan-headers --run "
+    mkdir -p '$overlay_spv' &&
+    glslangValidator -V '$here/overlay_shaders/overlay.vert' \
+        -o '$overlay_spv/overlay_vert.spv' >/dev/null &&
+    glslangValidator -V '$here/overlay_shaders/overlay.frag' \
+        -o '$overlay_spv/overlay_frag.spv' >/dev/null &&
+    glslangValidator -V '$here/overlay_shaders/sharpness.comp' \
+        -o '$overlay_spv/sharpness_comp.spv' >/dev/null &&
+    python3 '$here/overlay_embed.py' '$overlay_spv/overlay_spirv.h' \
+        OverlayVert '$overlay_spv/overlay_vert.spv' \
+        OverlayFrag '$overlay_spv/overlay_frag.spv' \
+        SharpnessComp '$overlay_spv/sharpness_comp.spv'"
 nix-shell -p gcc xxhash vulkan-headers vulkan-utility-libraries --run \
     "g++ $flags $sources -lxxhash -lVulkanSafeStruct -ldl -o '$out/libbine_shader_mods.so' && \
      g++ -std=c++20 -O2 -Wall -Wextra $include $tool_sources -lxxhash -o '$out/bine-shader-catalog'"

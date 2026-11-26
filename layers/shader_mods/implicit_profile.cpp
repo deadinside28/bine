@@ -559,4 +559,29 @@ const char* ProfilePath() {
     return State().found ? State().path.c_str() : nullptr;
 }
 
+const char* ConfigDirectory() {
+    static const std::string directory = ConfigDir();
+    return directory.empty() ? nullptr : directory.c_str();
+}
+
+const char* SuggestedProfilePath() {
+    Initialize();
+    if (State().found) {
+        return State().path.c_str();
+    }
+    static const std::string path = [] {
+        const std::string directory = ConfigDir();
+        if (directory.empty()) {
+            return std::string{};
+        }
+        const std::vector<std::string> names = CandidateNames();
+        if (!names.empty()) {
+            return directory + "/" + names.front();
+        }
+        const std::string executable = BaseName(ExecutablePath());
+        return executable.empty() ? std::string{} : directory + "/exe_" + executable + ".conf";
+    }();
+    return path.empty() ? nullptr : path.c_str();
+}
+
 } // namespace BineShaderMods::ImplicitProfile

@@ -42,7 +42,7 @@ nix-shell -p gcc glslang vulkan-headers vulkan-loader mesa --run "
         '$here/test_frame_contract.cpp' '$here/../frame_contract.cpp' \
         '$here/../synthesized_upscale.cpp' \
         '$here/../shader_json.cpp' '$here/../shader_roles.cpp' '$here/../spirv_info.cpp' \
-        '$here/../implicit_profile.cpp' '$here/../log.cpp' \
+        '$here/../implicit_profile.cpp' '$here/../overlay_model.cpp' '$here/../log.cpp' \
         -o '$work/test_frame_contract'"
 
 # The ABI header must stay valid C11 and C++20. The C11 program also checks the caps protocol:
