@@ -9,6 +9,7 @@
 #include <cstring>
 
 #include "shader/resource.h"
+#include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/spirv/spirv_builder.h"
 #include "shader/abi_v2/ready_gpu_prep.h"
 
@@ -532,8 +533,8 @@ bool Builder::EntryReachesLiveInst(u32 entry_id) const {
         if (var_id == Ir::NoVar) {
             return false;
         }
-        const Ir::VarKind kind = Ir::VariableOf(var_id).kind;
-        return kind == Ir::VarKind::Scc || kind == Ir::VarKind::Vcc || kind == Ir::VarKind::Exec;
+        const u16 v = u16(var_id);
+        return Ir::GcnReg::IsScc(v) || Ir::GcnReg::IsVcc(v) || Ir::GcnReg::IsExec(v);
     };
     std::vector<u8> visited(program_.values.size(), 0);
     visited[entry_id] = 1;
@@ -631,9 +632,8 @@ void Builder::MaterializeEntry(u32 id) {
         SetValue(id, Undef(type), type);
         return;
     }
-    const Ir::VarRef var = Ir::VariableOf(value.var);
-    switch (var.kind) {
-    case Ir::VarKind::Exec:
+    const u16 var_id = u16(value.var);
+    if (Ir::GcnReg::IsExec(var_id)) {
         // A wave starts with EXEC = the lanes it was launched with, not all 64: a vertex wave
         // holds as many vertices as the hardware packed, a compute wave as many threads as the
         // group has. An all-ones entry keeps the bits of absent lanes, which no ballot ever
@@ -648,12 +648,13 @@ void Builder::MaterializeEntry(u32 id) {
         }
         SetValue(id, ConstInt(type, value.entry_bits), type);
         return;
-    case Ir::VarKind::Vcc:
-    case Ir::VarKind::Scc:
-    case Ir::VarKind::M0:
+    }
+    if (Ir::GcnReg::IsVcc(var_id) || Ir::GcnReg::IsScc(var_id) || Ir::GcnReg::IsM0(var_id)) {
         SetValue(id, ConstInt(type, value.entry_bits), type);
         return;
-    case Ir::VarKind::Sgpr: {
+    }
+    if (Ir::GcnReg::IsSgpr(var_id)) {
+        const u16 sgpr_idx = Ir::GcnReg::SgprIndex(var_id);
         if (value.type != Ir::Type::B32) {
             SetValue(id, Undef(type), type);
             return;
@@ -662,22 +663,22 @@ void Builder::MaterializeEntry(u32 id) {
             // The old prologue overwrites the base vertex/instance user-data registers with the
             // Vulkan draw parameters before the program runs (translate.cpp EmitPrologue): the
             // draw's user-data copy is not the value the shader reads.
-            if (var.index == vertex_->base_vertex_sgpr) {
+            if (sgpr_idx == vertex_->base_vertex_sgpr) {
                 SetValue(id, VertexBuiltin(spv::BuiltIn::BaseVertex), type);
                 return;
             }
-            if (var.index == vertex_->base_instance_sgpr) {
+            if (sgpr_idx == vertex_->base_instance_sgpr) {
                 SetValue(id, VertexBuiltin(spv::BuiltIn::BaseInstance), type);
                 return;
             }
         }
         if (stage_ == Stage::Compute && compute_ != nullptr &&
-            var.index >= compute_->user_data_dwords) {
+            sgpr_idx >= compute_->user_data_dwords) {
             // The system SGPRs after the user data start with the workgroup ids, one per
             // enabled TGID dimension in X, Y, Z order (old frontend, translate.cpp:325-333).
             // Anything after them (GDS base, scratch) is not modelled by this slice and stays
             // undefined rather than reading a user-data word that is not there.
-            u32 ordinal = u32(var.index) - compute_->user_data_dwords;
+            u32 ordinal = u32(sgpr_idx) - compute_->user_data_dwords;
             for (u32 dim = 0; dim < 3; ++dim) {
                 if (!compute_->tgid_enable[dim]) {
                     continue;
@@ -691,23 +692,24 @@ void Builder::MaterializeEntry(u32 id) {
             SetValue(id, Undef(type), type);
             return;
         }
-        if (ready_ != nullptr && var.index >= ::Shader::NUM_USER_DATA_REGS &&
+        if (ready_ != nullptr && sgpr_idx >= ::Shader::NUM_USER_DATA_REGS &&
             !EntryReachesLiveInst(id)) {
             SetValue(id, ConstU32(0), type);
             return;
         }
-        SetValue(id, UserDataWord(var.index), type);
+        SetValue(id, UserDataWord(sgpr_idx), type);
         return;
     }
-    case Ir::VarKind::Vgpr: {
+    if (Ir::GcnReg::IsVgpr(var_id)) {
+        const u16 vgpr_idx = Ir::GcnReg::VgprIndex(var_id);
         if (value.type != Ir::Type::B32) {
             SetValue(id, Undef(type), type);
             return;
         }
         if (stage_ == Stage::Compute) {
             // V0..V2 are the local invocation id, as the old frontend's compute prologue.
-            SetValue(id, var.index < 3
-                              ? ComputeBuiltin(spv::BuiltIn::LocalInvocationId, var.index)
+            SetValue(id, vgpr_idx < 3
+                              ? ComputeBuiltin(spv::BuiltIn::LocalInvocationId, vgpr_idx)
                               : Undef(type),
                      type);
             return;
@@ -736,10 +738,10 @@ void Builder::MaterializeEntry(u32 id) {
                 break;
             }
             Sirit::Id value = Undef(type);
-            if (var.index == 2) {
+            if (vgpr_idx == 2) {
                 value = module_.OpLoad(T(Basic::U32), TessPrimitiveIdVar());
-            } else if (var.index <= max_vgpr) {
-                value = ConstU32(var.index < 2 ? var.index : var.index - 1);
+            } else if (vgpr_idx <= max_vgpr) {
+                value = ConstU32(vgpr_idx < 2 ? vgpr_idx : vgpr_idx - 1);
             }
             SetValue(id, value, type);
             return;
@@ -750,7 +752,7 @@ void Builder::MaterializeEntry(u32 id) {
             // invocation) in bits 0-7 and the output control point id in bits 8-12. The
             // passthrough shader runs as a single invocation, which the old frontend pins to 0.
             Sirit::Id value{};
-            switch (var.index) {
+            switch (vgpr_idx) {
             case 0:
                 value = module_.OpLoad(T(Basic::U32), TessPrimitiveIdVar());
                 break;
@@ -774,12 +776,12 @@ void Builder::MaterializeEntry(u32 id) {
             // coordinates, V2 the patch id within the group (0 here, one patch per Vulkan
             // invocation) and V3 the primitive id (translate.cpp, TessellationEval).
             Sirit::Id value{};
-            switch (var.index) {
+            switch (vgpr_idx) {
             case 0:
             case 1: {
                 const Sirit::Id pointer = module_.OpAccessChain(
                     Ptr(spv::StorageClass::Input, T(Basic::F32)), TessCoordVar(),
-                    ConstU32(var.index));
+                    ConstU32(vgpr_idx));
                 value = module_.OpBitcast(T(Basic::U32),
                                           module_.OpLoad(T(Basic::F32), pointer));
                 break;
@@ -800,16 +802,15 @@ void Builder::MaterializeEntry(u32 id) {
         if (stage_ == Stage::Fragment) {
             // The old frontend's fragment prologue writes the SPI_PS_INPUT_ADDR allocations into
             // the first VGPRs (translate.cpp, EmitPrologue); VGPRs it leaves alone stay undef.
-            SetValue(id, FragmentInputValue(var.index), type);
+            SetValue(id, FragmentInputValue(vgpr_idx), type);
             return;
         }
         if (!IsVertexClass(stage_)) {
             SetValue(id, Undef(type), type);
             return;
         }
-        SetValue(id, VertexInputValue(var.index), type);
+        SetValue(id, VertexInputValue(vgpr_idx), type);
         return;
-    }
     }
     SetValue(id, Undef(type), type);
 }

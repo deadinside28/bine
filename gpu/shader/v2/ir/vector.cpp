@@ -6,6 +6,7 @@
 // through VOP3 omod/clamp; integer carries go to dst[1] (VCC or an SGPR pair).
 #include <string_view>
 
+#include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/ir/emitter.h"
 
 namespace GcnV2::Ir {
@@ -63,7 +64,7 @@ void Emitter::TranslateVector(const GcnV2::Inst& inst) {
         if (inst.src[2].field != GcnV2::OperandField::Undefined) {
             mask = src64(2);
         } else {
-            mask = ValueOfVar(VariableId(VarKind::Vcc, 0));
+            mask = ValueOfVar(GcnReg::Vcc());
         }
         // The carry-in of V_ADDC/SUBB is the lane's bit of VCC (or the VOP3 SGPR pair),
         // not "any bit set in the wave mask".
@@ -413,7 +414,7 @@ void Emitter::TranslateVector(const GcnV2::Inst& inst) {
         if (inst.src[2].field != GcnV2::OperandField::Undefined) {
             mask = src64(2);
         } else {
-            mask = ValueOfVar(VariableId(VarKind::Vcc, 0));
+            mask = ValueOfVar(GcnReg::Vcc());
         }
         u32 on_true = natural32(1);
         u32 on_false = natural32(0);

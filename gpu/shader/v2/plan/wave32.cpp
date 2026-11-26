@@ -4,6 +4,7 @@
 
 #include <array>
 
+#include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/ir/uses.h"
 #include "shim/bb_env.h"
 
@@ -165,8 +166,7 @@ bool RequiresWave64(const Ir::Program& program, const Plan& plan,
             if (value.var == Ir::NoVar) {
                 continue;
             }
-            const Ir::VarKind kind = Ir::VariableOf(value.var).kind;
-            if (kind == Ir::VarKind::Exec && value.kind != Ir::ValueKind::Entry) {
+            if (Ir::GcnReg::IsExec(u16(value.var)) && value.kind != Ir::ValueKind::Entry) {
                 return true;
             }
         }
@@ -176,8 +176,7 @@ bool RequiresWave64(const Ir::Program& program, const Plan& plan,
             if (value.var == Ir::NoVar) {
                 continue;
             }
-            const Ir::VarKind kind = Ir::VariableOf(value.var).kind;
-            if (kind == Ir::VarKind::Exec && value.kind != Ir::ValueKind::Entry &&
+            if (Ir::GcnReg::IsExec(u16(value.var)) && value.kind != Ir::ValueKind::Entry &&
                 !mask_is_local(id)) {
                 return true;
             }
@@ -189,11 +188,8 @@ bool RequiresWave64(const Ir::Program& program, const Plan& plan,
             return true;
         }
         for (const Ir::Phi& phi : block.phis) {
-            if (phi.var != Ir::NoVar) {
-                const Ir::VarKind kind = Ir::VariableOf(phi.var).kind;
-                if (kind == Ir::VarKind::Exec) {
-                    return true;
-                }
+            if (phi.var != Ir::NoVar && Ir::GcnReg::IsExec(u16(phi.var))) {
+                return true;
             }
         }
         switch (block.cond) {
@@ -266,8 +262,7 @@ bool RequiresWave64(const Ir::Program& program, const Plan& plan,
                 if (arg_val.var == Ir::NoVar) {
                     continue;
                 }
-                const Ir::VarKind arg_kind = Ir::VariableOf(arg_val.var).kind;
-                if (arg_kind == Ir::VarKind::Exec) {
+                if (Ir::GcnReg::IsExec(u16(arg_val.var))) {
                     const bool uniform_export_vm =
                         mem != nullptr && mem->kind == Ir::MemKind::Export &&
                         !block.divergent && arg_idx == mem->exec_arg &&
@@ -331,13 +326,15 @@ bool RequiresWave64(const Ir::Program& program, const Plan& plan,
                 if (val.var == Ir::NoVar) {
                     continue;
                 }
-                const Ir::VarRef ref = Ir::VariableOf(val.var);
-                if (ref.kind == Ir::VarKind::Vgpr && ref.index < 256) {
-                    const u64 bit = u64{1} << (ref.index & 63u);
-                    u64& word = vgpr_mask[ref.index >> 6];
-                    if ((word & bit) == 0) {
-                        word |= bit;
-                        ++distinct_vgprs;
+                if (Ir::GcnReg::IsVgpr(u16(val.var))) {
+                    const u16 vindex = Ir::GcnReg::VgprIndex(u16(val.var));
+                    if (vindex < 256) {
+                        const u64 bit = u64{1} << (vindex & 63u);
+                        u64& word = vgpr_mask[vindex >> 6];
+                        if ((word & bit) == 0) {
+                            word |= bit;
+                            ++distinct_vgprs;
+                        }
                     }
                 }
             }

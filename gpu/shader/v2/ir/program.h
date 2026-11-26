@@ -15,6 +15,7 @@
 #include "shader/v2/cfg/cfg.h"
 #include "shader/v2/ir/mem.h"
 #include "shader/v2/ir/op.h"
+#include "shader/v2/ir/register_model.h"
 #include "shader/v2/ir/type.h"
 
 namespace GcnV2::Ir {
@@ -64,37 +65,11 @@ struct ArgView {
     [[nodiscard]] operator std::span<const u32>() const noexcept { return {data(), size()}; }
 };
 
-/// The machine register a variable stands for. A 64-bit SGPR/VGPR operand spans two adjacent
-/// 32-bit variables; VCC/EXEC are one 64-bit wave mask, SCC one bit, M0 one dword.
-enum class VarKind : u8 {
-    Sgpr,
-    Vgpr,
-    Vcc,
-    Exec,
-    Scc,
-    M0,
-};
-
 enum class ValueKind : u8 {
     Entry, ///< the value a register has on entry (undef, or the architectural reset value)
     Inst,
     Phi,
 };
-
-struct VarRef {
-    VarKind kind = VarKind::Sgpr;
-    u16 index = 0;
-};
-
-inline constexpr u32 SgprCount = 104;
-inline constexpr u32 VgprCount = 256;
-inline constexpr u32 VarCount = SgprCount + VgprCount + 4;
-
-[[nodiscard]] u32 VariableId(VarKind kind, u32 index) noexcept;
-[[nodiscard]] VarRef VariableOf(u32 id) noexcept;
-[[nodiscard]] Type VariableType(u32 id) noexcept;
-[[nodiscard]] bool VariableUniform(u32 id) noexcept;
-[[nodiscard]] std::string VariableName(u32 id);
 
 struct ValueInfo {
     Type type = Type::Undefined;
@@ -143,6 +118,7 @@ struct Block {
 };
 
 struct Program {
+    const RegisterModel* reg_model = nullptr;
     std::vector<ValueInfo> values;
     std::vector<Block> blocks;
     std::vector<u32> block_of_cfg; ///< CFG block -> IR block (NoBlock for unreachable blocks)
@@ -163,10 +139,30 @@ struct Program {
     bool order_fallback = false;
 
     Program() = default;
+    explicit Program(const RegisterModel* model) noexcept : reg_model{model} {}
     Program(const Program& other);
     Program(Program&& other) noexcept;
     Program& operator=(const Program& other);
     Program& operator=(Program&& other) noexcept;
+
+    [[nodiscard]] u32 VarCount() const noexcept {
+        return reg_model != nullptr ? reg_model->VarCount() : 0;
+    }
+    [[nodiscard]] Type VarType(u32 id) const noexcept;
+    [[nodiscard]] bool VarUniform(u32 id) const noexcept;
+    [[nodiscard]] std::string VarName(u32 id) const;
+    [[nodiscard]] bool IsExecVar(u32 id) const noexcept {
+        return reg_model != nullptr && id <= 0xFFFFu && reg_model->IsExecVar(u16(id));
+    }
+    [[nodiscard]] bool IsCondVar(u32 id) const noexcept {
+        return reg_model != nullptr && id <= 0xFFFFu && reg_model->IsCondVar(u16(id));
+    }
+    [[nodiscard]] bool IsCarryVar(u32 id) const noexcept {
+        return reg_model != nullptr && id <= 0xFFFFu && reg_model->IsCarryVar(u16(id));
+    }
+    [[nodiscard]] u64 InitialExecMask() const noexcept {
+        return reg_model != nullptr ? reg_model->InitialExecMask() : ~u64{0};
+    }
 
     /// Rebinds every instruction and phi `ArgView` to this `Program::arg_pool`.
     void RebindArgViews() noexcept;

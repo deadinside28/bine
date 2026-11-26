@@ -5,6 +5,7 @@
 #include <bit>
 #include <vector>
 
+#include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/ir/program.h"
 #include "shader/v2/plan/plan.h"
 #include "shader/v2/spirv/spirv.h"
@@ -395,9 +396,9 @@ UpscaleHints AnalyzeUpscale(const Ir::Program& program, const Plan& plan, Spirv:
         return hints;
     }
     Analysis analysis{program};
-    std::vector<u8> entry_bits(Ir::VarCount, 0);
+    std::vector<u8> entry_bits(Ir::GcnReg::TotalVars, 0);
     if (stage == Spirv::Stage::Vertex) {
-        for (u32 v = 0; v < Ir::VgprCount; ++v) {
+        for (u32 v = 0; v < Ir::GcnReg::VgprCount; ++v) {
             bool attribute = vertex == nullptr && v >= 4;
             if (vertex != nullptr) {
                 for (const auto& at : vertex->attributes) {
@@ -405,7 +406,7 @@ UpscaleHints AnalyzeUpscale(const Ir::Program& program, const Plan& plan, Spirv:
                 }
             }
             if (attribute) {
-                entry_bits[Ir::VariableId(Ir::VarKind::Vgpr, v)] = FromAttribute;
+                entry_bits[Ir::GcnReg::Vgpr(u16(v))] = FromAttribute;
             }
         }
         analysis.Propagate(entry_bits);
@@ -418,7 +419,7 @@ UpscaleHints AnalyzeUpscale(const Ir::Program& program, const Plan& plan, Spirv:
         FragCoordVgprs(*fragment, pos_x, pos_y);
         for (const int v : {pos_x, pos_y}) {
             if (v >= 0) {
-                entry_bits[Ir::VariableId(Ir::VarKind::Vgpr, u32(v))] = FromFragCoord;
+                entry_bits[Ir::GcnReg::Vgpr(u16(v))] = FromFragCoord;
             }
         }
     }
