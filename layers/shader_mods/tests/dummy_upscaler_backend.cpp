@@ -64,7 +64,7 @@ void LogLine(const bine_upscaler_dispatch_t* dispatch, const State& /*state*/) {
     }
     std::fprintf(file,
                  "assets=%s jitter=%.4f,%.4f render=%ux%u display=%ux%u color=%d depth=%d "
-                 "motion=%d reactive=%d output=%d flags=0x%x reset=%u frame=%u\n",
+                 "motion=%d reactive=%d output=%d flags=0x%x reset=%u frame=%llu\n",
                  dispatch->assets_dir != nullptr ? dispatch->assets_dir : "",
                  dispatch->jitter_px[0], dispatch->jitter_px[1], dispatch->render_width,
                  dispatch->render_height, dispatch->display_width, dispatch->display_height,
@@ -73,7 +73,7 @@ void LogLine(const bine_upscaler_dispatch_t* dispatch, const State& /*state*/) {
                  static_cast<int>(dispatch->motion.format),
                  static_cast<int>(dispatch->reactive.format),
                  static_cast<int>(dispatch->output.format), dispatch->flags, dispatch->reset,
-                 dispatch->frame_index);
+                 static_cast<unsigned long long>(bine_upscaler_dispatch_frame_index(dispatch)));
     std::fclose(file);
 }
 

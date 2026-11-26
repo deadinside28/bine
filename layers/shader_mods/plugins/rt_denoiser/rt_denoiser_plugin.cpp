@@ -23,7 +23,7 @@
 
 #include <vulkan/vulkan.h>
 
-#include "bine/frame_pipeline_sdk.h"
+#include "bine/frame_plugin.h"
 #include "rt_denoiser_spirv.h"
 
 #if defined(_WIN32)
@@ -62,10 +62,10 @@ struct FrameResources {
 };
 
 struct State {
-    // The host struct is copied: the layer may pass a stack-allocated bine_frame_host_v1_t and the
+    // The host struct is copied: the layer may pass a stack-allocated BineFrameHostInfo and the
     // plugin outlives the init() call.
-    bine_frame_host_v1_t host_copy{};
-    const bine_frame_host_v1_t* host = nullptr;
+    BineFrameHostInfo host_copy{};
+    const BineFrameHostInfo* host = nullptr;
     VkDevice device = VK_NULL_HANDLE;
     VkPhysicalDevice physical = VK_NULL_HANDLE;
     VkSampler sampler = VK_NULL_HANDLE;
@@ -540,11 +540,11 @@ bool Initialize(State* state) {
     return true;
 }
 
-bool UpdateDescriptors(State* state, FrameResources* frame, const bine_frame_image_slot_t& color,
-                       const bine_frame_image_slot_t& depth,
-                       const bine_frame_image_slot_t& normals,
-                       const bine_frame_image_slot_t& motion, bool has_motion,
-                       const bine_frame_image_slot_t& output, uint32_t slot) {
+bool UpdateDescriptors(State* state, FrameResources* frame, const BineFrameImage& color,
+                       const BineFrameImage& depth,
+                       const BineFrameImage& normals,
+                       const BineFrameImage& motion, bool has_motion,
+                       const BineFrameImage& output, uint32_t slot) {
     const VkDescriptorImageInfo color_info{state->sampler, color.view, VK_IMAGE_LAYOUT_GENERAL};
     const VkDescriptorImageInfo depth_info{state->sampler, depth.view, VK_IMAGE_LAYOUT_GENERAL};
     const VkDescriptorImageInfo normals_info{state->sampler, normals.view,
@@ -661,41 +661,35 @@ VkImageAspectFlags AspectOf(VkFormat format) {
     return IsDepthFormat(format) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
 }
 
-const bine_frame_image_slot_t* Channel(const bine_frame_contract_t* contract,
-                                       bine_frame_channel_t channel) {
-    if (!bine_frame_contract_has_channel(contract, channel)) {
-        return nullptr;
-    }
-    return bine_frame_contract_channel_const(contract, channel);
+const BineFrameImage* UsableImage(const BineFrameImage& image) {
+    return bine_frame_image_usable(&image) != 0 ? &image : nullptr;
 }
 
-bine_frame_eval_status_t Fallback(State& state, const char* reason) {
+BineFrameEvalStatus Fallback(State& state, const char* reason) {
     char message[256];
     std::snprintf(message, sizeof(message), "rt_denoiser: fallback: %s", reason);
     Log(state, message);
     return BINE_FRAME_EVAL_FALLBACK_NATIVE;
 }
 
-bool EnsureFrame(State* state, const bine_frame_image_slot_t& depth,
-                 const bine_frame_image_slot_t& normals, uint32_t width, uint32_t height) {
+bool EnsureFrame(State* state, const BineFrameImage& depth,
+                 const BineFrameImage& normals, uint32_t width, uint32_t height) {
+    const VkFormat depth_fmt = static_cast<VkFormat>(depth.format);
+    const VkFormat normals_fmt = static_cast<VkFormat>(normals.format);
     if (state->frame != nullptr && state->frame->width == width &&
         state->frame->height == height &&
-        state->frame->history_depth.format == depth.format &&
-        state->frame->history_normals.format == normals.format) {
+        state->frame->history_depth.format == depth_fmt &&
+        state->frame->history_normals.format == normals_fmt) {
         return true;
     }
     const char* error = nullptr;
     std::unique_ptr<FrameResources> created =
-        CreateFrame(state, depth.format, normals.format, width, height, &error);
+        CreateFrame(state, depth_fmt, normals_fmt, width, height, &error);
     if (created == nullptr) {
-        // The previous frame (another resolution/format) stays in `frame`: reporting success here
-        // would let Evaluate() copy a B-width image into an A-sized history, out of bounds.
         Log(*state, error != nullptr ? error : "rt_denoiser: frame allocation failed");
         return false;
     }
     if (state->frame != nullptr) {
-        // A previous resolution/format stays alive until shutdown: a submitted frame may still
-        // read it and the SDK gives no fence to know when it retires.
         state->retired.push_back(std::move(state->frame));
     }
     state->frame = std::move(created);
@@ -705,19 +699,19 @@ bool EnsureFrame(State* state, const bine_frame_image_slot_t& depth,
 
 const char* kName = "bine_rt_denoiser";
 
-VkResult QueryCaps(bine_frame_plugin_caps_t* caps) {
+int32_t QueryCaps(BineFramePluginCaps* caps) {
     if (caps == nullptr || caps->struct_size < BINE_FRAME_PLUGIN_CAPS_MIN_V1_SIZE) {
-        return VK_ERROR_INITIALIZATION_FAILED;
+        return static_cast<int32_t>(VK_ERROR_INITIALIZATION_FAILED);
     }
-    // A v1 host may pass the 36-byte prefix; never write past the capacity it declares.
     const uint32_t capacity = caps->struct_size;
     const uint32_t filled = capacity < sizeof(*caps) ? capacity : (uint32_t)sizeof(*caps);
     bine_frame_zero(caps, filled);
     caps->struct_size = filled;
-    caps->abi_version = BINE_FRAME_PIPELINE_SDK_VERSION;
-    caps->roles = BINE_FRAME_ROLE_DENOISER;
-    // Depth and normals are always needed; colour and output accept either name (the SDK has no
-    // OR in required_channels, so Evaluate checks them and falls back before recording anything).
+    caps->abi_version = BINE_FRAME_PLUGIN_ABI_VERSION;
+    caps->roles = BINE_FRAME_ROLE_RT_DENOISER;
+    caps->supported_tiers_mask = (1u << BINE_INPUT_TIER_NATIVE_UPSCALER) |
+                                 (1u << BINE_INPUT_TIER_TAA_REPLACE) |
+                                 (1u << BINE_INPUT_TIER_PARTIAL_SYNTH);
     caps->required_channels = bine_frame_channel_bit(BINE_FRAME_CHANNEL_DEPTH) |
                               bine_frame_channel_bit(BINE_FRAME_CHANNEL_NORMALS_ROUGHNESS);
     caps->desired_channels = bine_frame_channel_bit(BINE_FRAME_CHANNEL_NOISY_DIFFUSE) |
@@ -726,21 +720,25 @@ VkResult QueryCaps(bine_frame_plugin_caps_t* caps) {
                              bine_frame_channel_bit(BINE_FRAME_CHANNEL_OUTPUT_COLOR) |
                              bine_frame_channel_bit(BINE_FRAME_CHANNEL_MOTION_VECTORS);
     caps->accept_estimated = 0;
-    return VK_SUCCESS;
+    return static_cast<int32_t>(VK_SUCCESS);
 }
 
-VkResult Init(const bine_frame_host_v1_t* host, void** user_ctx) {
+int32_t Init(const BineFrameHostInfo* host, void** user_ctx) {
     if (host == nullptr || user_ctx == nullptr ||
-        host->abi_version != BINE_FRAME_PIPELINE_SDK_VERSION ||
-        host->struct_size < sizeof(bine_frame_host_v1_t) || host->device == VK_NULL_HANDLE ||
+        host->abi_version != BINE_FRAME_PLUGIN_ABI_VERSION ||
+        host->struct_size < offsetof(BineFrameHostInfo, user_data) + sizeof(host->user_data) ||
+        host->device == VK_NULL_HANDLE ||
         host->get_instance_proc_addr == nullptr || host->get_device_proc_addr == nullptr) {
-        return VK_ERROR_INITIALIZATION_FAILED;
+        return static_cast<int32_t>(VK_ERROR_INITIALIZATION_FAILED);
     }
     State& state = GetState();
-    state.host_copy = *host;
+    state.host_copy = BineFrameHostInfo{};
+    const size_t copy_size =
+        host->struct_size < sizeof(state.host_copy) ? host->struct_size : sizeof(state.host_copy);
+    std::memcpy(&state.host_copy, host, copy_size);
     state.host = &state.host_copy;
     *user_ctx = &state;
-    return VK_SUCCESS;
+    return static_cast<int32_t>(VK_SUCCESS);
 }
 
 void Shutdown(void* /*user_ctx*/) {
@@ -785,56 +783,53 @@ void Shutdown(void* /*user_ctx*/) {
     state = State{};
 }
 
-bine_frame_eval_status_t Evaluate(void* user_ctx, VkCommandBuffer cmd,
-                                  const bine_frame_contract_t* contract) {
+BineFrameEvalStatus DispatchDenoiser(void* user_ctx, const BineRtDenoiserDispatchDesc* desc) {
     State& state = *static_cast<State*>(user_ctx != nullptr ? user_ctx : &GetState());
-    if (contract == nullptr || cmd == VK_NULL_HANDLE ||
-        contract->abi_version != BINE_FRAME_PIPELINE_SDK_VERSION ||
-        contract->struct_size < sizeof(bine_frame_contract_t)) {
+    if (desc == nullptr || desc->command_buffer == VK_NULL_HANDLE ||
+        desc->abi_version != BINE_FRAME_PLUGIN_ABI_VERSION ||
+        desc->struct_size < sizeof(BineRtDenoiserDispatchDesc) ||
+        desc->inputs.abi_version != BINE_FRAME_PLUGIN_ABI_VERSION ||
+        desc->inputs.struct_size < sizeof(BineRtDenoiserInputs)) {
         return BINE_FRAME_EVAL_FALLBACK_NATIVE;
     }
-    if ((contract->flags & BINE_FRAME_CONTRACT_IN_RENDER_PASS) != 0u) {
+    const BineRtDenoiserInputs& inputs = desc->inputs;
+    const VkCommandBuffer cmd = desc->command_buffer;
+    if ((inputs.flags & BINE_FRAME_DISPATCH_IN_RENDER_PASS) != 0u) {
         return Fallback(state, "inside a render pass");
     }
     if (!Initialize(&state)) {
         return Fallback(state, "initialization failed");
     }
-    // All pipelines are created by Initialize or not at all; check before the first barrier so a
-    // fallback never happens after commands were recorded.
     if (state.temporal_pipeline == VK_NULL_HANDLE || state.atrous_pipelines[0] == VK_NULL_HANDLE ||
         state.atrous_pipelines[1] == VK_NULL_HANDLE || state.atrous_pipelines[2] == VK_NULL_HANDLE) {
         return Fallback(state, "missing a pipeline");
     }
-    const bine_frame_image_slot_t* color = Channel(contract, BINE_FRAME_CHANNEL_NOISY_DIFFUSE);
-    if (color == nullptr) {
-        color = Channel(contract, BINE_FRAME_CHANNEL_COLOR_UNRESOLVED);
-    }
-    const bine_frame_image_slot_t* depth = Channel(contract, BINE_FRAME_CHANNEL_DEPTH);
-    const bine_frame_image_slot_t* normals = Channel(contract, BINE_FRAME_CHANNEL_NORMALS_ROUGHNESS);
-    const bine_frame_image_slot_t* output = Channel(contract, BINE_FRAME_CHANNEL_DENOISED_OUTPUT);
-    if (output == nullptr) {
-        output = Channel(contract, BINE_FRAME_CHANNEL_OUTPUT_COLOR);
-    }
+    const BineFrameImage* color = UsableImage(inputs.noisy_signal);
+    const BineFrameImage* depth = UsableImage(inputs.depth);
+    const BineFrameImage* normals = UsableImage(inputs.guide_normal_roughness);
+    const BineFrameImage* output = UsableImage(desc->denoised_out);
     if (color == nullptr || depth == nullptr || normals == nullptr || output == nullptr) {
         return Fallback(state, "missing colour/depth/normals/output channel");
     }
-    if (!SupportedColor(color->format) || !SupportedDepth(depth->format) ||
-        !SupportedNormals(normals->format)) {
+    if (!SupportedColor(static_cast<VkFormat>(color->format)) ||
+        !SupportedDepth(static_cast<VkFormat>(depth->format)) ||
+        !SupportedNormals(static_cast<VkFormat>(normals->format))) {
         return Fallback(state, "unsupported input format");
     }
-    const int variant = OutputVariant(state, output->format);
+    const int variant = OutputVariant(state, static_cast<VkFormat>(output->format));
     if (variant < 0) {
         return Fallback(state, "unsupported output format");
     }
-    const uint32_t width = color->width != 0 ? color->width : contract->render_width;
-    const uint32_t height = color->height != 0 ? color->height : contract->render_height;
+    const uint32_t width = color->width != 0 ? color->width : inputs.width;
+    const uint32_t height = color->height != 0 ? color->height : inputs.height;
     if (width == 0 || height == 0 || depth->width != width || depth->height != height ||
         normals->width != width || normals->height != height || output->width != width ||
         output->height != height) {
         return Fallback(state, "inconsistent channel extents");
     }
-    const bine_frame_image_slot_t* motion = Channel(contract, BINE_FRAME_CHANNEL_MOTION_VECTORS);
-    const bool has_motion = motion != nullptr && SupportedMotion(motion->format) &&
+    const BineFrameImage* motion = UsableImage(inputs.motion_vectors);
+    const bool has_motion = motion != nullptr &&
+                            SupportedMotion(static_cast<VkFormat>(motion->format)) &&
                             motion->width == width && motion->height == height;
     if (!EnsureFrame(&state, *depth, *normals, width, height)) {
         return Fallback(state, "internal frame allocation failed");
@@ -849,13 +844,11 @@ bine_frame_eval_status_t Evaluate(void* user_ctx, VkCommandBuffer cmd,
     }
 
     FrameResources& frame = *state.frame;
-    const bool camera_cut = (contract->flags & BINE_FRAME_FLAG_CAMERA_CUT) != 0u;
+    const bool camera_cut = (inputs.flags & BINE_FRAME_DISPATCH_CAMERA_CUT) != 0u;
     const bool reset = !state.history_valid || camera_cut || !has_motion;
     std::vector<VkImageMemoryBarrier> barriers;
     const auto add = [&](VkImage image, VkImageAspectFlags aspect, VkImageLayout old_layout,
                          VkImageLayout new_layout, VkAccessFlags src, VkAccessFlags dst) {
-        // The contract may name the same image under two channels (in-place colour -> output);
-        // two oldLayout -> GENERAL transitions for one VkImage in one barrier batch are invalid.
         for (const VkImageMemoryBarrier& existing : barriers) {
             if (existing.image == image) {
                 return;
@@ -863,25 +856,25 @@ bine_frame_eval_status_t Evaluate(void* user_ctx, VkCommandBuffer cmd,
         }
         barriers.push_back(ImageBarrier(image, aspect, old_layout, new_layout, src, dst));
     };
-    for (const bine_frame_image_slot_t* input : {color, depth, normals, output}) {
-        if (input->layout_before == VK_IMAGE_LAYOUT_UNDEFINED) {
-            add(input->image, AspectOf(input->format), VK_IMAGE_LAYOUT_UNDEFINED,
+    for (const BineFrameImage* input : {color, depth, normals, output}) {
+        const VkImageLayout layout_before = static_cast<VkImageLayout>(input->layout_before);
+        const VkFormat fmt = static_cast<VkFormat>(input->format);
+        if (layout_before == VK_IMAGE_LAYOUT_UNDEFINED) {
+            add(input->image, AspectOf(fmt), VK_IMAGE_LAYOUT_UNDEFINED,
                 VK_IMAGE_LAYOUT_GENERAL, 0,
                 VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-        } else if (input->layout_before != VK_IMAGE_LAYOUT_GENERAL) {
-            add(input->image, AspectOf(input->format), input->layout_before,
+        } else if (layout_before != VK_IMAGE_LAYOUT_GENERAL) {
+            add(input->image, AspectOf(fmt), layout_before,
                 VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT,
                 VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
         }
     }
     if (has_motion) {
-        // An unusable motion channel is not sampled (the descriptor falls back to normals), so
-        // leave its image untouched; only sampled motion is transitioned and later restored.
-        if (motion->layout_before != VK_IMAGE_LAYOUT_GENERAL) {
-            add(motion->image, AspectOf(motion->format), motion->layout_before,
+        const VkImageLayout motion_before = static_cast<VkImageLayout>(motion->layout_before);
+        if (motion_before != VK_IMAGE_LAYOUT_GENERAL) {
+            add(motion->image, AspectOf(static_cast<VkFormat>(motion->format)), motion_before,
                 VK_IMAGE_LAYOUT_GENERAL,
-                motion->layout_before == VK_IMAGE_LAYOUT_UNDEFINED ? 0
-                                                                   : VK_ACCESS_SHADER_READ_BIT,
+                motion_before == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_SHADER_READ_BIT,
                 VK_ACCESS_SHADER_READ_BIT);
         }
     }
@@ -915,12 +908,10 @@ bine_frame_eval_status_t Evaluate(void* user_ctx, VkCommandBuffer cmd,
     temporal_push.p1[1] = 0.05f;
     temporal_push.p1[2] = 64.0f;
     temporal_push.p2[0] = 32.0f;
-    temporal_push.p2[1] = contract->mv_scale[0] != 0.0f ? contract->mv_scale[0] : 1.0f;
-    temporal_push.p2[2] = contract->mv_scale[1] != 0.0f ? contract->mv_scale[1] : 1.0f;
-    // z: the contract says the motion vectors are already pixel offsets (the shader multiplies by
-    // the resolution only when this is 0, i.e. for UV-space vectors in [0, 1]).
+    temporal_push.p2[1] = inputs.mv_scale_x != 0.0f ? inputs.mv_scale_x : 1.0f;
+    temporal_push.p2[2] = inputs.mv_scale_y != 0.0f ? inputs.mv_scale_y : 1.0f;
     temporal_push.p2[3] =
-        (contract->flags & BINE_FRAME_FLAG_MV_IS_PIXEL_SPACE) != 0u ? 1.0f : 0.0f;
+        (inputs.flags & BINE_FRAME_DISPATCH_MV_PIXEL_SPACE) != 0u ? 1.0f : 0.0f;
 
     const uint32_t groups_x = (width + 7) / 8;
     const uint32_t groups_y = (height + 7) / 8;
@@ -942,8 +933,6 @@ bine_frame_eval_status_t Evaluate(void* user_ctx, VkCommandBuffer cmd,
     const VkDescriptorSet* sets[3] = {&state.atrous_sets[slot][0], &state.atrous_sets[slot][1],
                                       &state.atrous_sets[slot][2]};
     for (int iteration = 0; iteration < 3; ++iteration) {
-        // Iterations 0 and 1 ping-pong between the two rgba16f images; only the final iteration
-        // writes the game's output, whose format selects the pipeline variant.
         const int pipeline_variant = iteration == 2 ? variant : 0;
         VkPipeline pipeline = state.atrous_pipelines[pipeline_variant];
         VkMemoryBarrier memory{};
@@ -964,18 +953,13 @@ bine_frame_eval_status_t Evaluate(void* user_ctx, VkCommandBuffer cmd,
         state.cmd_dispatch(cmd, groups_x, groups_y, 1);
     }
 
-    // Depth/normal history for the next frame; the colour history was written by the final
-    // a-trous iteration. Both copies need TRANSFER_SRC on the game images.
     VkImageCopy copy{};
-    copy.srcSubresource = {AspectOf(depth->format), 0, 0, 1};
-    copy.dstSubresource = {AspectOf(depth->format), 0, 0, 1};
+    copy.srcSubresource = {AspectOf(static_cast<VkFormat>(depth->format)), 0, 0, 1};
+    copy.dstSubresource = {AspectOf(static_cast<VkFormat>(depth->format)), 0, 0, 1};
     copy.extent = {width, height, 1};
     {
         VkMemoryBarrier memory{};
         memory.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        // The a-trous pass wrote the final colour (SHADER_WRITE); the copies read depth, normals
-        // and moments, so TRANSFER_READ must be included or the shader writes are not made visible
-        // to the transfer stage (SYNC-HAZARD-READ-AFTER-WRITE).
         memory.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         memory.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
         state.cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -1001,11 +985,9 @@ bine_frame_eval_status_t Evaluate(void* user_ctx, VkCommandBuffer cmd,
                                    nullptr, 0, nullptr);
     }
 
-    // Return the game's images to the layouts the contract declared.
     std::vector<VkImageMemoryBarrier> restore;
     const auto add_restore = [&](VkImage image, VkImageAspectFlags aspect,
                                  VkImageLayout layout_after, VkAccessFlags src) {
-        // Same in-place image under two channels: one transition back is enough.
         for (const VkImageMemoryBarrier& existing : restore) {
             if (existing.image == image) {
                 return;
@@ -1013,33 +995,32 @@ bine_frame_eval_status_t Evaluate(void* user_ctx, VkCommandBuffer cmd,
         }
         restore.push_back(ImageBarrier(image, aspect, VK_IMAGE_LAYOUT_GENERAL, layout_after, src, 0));
     };
-    for (const bine_frame_image_slot_t* image : {color, depth, normals, output}) {
-        if (image->layout_before != VK_IMAGE_LAYOUT_GENERAL &&
-            image->layout_before != VK_IMAGE_LAYOUT_UNDEFINED &&
-            image->layout_after != VK_IMAGE_LAYOUT_UNDEFINED) {
-            add_restore(image->image, AspectOf(image->format), image->layout_after,
-                        VK_ACCESS_SHADER_WRITE_BIT);
-        } else if (image == output && image->layout_after != VK_IMAGE_LAYOUT_UNDEFINED &&
-                   image->layout_after != VK_IMAGE_LAYOUT_GENERAL) {
-            add_restore(image->image, AspectOf(image->format), image->layout_after,
-                        VK_ACCESS_SHADER_WRITE_BIT);
+    for (const BineFrameImage* image : {color, depth, normals, output}) {
+        const VkImageLayout layout_before = static_cast<VkImageLayout>(image->layout_before);
+        const VkImageLayout layout_after = static_cast<VkImageLayout>(image->layout_after);
+        const VkFormat fmt = static_cast<VkFormat>(image->format);
+        if (layout_before != VK_IMAGE_LAYOUT_GENERAL &&
+            layout_before != VK_IMAGE_LAYOUT_UNDEFINED &&
+            layout_after != VK_IMAGE_LAYOUT_UNDEFINED) {
+            add_restore(image->image, AspectOf(fmt), layout_after, VK_ACCESS_SHADER_WRITE_BIT);
+        } else if (image == output && layout_after != VK_IMAGE_LAYOUT_UNDEFINED &&
+                   layout_after != VK_IMAGE_LAYOUT_GENERAL) {
+            add_restore(image->image, AspectOf(fmt), layout_after, VK_ACCESS_SHADER_WRITE_BIT);
         }
     }
-    // Motion vectors are transitioned above only when they are actually sampled; the game expects
-    // its declared layout back just like the other inputs.
-    if (has_motion && motion->layout_before != VK_IMAGE_LAYOUT_GENERAL &&
-        motion->layout_before != VK_IMAGE_LAYOUT_UNDEFINED &&
-        motion->layout_after != VK_IMAGE_LAYOUT_UNDEFINED) {
-        add_restore(motion->image, AspectOf(motion->format), motion->layout_after,
-                    VK_ACCESS_SHADER_READ_BIT);
+    if (has_motion) {
+        const VkImageLayout motion_before = static_cast<VkImageLayout>(motion->layout_before);
+        const VkImageLayout motion_after = static_cast<VkImageLayout>(motion->layout_after);
+        if (motion_before != VK_IMAGE_LAYOUT_GENERAL &&
+            motion_before != VK_IMAGE_LAYOUT_UNDEFINED &&
+            motion_after != VK_IMAGE_LAYOUT_UNDEFINED) {
+            add_restore(motion->image, AspectOf(static_cast<VkFormat>(motion->format)),
+                        motion_after, VK_ACCESS_SHADER_READ_BIT);
+        }
     }
     if (!restore.empty()) {
         VkMemoryBarrier memory{};
         memory.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        // The copies above read depth/normals at TRANSFER stage before this layout transition.
-        // A layout transition is a write: a later game pass that reads the image without its own
-        // barrier (legal for read-only layouts) still needs visibility, so the dependency reaches
-        // all later commands instead of ending at BOTTOM_OF_PIPE.
         memory.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
         memory.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
         state.cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
@@ -1053,20 +1034,24 @@ bine_frame_eval_status_t Evaluate(void* user_ctx, VkCommandBuffer cmd,
     return BINE_FRAME_EVAL_EXECUTED;
 }
 
-const bine_frame_plugin_v1_t kPlugin = {
-    sizeof(bine_frame_plugin_v1_t),
-    BINE_FRAME_PIPELINE_SDK_VERSION,
-    kName,
-    1,
-    0,
-    QueryCaps,
-    Init,
-    Shutdown,
-    Evaluate,
-};
+const BineFramePluginVtable& Vtable() {
+    static const BineFramePluginVtable vtable = [] {
+        BineFramePluginVtable v{};
+        v.struct_size = sizeof(v);
+        v.abi_version = BINE_FRAME_PLUGIN_ABI_VERSION;
+        v.name = kName;
+        v.plugin_version = 1;
+        v.init = Init;
+        v.shutdown = Shutdown;
+        v.query_caps = QueryCaps;
+        v.dispatch_denoiser = DispatchDenoiser;
+        return v;
+    }();
+    return vtable;
+}
 
 } // namespace
 
-BINE_PLUGIN_EXPORT const bine_frame_plugin_v1_t* bine_frame_plugin_get_v1(void) {
-    return &kPlugin;
+extern "C" BINE_FRAME_PLUGIN_EXPORT const BineFramePluginVtable* BineFramePluginGetVtable(void) {
+    return &Vtable();
 }

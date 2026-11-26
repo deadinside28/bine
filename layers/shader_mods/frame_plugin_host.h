@@ -1,9 +1,10 @@
-// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-FileCopyrightText: Copyright 2026 bine contributors
 // SPDX-License-Identifier: MIT
 //
-// bine shader mods: the frame plugin host (frame_pipeline_sdk.h, shader_frames.h). It loads one
+// bine shader mods: the frame plugin host (frame_plugin.h, frame_contract.h). It loads one
 // external .so named by BINE_FRAME_PIPELINE_PLUGIN, checks its ABI (struct_size, abi_version) and
-// entry point, calls query_caps/init once, and wraps evaluate() for each intercepted pass.
+// entry point (BineFramePluginGetVtable, with legacy bine_frame_plugin_get_v1 compat fallback),
+// calls query_caps/init once, and dispatches the role callback for each intercepted pass.
 //
 // BINE_FRAME_PLUGIN_MODE=replace|observe|off (default replace when a plugin is named):
 //   replace  a BINE_FRAME_EVAL_EXECUTED pass suppresses the game's dispatch/draw
@@ -18,6 +19,7 @@
 #include <cstdint>
 #include <string>
 
+#include "bine/frame_plugin.h"
 #include "bine/frame_pipeline_sdk.h"
 #include "shader_frames.h"
 
