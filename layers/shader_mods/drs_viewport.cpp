@@ -1111,6 +1111,8 @@ void BeforeDraw(VkCommandBuffer cmd) {
     VkPipeline mask_pipeline = VK_NULL_HANDLE;
     DrsBindingMask mask;
     bool mask_scaled_viewport = false;
+    float pass_scale_x = 0.0f;
+    float pass_scale_y = 0.0f;
     {
         GlobalState& state = State();
         std::scoped_lock guard{state.mutex};
@@ -1184,6 +1186,28 @@ void BeforeDraw(VkCommandBuffer cmd) {
                 if (pit != state.graphics_pipelines.end() && !mask.empty()) {
                     mask_pipeline = cs->bound_graphics;
                     mask_scaled_viewport = cs->in_drs_pass;
+                    if (cs->pass_display_w != 0 && cs->pass_display_h != 0 &&
+                        cs->pass_render_w != 0 && cs->pass_render_h != 0) {
+                        pass_scale_x =
+                            static_cast<float>(cs->pass_render_w) / cs->pass_display_w;
+                        pass_scale_y =
+                            static_cast<float>(cs->pass_render_h) / cs->pass_display_h;
+                    } else if (cs->scene_display_w != 0 && cs->scene_display_h != 0) {
+                        float raw_sx = 1.0f, raw_sy = 1.0f, sx = 1.0f, sy = 1.0f;
+                        uint32_t rw = 0, rh = 0, dw = 0, dh = 0;
+                        ResolveExtentsLocked(state, cs->scene_display_w, cs->scene_display_h, &rw,
+                                             &rh, &dw, &dh, &sx, &sy, &raw_sx, &raw_sy);
+                        const uint32_t srw = FramePipeline::Synthesized::ScaledEven(
+                            cs->scene_display_w, raw_sx);
+                        const uint32_t srh = FramePipeline::Synthesized::ScaledEven(
+                            cs->scene_display_h, raw_sy);
+                        if (srw != 0 && srh != 0) {
+                            pass_scale_x =
+                                static_cast<float>(srw) / static_cast<float>(cs->scene_display_w);
+                            pass_scale_y =
+                                static_cast<float>(srh) / static_cast<float>(cs->scene_display_h);
+                        }
+                    }
                 }
             }
             apply_vp_sc = cs->vp_sc_dirty;
@@ -1191,8 +1215,8 @@ void BeforeDraw(VkCommandBuffer cmd) {
     }
 
     if (mask_pipeline != VK_NULL_HANDLE) {
-        const VkPipeline variant =
-            GetOrCreateMaskedGraphicsVariant(mask_pipeline, mask, mask_scaled_viewport);
+        const VkPipeline variant = GetOrCreateMaskedGraphicsVariant(
+            mask_pipeline, mask, mask_scaled_viewport, pass_scale_x, pass_scale_y);
         if (variant != VK_NULL_HANDLE) {
             GlobalState& state = State();
             std::unique_lock<std::mutex> cmd_guard;
@@ -1560,6 +1584,8 @@ void OnPresent(VkDevice device) {
     uint32_t drs_passes = 0;
     uint32_t display_w = 0;
     uint32_t display_h = 0;
+    uint32_t scene_w = 0;
+    uint32_t scene_h = 0;
     uint32_t render_w = 0;
     uint32_t render_h = 0;
     {
@@ -1584,9 +1610,9 @@ void OnPresent(VkDevice device) {
             }
             upscaled_this_frame |= ds.upscaled_in_current_frame;
             drs_passes += ds.drs_passes_in_frame;
-            if (display_w == 0 && ds.scene_display_w_in_frame != 0) {
-                display_w = ds.scene_display_w_in_frame;
-                display_h = ds.scene_display_h_in_frame;
+            if (scene_w == 0 && ds.scene_display_w_in_frame != 0) {
+                scene_w = ds.scene_display_w_in_frame;
+                scene_h = ds.scene_display_h_in_frame;
             }
             Verdict::OnPresent(dev, ds.upscaled_in_current_frame, ds.had_drs_scene_in_frame);
             if (dev == device) {
@@ -1597,11 +1623,23 @@ void OnPresent(VkDevice device) {
         if (device != VK_NULL_HANDLE && !called_for_device) {
             Verdict::OnPresent(device, false, false);
         }
+        if (display_w == 0 && scene_w != 0) {
+            display_w = scene_w;
+            display_h = scene_h;
+        }
         if (display_w != 0 && display_h != 0) {
             float sx = 1.0f;
             float sy = 1.0f;
+            float raw_sx = 1.0f;
+            float raw_sy = 1.0f;
             ResolveExtentsLocked(state, display_w, display_h, &render_w, &render_h, &display_w,
-                                 &display_h, &sx, &sy);
+                                 &display_h, &sx, &sy, &raw_sx, &raw_sy);
+            if (scene_w != 0 && scene_h != 0 && (scene_w != display_w || scene_h != display_h)) {
+                display_w = scene_w;
+                display_h = scene_h;
+                render_w = FramePipeline::Synthesized::ScaledEven(display_w, raw_sx);
+                render_h = FramePipeline::Synthesized::ScaledEven(display_h, raw_sy);
+            }
         }
     }
     bool vetoed = false;

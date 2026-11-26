@@ -1088,6 +1088,161 @@ int RunEdgeCasesTest(const char* vert_path, const char* scene_frag_path,
                 std::fclose(f);
             }
         }
+
+        // 1b. OpImageFetch (texelFetch) with gl_FragCoord: scaled when !frag_coord_is_render_space,
+        //     left untouched when frag_coord_is_render_space.
+        const uint32_t fetch_fc_spirv[] = {
+            0x07230203u, 0x00010000u, 0x00000000u, 26u,         0x00000000u,
+            (2u << 16) | 17u, 1u,                                             // OpCapability Shader
+            (3u << 16) | 14u, 0u, 1u,                                         // OpMemoryModel Logical GLSL450
+            (7u << 16) | 15u, 4u, 1u, 0x6e69616du, 0x00000000u, 3u, 5u,       // OpEntryPoint Fragment %1 "main" %3 %5
+            (3u << 16) | 16u, 1u, 7u,                                         // OpExecutionMode %1 OriginUpperLeft
+            (4u << 16) | 71u, 3u, 30u, 0u,                                    // OpDecorate %3 Location 0
+            (4u << 16) | 71u, 4u, 34u, 0u,                                    // OpDecorate %4 DescriptorSet 0
+            (4u << 16) | 71u, 4u, 33u, 0u,                                    // OpDecorate %4 Binding 0
+            (4u << 16) | 71u, 5u, 11u, 15u,                                   // OpDecorate %5 BuiltIn FragCoord
+            (2u << 16) | 19u, 6u,                                             // %6 = OpTypeVoid
+            (3u << 16) | 33u, 7u, 6u,                                         // %7 = OpTypeFunction %6
+            (3u << 16) | 22u, 8u, 32u,                                        // %8 = OpTypeFloat 32
+            (4u << 16) | 23u, 9u, 8u, 4u,                                     // %9 = OpTypeVector %8 4
+            (4u << 16) | 23u, 10u, 8u, 2u,                                    // %10 = OpTypeVector %8 2
+            (4u << 16) | 21u, 11u, 32u, 1u,                                   // %11 = OpTypeInt 32 1
+            (4u << 16) | 23u, 12u, 11u, 2u,                                   // %12 = OpTypeVector %11 2
+            (4u << 16) | 32u, 13u, 3u, 9u,                                    // %13 = OpTypePointer Output %9
+            (4u << 16) | 59u, 13u, 3u, 3u,                                    // %3 = OpVariable %13 Output
+            (4u << 16) | 32u, 14u, 1u, 9u,                                    // %14 = OpTypePointer Input %9
+            (4u << 16) | 59u, 14u, 5u, 1u,                                    // %5 = OpVariable %14 Input
+            (9u << 16) | 25u, 15u, 8u, 1u, 0u, 0u, 0u, 1u, 0u,                // %15 = OpTypeImage %8 2D 0 0 0 1 Unknown
+            (4u << 16) | 32u, 16u, 0u, 15u,                                   // %16 = OpTypePointer UniformConstant %15
+            (4u << 16) | 59u, 16u, 4u, 0u,                                    // %4 = OpVariable %16 UniformConstant
+            (4u << 16) | 43u, 11u, 17u, 0u,                                   // %17 = OpConstant %11 0
+            (5u << 16) | 54u, 6u, 1u, 0u, 7u,                                 // %1 = OpFunction %6 None %7
+            (2u << 16) | 248u, 18u,                                           // %18 = OpLabel
+            (4u << 16) | 61u, 15u, 19u, 4u,                                   // %19 = OpLoad %15 %4
+            (4u << 16) | 61u, 9u, 20u, 5u,                                    // %20 = OpLoad %9 %5 (FragCoord)
+            (7u << 16) | 79u, 10u, 21u, 20u, 20u, 0u, 1u,                     // %21 = OpVectorShuffle %10 %20 %20 0 1
+            (4u << 16) | 110u, 12u, 22u, 21u,                                 // %22 = OpConvertFToS %12 %21
+            (7u << 16) | 95u, 9u, 23u, 19u, 22u, 2u, 17u,                     // %23 = OpImageFetch %9 %19 %22 Lod %17
+            (3u << 16) | 62u, 3u, 23u,                                        // OpStore %3 %23
+            (1u << 16) | 253u,                                                // OpReturn
+            (1u << 16) | 56u,                                                 // OpFunctionEnd
+        };
+        const std::vector<uint64_t> drs_b0{0ull};
+        const auto rw_fetch_in_drs = BineShaderMods::DrsSpirv::Rewrite(
+            fetch_fc_spirv, sizeof(fetch_fc_spirv), 0.5f, 0.5f, &drs_b0, true);
+        if (rw_fetch_in_drs.modified) {
+            return Fail("DrsSpirv OpImageFetch(FragCoord) in DRS pass should not be scaled",
+                        VK_ERROR_VALIDATION_FAILED_EXT);
+        }
+        const auto rw_fetch_unscaled = BineShaderMods::DrsSpirv::Rewrite(
+            fetch_fc_spirv, sizeof(fetch_fc_spirv), 0.5f, 0.5f, &drs_b0, false);
+        if (!rw_fetch_unscaled.modified || rw_fetch_unscaled.patched_samples != 1) {
+            return Fail("DrsSpirv OpImageFetch(FragCoord) in non-DRS pass should be scaled",
+                        VK_ERROR_VALIDATION_FAILED_EXT);
+        }
+
+        // 1c. gl_FragCoord.xy / vec2(textureSize(drs_img, 0)) inside a DRS pass:
+        //     OpImageQuerySizeLod is scaled, so the scale factors cancel and the sample UV must
+        //     still be scaled (not skipped as frag_derived).
+        const uint32_t fc_div_qsize_spirv[] = {
+            0x07230203u, 0x00010000u, 0x00000000u, 30u,         0x00000000u,
+            (2u << 16) | 17u, 1u,                                             // OpCapability Shader
+            (3u << 16) | 14u, 0u, 1u,                                         // OpMemoryModel Logical GLSL450
+            (7u << 16) | 15u, 4u, 1u, 0x6e69616du, 0x00000000u, 3u, 5u,       // OpEntryPoint Fragment %1 "main" %3 %5
+            (3u << 16) | 16u, 1u, 7u,                                         // OpExecutionMode %1 OriginUpperLeft
+            (4u << 16) | 71u, 3u, 30u, 0u,                                    // OpDecorate %3 Location 0
+            (4u << 16) | 71u, 4u, 34u, 0u,                                    // OpDecorate %4 DescriptorSet 0
+            (4u << 16) | 71u, 4u, 33u, 0u,                                    // OpDecorate %4 Binding 0
+            (4u << 16) | 71u, 5u, 11u, 15u,                                   // OpDecorate %5 BuiltIn FragCoord
+            (2u << 16) | 19u, 6u,                                             // %6 = OpTypeVoid
+            (3u << 16) | 33u, 7u, 6u,                                         // %7 = OpTypeFunction %6
+            (3u << 16) | 22u, 8u, 32u,                                        // %8 = OpTypeFloat 32
+            (4u << 16) | 23u, 9u, 8u, 4u,                                     // %9 = OpTypeVector %8 4
+            (4u << 16) | 23u, 10u, 8u, 2u,                                    // %10 = OpTypeVector %8 2
+            (4u << 16) | 21u, 11u, 32u, 1u,                                   // %11 = OpTypeInt 32 1
+            (4u << 16) | 23u, 12u, 11u, 2u,                                   // %12 = OpTypeVector %11 2
+            (4u << 16) | 32u, 13u, 3u, 9u,                                    // %13 = OpTypePointer Output %9
+            (4u << 16) | 59u, 13u, 3u, 3u,                                    // %3 = OpVariable %13 Output
+            (4u << 16) | 32u, 14u, 1u, 9u,                                    // %14 = OpTypePointer Input %9
+            (4u << 16) | 59u, 14u, 5u, 1u,                                    // %5 = OpVariable %14 Input
+            (9u << 16) | 25u, 15u, 8u, 1u, 0u, 0u, 0u, 1u, 0u,                // %15 = OpTypeImage %8 2D 0 0 0 1 Unknown
+            (3u << 16) | 27u, 16u, 15u,                                       // %16 = OpTypeSampledImage %15
+            (4u << 16) | 32u, 17u, 0u, 16u,                                   // %17 = OpTypePointer UniformConstant %16
+            (4u << 16) | 59u, 17u, 4u, 0u,                                    // %4 = OpVariable %17 UniformConstant
+            (4u << 16) | 43u, 11u, 18u, 0u,                                   // %18 = OpConstant %11 0
+            (5u << 16) | 54u, 6u, 1u, 0u, 7u,                                 // %1 = OpFunction %6 None %7
+            (2u << 16) | 248u, 19u,                                           // %19 = OpLabel
+            (4u << 16) | 61u, 16u, 20u, 4u,                                   // %20 = OpLoad %16 %4
+            (4u << 16) | 100u, 15u, 21u, 20u,                                 // %21 = OpImage %15 %20
+            (5u << 16) | 103u, 12u, 22u, 21u, 18u,                            // %22 = OpImageQuerySizeLod %12 %21 %18
+            (4u << 16) | 111u, 10u, 23u, 22u,                                 // %23 = OpConvertSToF %10 %22
+            (4u << 16) | 61u, 9u, 24u, 5u,                                    // %24 = OpLoad %9 %5 (FragCoord)
+            (7u << 16) | 79u, 10u, 25u, 24u, 24u, 0u, 1u,                     // %25 = OpVectorShuffle %10 %24 %24 0 1
+            (5u << 16) | 136u, 10u, 26u, 25u, 23u,                            // %26 = OpFDiv %10 %25 %23
+            (5u << 16) | 87u, 9u, 27u, 20u, 26u,                              // %27 = OpImageSampleImplicitLod %9 %20 %26
+            (3u << 16) | 62u, 3u, 27u,                                        // OpStore %3 %27
+            (1u << 16) | 253u,                                                // OpReturn
+            (1u << 16) | 56u,                                                 // OpFunctionEnd
+        };
+        const auto rw_fc_q = BineShaderMods::DrsSpirv::Rewrite(
+            fc_div_qsize_spirv, sizeof(fc_div_qsize_spirv), 0.5f, 0.5f, &drs_b0, true);
+        if (!rw_fc_q.modified || rw_fc_q.patched_queries != 1 || rw_fc_q.patched_samples != 1) {
+            return Fail("DrsSpirv FragCoord/textureSize(drs) should patch both query and sample",
+                        VK_ERROR_VALIDATION_FAILED_EXT);
+        }
+
+        // 1d. OpImageGather on a DRS binding must be scaled.
+        const uint32_t gather_spirv[] = {
+            0x07230203u, 0x00010000u, 0x00000000u, 22u,         0x00000000u,
+            (2u << 16) | 17u, 1u,                                             // OpCapability Shader
+            (3u << 16) | 14u, 0u, 1u,                                         // OpMemoryModel Logical GLSL450
+            (6u << 16) | 15u, 4u, 1u, 0x6e69616du, 0x00000000u, 3u,           // OpEntryPoint Fragment %1 "main" %3
+            (3u << 16) | 16u, 1u, 7u,                                         // OpExecutionMode %1 OriginUpperLeft
+            (4u << 16) | 71u, 3u, 30u, 0u,                                    // OpDecorate %3 Location 0
+            (4u << 16) | 71u, 4u, 34u, 0u,                                    // OpDecorate %4 DescriptorSet 0
+            (4u << 16) | 71u, 4u, 33u, 0u,                                    // OpDecorate %4 Binding 0
+            (2u << 16) | 19u, 5u,                                             // %5 = OpTypeVoid
+            (3u << 16) | 33u, 6u, 5u,                                         // %6 = OpTypeFunction %5
+            (3u << 16) | 22u, 7u, 32u,                                        // %7 = OpTypeFloat 32
+            (4u << 16) | 23u, 8u, 7u, 4u,                                     // %8 = OpTypeVector %7 4
+            (4u << 16) | 23u, 9u, 7u, 2u,                                     // %9 = OpTypeVector %7 2
+            (4u << 16) | 21u, 10u, 32u, 1u,                                   // %10 = OpTypeInt 32 1
+            (4u << 16) | 32u, 11u, 3u, 8u,                                    // %11 = OpTypePointer Output %8
+            (4u << 16) | 59u, 11u, 3u, 3u,                                    // %3 = OpVariable %11 Output
+            (9u << 16) | 25u, 12u, 7u, 1u, 0u, 0u, 0u, 1u, 0u,                // %12 = OpTypeImage %7 2D 0 0 0 1 Unknown
+            (3u << 16) | 27u, 13u, 12u,                                       // %13 = OpTypeSampledImage %12
+            (4u << 16) | 32u, 14u, 0u, 13u,                                   // %14 = OpTypePointer UniformConstant %13
+            (4u << 16) | 59u, 14u, 4u, 0u,                                    // %4 = OpVariable %14 UniformConstant
+            (4u << 16) | 43u, 7u, 15u, 0x3f000000u,                           // %15 = OpConstant %7 0.5
+            (5u << 16) | 44u, 9u, 16u, 15u, 15u,                              // %16 = OpConstantComposite %9 %15 %15
+            (4u << 16) | 43u, 10u, 17u, 0u,                                   // %17 = OpConstant %10 0
+            (5u << 16) | 54u, 5u, 1u, 0u, 6u,                                 // %1 = OpFunction %5 None %6
+            (2u << 16) | 248u, 18u,                                           // %18 = OpLabel
+            (4u << 16) | 61u, 13u, 19u, 4u,                                   // %19 = OpLoad %13 %4
+            (6u << 16) | 96u, 8u, 20u, 19u, 16u, 17u,                         // %20 = OpImageGather %8 %19 %16 %17
+            (3u << 16) | 62u, 3u, 20u,                                        // OpStore %3 %20
+            (1u << 16) | 253u,                                                // OpReturn
+            (1u << 16) | 56u,                                                 // OpFunctionEnd
+        };
+        const auto rw_gather = BineShaderMods::DrsSpirv::Rewrite(
+            gather_spirv, sizeof(gather_spirv), 0.5f, 0.5f, &drs_b0, true);
+        if (!rw_gather.modified || rw_gather.patched_samples != 1) {
+            return Fail("DrsSpirv OpImageGather should be scaled", VK_ERROR_VALIDATION_FAILED_EXT);
+        }
+        if (const char* dump_dir = std::getenv("BINE_F16_DUMP_DIR");
+            dump_dir != nullptr && dump_dir[0] != '\0') {
+            auto dump_spv = [&](const char* name, const std::vector<uint32_t>& words) {
+                char path[512];
+                std::snprintf(path, sizeof(path), "%s/%s", dump_dir, name);
+                if (std::FILE* f = std::fopen(path, "wb")) {
+                    std::fwrite(words.data(), sizeof(uint32_t), words.size(), f);
+                    std::fclose(f);
+                }
+            };
+            dump_spv("drs_patched_fetch_fc.spv", rw_fetch_unscaled.words);
+            dump_spv("drs_patched_fc_div_qsize.spv", rw_fc_q.words);
+            dump_spv("drs_patched_gather.spv", rw_gather.words);
+        }
     }
 
     // 2. End-to-end Vulkan test with 2560x1080 swapchain, 1920x1080 letterbox 3D HDR +

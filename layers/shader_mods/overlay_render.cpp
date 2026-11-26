@@ -395,11 +395,16 @@ void BuildStatusLines(char lines[6][192], int* count, uint32_t width, uint32_t h
                                    : height;
     const FramePipeline::Synthesized::ScaleMode mode =
         FramePipeline::Synthesized::GetScaleMode();
+    const int plugin_status = g_plugin_status.load(std::memory_order_relaxed);
+    const char* plugin_text = PluginStatusName(plugin_status);
+    if (g_drs_active.load(std::memory_order_relaxed) &&
+        g_drs_upscaled.load(std::memory_order_relaxed) && plugin_status == 5) {
+        plugin_text = "active (pre-UI)";
+    }
     int used = 0;
     std::snprintf(lines[used++], sizeof(lines[0]),
                   "Mode: %s | upscaler: %s | plugin: %s",
-                  FramePipeline::Synthesized::ScaleModeName(mode), UpscalerName(),
-                  PluginStatusName(g_plugin_status.load(std::memory_order_relaxed)));
+                  FramePipeline::Synthesized::ScaleModeName(mode), UpscalerName(), plugin_text);
     std::snprintf(lines[used++], sizeof(lines[0]),
                   "Render: %ux%u | Display: %ux%u | Layer FPS: %.1f", render_w, render_h,
                   display_w, display_h, static_cast<double>(g_fps.load(std::memory_order_relaxed)));

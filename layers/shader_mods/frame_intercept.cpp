@@ -35,6 +35,7 @@ struct ScenarioTracker {
     bool saw_upscaler = false;
     bool saw_denoiser = false;
     bool saw_taa = false;
+    bool executed_in_frame = false;
 };
 
 ScenarioTracker& Tracker() {
@@ -62,6 +63,7 @@ bine_frame_scenario_t NextScenario(uint64_t frame, bine_frame_role_bits_t role) 
         tracker.saw_upscaler = false;
         tracker.saw_denoiser = false;
         tracker.saw_taa = false;
+        tracker.executed_in_frame = false;
     }
     const bool upscaler = (role & BINE_FRAME_ROLE_UPSCALER) != 0;
     const bool denoiser = (role & BINE_FRAME_ROLE_DENOISER) != 0;
@@ -133,7 +135,26 @@ bool InterceptImpl(const Frames::FrameInterceptInput& input, VkCommandBuffer com
     } else {
         result.status = Requested() ? HostStatus::kNotTarget : HostStatus::kOff;
     }
-    Overlay::NotePluginStatus(static_cast<int>(result.status));
+    bool report_status = true;
+    {
+        ScenarioTracker& tracker = Tracker();
+        std::scoped_lock guard{tracker.mutex};
+        if (tracker.frame != input.frame) {
+            tracker.frame = input.frame;
+            tracker.saw_upscaler = false;
+            tracker.saw_denoiser = false;
+            tracker.saw_taa = false;
+            tracker.executed_in_frame = false;
+        }
+        if (result.status == HostStatus::kExecuted) {
+            tracker.executed_in_frame = true;
+        } else if (result.status == HostStatus::kNotTarget && tracker.executed_in_frame) {
+            report_status = false;
+        }
+    }
+    if (report_status) {
+        Overlay::NotePluginStatus(static_cast<int>(result.status));
+    }
     if (result.replace && scenario == BINE_FRAME_SCENARIO_SYNTHESIZED_LAYER) {
         // One synthesized upscale per frame: every later pass reads its output, not the scene.
         Synthesized::NoteUpscaleExecuted(input.frame, input.owner_command_buffer);
