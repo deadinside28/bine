@@ -1576,12 +1576,7 @@ void NoteTemplateUpdate(VkDevice device, VkDescriptorSet set,
         Frames::ForgetDescriptorSet(set);
         return;
     }
-    for (const Descriptors::UpdateTemplateEntry& entry : *entries) {
-        const void* image_info =
-            data != nullptr ? static_cast<const unsigned char*>(data) + entry.offset : nullptr;
-        Frames::NoteDescriptorImages(device, set, entry.binding, entry.dst_array_element,
-                                     entry.count, entry.type, image_info, entry.stride);
-    }
+    Frames::NoteDescriptorTemplateUpdate(device, set, entries->data(), entries->size(), data);
 }
 
 VKAPI_ATTR void VKAPI_CALL UpdateDescriptorSetWithTemplate(VkDevice device,
@@ -1943,6 +1938,14 @@ VKAPI_ATTR void VKAPI_CALL GetDescriptorEXT(VkDevice device,
     case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
         image = info->data.pCombinedImageSampler;
         break;
+    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+        if (info->data.pUniformBuffer != nullptr) {
+            Descriptors::NoteUniformDescriptor(info->type, descriptor, data_size,
+                                               info->data.pUniformBuffer->address,
+                                               info->data.pUniformBuffer->range);
+        }
+        return;
     default:
         break;
     }
@@ -2346,6 +2349,7 @@ VKAPI_ATTR void VKAPI_CALL DestroyImageView(VkDevice device, VkImageView view,
                                             const VkAllocationCallbacks* allocator) {
     if (Frames::Enabled()) {
         Frames::ForgetImageView(view);
+        Descriptors::ForgetImageView(device, view);
     }
     DrsViewport::ForgetImageView(view);
     if (SwapchainUpscale::Active()) {

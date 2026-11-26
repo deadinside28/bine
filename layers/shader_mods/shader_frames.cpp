@@ -42,6 +42,7 @@ namespace {
 struct Capture {
     bool enabled = false;
     bool endless = false; ///< a frame plugin without BINE_SHADER_FRAMES: every frame, 1..inf
+    bool drs_lightweight = false; ///< drs_viewport without catalog: resource/descriptor tracking only
     uint32_t start = 1; ///< first present that closes a recorded frame (1-based)
     uint32_t count = 1; ///< frames to record (endless: unused)
     bool fallback_last = false; ///< test-only: no swapchain, last pass is the final one
@@ -77,17 +78,31 @@ const Capture& Settings() {
         }
         const char* swapchain = std::getenv("BINE_SHADER_FRAMES_SWAPCHAIN");
         result.fallback_last = swapchain != nullptr && std::strcmp(swapchain, "last") == 0;
+        const bool drs_lightweight =
+            !windowed && !Catalog::FileEnabled() &&
+            FramePipeline::Synthesized::GetScaleMode() ==
+                FramePipeline::Synthesized::ScaleMode::kDrsViewport;
         if (!windowed) {
             if (!plugin) {
                 return result;
             }
-            // A frame plugin is a per-frame consumer: run on every frame, not a test window.
-            result.endless = true;
+            if (drs_lightweight) {
+                result.drs_lightweight = true;
+                result.count = 0;
+            } else {
+                // A frame plugin is a per-frame consumer: run on every frame, not a test window.
+                result.endless = true;
+            }
         } else if (!Catalog::FileEnabled() && !plugin) {
             Log("bine-shader-mods: BINE_SHADER_FRAMES needs BINE_SHADER_CATALOG; frame capture off\n");
             return result;
         }
         result.enabled = true;
+        if (result.drs_lightweight) {
+            Log("bine-shader-mods: lightweight resource tracking for drs_viewport "
+                "(frame capture off)\n");
+            return result;
+        }
         if (!Catalog::FileEnabled()) {
             Log("bine-shader-mods: frame capture is in memory only (no BINE_SHADER_CATALOG); "
                 "frame JSONL is off\n");
@@ -225,6 +240,9 @@ struct CommandRecord {
     std::map<uint32_t, std::vector<DescriptorBinding>> push_graphics; // set -> bindings
     std::map<uint32_t, std::vector<DescriptorBinding>> push_compute;
     std::map<uint32_t, std::vector<DescriptorBinding>> push_ray;
+    std::map<uint32_t, std::vector<FrameUniform>> push_graphics_uniforms; // set -> uniforms
+    std::map<uint32_t, std::vector<FrameUniform>> push_compute_uniforms;
+    std::map<uint32_t, std::vector<FrameUniform>> push_ray_uniforms;
     /// Command buffers a deferred graphics insertion recorded into. The pool is created with
     /// RESET_COMMAND_BUFFER_BIT; the whole pool is destroyed when the game re-begins/resets/frees
     /// this command buffer (Vulkan guarantees the previous submission completed by then).
@@ -816,6 +834,36 @@ void SceneImagesBeforeLocked(const CommandRecord& record, size_t pass_index, Fra
     }
 }
 
+void AppendPushedAndDbUniforms(const CommandRecord& record, VkCommandBuffer command_buffer,
+                                 VkPipelineBindPoint bind_point, std::vector<FrameUniform>* out) {
+    if (out == nullptr) {
+        return;
+    }
+    const std::map<uint32_t, std::vector<FrameUniform>>* pushed = nullptr;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+        pushed = &record.push_graphics_uniforms;
+        layout = record.graphics_layout;
+    } else if (bind_point == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR) {
+        pushed = &record.push_ray_uniforms;
+        layout = record.ray_layout;
+    } else {
+        pushed = &record.push_compute_uniforms;
+        layout = record.compute_layout;
+    }
+    if (pushed != nullptr) {
+        for (const auto& [set_idx, uniforms] : *pushed) {
+            (void)set_idx;
+            out->insert(out->end(), uniforms.begin(), uniforms.end());
+        }
+    }
+    std::vector<Descriptors::BoundUniform> db_uniforms;
+    Descriptors::DescriptorBufferUniforms(command_buffer, bind_point, layout, &db_uniforms);
+    for (const Descriptors::BoundUniform& u : db_uniforms) {
+        out->push_back(FrameUniform{u.set, u.binding, u.buffer, u.offset, u.range, false});
+    }
+}
+
 FrameInterceptInput BuildPassInputLocked(CommandRecord& record, size_t pass_index,
                                          VkCommandBuffer command_buffer) {    FrameInterceptInput input;
     PassRecord& pass = record.passes[pass_index];
@@ -896,6 +944,8 @@ FrameInterceptInput BuildPassInputLocked(CommandRecord& record, size_t pass_inde
     }
     CollectDescriptorImagesLocked(record, command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                   &input.sampled, &input.storage);
+    AppendPushedAndDbUniforms(record, command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              &input.uniforms);
     FramePipeline::Synthesized::CollectUniforms(record.device.device, record.graphics_sets,
                                                 record.graphics_dynamic, &input.uniforms);
     return input;
@@ -953,6 +1003,7 @@ FrameInterceptInput BuildDispatchInputLocked(CommandRecord& record,
             ExtentFromImages(input.sampled, &input.width, &input.height);
         }
     }
+    AppendPushedAndDbUniforms(record, command_buffer, bind_point, &input.uniforms);
     FramePipeline::Synthesized::CollectUniforms(
         record.device.device, dispatch.ray_tracing ? record.ray_sets : record.compute_sets,
         dispatch.ray_tracing ? record.ray_dynamic : record.compute_dynamic, &input.uniforms);
@@ -1975,10 +2026,7 @@ void BindPipeline(VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point
     if (bound == nullptr) {
         return;
     }
-    if (held != nullptr && held->layout != VK_NULL_HANDLE && *desc_layout != VK_NULL_HANDLE &&
-        held->layout != *desc_layout) {
-        ClearBindPointLocked(record, bind_point);
-    }
+    (void)desc_layout;
     bound->pipeline = pipeline;
     bound->snapshot = std::move(held);
     if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS && record->in_pass &&
@@ -2012,7 +2060,7 @@ void BindVertexBuffers(VkCommandBuffer command_buffer, uint32_t first, uint32_t 
 
 bool Draw(VkCommandBuffer command_buffer, uint32_t vertex_count, uint32_t instance_count,
           bool indexed) {
-    if (!Recording()) {
+    if (!Recording() || Settings().drs_lightweight) {
         return false;
     }
     const uint64_t count = indexed ? 0 : vertex_count;
@@ -2023,7 +2071,7 @@ bool Draw(VkCommandBuffer command_buffer, uint32_t vertex_count, uint32_t instan
 }
 
 bool DrawIndirect(VkCommandBuffer command_buffer, bool indexed, uint32_t draw_count) {
-    if (!Recording() || draw_count == 0) {
+    if (!Recording() || Settings().drs_lightweight || draw_count == 0) {
         return false;
     }
     return RunFirstDrawIntercept(command_buffer, 0, 1, draw_count, indexed, true, 0, 0, false);
@@ -2031,7 +2079,7 @@ bool DrawIndirect(VkCommandBuffer command_buffer, bool indexed, uint32_t draw_co
 
 bool DrawIndirectCount(VkCommandBuffer command_buffer, bool indexed) {
     // The real draw count lives on the GPU; record the call, not an invented number.
-    if (!Recording()) {
+    if (!Recording() || Settings().drs_lightweight) {
         return false;
     }
     return RunFirstDrawIntercept(command_buffer, 0, 1, 1, indexed, true, 0, 0, false);
@@ -2039,7 +2087,7 @@ bool DrawIndirectCount(VkCommandBuffer command_buffer, bool indexed) {
 
 bool Dispatch(VkCommandBuffer command_buffer, uint32_t group_x, uint32_t group_y,
               uint32_t group_z) {
-    if (!Recording()) {
+    if (!Recording() || Settings().drs_lightweight) {
         return false;
     }
     FrameInterceptInput input;
@@ -2064,7 +2112,7 @@ bool Dispatch(VkCommandBuffer command_buffer, uint32_t group_x, uint32_t group_y
 }
 
 bool DispatchIndirect(VkCommandBuffer command_buffer) {
-    if (!Recording()) {
+    if (!Recording() || Settings().drs_lightweight) {
         return false;
     }
     FrameInterceptInput input;
@@ -2087,7 +2135,7 @@ bool DispatchIndirect(VkCommandBuffer command_buffer) {
 }
 
 bool TraceRays(VkCommandBuffer command_buffer, uint32_t width, uint32_t height, uint32_t depth) {
-    if (!Recording()) {
+    if (!Recording() || Settings().drs_lightweight) {
         return false;
     }
     FrameInterceptInput input;
@@ -2113,7 +2161,7 @@ bool TraceRays(VkCommandBuffer command_buffer, uint32_t width, uint32_t height, 
 }
 
 bool TraceRaysIndirect(VkCommandBuffer command_buffer) {
-    if (!Recording()) {
+    if (!Recording() || Settings().drs_lightweight) {
         return false;
     }
     FrameInterceptInput input;
@@ -2329,6 +2377,44 @@ void NoteDescriptorImages(VkDevice device, VkDescriptorSet set, uint32_t binding
     }
 }
 
+void NoteDescriptorTemplateUpdate(VkDevice device, VkDescriptorSet set,
+                                  const Descriptors::UpdateTemplateEntry* entries,
+                                  size_t entry_count, const void* data) {
+    if (set == VK_NULL_HANDLE || entries == nullptr || entry_count == 0 ||
+        finished.load(std::memory_order_relaxed)) {
+        return;
+    }
+    FramePipeline::Synthesized::NoteUniformTemplateBatch(device, set, entries, entry_count, data);
+    std::scoped_lock guard{mutex};
+    DescriptorBindingMap& bindings = descriptor_writes[set];
+    const unsigned char* base = static_cast<const unsigned char*>(data);
+    for (size_t i = 0; i < entry_count; ++i) {
+        const Descriptors::UpdateTemplateEntry& entry = entries[i];
+        if (entry.count == 0) {
+            continue;
+        }
+        RemoveDescriptorBindingRange(&bindings, entry.binding, entry.dst_array_element,
+                                     entry.count);
+        bool storage = false;
+        if (base == nullptr || !IsImageDescriptorType(entry.type, &storage)) {
+            continue;
+        }
+        diag_desc_template_updates.fetch_add(entry.count, std::memory_order_relaxed);
+        const unsigned char* range = base + entry.offset;
+        for (uint32_t element = 0; element < entry.count; ++element) {
+            const auto* info =
+                reinterpret_cast<const VkDescriptorImageInfo*>(range + element * entry.stride);
+            if (info->imageView == VK_NULL_HANDLE) {
+                continue;
+            }
+            UpsertDescriptorBinding(&bindings,
+                                    DescriptorBinding{entry.binding,
+                                                      entry.dst_array_element + element,
+                                                      info->imageView, info->imageLayout, storage});
+        }
+    }
+}
+
 void CopyDescriptorSets(VkDevice device, uint32_t count, const VkCopyDescriptorSet* copies) {
     if (copies == nullptr || finished.load(std::memory_order_relaxed)) {
         return;
@@ -2503,72 +2589,6 @@ void ForgetCommandPool(VkCommandPool pool) {
     command_pool_buffers.erase(it);
 }
 
-namespace {
-
-/// Clears the descriptor state of one bind point when a different pipeline layout takes over.
-void ClearBindPointLocked(CommandRecord* record, VkPipelineBindPoint bind_point) {
-    switch (bind_point) {
-    case VK_PIPELINE_BIND_POINT_GRAPHICS:
-        record->graphics_sets.clear();
-        record->graphics_dynamic.clear();
-        record->push_graphics.clear();
-        record->graphics_layout = VK_NULL_HANDLE;
-        break;
-    case VK_PIPELINE_BIND_POINT_COMPUTE:
-        record->compute_sets.clear();
-        record->compute_dynamic.clear();
-        record->push_compute.clear();
-        record->compute_layout = VK_NULL_HANDLE;
-        break;
-    case VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR:
-        record->ray_sets.clear();
-        record->ray_dynamic.clear();
-        record->push_ray.clear();
-        record->ray_layout = VK_NULL_HANDLE;
-        break;
-    default:
-        break;
-    }
-}
-
-/// Clears sets >= `from_set` when a different pipeline layout takes over. Per Vulkan layout
-/// compatibility rules, sets < `from_set` remain valid across a bind/push at `from_set`.
-void ClearBindPointFromSetLocked(CommandRecord* record, VkPipelineBindPoint bind_point,
-                                 uint32_t from_set) {
-    if (from_set == 0) {
-        ClearBindPointLocked(record, bind_point);
-        return;
-    }
-    auto clear_from = [&](std::vector<VkDescriptorSet>* sets,
-                          std::vector<std::vector<uint32_t>>* dynamic,
-                          std::map<uint32_t, std::vector<DescriptorBinding>>* pushed) {
-        if (sets->size() > from_set) {
-            sets->resize(from_set);
-        }
-        if (dynamic->size() > from_set) {
-            dynamic->resize(from_set);
-        }
-        for (auto it = pushed->lower_bound(from_set); it != pushed->end();) {
-            it = pushed->erase(it);
-        }
-    };
-    switch (bind_point) {
-    case VK_PIPELINE_BIND_POINT_GRAPHICS:
-        clear_from(&record->graphics_sets, &record->graphics_dynamic, &record->push_graphics);
-        break;
-    case VK_PIPELINE_BIND_POINT_COMPUTE:
-        clear_from(&record->compute_sets, &record->compute_dynamic, &record->push_compute);
-        break;
-    case VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR:
-        clear_from(&record->ray_sets, &record->ray_dynamic, &record->push_ray);
-        break;
-    default:
-        break;
-    }
-}
-
-} // namespace
-
 void BindDescriptorSets(VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point,
                         VkPipelineLayout layout, uint32_t first_set, uint32_t count,
                         const VkDescriptorSet* sets, uint32_t dynamic_offset_count,
@@ -2602,9 +2622,6 @@ void BindDescriptorSets(VkCommandBuffer command_buffer, VkPipelineBindPoint bind
     if (bound == nullptr) {
         return;
     }
-    if (layout != VK_NULL_HANDLE && *bound_layout != VK_NULL_HANDLE && *bound_layout != layout) {
-        ClearBindPointFromSetLocked(record, bind_point, first_set);
-    }
     if (layout != VK_NULL_HANDLE) {
         *bound_layout = layout;
     }
@@ -2618,13 +2635,22 @@ void BindDescriptorSets(VkCommandBuffer command_buffer, VkPipelineBindPoint bind
             if (!record->push_graphics.empty()) {
                 record->push_graphics.erase(first_set + i);
             }
+            if (!record->push_graphics_uniforms.empty()) {
+                record->push_graphics_uniforms.erase(first_set + i);
+            }
         } else if (bind_point == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR) {
             if (!record->push_ray.empty()) {
                 record->push_ray.erase(first_set + i);
             }
+            if (!record->push_ray_uniforms.empty()) {
+                record->push_ray_uniforms.erase(first_set + i);
+            }
         } else {
             if (!record->push_compute.empty()) {
                 record->push_compute.erase(first_set + i);
+            }
+            if (!record->push_compute_uniforms.empty()) {
+                record->push_compute_uniforms.erase(first_set + i);
             }
         }
     }
@@ -2685,32 +2711,34 @@ bool ImageBindingType(VkDescriptorType type, bool* storage) {
 /// A push at set N replaces what was bound/pushed there: the two mechanisms share the slot.
 std::vector<DescriptorBinding>* PushSetLocked(CommandRecord* record,
                                               VkPipelineBindPoint bind_point,
-                                              VkPipelineLayout layout, uint32_t set) {
+                                              VkPipelineLayout layout, uint32_t set,
+                                              std::vector<FrameUniform>** out_uniforms) {
     std::map<uint32_t, std::vector<DescriptorBinding>>* pushed = nullptr;
+    std::map<uint32_t, std::vector<FrameUniform>>* pushed_uniforms = nullptr;
     std::vector<VkDescriptorSet>* bound = nullptr;
     std::vector<std::vector<uint32_t>>* bound_dynamic = nullptr;
     VkPipelineLayout* bound_layout = nullptr;
     if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
         pushed = &record->push_graphics;
+        pushed_uniforms = &record->push_graphics_uniforms;
         bound = &record->graphics_sets;
         bound_dynamic = &record->graphics_dynamic;
         bound_layout = &record->graphics_layout;
     } else if (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) {
         pushed = &record->push_compute;
+        pushed_uniforms = &record->push_compute_uniforms;
         bound = &record->compute_sets;
         bound_dynamic = &record->compute_dynamic;
         bound_layout = &record->compute_layout;
     } else if (bind_point == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR) {
         pushed = &record->push_ray;
+        pushed_uniforms = &record->push_ray_uniforms;
         bound = &record->ray_sets;
         bound_dynamic = &record->ray_dynamic;
         bound_layout = &record->ray_layout;
     }
     if (pushed == nullptr) {
         return nullptr;
-    }
-    if (layout != VK_NULL_HANDLE && *bound_layout != VK_NULL_HANDLE && *bound_layout != layout) {
-        ClearBindPointFromSetLocked(record, bind_point, set);
     }
     if (layout != VK_NULL_HANDLE) {
         *bound_layout = layout;
@@ -2723,7 +2751,44 @@ std::vector<DescriptorBinding>* PushSetLocked(CommandRecord* record,
         // this set slot: stale dynamic offsets must not shift a later camera UBO read.
         (*bound_dynamic)[set].clear();
     }
+    if (out_uniforms != nullptr) {
+        *out_uniforms = pushed_uniforms != nullptr ? &(*pushed_uniforms)[set] : nullptr;
+    }
     return &(*pushed)[set];
+}
+
+void RemovePushedUniformBinding(std::vector<FrameUniform>* uniforms, uint32_t binding) {
+    if (uniforms == nullptr) {
+        return;
+    }
+    uniforms->erase(std::remove_if(uniforms->begin(), uniforms->end(),
+                                   [binding](const FrameUniform& u) {
+                                       return u.binding == binding;
+                                   }),
+                    uniforms->end());
+}
+
+void RecordPushedUniforms(std::vector<FrameUniform>* uniforms, uint32_t set, uint32_t binding,
+                          uint32_t count, VkDescriptorType type, const void* buffer_info,
+                          size_t stride) {
+    if (uniforms == nullptr || buffer_info == nullptr) {
+        return;
+    }
+    if (type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
+        type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
+        return;
+    }
+    const bool dynamic = type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+    const unsigned char* base = static_cast<const unsigned char*>(buffer_info);
+    for (uint32_t element = 0; element < count; ++element) {
+        const auto* info =
+            reinterpret_cast<const VkDescriptorBufferInfo*>(base + element * stride);
+        if (info->buffer == VK_NULL_HANDLE) {
+            continue;
+        }
+        uniforms->push_back(
+            FrameUniform{set, binding, info->buffer, info->offset, info->range, dynamic});
+    }
 }
 
 } // namespace
@@ -2741,7 +2806,9 @@ void PushDescriptorSet(VkCommandBuffer command_buffer, VkPipelineBindPoint bind_
         diag_desc_cmd_misses.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    std::vector<DescriptorBinding>* bindings = PushSetLocked(record, bind_point, layout, set);
+    std::vector<FrameUniform>* pushed_uniforms = nullptr;
+    std::vector<DescriptorBinding>* bindings =
+        PushSetLocked(record, bind_point, layout, set, &pushed_uniforms);
     if (bindings == nullptr) {
         return;
     }
@@ -2754,6 +2821,10 @@ void PushDescriptorSet(VkCommandBuffer command_buffer, VkPipelineBindPoint bind_
         // bindings pushed earlier for the same set instead of dropping the whole set.
         RemoveDescriptorBindingRange(bindings, write.dstBinding, write.dstArrayElement,
                                      write.descriptorCount);
+        RemovePushedUniformBinding(pushed_uniforms, write.dstBinding);
+        RecordPushedUniforms(pushed_uniforms, set, write.dstBinding, write.descriptorCount,
+                             write.descriptorType, write.pBufferInfo,
+                             sizeof(VkDescriptorBufferInfo));
         bool storage = false;
         if (write.pImageInfo == nullptr || !ImageBindingType(write.descriptorType, &storage)) {
             continue;
@@ -2785,7 +2856,9 @@ void PushDescriptorSetWithTemplate(VkCommandBuffer command_buffer,
         diag_desc_cmd_misses.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    std::vector<DescriptorBinding>* bindings = PushSetLocked(record, bind_point, layout, set);
+    std::vector<FrameUniform>* pushed_uniforms = nullptr;
+    std::vector<DescriptorBinding>* bindings =
+        PushSetLocked(record, bind_point, layout, set, &pushed_uniforms);
     if (bindings == nullptr) {
         return;
     }
@@ -2797,12 +2870,20 @@ void PushDescriptorSetWithTemplate(VkCommandBuffer command_buffer,
     if (entries == nullptr) {
         diag_desc_push_template_misses.fetch_add(1, std::memory_order_relaxed);
         bindings->clear();
+        if (pushed_uniforms != nullptr) {
+            pushed_uniforms->clear();
+        }
         return;
     }
     const unsigned char* base = static_cast<const unsigned char*>(data);
     for (const Descriptors::UpdateTemplateEntry& entry : *entries) {
         RemoveDescriptorBindingRange(bindings, entry.binding, entry.dst_array_element,
                                      entry.count);
+        RemovePushedUniformBinding(pushed_uniforms, entry.binding);
+        if (base != nullptr) {
+            RecordPushedUniforms(pushed_uniforms, set, entry.binding, entry.count, entry.type,
+                                 base + entry.offset, entry.stride);
+        }
         bool storage = false;
         if (base == nullptr || !ImageBindingType(entry.type, &storage)) {
             continue;
@@ -2839,10 +2920,10 @@ void ForgetFramebuffer(VkFramebuffer framebuffer) {
 }
 
 void Submit(uint32_t count, const VkSubmitInfo* infos) {
-    if (!Recording() || infos == nullptr) {
+    const Capture& capture = Settings();
+    if (capture.drs_lightweight || !Recording() || infos == nullptr) {
         return;
     }
-    const Capture& capture = Settings();
     const uint64_t frame = FrameNumber();
     std::vector<PassRecord> batch_passes;
     std::vector<DispatchRecord> batch_dispatches;
@@ -2877,10 +2958,10 @@ void Submit(uint32_t count, const VkSubmitInfo* infos) {
 }
 
 void Submit2(uint32_t count, const VkSubmitInfo2* infos) {
-    if (!Recording() || infos == nullptr) {
+    const Capture& capture = Settings();
+    if (capture.drs_lightweight || !Recording() || infos == nullptr) {
         return;
     }
-    const Capture& capture = Settings();
     const uint64_t frame = FrameNumber();
     std::vector<PassRecord> batch_passes;
     std::vector<DispatchRecord> batch_dispatches;
@@ -3040,6 +3121,9 @@ void QueryBoundResources(VkCommandBuffer command_buffer, bool is_dispatch,
         if (sampled != nullptr && storage != nullptr) {
             std::shared_lock data_guard{mutex};
             CollectDescriptorImagesLocked(*record, command_buffer, bind_point, sampled, storage);
+        }
+        if (uniforms != nullptr) {
+            AppendPushedAndDbUniforms(*record, command_buffer, bind_point, uniforms);
         }
         dev = record->device.device;
         sets = is_dispatch ? record->compute_sets : record->graphics_sets;

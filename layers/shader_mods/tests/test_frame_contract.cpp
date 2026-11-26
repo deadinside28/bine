@@ -550,6 +550,71 @@ int CheckCameraReads() {
     return 0;
 }
 
+// Combined ViewProj matrix (no separate View or Proj) must be accepted, while Proj-only
+// (without View) must be rejected so camera_mv never gets zeroed rotation.
+int CheckViewProjAndProjOnly() {
+    const VkDevice device = FakeDevice(0x7800);
+    uint64_t frame = 200;
+
+    // Build View (rotation around Y by ~30 deg + translation) * Proj -> ViewProj.
+    float view[16] = {0.0f};
+    const float c = 0.8660254f;
+    const float s = 0.5f;
+    view[0] = c;
+    view[2] = -s;
+    view[5] = 1.0f;
+    view[8] = s;
+    view[10] = c;
+    view[12] = 1.5f;
+    view[13] = -2.0f;
+    view[14] = -5.0f;
+    view[15] = 1.0f;
+
+    float proj[16] = {0.0f};
+    proj[0] = 0.97f;
+    proj[5] = 1.73f;
+    proj[10] = -1.001f;
+    proj[11] = -1.0f;
+    proj[14] = -0.1001f;
+
+    float vp[16] = {0.0f};
+    for (int col = 0; col < 4; ++col) {
+        for (int row = 0; row < 4; ++row) {
+            float sum = 0.0f;
+            for (int k = 0; k < 4; ++k) {
+                sum += proj[k * 4 + row] * view[col * 4 + k];
+            }
+            vp[col * 4 + row] = sum;
+        }
+    }
+
+    alignas(16) unsigned char host[128] = {};
+    std::memcpy(host, vp, sizeof(vp));
+    const VkBuffer vp_buf = FakeBuffer(0x7810);
+    Synthesized::NoteBuffer(device, vp_buf, sizeof(host));
+    Synthesized::NoteBufferMemory(device, vp_buf, FakeMemory(0x7820), 0);
+    Synthesized::NoteMemoryMap(device, FakeMemory(0x7820), host, 0, sizeof(host));
+    const Synthesized::Camera vp_cam =
+        Synthesized::CameraFor(CameraInput(device, ++frame, vp_buf, 0, sizeof(host)));
+    if (!vp_cam.valid) {
+        return Fail("combined ViewProj matrix was rejected by ScanMatrices");
+    }
+
+    // Proj-only UBO without View must be rejected.
+    alignas(16) unsigned char proj_host[128] = {};
+    std::memcpy(proj_host, proj, sizeof(proj));
+    const VkBuffer proj_buf = FakeBuffer(0x7830);
+    Synthesized::NoteBuffer(device, proj_buf, sizeof(proj_host));
+    Synthesized::NoteBufferMemory(device, proj_buf, FakeMemory(0x7840), 0);
+    Synthesized::NoteMemoryMap(device, FakeMemory(0x7840), proj_host, 0, sizeof(proj_host));
+    if (Synthesized::CameraFor(CameraInput(device, ++frame, proj_buf, 0, sizeof(proj_host))).valid) {
+        return Fail("proj-only UBO without view was accepted as a valid camera");
+    }
+
+    Synthesized::ForgetDevice(device);
+    return 0;
+}
+
 // CopyUniformSets writes the copied entries under dstBinding (not srcBinding) and replaces the
 // destination range; descriptors of another type written over a uniform drop it as well.
 int CheckDescriptorCopies() {
@@ -984,6 +1049,9 @@ int main(int argc, char** argv) {
         }
         if (result == 0) {
             result = CheckDescriptorCopies();
+        }
+        if (result == 0) {
+            result = CheckViewProjAndProjOnly();
         }
     } else if (std::strcmp(mode, "pillarbox") == 0) {
         result = CheckSynthesizedPillarbox();

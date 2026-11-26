@@ -124,13 +124,42 @@ bool InterceptImpl(const Frames::FrameInterceptInput& input, VkCommandBuffer com
         role_bits = BINE_FRAME_ROLE_UPSCALER;
     }
     Synthesized::NotePass(input);
+    const bool role_allowed = RoleAllowed(role_bits);
+    const bool write_catalog = Catalog::FileEnabled() && Frames::CapturingContract(input.frame);
+    if (!role_allowed && !write_catalog) {
+        const HostStatus status = Requested() ? HostStatus::kNotTarget : HostStatus::kOff;
+        bool report_status = true;
+        {
+            ScenarioTracker& tracker = Tracker();
+            std::scoped_lock guard{tracker.mutex};
+            if (tracker.frame != input.frame) {
+                tracker.frame = input.frame;
+                tracker.saw_upscaler = false;
+                tracker.saw_denoiser = false;
+                tracker.saw_taa = false;
+                tracker.executed_in_frame = false;
+            }
+            if (status == HostStatus::kNotTarget && tracker.executed_in_frame) {
+                report_status = false;
+            }
+        }
+        if (report_status) {
+            Overlay::NotePluginStatus(static_cast<int>(status));
+        }
+        if (scenario == BINE_FRAME_SCENARIO_SYNTHESIZED_LAYER &&
+            status == HostStatus::kNotTarget) {
+            Synthesized::LogRejection(input, StatusName(status));
+        }
+        return false;
+    }
+
     const BuiltContract built = Build(input, role, scenario);
 
     HostResult result;
     // The menu's "upscaler off" disables the layer's own upscaler plugin through
     // Overlay::SuppressFramePlugin(), not every third-party plugin that happens to claim the
     // upscaler role: a profile's denoiser/custom plugin keeps its roles.
-    if (RoleAllowed(role_bits)) {
+    if (role_allowed) {
         result = Evaluate(input.device, command_buffer, built.contract);
     } else {
         result.status = Requested() ? HostStatus::kNotTarget : HostStatus::kOff;
