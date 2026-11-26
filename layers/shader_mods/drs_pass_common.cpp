@@ -157,16 +157,27 @@ bool HasMatchingEligibleSceneColorImageLocked(const GlobalState& state, VkDevice
     if (target_w == 0 || target_h == 0) {
         return false;
     }
+    if (device != VK_NULL_HANDLE) {
+        const auto dev_it = state.device_frames.find(device);
+        if (dev_it == state.device_frames.end()) {
+            return true;
+        }
+        const uint64_t key = (static_cast<uint64_t>(target_w) << 32) | target_h;
+        const auto ext_it = dev_it->second.scene_color_extents.find(key);
+        if (ext_it == dev_it->second.scene_color_extents.end()) {
+            return true;
+        }
+        if (ext_it->second.eligible_final_count > 0) {
+            return true;
+        }
+        return ext_it->second.contradicting_count == 0;
+    }
     bool contradicting = false;
     for (const auto& [img, ext] : state.images) {
-        if (device != VK_NULL_HANDLE && ext.device != VK_NULL_HANDLE && ext.device != device) {
-            continue;
-        }
         if (ext.width != target_w || ext.height != target_h ||
             (ext.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) == 0) {
             continue;
         }
-        // MSAA and transient targets are resolved/copied elsewhere, not upscaled scene colours.
         if (ext.samples != VK_SAMPLE_COUNT_1_BIT ||
             (ext.usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) != 0) {
             continue;
@@ -392,6 +403,7 @@ void ApplyActiveViewportScissor(VkCommandBuffer cmd) {
 
     bool in_drs = false;
     bool is_3d_scene = false;
+    bool jitter_suppressed = false;
     uint32_t render_w = 0;
     uint32_t render_h = 0;
     uint32_t display_w = 0;
@@ -409,6 +421,7 @@ void ApplyActiveViewportScissor(VkCommandBuffer cmd) {
         cs->vp_sc_dirty = false;
         in_drs = cs->in_drs_pass;
         is_3d_scene = cs->pass_is_3d_scene;
+        jitter_suppressed = cs->jitter_suppressed;
         if (cs->pass_display_w != 0 && cs->pass_display_h != 0 && cs->pass_render_w != 0 &&
             cs->pass_render_h != 0) {
             display_w = cs->pass_display_w;
@@ -562,8 +575,8 @@ void ApplyActiveViewportScissor(VkCommandBuffer cmd) {
     if (in_drs) {
         float jitter[2] = {0.0f, 0.0f};
         float prev_jitter[2] = {0.0f, 0.0f};
-        if (is_3d_scene && FramePipeline::Synthesized::JitterInjection() && render_w != 0 &&
-            display_w != 0) {
+        if (is_3d_scene && !jitter_suppressed && FramePipeline::Synthesized::JitterInjection() &&
+            render_w != 0 && display_w != 0) {
             const uint32_t phases =
                 FramePipeline::Synthesized::JitterPhases(render_w, display_w);
             FramePipeline::Synthesized::JitterPixels(Frames::CurrentFrame(), phases, jitter,
@@ -627,6 +640,8 @@ void ResetDeviceFrameStateLocked(DeviceFrameState& ds, VkDevice device) {
     ds.early_next_frame_active = false;
     ds.swapchain_submitted_in_frame = false;
     ds.last_scene_pass_mrt_in_frame = false;
+    ds.passive_saw_single_hdr_in_frame = false;
+    ds.passive_saw_3d_scene_in_frame = false;
     ds.upscaled_frame = UINT64_MAX;
     ds.had_drs_scene_in_frame = false;
     ds.had_hdr_in_frame = false;
@@ -975,6 +990,7 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd) {
     //    plugin-eligible.
     const uint64_t intercept_frame = Frames::CurrentFrame();
     bool executed = false;
+    bool spatial_only = true;
     if (can_run_plugin) {
         std::vector<Frames::FrameImage> dummy_sampled;
         std::vector<Frames::FrameImage> dummy_storage;
@@ -1047,6 +1063,11 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd) {
         executed = FramePipeline::Intercept(input);
         FramePipeline::Synthesized::SetDrsPreUiInsertion(false);
         in_pre_ui_insertion = false;
+        if (executed) {
+            const FramePipeline::Synthesized::Camera cam =
+                FramePipeline::Synthesized::CameraFor(input);
+            spatial_only = cam.quality == BINE_CHANNEL_MISSING;
+        }
 
         if (executed && need_display_staging) {
             VkImageMemoryBarrier stage_pre[2]{};
@@ -1179,6 +1200,7 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd) {
         ds.upscaled_frame = ds.current_frame;
         ds.had_drs_scene_in_frame = false;
         ds.last_scene_pass_mrt_in_frame = false;
+        ds.prev_frame_spatial_only = executed ? spatial_only : true;
         ds.drs_scaled_images.erase(color_src.image);
         FramePipeline::Synthesized::SetDrsUpscaledInFrame(true, ds.upscaled_frame, device);
         const bool log_executed = executed;
@@ -1203,6 +1225,13 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd) {
 void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                           const PassEntryInputs& inputs) {
     bool trigger_pre_ui_upscale = false;
+    std::vector<Frames::FrameImage> pre_sampled;
+    if (!inputs.swapchain_hit && !inputs.color_load_preserve && inputs.color_is_sdr &&
+        !inputs.has_depth && !inputs.color_is_hdr) {
+        std::vector<Frames::FrameImage> dummy_storage;
+        Frames::QueryBoundResources(cmd, false, &pre_sampled, &dummy_storage, nullptr, nullptr,
+                                    nullptr);
+    }
     {
         GlobalState& state = State();
         std::scoped_lock guard{state.mutex};
@@ -1216,6 +1245,7 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
         DeviceFrameState& ds = FrameStateForLocked(state, device);
         SyncFrameNumberLocked(ds, device, submit_frame);
         cs.ds_had_drs_scene_cached = ds.had_drs_scene_in_frame;
+        cs.jitter_suppressed = ds.prev_frame_spatial_only;
 
         bool bound_pipe_is_ui = false;
         bool bound_pipe_is_shadow = false;
@@ -1347,6 +1377,43 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
         cs.pass_render_w = pass_render_w;
         cs.pass_render_h = pass_render_h;
 
+        bool samples_last_drs_color = false;
+        const VkImage check_color_img =
+            eff_last_color.image != VK_NULL_HANDLE
+                ? eff_last_color.image
+                : (!eff_last_pass_mrt ? eff_last_any_color.image : VK_NULL_HANDLE);
+        if (!pre_sampled.empty() && check_color_img != VK_NULL_HANDLE) {
+            for (const Frames::FrameImage& s : pre_sampled) {
+                if (s.image == check_color_img) {
+                    samples_last_drs_color = true;
+                    break;
+                }
+            }
+        }
+        auto is_shader_readable_layout = [&](VkImage img) -> bool {
+            if (img == VK_NULL_HANDLE) {
+                return false;
+            }
+            const auto lit = state.image_layouts.find(img);
+            if (lit == state.image_layouts.end()) {
+                return false;
+            }
+            return lit->second == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
+                   lit->second == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ||
+                   lit->second == VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL ||
+                   lit->second == VK_IMAGE_LAYOUT_GENERAL;
+        };
+        const VkImage layout_check_img =
+            check_color_img != VK_NULL_HANDLE ? check_color_img : eff_last_any_color.image;
+        const bool last_color_shader_readable =
+            is_shader_readable_layout(layout_check_img) ||
+            is_shader_readable_layout(eff_last_depth.image);
+        const bool may_sample_last_drs_color =
+            samples_last_drs_color || last_color_shader_readable;
+        const bool offscreen_clear_sdr_non_consumer =
+            !inputs.swapchain_hit && !inputs.color_load_preserve && inputs.color_is_sdr &&
+            !inputs.has_depth && !inputs.color_is_hdr && !may_sample_last_drs_color;
+
         const bool pass_blocks_ui_boundary =
             !inputs.swapchain_hit &&
             ((inputs.has_depth && inputs.depth_target.image != VK_NULL_HANDLE) ||
@@ -1355,7 +1422,8 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
             !pass_blocks_ui_boundary &&
             (inputs.swapchain_hit || inputs.rp_is_ui || pass_pipe_is_ui ||
              (had_drs_scene && !inputs.has_depth && !inputs.color_is_hdr && is_full_scene_color &&
-              (inputs.color_load_preserve || (inputs.color_is_sdr && had_hdr))));
+              (inputs.color_load_preserve ||
+               (inputs.color_is_sdr && had_hdr && may_sample_last_drs_color))));
 
         const bool targets_within_display =
             base_display_w == 0 || base_display_h == 0 ||
@@ -1394,6 +1462,21 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
             !inputs.rp_is_shadow_only && depth_reentry_matches && depth_matches_scene_color &&
             targets_within_display && IsSupportedUpscalerDepthFormat(inputs.depth_target.format) &&
             IsImageEligibleForDrsLocked(state, inputs.depth_target.image, true);
+
+        if (Verdict::Vetoed(device)) {
+            if (inputs.color_targets.size() == 1 && inputs.color_is_hdr && is_full_scene_color &&
+                targets_eligible &&
+                IsSupportedUpscalerColorFormat(inputs.color_targets[0].format) &&
+                IsImageEligibleForStorageOutputLocked(state, inputs.color_targets[0].image)) {
+                ds.passive_saw_single_hdr_in_frame = true;
+            } else if (ds.passive_saw_single_hdr_in_frame && !pass_blocks_ui_boundary &&
+                       !offscreen_clear_sdr_non_consumer &&
+                       (inputs.swapchain_hit || inputs.rp_is_ui || pass_pipe_is_ui ||
+                        (!inputs.has_depth && !inputs.color_is_hdr && is_full_scene_color &&
+                         (inputs.color_load_preserve || inputs.color_is_sdr)))) {
+                ds.passive_saw_3d_scene_in_frame = true;
+            }
+        }
 
         if (is_ui_boundary && !already_upscaled && had_drs_scene &&
             pre_ui_color_available && eff_last_depth.image != VK_NULL_HANDLE) {
@@ -1441,8 +1524,8 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                 cs.last_scene_uniforms = inputs.bound_uniforms;
                 ds.last_scene_uniforms = inputs.bound_uniforms;
             }
-        } else if (!already_upscaled && !is_ui_boundary && is_full_scene_color &&
-                   targets_eligible && !Verdict::Vetoed(device)) {
+        } else if (!already_upscaled && !is_ui_boundary && !offscreen_clear_sdr_non_consumer &&
+                   is_full_scene_color && targets_eligible && !Verdict::Vetoed(device)) {
             cs.in_drs_pass = true;
             cs.pass_is_3d_scene = inputs.has_depth;
             ++ds.drs_passes_in_frame;

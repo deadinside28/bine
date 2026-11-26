@@ -51,6 +51,8 @@ struct DeviceVerdictState {
     uint32_t reason_h = 0;
     VkFormat reason_fmt = VK_FORMAT_UNDEFINED;
     Reason last_veto_reason = Reason::MrtBoundary;
+    Reason last_logged_reason = Reason::MrtBoundary;
+    bool veto_logged = false;
     uint32_t logged_mask = 0;
 
     uint32_t veto_remaining = 0;
@@ -142,12 +144,14 @@ bool Vetoed(VkDevice device) {
     return it != store.devices.end() && it->second.veto_remaining > 0;
 }
 
-void OnPresent(VkDevice device, bool upscaled, bool had_drs_scene) {
+void OnPresent(VkDevice device, bool upscaled, bool had_drs_scene, uint32_t last_w,
+               uint32_t last_h, VkFormat last_fmt, bool passive_3d_scene_returned) {
     if (device == VK_NULL_HANDLE) {
         return;
     }
     bool log_enabled = false;
     bool log_expired = false;
+    bool log_cleared_on_scene = false;
     uint32_t enabled_frames = 0;
     Reason enabled_reason = Reason::MrtBoundary;
     uint32_t enabled_w = 0;
@@ -165,9 +169,9 @@ void OnPresent(VkDevice device, bool upscaled, bool had_drs_scene) {
         }
         const bool unresolved = st.has_unresolved || (had_drs_scene && !upscaled);
         const Reason reason = st.has_unresolved ? st.reason : Reason::BoundaryFailed;
-        const uint32_t w = st.reason_w;
-        const uint32_t h = st.reason_h;
-        const VkFormat fmt = st.reason_fmt;
+        const uint32_t w = st.has_unresolved ? st.reason_w : last_w;
+        const uint32_t h = st.has_unresolved ? st.reason_h : last_h;
+        const VkFormat fmt = st.has_unresolved ? st.reason_fmt : last_fmt;
 
         st.has_unresolved = false;
         st.reason_w = 0;
@@ -181,22 +185,37 @@ void OnPresent(VkDevice device, bool upscaled, bool had_drs_scene) {
         }
 
         if (st.veto_remaining > 0) {
-            --st.veto_remaining;
-            if (st.veto_remaining == 0) {
-                log_expired = true;
+            const bool menu_like_veto = st.last_veto_reason == Reason::MrtBoundary ||
+                                        st.last_veto_reason == Reason::BoundaryFailed;
+            if (menu_like_veto) {
+                if (passive_3d_scene_returned) {
+                    st.veto_remaining = 0;
+                    st.veto_logged = false;
+                    log_cleared_on_scene = true;
+                }
+            } else {
+                --st.veto_remaining;
+                if (st.veto_remaining == 0) {
+                    log_expired = true;
+                }
             }
         } else if (unresolved) {
             st.veto_remaining = st.next_veto_duration;
             st.last_veto_reason = reason;
             st.next_veto_duration = std::min<uint32_t>(st.next_veto_duration * 2u, max_frames);
             st.clean_upscaled_streak = 0;
-            log_enabled = true;
-            enabled_frames = st.veto_remaining;
-            enabled_reason = reason;
-            enabled_w = w;
-            enabled_h = h;
-            enabled_fmt = fmt;
+            if (!st.veto_logged || st.last_logged_reason != reason) {
+                st.veto_logged = true;
+                st.last_logged_reason = reason;
+                log_enabled = true;
+                enabled_frames = st.veto_remaining;
+                enabled_reason = reason;
+                enabled_w = w;
+                enabled_h = h;
+                enabled_fmt = fmt;
+            }
         } else if (upscaled) {
+            st.veto_logged = false;
             ++st.clean_upscaled_streak;
             if (st.clean_upscaled_streak >= kCleanStreakToResetBackoff &&
                 st.next_veto_duration > initial_frames) {
@@ -211,6 +230,8 @@ void OnPresent(VkDevice device, bool upscaled, bool had_drs_scene) {
         Log("bine-shader-mods: drs_viewport: drs veto enabled for %u frames (reason=%s, %ux%u fmt=%d)\n",
             enabled_frames, ReasonName(enabled_reason), enabled_w, enabled_h,
             static_cast<int>(enabled_fmt));
+    } else if (log_cleared_on_scene) {
+        Log("bine-shader-mods: drs_viewport: drs veto cleared on 3D scene return\n");
     } else if (log_expired) {
         Log("bine-shader-mods: drs_viewport: drs veto expired, resuming DRS\n");
     }
@@ -240,6 +261,7 @@ void OnSwapchainChanged(VkDevice device, uint32_t width, uint32_t height) {
         st.veto_remaining = 0;
         st.next_veto_duration = InitialVetoFrames();
         st.clean_upscaled_streak = 0;
+        st.veto_logged = false;
         if (!same_extent) {
             st.logged_mask = 0;
         }
