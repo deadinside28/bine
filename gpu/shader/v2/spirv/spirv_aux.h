@@ -12,11 +12,14 @@
 
 namespace GcnV2::Spirv {
 
+#ifndef BINE_GCNV2_AUX_TESS_KIND_DEFINED
+#define BINE_GCNV2_AUX_TESS_KIND_DEFINED
 enum class AuxTessKind : u8 {
     QuadListTCS,
     RectListTCS,
     PassthroughTES,
 };
+#endif
 
 [[nodiscard]] std::vector<u32> EmitAuxTessShader(AuxTessKind kind,
                                                  std::span<const u32> param_locations);
