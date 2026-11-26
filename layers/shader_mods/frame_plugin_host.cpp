@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-FileCopyrightText: Copyright 2026 bine contributors
 // SPDX-License-Identifier: MIT
 //
 // bine shader mods: the frame plugin host (frame_plugin_host.h).
@@ -6,6 +6,7 @@
 #include "frame_plugin_host.h"
 
 #include <atomic>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -26,9 +27,11 @@ struct PluginState {
     std::atomic<bool> failed{false};
     bool loaded = false;
     void* library = nullptr;
-    const bine_frame_plugin_v1_t* plugin = nullptr;
-    bine_frame_plugin_caps_t caps{};
-    bine_frame_host_v1_t host{};
+    const BineFramePluginVtable* vtable = nullptr;
+    const bine_frame_plugin_v1_t* legacy_plugin = nullptr;
+    BineFramePluginCaps caps{};
+    BineFrameHostInfo host{};
+    bine_frame_host_v1_t legacy_host{};
     void* user_ctx = nullptr;
     VkDevice device = VK_NULL_HANDLE;
     std::string name;
@@ -70,7 +73,22 @@ void HostLog(void* /*user_data*/, int level, const char* message) {
     Log("bine-shader-mods: frame plugin[%d]: %s\n", level, message != nullptr ? message : "");
 }
 
-/// Opens the library and resolves the entry point; no Vulkan calls yet.
+BineFrameImage ToFrameImage(const bine_frame_image_slot_t& slot) {
+    BineFrameImage image;
+    bine_frame_image_init(&image);
+    image.image = slot.image;
+    image.view = slot.view;
+    image.format = static_cast<uint32_t>(slot.format);
+    image.width = slot.width;
+    image.height = slot.height;
+    image.layout_before = static_cast<uint32_t>(slot.layout_before);
+    image.layout_after = static_cast<uint32_t>(slot.layout_after);
+    image.quality = slot.quality;
+    image.slot_flags = slot.slot_flags;
+    return image;
+}
+
+/// Opens the library and resolves the unified vtable (or legacy v1 fallback); no Vulkan calls yet.
 bool LoadLibrary(PluginState* state, const char* path) {
     state->library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (state->library == nullptr) {
@@ -79,51 +97,90 @@ bool LoadLibrary(PluginState* state, const char* path) {
             error != nullptr ? error : "unknown");
         return false;
     }
-    using Getter = bine_frame_plugin_get_v1_fn_t;
-    auto get = reinterpret_cast<Getter>(
+    auto get_vtable = reinterpret_cast<BineFramePluginGetVtableFn>(
         reinterpret_cast<void (*)()>(dlsym(state->library, BINE_FRAME_PLUGIN_ENTRY_POINT)));
-    if (get == nullptr) {
-        Log("bine-shader-mods: frame plugin %s: no %s\n", path, BINE_FRAME_PLUGIN_ENTRY_POINT);
+    if (get_vtable != nullptr) {
+        state->vtable = get_vtable();
+        if (state->vtable == nullptr) {
+            Log("bine-shader-mods: frame plugin %s: null vtable\n", path);
+            return false;
+        }
+        if (state->vtable->abi_version != BINE_FRAME_PLUGIN_ABI_VERSION) {
+            Log("bine-shader-mods: frame plugin %s: abi %u, expected %u\n", path,
+                state->vtable->abi_version, BINE_FRAME_PLUGIN_ABI_VERSION);
+            return false;
+        }
+        if (state->vtable->struct_size < sizeof(BineFramePluginVtable)) {
+            Log("bine-shader-mods: frame plugin %s: struct_size %u, expected >= %zu\n", path,
+                state->vtable->struct_size, sizeof(BineFramePluginVtable));
+            return false;
+        }
+        if (state->vtable->query_caps == nullptr || state->vtable->init == nullptr ||
+            state->vtable->shutdown == nullptr ||
+            (state->vtable->dispatch_upscaler == nullptr &&
+             state->vtable->dispatch_denoiser == nullptr &&
+             state->vtable->dispatch_frame_gen == nullptr)) {
+            Log("bine-shader-mods: frame plugin %s: incomplete vtable\n", path);
+            return false;
+        }
+        state->name = state->vtable->name != nullptr ? state->vtable->name : "unnamed";
+        return true;
+    }
+
+    // Legacy v1 compatibility fallback (deprecated).
+    auto get_legacy = reinterpret_cast<bine_frame_plugin_get_v1_fn_t>(
+        reinterpret_cast<void (*)()>(dlsym(state->library, BINE_FRAME_PLUGIN_V1_ENTRY_POINT)));
+    if (get_legacy == nullptr) {
+        Log("bine-shader-mods: frame plugin %s: no %s (or legacy %s)\n", path,
+            BINE_FRAME_PLUGIN_ENTRY_POINT, BINE_FRAME_PLUGIN_V1_ENTRY_POINT);
         return false;
     }
-    state->plugin = get();
-    if (state->plugin == nullptr) {
-        Log("bine-shader-mods: frame plugin %s: null interface\n", path);
+    state->legacy_plugin = get_legacy();
+    if (state->legacy_plugin == nullptr) {
+        Log("bine-shader-mods: frame plugin %s: null legacy interface\n", path);
         return false;
     }
-    if (state->plugin->abi_version != BINE_FRAME_PIPELINE_SDK_VERSION) {
-        Log("bine-shader-mods: frame plugin %s: abi %u, expected %u\n", path,
-            state->plugin->abi_version, BINE_FRAME_PIPELINE_SDK_VERSION);
+    if (state->legacy_plugin->abi_version != BINE_FRAME_PIPELINE_SDK_VERSION) {
+        Log("bine-shader-mods: frame plugin %s: legacy abi %u, expected %u\n", path,
+            state->legacy_plugin->abi_version, BINE_FRAME_PIPELINE_SDK_VERSION);
         return false;
     }
-    if (state->plugin->struct_size < sizeof(bine_frame_plugin_v1_t)) {
-        Log("bine-shader-mods: frame plugin %s: struct_size %u, expected >= %zu\n", path,
-            state->plugin->struct_size, sizeof(bine_frame_plugin_v1_t));
+    if (state->legacy_plugin->struct_size < sizeof(bine_frame_plugin_v1_t)) {
+        Log("bine-shader-mods: frame plugin %s: legacy struct_size %u, expected >= %zu\n", path,
+            state->legacy_plugin->struct_size, sizeof(bine_frame_plugin_v1_t));
         return false;
     }
-    if (state->plugin->query_caps == nullptr || state->plugin->init == nullptr ||
-        state->plugin->shutdown == nullptr || state->plugin->evaluate == nullptr) {
-        Log("bine-shader-mods: frame plugin %s: incomplete interface\n", path);
+    if (state->legacy_plugin->query_caps == nullptr || state->legacy_plugin->init == nullptr ||
+        state->legacy_plugin->shutdown == nullptr || state->legacy_plugin->evaluate == nullptr) {
+        Log("bine-shader-mods: frame plugin %s: incomplete legacy interface\n", path);
         return false;
     }
-    state->name = state->plugin->name != nullptr ? state->plugin->name : "unnamed";
+    state->name = state->legacy_plugin->name != nullptr ? state->legacy_plugin->name : "unnamed";
+    Log("bine-shader-mods: frame plugin %s uses deprecated %s; migrate to %s\n", path,
+        BINE_FRAME_PLUGIN_V1_ENTRY_POINT, BINE_FRAME_PLUGIN_ENTRY_POINT);
     return true;
 }
 
 void UnloadLocked(PluginState* state) {
-    if (state->loaded && state->plugin != nullptr && state->plugin->shutdown != nullptr) {
-        state->plugin->shutdown(state->user_ctx);
+    if (state->loaded) {
+        if (state->vtable != nullptr && state->vtable->shutdown != nullptr) {
+            state->vtable->shutdown(state->user_ctx);
+        } else if (state->legacy_plugin != nullptr && state->legacy_plugin->shutdown != nullptr) {
+            state->legacy_plugin->shutdown(state->user_ctx);
+        }
     }
     if (state->library != nullptr) {
         dlclose(state->library);
     }
     state->loaded = false;
     state->library = nullptr;
-    state->plugin = nullptr;
+    state->vtable = nullptr;
+    state->legacy_plugin = nullptr;
     state->user_ctx = nullptr;
     state->device = VK_NULL_HANDLE;
-    state->caps = bine_frame_plugin_caps_t{};
-    state->host = bine_frame_host_v1_t{};
+    state->caps = BineFramePluginCaps{};
+    state->host = BineFrameHostInfo{};
+    state->legacy_host = bine_frame_host_v1_t{};
     state->name.clear();
 }
 
@@ -144,13 +201,17 @@ bool LoadLocked(PluginState* state, const Frames::FrameDeviceInfo& device) {
         state->failed.store(true);
         return false;
     }
-    bine_frame_plugin_caps_t caps;
-    bine_frame_plugin_caps_init(&caps); // struct_size = capacity, abi_version = this SDK
-    const VkResult caps_result = state->plugin->query_caps(&caps);
+
+    BineFramePluginCaps caps;
+    bine_frame_plugin_caps_vtable_init(&caps);
+    const int32_t caps_result = state->vtable != nullptr
+                                    ? state->vtable->query_caps(&caps)
+                                    : static_cast<int32_t>(state->legacy_plugin->query_caps(&caps));
     const bool caps_ok =
-        caps_result == VK_SUCCESS && caps.abi_version == BINE_FRAME_PIPELINE_SDK_VERSION &&
+        caps_result == static_cast<int32_t>(VK_SUCCESS) &&
+        caps.abi_version == BINE_FRAME_PLUGIN_ABI_VERSION &&
         caps.struct_size >= BINE_FRAME_PLUGIN_CAPS_MIN_V1_SIZE &&
-        caps.struct_size <= sizeof(bine_frame_plugin_caps_t) &&
+        caps.struct_size <= sizeof(BineFramePluginCaps) &&
         (caps.required_channels & ~BINE_FRAME_KNOWN_CHANNELS_MASK) == 0u;
     if (!caps_ok) {
         Log("bine-shader-mods: frame plugin %s: bad caps (result %d, abi %u, size %u, "
@@ -162,26 +223,47 @@ bool LoadLocked(PluginState* state, const Frames::FrameDeviceInfo& device) {
         return false;
     }
     state->caps = caps;
-    state->host = bine_frame_host_v1_t{};
-    state->host.struct_size = static_cast<uint32_t>(sizeof(state->host));
-    state->host.abi_version = BINE_FRAME_PIPELINE_SDK_VERSION;
-    state->host.instance = device.instance;
-    state->host.physical_device = device.physical;
-    state->host.device = device.device;
-    state->host.queue = device.queue;
-    state->host.queue_family_index = device.queue_family;
-    state->host.get_instance_proc_addr = device.get_instance_proc_addr;
-    state->host.get_device_proc_addr = device.get_device_proc_addr;
-    state->host.log_fn = HostLog;
-    state->host.user_data = nullptr;
-    // Scenario 4 external upscaler: the plugin reads these instead of the layer's profile file.
-    state->host.upscaler_backend =
+
+    const char* upscaler_backend =
         ImplicitProfile::Lookup("BINE_UPSCALER_BACKEND", "upscaler_backend");
-    state->host.upscaler_assets_dir =
+    const char* upscaler_assets_dir =
         ImplicitProfile::Lookup("BINE_FSR4_ASSETS_DIR", "fsr4_assets_dir");
     void* user_ctx = nullptr;
-    const VkResult init_result = state->plugin->init(&state->host, &user_ctx);
-    if (init_result != VK_SUCCESS) {
+    int32_t init_result = static_cast<int32_t>(VK_ERROR_INITIALIZATION_FAILED);
+
+    if (state->vtable != nullptr) {
+        bine_frame_host_info_init(&state->host);
+        state->host.instance = device.instance;
+        state->host.physical_device = device.physical;
+        state->host.device = device.device;
+        state->host.queue = device.queue;
+        state->host.queue_family_index = device.queue_family;
+        state->host.get_instance_proc_addr = device.get_instance_proc_addr;
+        state->host.get_device_proc_addr = device.get_device_proc_addr;
+        state->host.log_fn = HostLog;
+        state->host.user_data = nullptr;
+        state->host.upscaler_backend = upscaler_backend;
+        state->host.upscaler_assets_dir = upscaler_assets_dir;
+        init_result = state->vtable->init(&state->host, &user_ctx);
+    } else {
+        state->legacy_host = bine_frame_host_v1_t{};
+        state->legacy_host.struct_size = static_cast<uint32_t>(sizeof(state->legacy_host));
+        state->legacy_host.abi_version = BINE_FRAME_PIPELINE_SDK_VERSION;
+        state->legacy_host.instance = device.instance;
+        state->legacy_host.physical_device = device.physical;
+        state->legacy_host.device = device.device;
+        state->legacy_host.queue = device.queue;
+        state->legacy_host.queue_family_index = device.queue_family;
+        state->legacy_host.get_instance_proc_addr = device.get_instance_proc_addr;
+        state->legacy_host.get_device_proc_addr = device.get_device_proc_addr;
+        state->legacy_host.log_fn = HostLog;
+        state->legacy_host.user_data = nullptr;
+        state->legacy_host.upscaler_backend = upscaler_backend;
+        state->legacy_host.upscaler_assets_dir = upscaler_assets_dir;
+        init_result = static_cast<int32_t>(
+            state->legacy_plugin->init(&state->legacy_host, &user_ctx));
+    }
+    if (init_result != static_cast<int32_t>(VK_SUCCESS)) {
         Log("bine-shader-mods: frame plugin %s: init -> %d\n", state->name.c_str(),
             static_cast<int>(init_result));
         UnloadLocked(state);
@@ -194,6 +276,132 @@ bool LoadLocked(PluginState* state, const Frames::FrameDeviceInfo& device) {
     Log("bine-shader-mods: frame plugin %s loaded (roles 0x%x, mode %s)\n", state->name.c_str(),
         state->caps.roles, Mode());
     return true;
+}
+
+BineFrameEvalStatus DispatchVtable(const PluginState& state, VkCommandBuffer command_buffer,
+                                   const bine_frame_contract_t& contract) {
+    const BineFramePluginVtable* vtable = state.vtable;
+    if ((contract.active_role & (BINE_FRAME_ROLE_UPSCALER | BINE_FRAME_ROLE_TAA)) != 0u) {
+        if (vtable->dispatch_upscaler == nullptr) {
+            return BINE_FRAME_EVAL_FALLBACK_NATIVE;
+        }
+        BineUpscalerDispatchDesc desc;
+        bine_upscaler_dispatch_desc_init(&desc);
+        desc.command_buffer = command_buffer;
+        desc.tier = contract.scenario;
+        desc.frame_index = contract.frame_index;
+        desc.dt_seconds = contract.dt_seconds;
+        desc.pre_exposure = contract.pre_exposure;
+        desc.near_plane = contract.near_plane;
+        desc.far_plane = contract.far_plane;
+        desc.inputs.colour = ToFrameImage(contract.color_unresolved);
+        desc.inputs.depth = ToFrameImage(contract.depth);
+        desc.inputs.motion_vectors = ToFrameImage(contract.motion_vectors);
+        desc.inputs.reactive_mask = ToFrameImage(contract.reactive_mask);
+        desc.inputs.exposure = ToFrameImage(contract.exposure);
+        desc.inputs.history_colour = ToFrameImage(contract.history_color);
+        desc.inputs.jitter_x = contract.jitter_px[0];
+        desc.inputs.jitter_y = contract.jitter_px[1];
+        desc.inputs.prev_jitter_x = contract.prev_jitter_px[0];
+        desc.inputs.prev_jitter_y = contract.prev_jitter_px[1];
+        desc.inputs.mv_scale_x = contract.mv_scale[0];
+        desc.inputs.mv_scale_y = contract.mv_scale[1];
+        desc.inputs.render_width = contract.render_width;
+        desc.inputs.render_height = contract.render_height;
+        desc.inputs.display_width = contract.display_width;
+        desc.inputs.display_height = contract.display_height;
+        desc.inputs.reset = (contract.flags & BINE_FRAME_DISPATCH_CAMERA_CUT) != 0u ? 1u : 0u;
+        desc.inputs.flags = contract.flags;
+        desc.inputs.jitter_quality = contract.jitter_quality;
+        desc.inputs.camera_quality = contract.camera_quality;
+        std::memcpy(desc.inputs.camera_view, contract.camera_view, sizeof(desc.inputs.camera_view));
+        std::memcpy(desc.inputs.camera_proj, contract.camera_proj, sizeof(desc.inputs.camera_proj));
+        std::memcpy(desc.inputs.inv_view_proj, contract.inv_view_proj,
+                    sizeof(desc.inputs.inv_view_proj));
+        std::memcpy(desc.inputs.prev_view_proj, contract.prev_view_proj,
+                    sizeof(desc.inputs.prev_view_proj));
+        desc.output_colour = ToFrameImage(contract.output_color);
+        desc.output_region_x = contract.output_region_x;
+        desc.output_region_y = contract.output_region_y;
+        desc.output_region_width = contract.output_region_width;
+        desc.output_region_height = contract.output_region_height;
+        return vtable->dispatch_upscaler(state.user_ctx, &desc);
+    }
+    if ((contract.active_role & BINE_FRAME_ROLE_RT_DENOISER) != 0u) {
+        if (vtable->dispatch_denoiser == nullptr) {
+            return BINE_FRAME_EVAL_FALLBACK_NATIVE;
+        }
+        BineRtDenoiserDispatchDesc desc;
+        bine_rt_denoiser_dispatch_desc_init(&desc);
+        desc.command_buffer = command_buffer;
+        desc.tier = contract.scenario;
+        desc.frame_index = contract.frame_index;
+        desc.dt_seconds = contract.dt_seconds;
+        desc.near_plane = contract.near_plane;
+        desc.far_plane = contract.far_plane;
+        const bine_frame_image_slot_t& noisy =
+            bine_frame_contract_has_channel(&contract, BINE_FRAME_CHANNEL_NOISY_DIFFUSE) != 0
+                ? contract.noisy_diffuse
+                : contract.color_unresolved;
+        const bine_frame_image_slot_t& hit_dist =
+            bine_frame_contract_has_channel(&contract, BINE_FRAME_CHANNEL_SPECULAR_HIT_DISTANCE) != 0
+                ? contract.specular_hit_distance
+                : contract.diffuse_hit_distance;
+        const bine_frame_image_slot_t& output =
+            bine_frame_contract_has_channel(&contract, BINE_FRAME_CHANNEL_DENOISED_OUTPUT) != 0
+                ? contract.denoised_output
+                : contract.output_color;
+        desc.inputs.noisy_signal = ToFrameImage(noisy);
+        desc.inputs.noisy_specular = ToFrameImage(contract.noisy_specular);
+        desc.inputs.guide_albedo = ToFrameImage(contract.diffuse_albedo);
+        desc.inputs.guide_specular_albedo = ToFrameImage(contract.specular_albedo);
+        desc.inputs.guide_normal_roughness = ToFrameImage(contract.normals_roughness);
+        desc.inputs.depth = ToFrameImage(contract.depth);
+        desc.inputs.motion_vectors = ToFrameImage(contract.motion_vectors);
+        desc.inputs.hit_distance = ToFrameImage(hit_dist);
+        desc.inputs.signal_kind = static_cast<uint32_t>(BINE_RT_SIGNAL_DIFFUSE);
+        desc.inputs.width = contract.render_width;
+        desc.inputs.height = contract.render_height;
+        desc.inputs.reset = (contract.flags & BINE_FRAME_DISPATCH_CAMERA_CUT) != 0u ? 1u : 0u;
+        desc.inputs.jitter_x = contract.jitter_px[0];
+        desc.inputs.jitter_y = contract.jitter_px[1];
+        desc.inputs.mv_scale_x = contract.mv_scale[0];
+        desc.inputs.mv_scale_y = contract.mv_scale[1];
+        desc.inputs.flags = contract.flags;
+        desc.denoised_out = ToFrameImage(output);
+        return vtable->dispatch_denoiser(state.user_ctx, &desc);
+    }
+    if ((contract.active_role & BINE_FRAME_ROLE_FRAME_GEN) != 0u) {
+        if (vtable->dispatch_frame_gen == nullptr) {
+            return BINE_FRAME_EVAL_FALLBACK_NATIVE;
+        }
+        BineFrameGenDispatchDesc desc;
+        bine_frame_gen_dispatch_desc_init(&desc);
+        desc.command_buffer = command_buffer;
+        desc.tier = contract.scenario;
+        desc.inputs.curr_colour = ToFrameImage(contract.color_unresolved);
+        desc.inputs.prev_colour = ToFrameImage(contract.history_color);
+        desc.inputs.depth = ToFrameImage(contract.depth);
+        desc.inputs.motion_vectors = ToFrameImage(contract.motion_vectors);
+        desc.inputs.hudless_colour = ToFrameImage(contract.hudless_color);
+        desc.inputs.ui_overlay = ToFrameImage(contract.ui_overlay);
+        desc.inputs.optical_flow_hint = ToFrameImage(contract.optical_flow_hint);
+        desc.inputs.width = contract.display_width;
+        desc.inputs.height = contract.display_height;
+        desc.inputs.reset = (contract.flags & BINE_FRAME_DISPATCH_CAMERA_CUT) != 0u ? 1u : 0u;
+        desc.inputs.frame_index = contract.frame_index;
+        desc.inputs.dt_seconds = contract.dt_seconds;
+        desc.inputs.flags = contract.flags;
+        desc.inputs.mv_scale_x = contract.mv_scale[0];
+        desc.inputs.mv_scale_y = contract.mv_scale[1];
+        desc.output_colour = ToFrameImage(
+            bine_frame_contract_has_channel(&contract, BINE_FRAME_CHANNEL_FG_OUTPUT) != 0
+                ? contract.fg_output
+                : contract.output_color);
+        desc.interpolated_t = 0.5f;
+        return vtable->dispatch_frame_gen(state.user_ctx, &desc);
+    }
+    return BINE_FRAME_EVAL_FALLBACK_NATIVE;
 }
 
 } // namespace
@@ -271,8 +479,10 @@ HostResult Evaluate(const Frames::FrameDeviceInfo& device, VkCommandBuffer comma
         result.status = HostStatus::kSkipChannels;
         return result;
     }
-    const bine_frame_eval_status_t status =
-        state.plugin->evaluate(state.user_ctx, command_buffer, &contract);
+    const BineFrameEvalStatus status =
+        state.vtable != nullptr
+            ? DispatchVtable(state, command_buffer, contract)
+            : state.legacy_plugin->evaluate(state.user_ctx, command_buffer, &contract);
     switch (status) {
     case BINE_FRAME_EVAL_EXECUTED:
         if (std::strcmp(Mode(), "observe") == 0) {

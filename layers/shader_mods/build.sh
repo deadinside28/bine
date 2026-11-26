@@ -31,7 +31,11 @@ if [[ ${BINE_LAYER_PORTABLE:-0} = 1 ]]; then
 fi
 if [[ ${BINE_FRAME_SDK_CHECK:-1} = 1 ]]; then
     nix-shell -p gcc vulkan-headers --run \
-        "gcc -std=c11 -Wall -Wextra -Werror $include -fsyntax-only -x c \
+        "gcc -std=c99 -pedantic -Wall -Wextra -Werror $include -fsyntax-only -x c \
+             '$here/../../include/bine/frame_plugin.h' && \
+         g++ -std=c++20 -Wall -Wextra -Werror $include -fsyntax-only -x c++ \
+             '$here/../../include/bine/frame_plugin.h' && \
+         gcc -std=c11 -Wall -Wextra -Werror $include -fsyntax-only -x c \
              '$here/../../include/bine/frame_pipeline_sdk.h' && \
          g++ -std=c++20 -Wall -Wextra -Werror $include -fsyntax-only -x c++ \
              '$here/../../include/bine/frame_pipeline_sdk.h' && \
@@ -39,7 +43,7 @@ if [[ ${BINE_FRAME_SDK_CHECK:-1} = 1 ]]; then
              '$here/../../include/bine/upscaler_backend_abi.h' && \
          g++ -std=c++20 -Wall -Wextra -Werror $include -fsyntax-only -x c++ \
              '$here/../../include/bine/upscaler_backend_abi.h'"
-    echo "checked include/bine/frame_pipeline_sdk.h and include/bine/upscaler_backend_abi.h as C11 and C++20"
+    echo "checked include/bine/{frame_plugin,frame_pipeline_sdk,upscaler_backend_abi}.h as C99/C11 and C++20"
 fi
 nix-shell -p gcc xxhash vulkan-headers vulkan-utility-libraries --run \
     "g++ $flags $sources -lxxhash -lVulkanSafeStruct -ldl -o '$out/libbine_shader_mods.so' && \
@@ -96,6 +100,10 @@ if [[ ${BINE_LAYER_32:-1} = 1 ]]; then
     nix-shell -E 'with import <nixpkgs> {}; pkgsi686Linux.mkShell { buildInputs = with pkgsi686Linux;
         [ xxhash vulkan-headers vulkan-utility-libraries ]; }' --run \
         "if [[ ${BINE_FRAME_SDK_CHECK:-1} = 1 ]]; then
+             gcc -m32 -std=c99 -pedantic -Wall -Wextra -Werror $include -fsyntax-only -x c \
+                 '$here/../../include/bine/frame_plugin.h' &&
+             g++ -m32 -std=c++20 -Wall -Wextra -Werror $include -fsyntax-only -x c++ \
+                 '$here/../../include/bine/frame_plugin.h' &&
              gcc -m32 -std=c11 -Wall -Wextra -Werror $include -fsyntax-only -x c \
                  '$here/../../include/bine/frame_pipeline_sdk.h' &&
              g++ -m32 -std=c++20 -Wall -Wextra -Werror $include -fsyntax-only -x c++ \
@@ -104,7 +112,7 @@ if [[ ${BINE_LAYER_32:-1} = 1 ]]; then
                  '$here/../../include/bine/upscaler_backend_abi.h' &&
              g++ -m32 -std=c++20 -Wall -Wextra -Werror $include -fsyntax-only -x c++ \
                  '$here/../../include/bine/upscaler_backend_abi.h' &&
-             echo 'checked the SDK headers as 32-bit C11 and C++20';
+             echo 'checked the SDK headers as 32-bit C99/C11 and C++20';
          fi &&
          g++ $flags $sources -lxxhash -lVulkanSafeStruct -ldl -o '$out/libbine_shader_mods.x86.so'"
     sed "s|@LIBRARY@|$out/libbine_shader_mods.x86.so|; s|@ARCH@|32|" "$here/VkLayer_bine_shader_mods.json.in" \

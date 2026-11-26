@@ -336,13 +336,13 @@ cat > "$work/test_truncated_host.cpp" <<'CPP'
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 
-#include "bine/frame_pipeline_sdk.h"
+#include "bine/frame_plugin.h"
 
 namespace {
 PFN_vkVoidFunction VKAPI_CALL DummyGetInstanceProc(VkInstance, const char*) { return nullptr; }
 PFN_vkVoidFunction VKAPI_CALL DummyGetDeviceProc(VkDevice, const char*) { return nullptr; }
 
-void CheckBoundedInit(const bine_frame_plugin_v1_t* plugin, size_t size, const char* backend) {
+void CheckBoundedInit(const BineFramePluginVtable* plugin, size_t size, const char* backend) {
     const long page_raw = ::sysconf(_SC_PAGESIZE);
     assert(page_raw > 0);
     const size_t page = static_cast<size_t>(page_raw);
@@ -354,27 +354,27 @@ void CheckBoundedInit(const bine_frame_plugin_v1_t* plugin, size_t size, const c
     assert(region != MAP_FAILED);
     auto* bytes = static_cast<unsigned char*>(region);
     assert(::mprotect(bytes + page, page, PROT_NONE) == 0);
-    auto* guard_host = reinterpret_cast<bine_frame_host_v1_t*>(bytes + page - size);
+    auto* guard_host = reinterpret_cast<BineFrameHostInfo*>(bytes + page - size);
     std::memset(guard_host, 0, size);
     guard_host->struct_size = static_cast<uint32_t>(size);
-    guard_host->abi_version = BINE_FRAME_PIPELINE_SDK_VERSION;
+    guard_host->abi_version = BINE_FRAME_PLUGIN_ABI_VERSION;
     guard_host->device = reinterpret_cast<VkDevice>(0x1);
     guard_host->get_instance_proc_addr = DummyGetInstanceProc;
     guard_host->get_device_proc_addr = DummyGetDeviceProc;
     if (backend != nullptr) {
         std::memcpy(reinterpret_cast<unsigned char*>(guard_host) +
-                        offsetof(bine_frame_host_v1_t, upscaler_backend),
+                        offsetof(BineFrameHostInfo, upscaler_backend),
                     &backend, sizeof(backend));
     }
 
     auto* heap_bytes = new unsigned char[size]();
     std::memcpy(heap_bytes, guard_host, size);
     void* ctx = nullptr;
-    assert(plugin->init(guard_host, &ctx) == VK_SUCCESS);
+    assert(plugin->init(guard_host, &ctx) == static_cast<int32_t>(VK_SUCCESS));
     plugin->shutdown(ctx);
     ctx = nullptr;
-    assert(plugin->init(reinterpret_cast<const bine_frame_host_v1_t*>(heap_bytes), &ctx) ==
-           VK_SUCCESS);
+    assert(plugin->init(reinterpret_cast<const BineFrameHostInfo*>(heap_bytes), &ctx) ==
+           static_cast<int32_t>(VK_SUCCESS));
     plugin->shutdown(ctx);
     delete[] heap_bytes;
     ::munmap(region, 2 * page);
@@ -385,14 +385,14 @@ int main(int argc, char** argv) {
     assert(argc == 2);
     void* lib = ::dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     assert(lib != nullptr);
-    auto get = reinterpret_cast<bine_frame_plugin_get_v1_fn_t>(
+    auto get = reinterpret_cast<BineFramePluginGetVtableFn>(
         reinterpret_cast<void (*)()>(::dlsym(lib, BINE_FRAME_PLUGIN_ENTRY_POINT)));
     assert(get != nullptr);
-    const bine_frame_plugin_v1_t* plugin = get();
+    const BineFramePluginVtable* plugin = get();
     assert(plugin != nullptr && plugin->init != nullptr && plugin->shutdown != nullptr);
 
-    const size_t min_size = offsetof(bine_frame_host_v1_t, user_data) + sizeof(void*);
-    const size_t mid_size = offsetof(bine_frame_host_v1_t, upscaler_backend) + sizeof(const char*);
+    const size_t min_size = offsetof(BineFrameHostInfo, upscaler_backend);
+    const size_t mid_size = offsetof(BineFrameHostInfo, upscaler_assets_dir);
     CheckBoundedInit(plugin, min_size, nullptr);
     CheckBoundedInit(plugin, mid_size, "/nonexistent/backend.so");
     ::dlclose(lib);
