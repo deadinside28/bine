@@ -244,6 +244,7 @@ private:
     Sirit::Id ReadyCompactWord(u32 member);
     Sirit::Id ReadyRowBdaInline();
     Sirit::Id ReadyRowWord(u32 byte_offset);
+    Sirit::Id ReadyZeroBda();
     Sirit::Id ReadyRead(Sirit::Id address, u32 bytes = 4, bool uniform = false);
     /// BB_V2_READY_SRT_DIRECT: `words` consecutive dwords at `address`, one 16-byte vector load
     /// per 16-byte chunk when the address is 16-aligned (a chunk never crosses a page), the
@@ -848,6 +849,8 @@ private:
     /// BB_V2_GPU_FLAT_PREP: the entry function's cached row BDA (computed once in the flat
     /// prologue); helper functions recompute it from the pass constants.
     Sirit::Id ready_row_bda_var_{};
+    /// BB_V2_READY_SLIM_6MRT: the zero-page BDA cached once in the flat prologue.
+    Sirit::Id ready_zero_bda_var_{};
     std::array<Sirit::Id, 16> ready_aux_ud_vars_{};
     std::array<Sirit::Id, 15> ready_flat_root_vars_{};
     std::array<Sirit::Id, 16> ready_flat_vsharp_vars_{};

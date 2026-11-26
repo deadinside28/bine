@@ -288,6 +288,11 @@ void Builder::DeclareReadyIndexPick() {
     const bool prologue = ready_->index_prologue && ready_->flat_roots;
     const bool batch_prologue = prologue && (aux_slot >= 0 || ready_->gpu_flat_prep);
     const bool index_only = ready_->index_only && !ready_->verify;
+    if (ready_->slim_6mrt && index_only && batch_prologue) {
+        // BB_V2_READY_SLIM_6MRT: ReadyIndexPick inlines the branchless uvec4 extract + OpSelect
+        // directly at each image/sampler use, so no per-slot helper functions are needed.
+        return;
+    }
     // A stage's entries: fragment 0..7, vertex/local/export 8..15; HS/DS/GS read 0..7 from their
     // aux block in ReadyMultiStageFlatArgs (flat_bda + 512 + aux_slot * 384).
     const u32 base = IsVertexClass(stage_) ? Shader::AbiV2::ReadyIndexPerStage : 0;
@@ -493,6 +498,32 @@ void Builder::DeclareReadyIndexPick() {
 
 Sirit::Id Builder::ReadyIndexPick(u32 slot, bool sampler,
                                   const std::vector<Sirit::Id>& sharp) {
+    const int aux_slot = ReadyAuxSlot();
+    if (ready_ != nullptr && ready_->slim_6mrt && ready_->index_only && !ready_->verify &&
+        ready_->index_prologue && ready_->flat_roots && (aux_slot >= 0 || ready_->gpu_flat_prep) &&
+        ready_->allow_images && slot < plan_.resources.size() &&
+        ready_index_epoch_ok_var_.value != 0) {
+        const auto kind = sampler ? Plan::ResourceKind::Sampler : Plan::ResourceKind::Image;
+        const u32 ordinal = OrdinalOf(plan_, slot, kind);
+        if (ordinal < Shader::AbiV2::ReadyIndexPerStage) {
+            const u32 base = IsVertexClass(stage_) ? Shader::AbiV2::ReadyIndexPerStage : 0;
+            const u32 entry = base + ordinal;
+            const u32 shift = ((aux_slot >= 0 ? ordinal : entry) % 2u) * 16u;
+            const auto u32_type = T(Basic::U32);
+            const auto b1 = T(Basic::Bool);
+            const auto vec = module_.OpLoad(
+                Vec(u32_type, 4),
+                sampler ? ready_index_sampler_vec_var_ : ready_index_image_vec_var_);
+            const auto packed = module_.OpCompositeExtract(u32_type, vec, ordinal / 2u);
+            const auto index = module_.OpBitFieldUExtract(u32_type, packed, ConstU32(shift),
+                                                          ConstU32(16));
+            const auto epoch_ok = module_.OpLoad(b1, ready_index_epoch_ok_var_);
+            const auto has_value =
+                module_.OpINotEqual(b1, index, ConstU32(Shader::AbiV2::ReadyNoIndex));
+            const auto has_index = module_.OpLogicalAnd(b1, epoch_ok, has_value);
+            return module_.OpSelect(u32_type, has_index, index, ConstU32(0));
+        }
+    }
     const auto& functions = sampler ? ready_pick_sampler_fn_ : ready_pick_image_fn_;
     const auto it = functions.find(slot);
     if (it == functions.end()) {

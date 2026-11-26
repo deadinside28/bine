@@ -107,6 +107,9 @@ struct ReadyInfo {
     /// buffer size per straight-line block (label_epoch_) and hoist the zero-page OpSelect
     /// out of the load_flat chunk loop.
     bool flat_cache = false;
+    /// BB_V2_READY_SLIM_6MRT (with BB_V2_READY_FLAT_ROOTS, off in verify): trim residual Ready
+    /// branches and SALU in typed flat_only, index_only+index_prologue, zero-page BDA, and bounds.
+    bool slim_6mrt = false;
     /// BB_V2_READY_LANE_OPS: the module may also carry DS_SWIZZLE_B32 (a lane permutation
     /// through subgroup shuffles) and the cache operations (a no-op in the v2 emitter). Neither
     /// touches guest memory, so the read-only admission still covers every guest read. LDS stays
