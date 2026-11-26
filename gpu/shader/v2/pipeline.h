@@ -40,6 +40,8 @@ struct FrontEnd {
     Cfg::Tree tree;
     Ir::Program ir;
     Plan::Plan plan;
+    bool has_fetch_shader = false;
+    u32 fetch_sgpr_base = 0;
 };
 
 struct FrontEndCacheStats {
@@ -142,6 +144,9 @@ struct Translation {
 ///
 /// `program_hash` (non-zero) is written into the module's OpSource as the stable program name
 /// `GCN_<stage>_<16 hex>`; it names a mod target independently of the module revision.
+[[nodiscard]] Translation Translate(const FrontEnd& fe, Spirv::Stage stage,
+                                    const TranslateOptions& options);
+
 [[nodiscard]] Translation Translate(std::span<const u32> code, Spirv::Stage stage,
                                     const TranslateOptions& options);
 

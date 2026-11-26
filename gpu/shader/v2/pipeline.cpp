@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <list>
 #include <mutex>
 #include <unordered_map>
@@ -56,6 +57,13 @@ bool BuildFrontEnd(std::span<const u32> code, FrontEnd& out) {
         out.reason = "decode";
         out.detail = Trim(decode_error.message);
         return false;
+    }
+    for (const Inst& inst : insts) {
+        if (std::strcmp(inst.name, "S_SWAPPC_B64") == 0) {
+            out.has_fetch_shader = true;
+            out.fetch_sgpr_base = inst.src[0].code;
+            break;
+        }
     }
     Cfg::BuildError cfg_error;
     if (!Cfg::Build(insts, out.cfg, &cfg_error)) {
@@ -282,15 +290,20 @@ bool BuildProgramPlan(std::span<const u32> code, Plan::Plan& plan, std::string& 
 Translation Translate(std::span<const u32> code, Spirv::Stage stage,
                       const TranslateOptions& options) {
     const std::shared_ptr<const FrontEnd> fe = AcquireFrontEnd(code);
+    return Translate(*fe, stage, options);
+}
+
+Translation Translate(const FrontEnd& fe, Spirv::Stage stage,
+                      const TranslateOptions& options) {
     Translation out;
-    out.cfg = fe->cfg;
-    out.dominators = fe->dominators;
-    out.tree = fe->tree;
-    out.ir = fe->ir;
-    out.plan = fe->plan;
-    if (!fe->ok) {
-        out.reason = fe->reason;
-        out.detail = fe->detail;
+    out.cfg = fe.cfg;
+    out.dominators = fe.dominators;
+    out.tree = fe.tree;
+    out.ir = fe.ir;
+    out.plan = fe.plan;
+    if (!fe.ok) {
+        out.reason = fe.reason;
+        out.detail = fe.detail;
         return out;
     }
     out.requires_wave64 = Plan::RequiresWave64(out.ir, out.plan, stage);
