@@ -269,9 +269,11 @@ void Builder::EmitReadyTypedElement(const ReadyTypedFormat* spec) {
         const auto zero_vec = module_.ConstantComposite(vec4_type, zero_words);
         // BB_V2_READY_FLAT_ROOTS: the flat arm's window and whether it produced one. Every
         // Function OpVariable is declared here, before the block's first store.
+        const bool slim_flat_only =
+            ready_->slim_6mrt && ready_->flat_roots && ready_->flat_only && !ready_->verify;
         Sirit::Id flat_vec_var{};
         Sirit::Id flat_hit_var{};
-        if (ready_->flat_roots) {
+        if (ready_->flat_roots && !slim_flat_only) {
             flat_vec_var = module_.AddLocalVariable(Ptr(spv::StorageClass::Function, vec4_type),
                                                     spv::StorageClass::Function);
             flat_hit_var = module_.AddLocalVariable(Ptr(spv::StorageClass::Function, b1),
@@ -283,22 +285,22 @@ void Builder::EmitReadyTypedElement(const ReadyTypedFormat* spec) {
         // up to eight dependent reads, each with its own selection. BB_V2_READY_FLAT_ROOTS uses
         // the same window (its flat arm needs the chunk read in verify to compare against).
         const bool fast = (ready_->typed_fast || ready_->flat_roots) && ready_->ReadsRealData() &&
-                          ready_read_vec_fn_.value != 0;
+                          (ready_read_vec_fn_.value != 0 || slim_flat_only);
         // BB_V2_READY_TYPED_LAZY_WINDOW: a flat hit never reads the page-table window, so the
         // window's ~70 VALU may move into the window arm. Verify keeps the eager form: its
         // comparison needs the window on the flat arm too.
         const bool lazy_window = fast && ready_->flat_roots && ready_->typed_lazy_window &&
-                                 !ready_->verify && ready_->cost == 0;
+                                 !ready_->verify && ready_->cost == 0 && !slim_flat_only;
         std::array<Sirit::Id, 4> dword_vars{};
         Sirit::Id hi_var{};
         Sirit::Id vec0_var{};
         Sirit::Id vec1_var{};
         std::array<Sirit::Id, 4> window_vars{};
-        if (fast) {
+        if (fast && !slim_flat_only) {
             const auto fn_vec_ptr = Ptr(spv::StorageClass::Function, vec4_type);
             vec0_var = module_.AddLocalVariable(fn_vec_ptr, spv::StorageClass::Function);
             vec1_var = module_.AddLocalVariable(fn_vec_ptr, spv::StorageClass::Function);
-        } else {
+        } else if (!fast) {
             for (auto& var : dword_vars) {
                 var = module_.AddLocalVariable(fn_u32_ptr, spv::StorageClass::Function);
             }
@@ -309,14 +311,14 @@ void Builder::EmitReadyTypedElement(const ReadyTypedFormat* spec) {
                 var = module_.AddLocalVariable(fn_u32_ptr, spv::StorageClass::Function);
             }
         }
-        if (ready_->flat_roots) {
+        if (ready_->flat_roots && !slim_flat_only) {
             module_.OpStore(flat_vec_var, zero_vec);
             module_.OpStore(flat_hit_var, ConstBool(false));
         }
-        if (fast) {
+        if (fast && !slim_flat_only) {
             module_.OpStore(vec0_var, zero_vec);
             module_.OpStore(vec1_var, zero_vec);
-        } else {
+        } else if (!fast) {
             for (const auto& var : dword_vars) {
                 module_.OpStore(var, ConstU32(0));
             }
@@ -437,6 +439,46 @@ void Builder::EmitReadyTypedElement(const ReadyTypedFormat* spec) {
             }
         };
         const auto read_window = [&] {
+            if (slim_flat_only) {
+                // BB_V2_READY_SLIM_6MRT: under flat_only, drop the page-table window fallback and
+                // branches; an out-of-range, unaligned or unresolved read selects the zero page.
+                const auto flat_address = module_.OpIAdd(u64_type, flat_base, offset);
+                const auto flat_aligned = module_.OpIEqual(
+                    b1, module_.OpBitwiseAnd(u64_type, flat_address, ConstU64(3)), ConstU64(0));
+                u32 load_dwords = 4u;
+                if (spec != nullptr) {
+                    u32 sum_bits = 0;
+                    for (u32 c = 0; c < 4; ++c) {
+                        sum_bits += ReadyTypedWidth(spec->dfmt, c);
+                    }
+                    load_dwords = std::max<u32>(1u, (sum_bits + 31u) / 32u);
+                }
+                const u32 load_bytes = load_dwords == 1u ? 4u : (load_dwords == 2u ? 8u : 16u);
+                const auto flat_tail = module_.OpULessThanEqual(
+                    b1, module_.OpIAdd(u64_type, offset, ConstU64(load_bytes)),
+                    module_.OpUConvert(u64_type, buffer_size));
+                const auto flat_ok = module_.OpLogicalAnd(
+                    b1, readable,
+                    module_.OpLogicalAnd(b1, module_.OpINotEqual(b1, flat_base, ConstU64(0)),
+                                         module_.OpLogicalAnd(b1, flat_aligned, flat_tail)));
+                const auto zero = ReadyPointer(ReadyPushWord(8), ReadyPushWord(9));
+                const auto safe_addr = module_.OpSelect(u64_type, flat_ok, flat_address, zero);
+                std::array<Sirit::Id, 4> words{ConstU32(0), ConstU32(0), ConstU32(0),
+                                               ConstU32(0)};
+                if (load_dwords == 1u) {
+                    words[0] = ReadyBdaLoad(u32_type, safe_addr, 4u);
+                } else if (load_dwords == 2u) {
+                    const auto v2 = ReadyBdaLoad(Vec(u32_type, 2), safe_addr, 4u);
+                    words[0] = module_.OpCompositeExtract(u32_type, v2, 0);
+                    words[1] = module_.OpCompositeExtract(u32_type, v2, 1);
+                } else {
+                    const auto v4 = ReadyBdaLoad(vec4_type, safe_addr, 4u);
+                    for (u32 i = 0; i < 4; ++i) {
+                        words[i] = module_.OpCompositeExtract(u32_type, v4, i);
+                    }
+                }
+                return words;
+            }
             const auto read_label = module_.OpLabel();
             const auto guard_merge = module_.OpLabel();
             module_.OpSelectionMerge(guard_merge, spv::SelectionControlMask::MaskNone);
