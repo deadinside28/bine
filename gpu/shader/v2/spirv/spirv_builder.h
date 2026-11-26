@@ -414,6 +414,16 @@ private:
     [[nodiscard]] bool EmitBlock(const Ir::Block& block);
     [[nodiscard]] bool EmitInst(const Ir::Block& block, const Ir::Inst& inst);
     [[nodiscard]] bool EmitAlu(const Ir::Block& block, const Ir::Inst& inst);
+    [[nodiscard]] bool EmitAluInt(const Ir::Inst& inst, std::span<const u32> args, Sirit::Id type);
+    [[nodiscard]] bool EmitAluFloat(const Ir::Inst& inst, std::span<const u32> args, Sirit::Id type);
+    [[nodiscard]] bool EmitAluCompare(const Ir::Inst& inst, std::span<const u32> args,
+                                      Sirit::Id type);
+    [[nodiscard]] bool EmitAluBit(const Ir::Inst& inst, std::span<const u32> args, Sirit::Id type);
+    [[nodiscard]] bool EmitAluLane(const Ir::Inst& inst, std::span<const u32> args, Sirit::Id type);
+    [[nodiscard]] bool EmitAluConvert(const Ir::Inst& inst, std::span<const u32> args,
+                                      Sirit::Id type);
+    [[nodiscard]] Sirit::Id FoldAluConst(Ir::Op op, Sirit::Id type, Sirit::Id left,
+                                         Sirit::Id right);
     [[nodiscard]] bool EmitMemory(const Ir::Block& block, const Ir::Inst& inst,
                                   const Ir::MemInfo& mem);
     [[nodiscard]] bool EmitExport(const Ir::Block& block, const Ir::Inst& inst,
@@ -474,7 +484,45 @@ private:
     [[nodiscard]] bool EmitDataConsume(const Ir::Inst& inst, const Ir::MemInfo& mem);
     [[nodiscard]] bool EmitDataShareCounter(const Ir::Inst& inst, const Ir::MemInfo& mem,
                                             bool append);
+    struct ImageCtx {
+        u32 slot = 0;
+        const Plan::Resource* resource = nullptr;
+        const ImageSpecialization* spec = nullptr;
+        bool arrayed = false;
+        u32 mods = 0;
+        Sirit::Id coordinate{};
+        Sirit::Id sampled_type{};
+        Sirit::Id image_type{};
+        Sirit::Id image{};
+    };
+    struct ImageOffset {
+        Sirit::Id value{};
+        bool constant = false;
+    };
     [[nodiscard]] bool EmitImage(const Ir::Inst& inst, const Ir::MemInfo& mem);
+    [[nodiscard]] bool EmitImageQuery(const Ir::Inst& inst, const Ir::MemInfo& mem,
+                                      const ImageCtx& ctx);
+    [[nodiscard]] bool EmitImageSampleOrGather(const Ir::Inst& inst, const Ir::MemInfo& mem,
+                                               const ImageCtx& ctx);
+    [[nodiscard]] bool EmitImageGather(const Ir::Inst& inst, const Ir::MemInfo& mem,
+                                       const ImageCtx& ctx, Sirit::Id sampled,
+                                       Sirit::Id sample_coordinate, const ImageOffset& offset,
+                                       bool has_offset, bool force_degamma, bool float_samples,
+                                       bool no_conversion);
+    [[nodiscard]] bool EmitImageSample(const Ir::Inst& inst, const Ir::MemInfo& mem,
+                                       const ImageCtx& ctx, Sirit::Id sampled,
+                                       Sirit::Id sample_coordinate, const ImageOffset& offset,
+                                       bool has_offset, bool force_degamma, bool float_samples,
+                                       bool no_conversion);
+    [[nodiscard]] bool EmitImageLoadStore(const Ir::Inst& inst, const Ir::MemInfo& mem,
+                                          const ImageCtx& ctx);
+    [[nodiscard]] Sirit::Id LoadSampledImage(const Ir::Inst& inst, const Ir::MemInfo& mem,
+                                             const ImageCtx& ctx, u32& sampler_slot);
+    [[nodiscard]] ImageOffset ParseImageOffset(const Ir::Inst& inst, const Ir::MemInfo& mem,
+                                               const ImageSpecialization* spec, u32 offset_index);
+    [[nodiscard]] Sirit::Id ScaleUnnormalizedCoord(const ImageCtx& ctx, Sirit::Id coordinate);
+    void ExtractImageDmask(const Ir::Inst& inst, const Ir::MemInfo& mem, Sirit::Id vec,
+                           Sirit::Id sampled_type, const ImageSpecialization* word_spec);
     /// IR::MemKind::ImageAtomic: OpImageTexelPointer on a storage image with a concrete
     /// format, then the OpAtomic* the GCN mnemonic names.
     [[nodiscard]] bool EmitImageAtomic(const Ir::Inst& inst, const Ir::MemInfo& mem);

@@ -209,10 +209,137 @@ Sirit::Id Builder::LaneBit(u32 mask_value) {
     return condition;
 }
 
+Sirit::Id Builder::FoldAluConst(Ir::Op op, Sirit::Id type, Sirit::Id left, Sirit::Id right) {
+    u64 a = 0;
+    u64 b = 0;
+    u32 aw = 0;
+    u32 bw = 0;
+    const u32 width = BasicWidth(type);
+    if (width == 0 || !ConstantOf(left, a, aw) || !ConstantOf(right, b, bw) || aw != width ||
+        bw != width) {
+        return {};
+    }
+    const u64 mask = width == 64 ? ~u64{0} : (u64{1} << width) - 1;
+    u64 result = 0;
+    switch (op) {
+    case Ir::Op::IAdd: result = a + b; break;
+    case Ir::Op::ISub: result = a - b; break;
+    case Ir::Op::IMul: result = a * b; break;
+    case Ir::Op::And: result = a & b; break;
+    case Ir::Op::Or: result = a | b; break;
+    case Ir::Op::Xor: result = a ^ b; break;
+    default: return {};
+    }
+    return ConstInt(type, result & mask);
+}
+
 bool Builder::EmitAlu(const Ir::Block& block, const Ir::Inst& inst) {
+    (void)block;
     phase_ = "alu";
     const Sirit::Id type = TypeOf(inst.type);
     const auto args = program_.Args(inst);
+    switch (inst.op) {
+    case Ir::Op::Nop:
+        return true;
+    case Ir::Op::Undef:
+    case Ir::Op::Const:
+    case Ir::Op::Copy:
+    case Ir::Op::Bitcast:
+    case Ir::Op::Make64:
+    case Ir::Op::Lo32:
+    case Ir::Op::Hi32:
+    case Ir::Op::ZeroExtend:
+    case Ir::Op::SignExtend:
+    case Ir::Op::IAdd:
+    case Ir::Op::ISub:
+    case Ir::Op::IMul:
+    case Ir::Op::IMulHi:
+    case Ir::Op::IMin:
+    case Ir::Op::IMax:
+    case Ir::Op::IAbs:
+    case Ir::Op::INeg:
+        return EmitAluInt(inst, args, type);
+    case Ir::Op::FAdd:
+    case Ir::Op::FSub:
+    case Ir::Op::FMul:
+    case Ir::Op::FFma:
+    case Ir::Op::FMin:
+    case Ir::Op::FMax:
+    case Ir::Op::FMin3:
+    case Ir::Op::FMax3:
+    case Ir::Op::FMed3:
+    case Ir::Op::FNeg:
+    case Ir::Op::FAbs:
+    case Ir::Op::FFloor:
+    case Ir::Op::FCeil:
+    case Ir::Op::FTrunc:
+    case Ir::Op::FRndNe:
+    case Ir::Op::FFract:
+    case Ir::Op::FExp2:
+    case Ir::Op::FLog2:
+    case Ir::Op::FRcp:
+    case Ir::Op::FRsqrt:
+    case Ir::Op::FSqrt:
+    case Ir::Op::FSin:
+    case Ir::Op::FCos:
+    case Ir::Op::FLdexp:
+    case Ir::Op::FConvert:
+    case Ir::Op::FIsNan:
+    case Ir::Op::FIsInf:
+    case Ir::Op::FPClass:
+        return EmitAluFloat(inst, args, type);
+    case Ir::Op::FCmp:
+    case Ir::Op::ICmp:
+        return EmitAluCompare(inst, args, type);
+    case Ir::Op::And:
+    case Ir::Op::Or:
+    case Ir::Op::Xor:
+    case Ir::Op::Not:
+    case Ir::Op::Shl:
+    case Ir::Op::ShrL:
+    case Ir::Op::ShrA:
+    case Ir::Op::BitReverse:
+    case Ir::Op::BitCount:
+    case Ir::Op::FindLsb:
+    case Ir::Op::FindMsb:
+    case Ir::Op::FindSMsb:
+    case Ir::Op::Bfe:
+    case Ir::Op::Bfi:
+    case Ir::Op::Bfm:
+    case Ir::Op::AlignBit:
+    case Ir::Op::AlignByte:
+    case Ir::Op::SadU32:
+        return EmitAluBit(inst, args, type);
+    case Ir::Op::Select:
+    case Ir::Op::LaneSelect:
+    case Ir::Op::LaneMask:
+    case Ir::Op::Ballot:
+    case Ir::Op::QuadMask:
+    case Ir::Op::Mbcnt:
+    case Ir::Op::ReadLane:
+    case Ir::Op::ReadFirstLane:
+    case Ir::Op::WriteLane:
+        return EmitAluLane(inst, args, type);
+    case Ir::Op::CvtFToI:
+    case Ir::Op::CvtFToU:
+    case Ir::Op::CvtIToF:
+    case Ir::Op::CvtUToF:
+    case Ir::Op::F32ToF16:
+    case Ir::Op::F16ToF32:
+    case Ir::Op::Pack2xF16:
+    case Ir::Op::UnpackF16:
+    case Ir::Op::PackNormU16:
+    case Ir::Op::PackNormI16:
+    case Ir::Op::PackU16:
+    case Ir::Op::PackI16:
+    case Ir::Op::PackU8:
+        return EmitAluConvert(inst, args, type);
+    default:
+        return Fail("alu_op", Ir::OpName(inst.op));
+    }
+}
+
+bool Builder::EmitAluInt(const Ir::Inst& inst, std::span<const u32> args, Sirit::Id type) {
     const auto arg = [&](u32 index) { return Value(args[index]); };
     const auto need = [&](u32 count) {
         if (args.size() < count) {
@@ -224,57 +351,21 @@ bool Builder::EmitAlu(const Ir::Block& block, const Ir::Inst& inst) {
         SetValue(inst.result, id, type);
         return true;
     };
-    const auto set_typed = [&](Sirit::Id id, Sirit::Id spv_type) {
-        SetValue(inst.result, id, spv_type.value != 0 ? spv_type : type);
-        return true;
-    };
-    const auto fold = [&](Ir::Op op, Sirit::Id left, Sirit::Id right) -> Sirit::Id {
-        u64 a = 0;
-        u64 b = 0;
-        u32 aw = 0;
-        u32 bw = 0;
-        const u32 width = BasicWidth(type);
-        if (width == 0 || !ConstantOf(left, a, aw) || !ConstantOf(right, b, bw) ||
-            aw != width || bw != width) {
-            return {};
-        }
-        const u64 mask = width == 64 ? ~u64{0} : (u64{1} << width) - 1;
-        u64 result = 0;
-        switch (op) {
-        case Ir::Op::IAdd: result = a + b; break;
-        case Ir::Op::ISub: result = a - b; break;
-        case Ir::Op::IMul: result = a * b; break;
-        case Ir::Op::And: result = a & b; break;
-        case Ir::Op::Or: result = a | b; break;
-        case Ir::Op::Xor: result = a ^ b; break;
-        default: return {};
-        }
-        return ConstInt(type, result & mask);
-    };
-    const auto float_arg = [&](u32 index) -> Sirit::Id {
-        const Sirit::Id value = arg(index);
-        const Ir::Type source = program_.Value(args[index]).type;
-        if (source == inst.type) {
-            return value;
-        }
-        if (IsFloat(source) && IsFloat(inst.type)) {
-            return NoteType(module_.OpFConvert(type, value), type);
-        }
-        return As(value, type);
-    };
     switch (inst.op) {
-    case Ir::Op::Nop:
-        return true;
     case Ir::Op::Undef:
         return set(Undef(type));
     case Ir::Op::Const:
         return set(ConstInt(type, inst.imm));
-    case Ir::Op::Copy:
+    case Ir::Op::Copy: {
         if (!need(1)) return false;
         // A copy to a register keeps the source's natural type: the value's SPIR-V id is the
         // same, and recording the IR's bit type instead would make the next float use emit a
         // bitcast to the type it already has.
-        return set_typed(arg(0), SpvTypeOf(arg(0)));
+        const Sirit::Id src = arg(0);
+        const Sirit::Id spv_type = SpvTypeOf(src);
+        SetValue(inst.result, src, spv_type.value != 0 ? spv_type : type);
+        return true;
+    }
     case Ir::Op::Bitcast:
         if (!need(1)) return false;
         return set(As(arg(0), type));
@@ -359,7 +450,8 @@ bool Builder::EmitAlu(const Ir::Block& block, const Ir::Inst& inst) {
     case Ir::Op::ISub:
     case Ir::Op::IMul: {
         if (!need(2)) return false;
-        if (const Sirit::Id folded = fold(inst.op, arg(0), arg(1)); folded.value != 0) {
+        if (const Sirit::Id folded = FoldAluConst(inst.op, type, arg(0), arg(1));
+            folded.value != 0) {
             return set(folded);
         }
         Sirit::Id id{};
@@ -407,6 +499,35 @@ bool Builder::EmitAlu(const Ir::Block& block, const Ir::Inst& inst) {
         if (!need(1)) return false;
         return set(As(NoteType(module_.OpSNegate(T(Basic::I32), AsI32(arg(0))), T(Basic::I32)),
                       type));
+    default:
+        return Fail("alu_op", Ir::OpName(inst.op));
+    }
+}
+
+bool Builder::EmitAluFloat(const Ir::Inst& inst, std::span<const u32> args, Sirit::Id type) {
+    const auto arg = [&](u32 index) { return Value(args[index]); };
+    const auto need = [&](u32 count) {
+        if (args.size() < count) {
+            return Fail("bad_operands", std::string(Ir::OpName(inst.op)));
+        }
+        return true;
+    };
+    const auto set = [&](Sirit::Id id) {
+        SetValue(inst.result, id, type);
+        return true;
+    };
+    const auto float_arg = [&](u32 index) -> Sirit::Id {
+        const Sirit::Id value = arg(index);
+        const Ir::Type source = program_.Value(args[index]).type;
+        if (source == inst.type) {
+            return value;
+        }
+        if (IsFloat(source) && IsFloat(inst.type)) {
+            return NoteType(module_.OpFConvert(type, value), type);
+        }
+        return As(value, type);
+    };
+    switch (inst.op) {
     case Ir::Op::FAdd:
     case Ir::Op::FSub:
     case Ir::Op::FMul:
@@ -548,6 +669,24 @@ bool Builder::EmitAlu(const Ir::Block& block, const Ir::Inst& inst) {
         const Sirit::Id special = module_.OpSelect(word_type, man_zero, inf, nan);
         return set(module_.OpSelect(word_type, exp_all, special, finite));
     }
+    default:
+        return Fail("alu_op", Ir::OpName(inst.op));
+    }
+}
+
+bool Builder::EmitAluCompare(const Ir::Inst& inst, std::span<const u32> args, Sirit::Id type) {
+    const auto arg = [&](u32 index) { return Value(args[index]); };
+    const auto need = [&](u32 count) {
+        if (args.size() < count) {
+            return Fail("bad_operands", std::string(Ir::OpName(inst.op)));
+        }
+        return true;
+    };
+    const auto set = [&](Sirit::Id id) {
+        SetValue(inst.result, id, type);
+        return true;
+    };
+    switch (inst.op) {
     case Ir::Op::FCmp: {
         if (!need(2)) return false;
         const Sirit::Id a = arg(0);
@@ -650,6 +789,24 @@ bool Builder::EmitAlu(const Ir::Block& block, const Ir::Inst& inst) {
         (void)component;
         return set(result);
     }
+    default:
+        return Fail("alu_op", Ir::OpName(inst.op));
+    }
+}
+
+bool Builder::EmitAluBit(const Ir::Inst& inst, std::span<const u32> args, Sirit::Id type) {
+    const auto arg = [&](u32 index) { return Value(args[index]); };
+    const auto need = [&](u32 count) {
+        if (args.size() < count) {
+            return Fail("bad_operands", std::string(Ir::OpName(inst.op)));
+        }
+        return true;
+    };
+    const auto set = [&](Sirit::Id id) {
+        SetValue(inst.result, id, type);
+        return true;
+    };
+    switch (inst.op) {
     case Ir::Op::And:
     case Ir::Op::Or:
     case Ir::Op::Xor: {
@@ -663,7 +820,8 @@ bool Builder::EmitAlu(const Ir::Block& block, const Ir::Inst& inst) {
             if (inst.op == Ir::Op::Xor) id = module_.OpLogicalNotEqual(type, a, b);
             return set(id);
         }
-        if (const Sirit::Id folded = fold(inst.op, arg(0), arg(1)); folded.value != 0) {
+        if (const Sirit::Id folded = FoldAluConst(inst.op, type, arg(0), arg(1));
+            folded.value != 0) {
             return set(folded);
         }
         if (inst.op == Ir::Op::And) return set(module_.OpBitwiseAnd(type, arg(0), arg(1)));
@@ -812,6 +970,24 @@ bool Builder::EmitAlu(const Ir::Block& block, const Ir::Inst& inst) {
         return set(module_.OpIAdd(T(Basic::U32), module_.OpISub(T(Basic::U32), max, min),
                                   AsU32(arg(2))));
     }
+    default:
+        return Fail("alu_op", Ir::OpName(inst.op));
+    }
+}
+
+bool Builder::EmitAluLane(const Ir::Inst& inst, std::span<const u32> args, Sirit::Id type) {
+    const auto arg = [&](u32 index) { return Value(args[index]); };
+    const auto need = [&](u32 count) {
+        if (args.size() < count) {
+            return Fail("bad_operands", std::string(Ir::OpName(inst.op)));
+        }
+        return true;
+    };
+    const auto set = [&](Sirit::Id id) {
+        SetValue(inst.result, id, type);
+        return true;
+    };
+    switch (inst.op) {
     case Ir::Op::Select: {
         if (!need(3)) return false;
         const Sirit::Id condition = As(arg(0), T(Basic::Bool));
@@ -972,6 +1148,24 @@ bool Builder::EmitAlu(const Ir::Block& block, const Ir::Inst& inst) {
             module_.OpIEqual(T(Basic::Bool), lane, SubgroupLane());
         return set(module_.OpSelect(type, condition, arg(1), arg(0)));
     }
+    default:
+        return Fail("alu_op", Ir::OpName(inst.op));
+    }
+}
+
+bool Builder::EmitAluConvert(const Ir::Inst& inst, std::span<const u32> args, Sirit::Id type) {
+    const auto arg = [&](u32 index) { return Value(args[index]); };
+    const auto need = [&](u32 count) {
+        if (args.size() < count) {
+            return Fail("bad_operands", std::string(Ir::OpName(inst.op)));
+        }
+        return true;
+    };
+    const auto set = [&](Sirit::Id id) {
+        SetValue(inst.result, id, type);
+        return true;
+    };
+    switch (inst.op) {
     case Ir::Op::CvtFToI:
     case Ir::Op::CvtFToU: {
         if (!need(1)) return false;
