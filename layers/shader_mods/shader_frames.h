@@ -37,6 +37,7 @@
 
 #include <vulkan/vulkan.h>
 
+#include "descriptor_buffer_tracker.h"
 #include "shader_roles.h"
 
 namespace BineShaderMods::Frames {
@@ -102,6 +103,10 @@ void NoteDescriptorWrites(VkDevice device, uint32_t count, const VkWriteDescript
 void NoteDescriptorImages(VkDevice device, VkDescriptorSet set, uint32_t binding, uint32_t first,
                           uint32_t count, VkDescriptorType type, const void* image_info,
                           size_t stride);
+/// Batched vkUpdateDescriptorSetWithTemplate update: processes all `entries` under one lock.
+void NoteDescriptorTemplateUpdate(VkDevice device, VkDescriptorSet set,
+                                  const Descriptors::UpdateTemplateEntry* entries,
+                                  size_t entry_count, const void* data);
 void RemoveDescriptorRange(VkDescriptorSet set, uint32_t binding, uint32_t first, uint32_t count);
 void CopyDescriptorSets(VkDevice device, uint32_t count, const VkCopyDescriptorSet* copies);
 void ForgetDescriptorSet(VkDescriptorSet set);
