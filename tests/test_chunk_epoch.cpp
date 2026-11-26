@@ -8,19 +8,24 @@
 #include <cstdlib>
 
 #include "memory/chunk_epoch.h"
+#include "shim/bine_host_bridge.h"
 
 namespace {
 bool mock_trapped = true;
-}
 
-extern "C" {
-void runtime_memory_set_chunk_bump_hook(void (*)(std::uintptr_t, std::uint64_t)) {}
-int runtime_memory_trap_covered(std::uintptr_t, std::uint64_t) {
-    return mock_trapped ? 1 : 0;
+void RegisterMockGuestMemory() {
+    BineGuestMemoryOps ops{};
+    bine_guest_memory_ops_init(&ops);
+    ops.set_chunk_bump_hook = +[](BineGuestRangeCallback) {};
+    ops.trap_covered = +[](std::uint64_t, std::uint64_t) -> int {
+        return mock_trapped ? 1 : 0;
+    };
+    BineHost::RegisterGuestMemory(&ops);
 }
 }
 
 int main() {
+    RegisterMockGuestMemory();
     unsetenv("BB_CHUNK_COHERENCE"); // default is Mode::On (=1)
     using namespace BbMem::ChunkEpoch;
     assert(GetMode() == Mode::On);
