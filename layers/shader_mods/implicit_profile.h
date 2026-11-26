@@ -46,4 +46,13 @@ const char* Source();
 /// The profile that was found, if any.
 const char* ProfilePath();
 
+/// The directory profiles are read from (`BINE_MODS_CONFIG_DIR`, XDG or ~/.config/bine/games);
+/// null when the environment has no home at all.
+const char* ConfigDirectory();
+
+/// The path a menu save should write: the active profile, else the first candidate name
+/// (steam_<AppId>.conf or exe_<basename>.conf) in ConfigDirectory(). Null when there is nowhere
+/// to write.
+const char* SuggestedProfilePath();
+
 } // namespace BineShaderMods::ImplicitProfile
