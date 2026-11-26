@@ -264,7 +264,8 @@ void ForgetShaderModule(VkDevice device, VkShaderModule module) {
 /// bindings. `scaled_viewport` selects the DRS-compressed viewport state (inside a DRS pass) or
 /// the game's original viewport (a pass that reads a DRS image but is not itself compressed).
 VkPipeline GetOrCreateMaskedGraphicsVariant(VkPipeline original, const DrsBindingMask& mask,
-                                            bool scaled_viewport) {
+                                            bool scaled_viewport, float pass_scale_x,
+                                            float pass_scale_y) {
     if (mask.empty()) {
         return VK_NULL_HANDLE;
     }
@@ -302,7 +303,11 @@ VkPipeline GetOrCreateMaskedGraphicsVariant(VkPipeline original, const DrsBindin
         stage_has_code = rec.stage_has_code;
         scale_x = rec.scale_x;
         scale_y = rec.scale_y;
-        if (rec.display_w == 0 || rec.display_h == 0 || (scale_x >= 1.0f && scale_y >= 1.0f)) {
+        if (pass_scale_x > 0.0f && pass_scale_x < 1.0f && pass_scale_y > 0.0f &&
+            pass_scale_y < 1.0f) {
+            scale_x = pass_scale_x;
+            scale_y = pass_scale_y;
+        } else if (rec.display_w == 0 || rec.display_h == 0 || (scale_x >= 1.0f && scale_y >= 1.0f)) {
             uint32_t rw = 0, rh = 0, dw = 0, dh = 0;
             ResolveExtentsLocked(state, 0, 0, &rw, &rh, &dw, &dh, &scale_x, &scale_y);
         }
