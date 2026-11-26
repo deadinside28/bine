@@ -207,6 +207,13 @@ std::unordered_map<VkDescriptorSetLayout, SetLayoutInfo> set_layouts;
 std::unordered_map<VkPipelineLayout, PipelineLayoutInfo> pipeline_layouts;
 std::unordered_map<VkCommandBuffer, CommandState> commands;
 std::unordered_map<uint64_t, DescriptorRef> descriptor_cache;
+std::unordered_map<VkImageView, std::vector<uint64_t>> view_descriptor_hashes;
+struct UniformDescriptorRef {
+    VkDeviceAddress address = 0;
+    VkDeviceSize range = 0;
+    size_t size = 0;
+};
+std::unordered_map<uint64_t, UniformDescriptorRef> uniform_descriptor_cache;
 std::unordered_map<uint32_t, size_t> descriptor_sizes;
 
 bool ImageDescriptor(VkDescriptorType type, bool* storage) {
@@ -317,7 +324,7 @@ bool HostRangeLocked(const BufferInfo& buffer, const void** pointer, VkDeviceSiz
 
 /// Resolves a bound descriptor-buffer address to the buffer that contains it. A buffer created by
 /// vkd3d-proton is one heap; the address the command buffer binds may point into a sub-allocation.
-const BufferInfo* AddressBufferLocked(VkDeviceAddress address) {
+const BufferInfo* AddressBufferLocked(VkDeviceAddress address, VkBuffer* out_buffer = nullptr) {
     auto it = address_buffers.upper_bound(address);
     if (it == address_buffers.begin()) {
         return nullptr;
@@ -327,6 +334,9 @@ const BufferInfo* AddressBufferLocked(VkDeviceAddress address) {
     if (info_it == buffers.end() || address < info_it->second.address ||
         address - info_it->second.address >= info_it->second.size) {
         return nullptr;
+    }
+    if (out_buffer != nullptr) {
+        *out_buffer = it->second;
     }
     return &info_it->second;
 }
@@ -484,9 +494,12 @@ void NoteBuffer(VkDevice device, VkBuffer buffer, const VkBufferCreateInfo* info
     if (info == nullptr) {
         return;
     }
-    const VkBufferUsageFlags descriptor_usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
-                                                VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT;
-    if ((info->usage & descriptor_usage) == 0) {
+    const VkBufferUsageFlags tracked_usage =
+        VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
+        VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT |
+        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+        VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    if ((info->usage & tracked_usage) == 0) {
         return;
     }
     BufferInfo entry;
@@ -665,8 +678,45 @@ void NoteDescriptor(VkDescriptorType type, const void* bytes, size_t size, VkIma
         // A bounded cache: a long session with rotating bindless pools must not grow forever. The
         // next vkGetDescriptorEXT for a still-used descriptor repopulates it.
         descriptor_cache.clear();
+        view_descriptor_hashes.clear();
     }
     descriptor_cache[hash] = DescriptorRef{view, layout, hash_size, storage};
+    view_descriptor_hashes[view].push_back(hash);
+}
+
+void NoteUniformDescriptor(VkDescriptorType type, const void* bytes, size_t size,
+                           VkDeviceAddress address, VkDeviceSize range) {
+    if (bytes == nullptr || size == 0 || address == 0 ||
+        (type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
+         type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)) {
+        return;
+    }
+    const size_t canonical = DescriptorSize(type);
+    const size_t hash_size = canonical > 0 && canonical <= size ? canonical : size;
+    const uint64_t hash = HashBytes(bytes, hash_size);
+    std::scoped_lock guard{mutex};
+    if (uniform_descriptor_cache.size() >= kMaxDescriptorCache) {
+        uniform_descriptor_cache.clear();
+    }
+    uniform_descriptor_cache[hash] = UniformDescriptorRef{address, range, hash_size};
+}
+
+void ForgetImageView(VkDevice /*device*/, VkImageView view) {
+    if (view == VK_NULL_HANDLE) {
+        return;
+    }
+    std::scoped_lock guard{mutex};
+    const auto it = view_descriptor_hashes.find(view);
+    if (it == view_descriptor_hashes.end()) {
+        return;
+    }
+    for (const uint64_t hash : it->second) {
+        const auto cached = descriptor_cache.find(hash);
+        if (cached != descriptor_cache.end() && cached->second.view == view) {
+            descriptor_cache.erase(cached);
+        }
+    }
+    view_descriptor_hashes.erase(it);
 }
 
 bool ResolveDescriptor(const void* bytes, size_t size, VkImageView* view, VkImageLayout* layout) {
@@ -761,11 +811,8 @@ static void SetDescriptorBufferOffsetsImpl(VkCommandBuffer command_buffer,
             return;
         }
         if (layout != VK_NULL_HANDLE) {
-            if (state->layout != VK_NULL_HANDLE && state->layout != layout) {
-                // The sets bound for the previous pipeline layout are not this layout's bindings;
-                // keeping them would resolve offsets against the wrong set layouts.
-                state->sets.clear();
-            }
+            // With GPL (VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT), different library
+            // layouts are compatible across disjoint sets; only overwrite first_set..first_set+count-1.
             state->layout = layout;
         }
         for (uint32_t i = 0; i < set_count; ++i) {
@@ -1082,6 +1129,107 @@ void DescriptorBufferImages(VkCommandBuffer command_buffer, VkPipelineBindPoint 
     finish(reason, &command_it->second);
 }
 
+void DescriptorBufferUniforms(VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point,
+                              VkPipelineLayout layout, std::vector<BoundUniform>* uniforms) {
+    if (uniforms == nullptr || command_buffer == VK_NULL_HANDLE) {
+        return;
+    }
+    std::scoped_lock guard{mutex};
+    if (uniform_descriptor_cache.empty()) {
+        return;
+    }
+    const auto command_it = commands.find(command_buffer);
+    if (command_it == commands.end() || command_it->second.buffers.empty()) {
+        return;
+    }
+    const BindPointState* state = bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS
+                                      ? &command_it->second.graphics
+                                      : bind_point == VK_PIPELINE_BIND_POINT_COMPUTE
+                                            ? &command_it->second.compute
+                                            : bind_point == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR
+                                                  ? &command_it->second.ray
+                                                  : nullptr;
+    if (state == nullptr || state->sets.empty()) {
+        return;
+    }
+    const VkPipelineLayout pipeline_layout = layout != VK_NULL_HANDLE ? layout : state->layout;
+    const auto pipeline_it = pipeline_layouts.find(pipeline_layout);
+    if (pipeline_it == pipeline_layouts.end()) {
+        return;
+    }
+    for (const SetOffset& set : state->sets) {
+        if (set.set >= pipeline_it->second.sets.size()) {
+            continue;
+        }
+        const VkDescriptorSetLayout set_layout = pipeline_it->second.sets[set.set];
+        const auto layout_it = set_layouts.find(set_layout);
+        if (layout_it == set_layouts.end()) {
+            continue;
+        }
+        const VkDeviceAddress address = BoundBufferAddressLocked(set.buffer_index, command_it->second);
+        if (address == 0) {
+            continue;
+        }
+        const BufferInfo* desc_buffer = AddressBufferLocked(address);
+        if (desc_buffer == nullptr) {
+            continue;
+        }
+        const void* host = nullptr;
+        VkDeviceSize host_size = 0;
+        if (!HostRangeLocked(*desc_buffer, &host, &host_size)) {
+            continue;
+        }
+        const VkDeviceSize base = address - desc_buffer->address;
+        for (const LayoutBinding& binding : layout_it->second.bindings) {
+            if (binding.count == 0 ||
+                (binding.type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
+                 binding.type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)) {
+                continue;
+            }
+            const auto size_it = descriptor_sizes.find(static_cast<uint32_t>(binding.type));
+            if (size_it == descriptor_sizes.end() || size_it->second == 0) {
+                continue;
+            }
+            const size_t descriptor_size = size_it->second;
+            const uint32_t probe_count = std::min<uint32_t>(binding.count, 32u);
+            for (uint32_t element = 0; element < probe_count; ++element) {
+                VkDeviceSize offset = base;
+                if (!AddChecked(&offset, set.offset) || !AddChecked(&offset, binding.offset) ||
+                    !AddChecked(&offset, static_cast<VkDeviceSize>(element) * descriptor_size)) {
+                    continue;
+                }
+                if (offset > host_size || descriptor_size > host_size - offset) {
+                    continue;
+                }
+                const auto* slot_bytes = static_cast<const unsigned char*>(host) + offset;
+                const auto cached =
+                    uniform_descriptor_cache.find(HashBytes(slot_bytes, descriptor_size));
+                if (cached == uniform_descriptor_cache.end() ||
+                    cached->second.size != descriptor_size || cached->second.address == 0) {
+                    continue;
+                }
+                VkBuffer ubo_buffer = VK_NULL_HANDLE;
+                const BufferInfo* ubo_info =
+                    AddressBufferLocked(cached->second.address, &ubo_buffer);
+                if (ubo_info == nullptr || ubo_buffer == VK_NULL_HANDLE) {
+                    continue;
+                }
+                const VkDeviceSize ubo_offset = cached->second.address - ubo_info->address;
+                const VkDeviceSize ubo_range = cached->second.range;
+                const bool duplicate = std::any_of(
+                    uniforms->begin(), uniforms->end(), [&](const BoundUniform& u) {
+                        return u.buffer == ubo_buffer && u.offset == ubo_offset &&
+                               u.set == set.set && u.binding == binding.binding;
+                    });
+                if (!duplicate) {
+                    uniforms->push_back(BoundUniform{ubo_buffer, ubo_offset, ubo_range, set.set,
+                                                     binding.binding});
+                }
+            }
+        }
+    }
+}
+
 void ForgetDevice(VkDevice device) {
     std::scoped_lock guard{mutex};
     dispatches.erase(device);
@@ -1109,6 +1257,8 @@ void ForgetDevice(VkDevice device) {
         maps.clear();
         commands.clear();
         descriptor_cache.clear();
+        view_descriptor_hashes.clear();
+        uniform_descriptor_cache.clear();
         descriptor_sizes.clear();
     }
 }
@@ -1124,6 +1274,8 @@ void Reset() {
     pipeline_layouts.clear();
     commands.clear();
     descriptor_cache.clear();
+    view_descriptor_hashes.clear();
+    uniform_descriptor_cache.clear();
     descriptor_sizes.clear();
     stats = Stats{};
 }
