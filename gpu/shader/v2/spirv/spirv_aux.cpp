@@ -1,16 +1,16 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-#include <map>
-#include <set>
-#include <span>
-#include <tuple>
-#include <utility>
-
-#include <fmt/format.h>
-#include <sirit/sirit.h>
-
-#include <cassert>
 #include "shader/v2/spirv/spirv_aux.h"
+#include <cassert>
+
+#include <sirit/sirit.h>
+#include <fmt/format.h>
+
+#include <utility>
+#include <tuple>
+#include <span>
+#include <set>
+#include <map>
 
 namespace GcnV2::Spirv {
 
@@ -18,356 +18,367 @@ namespace {
 
 using Sirit::Id;
 
-constexpr u32 SpirvVersion1_5 = 0x00010500;
+constexpr u32 kSpirv15 = 0x00010500u;
 
-/// The auxiliary shaders that turn rect and quad lists into tessellated patches: a rect list's
-/// fourth vertex is the one opposite the right angle, a quad list's control points are reordered
-/// for the quad domain, and the evaluation stage passes the control points through.
-class AuxTessShader : public Sirit::Module {
-public:
-    explicit AuxTessShader(std::span<const u32> param_locations)
-        : Sirit::Module{SpirvVersion1_5}, locations(param_locations.begin(), param_locations.end()) {
-        void_id = TypeVoid();
-        bool_id = TypeBool();
-        float_id = TypeFloat(32U);
-        uint_id = TypeUInt(32);
-        int_id = TypeInt(32, true);
-        bvec2_id = TypeVector(bool_id, 2U);
-        vec3_id = TypeVector(float_id, 3U);
-        vec4_id = TypeVector(float_id, 4U);
-        vec2_id = TypeVector(float_id, 2U);
-        int_zero = Constant(int_id, 0);
-        float_min_one = Constant(float_id, -1.0f);
-        float_one = Constant(float_id, 1.0f);
+struct TypeCache {
+    Id c_one_f32;
+    Id c_neg_one_f32;
+    Id c_zero_s32;
+    Id per_vertex_struct;
+    Id t_vec4;
+    Id t_vec3;
+    Id t_vec2;
+    Id t_bvec2;
+    Id t_s32;
+    Id t_u32;
+    Id t_f32;
+    Id t_bool;
+    Id t_void;
 
-        // gl_PerVertex
-        const Id float_arr{TypeArray(float_id, Constant(uint_id, 1U))};
-        per_vertex_type = TypeStruct(vec4_id, float_id, float_arr, float_arr);
-        Decorate(per_vertex_type, spv::Decoration::Block);
-        const std::array builtins{spv::BuiltIn::Position, spv::BuiltIn::PointSize,
-                                  spv::BuiltIn::ClipDistance, spv::BuiltIn::CullDistance};
-        for (u32 member = 0; member < builtins.size(); ++member) {
-            MemberDecorate(per_vertex_type, member, spv::Decoration::BuiltIn,
-                           static_cast<u32>(builtins[member]));
-        }
-    }
+    void Init(Sirit::Module& mod) {
+        t_bool = mod.TypeBool();
+        t_void = mod.TypeVoid();
+        t_s32 = mod.TypeInt(32, true);
+        t_u32 = mod.TypeUInt(32U);
+        t_f32 = mod.TypeFloat(32U);
+        t_bvec2 = mod.TypeVector(t_bool, 2U);
+        t_vec2 = mod.TypeVector(t_f32, 2U);
+        t_vec3 = mod.TypeVector(t_f32, 3U);
+        t_vec4 = mod.TypeVector(t_f32, 4U);
+        c_one_f32 = mod.Constant(t_f32, 1.0f);
+        c_neg_one_f32 = mod.Constant(t_f32, -1.0f);
+        c_zero_s32 = mod.Constant(t_s32, 0);
 
-    /// A rect list draws rects as three vertices: the patch gets the fourth, opposite the
-    /// vertex at the right angle (the one whose neighbours share its x or y), as v0 * b0 +
-    /// v1 * b1 + v2 * b2 with that vertex's weight -1, the others' 1.
-    void EmitRectListTCS() {
-        DefineEntry(spv::ExecutionModel::TessellationControl);
-        StoreUnitTessFactors();
-        const Id ptr_out{TypePointer(spv::StorageClass::Output, vec4_id)};
-        const Id ptr_in{TypePointer(spv::StorageClass::Input, vec4_id)};
-
-        Id pos[3];
-        for (s32 k = 0; k < 3; ++k) {
-            pos[k] = OpLoad(vec4_id, OpAccessChain(ptr_in, gl_in, S32(k), int_zero));
-        }
-        // equal(pos[i].xy, pos[i + 1].xy)
-        Id xy_equal_next[3];
-        for (s32 k = 0; k < 3; ++k) {
-            const Id self{OpVectorShuffle(vec2_id, pos[k], pos[k], 0U, 1U)};
-            const Id next{OpVectorShuffle(vec2_id, pos[(k + 1) % 3], pos[(k + 1) % 3], 0U, 1U)};
-            xy_equal_next[k] = OpFOrdEqual(bvec2_id, self, next);
-        }
-        Id weight[3];
-        Id is_corner[3];
-        for (s32 k = 0; k < 3; ++k) {
-            const Id prev = xy_equal_next[(k + 2) % 3];
-            const Id x_eq{OpLogicalAnd(bool_id, OpCompositeExtract(bool_id, xy_equal_next[k], 0U),
-                                       OpCompositeExtract(bool_id, prev, 1U))};
-            const Id y_eq{OpLogicalAnd(bool_id, OpCompositeExtract(bool_id, xy_equal_next[k], 1U),
-                                       OpCompositeExtract(bool_id, prev, 0U))};
-            is_corner[k] = OpLogicalOr(bool_id, x_eq, y_eq);
-            weight[k] = OpSelect(float_id, is_corner[k], float_min_one, float_one);
-        }
-        const auto interpolate = [&](Id a, Id b, Id d) {
-            const Id p0{OpVectorTimesScalar(vec4_id, a, weight[0])};
-            const Id p2{OpVectorTimesScalar(vec4_id, d, weight[2])};
-            const Id p1{OpVectorTimesScalar(vec4_id, b, weight[1])};
-            return OpFAdd(vec4_id, p0, OpFAdd(vec4_id, p1, p2));
+        const Id dist_arr = mod.TypeArray(t_f32, mod.Constant(t_u32, 1U));
+        per_vertex_struct = mod.TypeStruct(t_vec4, t_f32, dist_arr, dist_arr);
+        mod.Decorate(per_vertex_struct, spv::Decoration::Block);
+        const auto bind_builtin = [&](u32 idx, spv::BuiltIn b) {
+            mod.MemberDecorate(per_vertex_struct, idx, spv::Decoration::BuiltIn,
+                               static_cast<u32>(b));
         };
-        // Invocations 0-2 take the vertices from the corner on, invocation 3 the new one.
-        Id first{OpSelect(int_id, is_corner[2], S32(2), S32(0))};
-        first = OpSelect(int_id, is_corner[1], S32(1), first);
-        const Id invocation_id{OpLoad(int_id, gl_invocation_id)};
-        const Id is_fourth{OpIEqual(bool_id, invocation_id, S32(3))};
-        const Id shifted{OpIAdd(int_id, first, invocation_id)};
-        const Id index{OpSMod(int_id, shifted, S32(3))};
+        bind_builtin(0U, spv::BuiltIn::Position);
+        bind_builtin(1U, spv::BuiltIn::PointSize);
+        bind_builtin(2U, spv::BuiltIn::ClipDistance);
+        bind_builtin(3U, spv::BuiltIn::CullDistance);
+    }
+};
 
-        const Id pos3{interpolate(pos[0], pos[1], pos[2])};
-        const Id in_ptr{OpAccessChain(ptr_in, gl_in, index, S32(0))};
-        const Id position{OpSelect(vec4_id, is_fourth, pos3, OpLoad(vec4_id, in_ptr))};
-        OpStore(OpAccessChain(ptr_out, gl_out, invocation_id, S32(0)), position);
+class PatchPassthroughEmitter final : public Sirit::Module {
+public:
+    explicit PatchPassthroughEmitter(std::span<const u32> locations_in)
+        : Sirit::Module{kSpirv15}, attr_locations(locations_in.begin(), locations_in.end()) {
+        tc.Init(*this);
+    }
 
-        for (size_t k = 0; k < inputs.size(); ++k) {
-            const Id v0{OpLoad(vec4_id, OpAccessChain(ptr_in, inputs[k], S32(0)))};
-            const Id v1{OpLoad(vec4_id, OpAccessChain(ptr_in, inputs[k], S32(1)))};
-            const Id v2{OpLoad(vec4_id, OpAccessChain(ptr_in, inputs[k], S32(2)))};
-            const Id fourth{interpolate(v0, v1, v2)};
-            const Id param{OpLoad(vec4_id, OpAccessChain(ptr_in, inputs[k], index))};
-            const Id value{OpSelect(vec4_id, is_fourth, fourth, param)};
-            OpStore(OpAccessChain(ptr_out, outputs[k], invocation_id), value);
+    void Build(AuxTessKind kind) {
+        const auto model = kind == AuxTessKind::PassthroughTES
+                               ? spv::ExecutionModel::TessellationEvaluation
+                               : spv::ExecutionModel::TessellationControl;
+        BeginShaderEntry(model);
+        switch (kind) {
+        case AuxTessKind::QuadListTCS:
+            EmitQuadTcsBody();
+            break;
+        case AuxTessKind::RectListTCS:
+            EmitRectTcsBody();
+            break;
+        case AuxTessKind::PassthroughTES:
+            EmitTesBody();
+            break;
         }
-        Finish();
-    }
-
-    /// A quad list's four vertices as control points, reordered (1, 2, 0, 3) for the quad
-    /// domain's corner order.
-    void EmitQuadListTCS() {
-        DefineEntry(spv::ExecutionModel::TessellationControl);
-        const Id ptr_func_int{TypePointer(spv::StorageClass::Function, int_id)};
-        const Id array_type{TypeArray(int_id, S32(4))};
-        const Id order{ConstantComposite(array_type, S32(1), S32(2), S32(0), S32(3))};
-        const Id indices{AddLocalVariable(TypePointer(spv::StorageClass::Function, array_type),
-                                          spv::StorageClass::Function, order)};
-        StoreUnitTessFactors();
-        const Id invocation_id{OpLoad(int_id, gl_invocation_id)};
-        const Id ptr_out{TypePointer(spv::StorageClass::Output, vec4_id)};
-        const Id ptr_in{TypePointer(spv::StorageClass::Input, vec4_id)};
-        const Id index{OpLoad(int_id, OpAccessChain(ptr_func_int, indices, invocation_id))};
-
-        const Id in_position{OpLoad(vec4_id, OpAccessChain(ptr_in, gl_in, index, S32(0)))};
-        OpStore(OpAccessChain(ptr_out, gl_out, invocation_id, S32(0)), in_position);
-        for (size_t k = 0; k < inputs.size(); ++k) {
-            const Id param{OpLoad(vec4_id, OpAccessChain(ptr_in, inputs[k], index))};
-            OpStore(OpAccessChain(ptr_out, outputs[k], invocation_id), param);
-        }
-        Finish();
-    }
-
-    /// Each tessellated vertex is control point (int(v) * 2 + int(u)).
-    void EmitPassthroughTES() {
-        DefineEntry(spv::ExecutionModel::TessellationEvaluation);
-        const Id ptr_in{TypePointer(spv::StorageClass::Input, float_id)};
-        const Id u{OpLoad(float_id, OpAccessChain(ptr_in, gl_tess_coord, S32(0)))};
-        const Id v{OpLoad(float_id, OpAccessChain(ptr_in, gl_tess_coord, S32(1)))};
-        const Id doubled{OpIMul(int_id, OpConvertFToS(int_id, v), S32(2))};
-        const Id index{OpIAdd(int_id, doubled, OpConvertFToS(int_id, u))};
-        const Id ptr_vec4_out{TypePointer(spv::StorageClass::Output, vec4_id)};
-        const Id ptr_vec4_in{TypePointer(spv::StorageClass::Input, vec4_id)};
-        const Id position{OpLoad(vec4_id, OpAccessChain(ptr_vec4_in, gl_in, index, S32(0)))};
-        OpStore(OpAccessChain(ptr_vec4_out, gl_per_vertex, S32(0)), position);
-        for (size_t k = 0; k < inputs.size(); ++k) {
-            const Id param{OpLoad(vec4_id, OpAccessChain(ptr_vec4_in, inputs[k], index))};
-            OpStore(outputs[k], param);
-        }
-        Finish();
-    }
-
-private:
-    Id S32(s32 number) {
-        return Constant(int_id, number);
-    }
-
-    void Finish() {
         OpReturn();
         OpFunctionEnd();
     }
 
-    /// Outer levels 1 (four), inner 1 (two): one patch, no subdivision.
+private:
+    Id ConstS32(s32 v) { return Constant(tc.t_s32, v); }
+
+    Id DeclareIoVar(spv::StorageClass sc, Id pointee) {
+        const Id var = AddGlobalVariable(TypePointer(sc, pointee), sc);
+        iface_vars.push_back(var);
+        return var;
+    }
+
+    Id LoadIndexedVec4(Id ptr_ty, Id base_var, Id idx0, Id idx1 = {}) {
+        const Id ptr = (idx1.value == 0) ? OpAccessChain(ptr_ty, base_var, idx0)
+                                         : OpAccessChain(ptr_ty, base_var, idx0, idx1);
+        return OpLoad(tc.t_vec4, ptr);
+    }
+
     void StoreUnitTessFactors() {
-        const Id ptr_out{TypePointer(spv::StorageClass::Output, float_id)};
-        for (s32 i = 0; i < 4; ++i) {
-            OpStore(OpAccessChain(ptr_out, gl_tess_level_outer, S32(i)), float_one);
-        }
-        for (s32 i = 0; i < 2; ++i) {
-            OpStore(OpAccessChain(ptr_out, gl_tess_level_inner, S32(i)), float_one);
+        const Id ptr_out_f32 = TypePointer(spv::StorageClass::Output, tc.t_f32);
+        const auto fill_array = [&](Id arr_var, s32 len) {
+            for (s32 k = 0; k < len; ++k) {
+                OpStore(OpAccessChain(ptr_out_f32, arr_var, ConstS32(k)), tc.c_one_f32);
+            }
+        };
+        fill_array(var_tess_outer, 4);
+        fill_array(var_tess_inner, 2);
+    }
+
+    Id AddDecoratedVar(spv::StorageClass sc, Id type, spv::Decoration dec, u32 val) {
+        const Id sym = DeclareIoVar(sc, type);
+        Decorate(sym, dec, val);
+        return sym;
+    }
+
+    void SetupTcsHeader(Id entry_fn) {
+        AddExecutionMode(entry_fn, spv::ExecutionMode::OutputVertices, 4U);
+        var_invoc_id = AddDecoratedVar(spv::StorageClass::Input, tc.t_s32, spv::Decoration::BuiltIn,
+                                       static_cast<u32>(spv::BuiltIn::InvocationId));
+        var_gl_out = DeclareIoVar(spv::StorageClass::Output,
+                                  TypeArray(tc.per_vertex_struct, Constant(tc.t_u32, 4U)));
+        var_tess_inner = DeclareIoVar(spv::StorageClass::Output,
+                                      TypeArray(tc.t_f32, Constant(tc.t_u32, 2U)));
+        var_tess_outer = DeclareIoVar(spv::StorageClass::Output,
+                                      TypeArray(tc.t_f32, Constant(tc.t_u32, 4U)));
+        for (const auto [var, builtin] :
+             {std::pair{var_tess_inner, spv::BuiltIn::TessLevelInner},
+              std::pair{var_tess_outer, spv::BuiltIn::TessLevelOuter}}) {
+            Decorate(var, spv::Decoration::Patch);
+            Decorate(var, spv::Decoration::BuiltIn, static_cast<u32>(builtin));
         }
     }
 
-    Id AddInterface(spv::StorageClass storage, Id type) {
-        const Id variable{AddGlobalVariable(TypePointer(storage, type), storage)};
-        interfaces.push_back(variable);
-        return variable;
+    void SetupTesHeader(Id entry_fn) {
+        var_tess_coord = AddDecoratedVar(spv::StorageClass::Input, tc.t_vec3,
+                                         spv::Decoration::BuiltIn,
+                                         static_cast<u32>(spv::BuiltIn::TessCoord));
+        var_gl_vertex_out = DeclareIoVar(spv::StorageClass::Output, tc.per_vertex_struct);
+        for (const auto mode : {spv::ExecutionMode::SpacingEqual, spv::ExecutionMode::VertexOrderCw,
+                                spv::ExecutionMode::Quads}) {
+            AddExecutionMode(entry_fn, mode);
+        }
     }
 
-    void DefineEntry(spv::ExecutionModel stage_model) {
+    void AllocateAttributeVars(bool is_tcs) {
+        const Id in_arr = TypeArray(tc.t_vec4, ConstS32(32));
+        const Id out_ty = is_tcs ? TypeArray(tc.t_vec4, ConstS32(4)) : tc.t_vec4;
+        var_in_attrs.reserve(attr_locations.size());
+        var_out_attrs.reserve(attr_locations.size());
+        for (const u32 loc : attr_locations) {
+            var_in_attrs.push_back(
+                AddDecoratedVar(spv::StorageClass::Input, in_arr, spv::Decoration::Location, loc));
+            var_out_attrs.push_back(
+                AddDecoratedVar(spv::StorageClass::Output, out_ty, spv::Decoration::Location, loc));
+        }
+    }
+
+    void BeginShaderEntry(spv::ExecutionModel model) {
         for (const auto cap : {spv::Capability::Shader, spv::Capability::Tessellation}) {
             AddCapability(cap);
         }
-        const Id function_type{TypeFunction(void_id)};
-        main = OpFunction(void_id, spv::FunctionControlMask::MaskNone, function_type);
-        if (stage_model != spv::ExecutionModel::TessellationControl) {
-            AddExecutionMode(main, spv::ExecutionMode::Quads);
-            AddExecutionMode(main, spv::ExecutionMode::VertexOrderCw);
-            AddExecutionMode(main, spv::ExecutionMode::SpacingEqual);
+        const Id entry_fn = OpFunction(tc.t_void, spv::FunctionControlMask::MaskNone,
+                                       TypeFunction(tc.t_void));
+        const bool is_tcs = (model == spv::ExecutionModel::TessellationControl);
+        if (is_tcs) {
+            SetupTcsHeader(entry_fn);
         } else {
-            AddExecutionMode(main, spv::ExecutionMode::OutputVertices, 4U);
+            SetupTesHeader(entry_fn);
         }
-        DefineInputs(stage_model);
-        DefineOutputs(stage_model);
-        AddEntryPoint(stage_model, main, "main", interfaces);
+
+        var_gl_in = DeclareIoVar(spv::StorageClass::Input,
+                                 TypeArray(tc.per_vertex_struct, Constant(tc.t_u32, 32U)));
+        AllocateAttributeVars(is_tcs);
+        AddEntryPoint(model, entry_fn, "main", iface_vars);
         AddLabel(OpLabel());
     }
 
-    void DefineInputs(spv::ExecutionModel stage_model) {
-        if (stage_model != spv::ExecutionModel::TessellationEvaluation) {
-            gl_invocation_id = AddInterface(spv::StorageClass::Input, int_id);
-            Decorate(gl_invocation_id, spv::Decoration::BuiltIn, spv::BuiltIn::InvocationId);
-        } else {
-            gl_tess_coord = AddInterface(spv::StorageClass::Input, vec3_id);
-            Decorate(gl_tess_coord, spv::Decoration::BuiltIn, spv::BuiltIn::TessCoord);
+    /// Rect list passes 3 vertices; opposite corner weights {-1, +1, +1}.
+    void EmitRectTcsBody() {
+        StoreUnitTessFactors();
+        const Id ptr_in_v4 = TypePointer(spv::StorageClass::Input, tc.t_vec4);
+        const Id ptr_out_v4 = TypePointer(spv::StorageClass::Output, tc.t_vec4);
+
+        std::array<Id, 3> tri_pos{};
+        std::array<Id, 3> edge_match{};
+        for (s32 v = 0; v < 3; ++v) {
+            tri_pos[v] = LoadIndexedVec4(ptr_in_v4, var_gl_in, ConstS32(v), tc.c_zero_s32);
         }
-        const Id per_vertex_array{TypeArray(per_vertex_type, Constant(uint_id, 32U))};
-        gl_in = AddInterface(spv::StorageClass::Input, per_vertex_array);
-        const Id param_array{TypeArray(vec4_id, S32(32))};
-        inputs.reserve(locations.size());
-        for (const u32 location : locations) {
-            inputs.push_back(AddInterface(spv::StorageClass::Input, param_array));
-            Decorate(inputs.back(), spv::Decoration::Location, location);
+        const auto extract_xy = [&](Id vec4_val) {
+            return OpVectorShuffle(tc.t_vec2, vec4_val, vec4_val, 0U, 1U);
+        };
+        for (s32 v = 0; v < 3; ++v) {
+            const Id a_xy = extract_xy(tri_pos[v]);
+            const Id b_xy = extract_xy(tri_pos[(v + 1) % 3]);
+            edge_match[v] = OpFOrdEqual(tc.t_bvec2, a_xy, b_xy);
+        }
+
+        std::array<Id, 3> corner_flag{};
+        std::array<Id, 3> coeff{};
+        const auto axis_bit = [&](Id pair_vec, u32 comp) {
+            return OpCompositeExtract(tc.t_bool, pair_vec, comp);
+        };
+        for (s32 v = 0; v < 3; ++v) {
+            const Id prev = edge_match[(v + 2) % 3];
+            const Id ortho_a = OpLogicalAnd(tc.t_bool, axis_bit(edge_match[v], 0U), axis_bit(prev, 1U));
+            const Id ortho_b = OpLogicalAnd(tc.t_bool, axis_bit(edge_match[v], 1U), axis_bit(prev, 0U));
+            corner_flag[v] = OpLogicalOr(tc.t_bool, ortho_a, ortho_b);
+            coeff[v] = OpSelect(tc.t_f32, corner_flag[v], tc.c_neg_one_f32, tc.c_one_f32);
+        }
+
+        const auto reflect_corner = [&](Id v0, Id v1, Id v2) {
+            return OpFAdd(tc.t_vec4,
+                          OpFAdd(tc.t_vec4, OpVectorTimesScalar(tc.t_vec4, v0, coeff[0]),
+                                 OpVectorTimesScalar(tc.t_vec4, v1, coeff[1])),
+                          OpVectorTimesScalar(tc.t_vec4, v2, coeff[2]));
+        };
+
+        Id origin_idx = OpSelect(tc.t_s32, corner_flag[2], ConstS32(2), tc.c_zero_s32);
+        origin_idx = OpSelect(tc.t_s32, corner_flag[1], ConstS32(1), origin_idx);
+
+        const Id lane_id = OpLoad(tc.t_s32, var_invoc_id);
+        const Id emit_fourth = OpIEqual(tc.t_bool, lane_id, ConstS32(3));
+        const Id wrapped = OpSMod(tc.t_s32, OpIAdd(tc.t_s32, origin_idx, lane_id), ConstS32(3));
+
+        const Id ref_pos = reflect_corner(tri_pos[0], tri_pos[1], tri_pos[2]);
+        const Id passthrough_pos = LoadIndexedVec4(ptr_in_v4, var_gl_in, wrapped, tc.c_zero_s32);
+        OpStore(OpAccessChain(ptr_out_v4, var_gl_out, lane_id, tc.c_zero_s32),
+                OpSelect(tc.t_vec4, emit_fourth, ref_pos, passthrough_pos));
+
+        for (size_t a = 0; a < var_in_attrs.size(); ++a) {
+            const Id a0 = LoadIndexedVec4(ptr_in_v4, var_in_attrs[a], tc.c_zero_s32);
+            const Id a1 = LoadIndexedVec4(ptr_in_v4, var_in_attrs[a], ConstS32(1));
+            const Id a2 = LoadIndexedVec4(ptr_in_v4, var_in_attrs[a], ConstS32(2));
+            const Id reflected = reflect_corner(a0, a1, a2);
+            const Id copied = LoadIndexedVec4(ptr_in_v4, var_in_attrs[a], wrapped);
+            OpStore(OpAccessChain(ptr_out_v4, var_out_attrs[a], lane_id),
+                    OpSelect(tc.t_vec4, emit_fourth, reflected, copied));
         }
     }
 
-    void DefineOutputs(spv::ExecutionModel stage_model) {
-        const bool is_tcs = stage_model == spv::ExecutionModel::TessellationControl;
-        if (is_tcs) {
-            const Id per_vertex_array{TypeArray(per_vertex_type, Constant(uint_id, 4U))};
-            gl_out = AddInterface(spv::StorageClass::Output, per_vertex_array);
-            const Id arr2{TypeArray(float_id, Constant(uint_id, 2U))};
-            gl_tess_level_inner = AddInterface(spv::StorageClass::Output, arr2);
-            Decorate(gl_tess_level_inner, spv::Decoration::Patch);
-            Decorate(gl_tess_level_inner, spv::Decoration::BuiltIn, spv::BuiltIn::TessLevelInner);
-            const Id arr4{TypeArray(float_id, Constant(uint_id, 4U))};
-            gl_tess_level_outer = AddInterface(spv::StorageClass::Output, arr4);
-            Decorate(gl_tess_level_outer, spv::Decoration::Patch);
-            Decorate(gl_tess_level_outer, spv::Decoration::BuiltIn, spv::BuiltIn::TessLevelOuter);
-        } else {
-            gl_per_vertex = AddInterface(spv::StorageClass::Output, per_vertex_type);
+    /// Reorders quad list corners to {1, 2, 0, 3} to match Vulkan quad domain ordering.
+    void EmitQuadTcsBody() {
+        const Id idx_arr_ty = TypeArray(tc.t_s32, ConstS32(4));
+        const Id map_init =
+            ConstantComposite(idx_arr_ty, ConstS32(1), ConstS32(2), ConstS32(0), ConstS32(3));
+        const Id map_var = AddLocalVariable(TypePointer(spv::StorageClass::Function, idx_arr_ty),
+                                            spv::StorageClass::Function, map_init);
+        StoreUnitTessFactors();
+        const Id out_slot = OpLoad(tc.t_s32, var_invoc_id);
+        const Id fn_s32_ptr = TypePointer(spv::StorageClass::Function, tc.t_s32);
+        const Id src_slot = OpLoad(tc.t_s32, OpAccessChain(fn_s32_ptr, map_var, out_slot));
+
+        const Id out_ptr = TypePointer(spv::StorageClass::Output, tc.t_vec4);
+        const Id in_ptr = TypePointer(spv::StorageClass::Input, tc.t_vec4);
+        for (size_t a = 0; a < var_in_attrs.size(); ++a) {
+            OpStore(OpAccessChain(out_ptr, var_out_attrs[a], out_slot),
+                    LoadIndexedVec4(in_ptr, var_in_attrs[a], src_slot));
         }
-        outputs.reserve(locations.size());
-        for (const u32 location : locations) {
-            const Id param_array_type{is_tcs ? TypeArray(vec4_id, S32(4)) : vec4_id};
-            outputs.push_back(AddInterface(spv::StorageClass::Output, param_array_type));
-            Decorate(outputs.back(), spv::Decoration::Location, location);
-        }
+        OpStore(OpAccessChain(out_ptr, var_gl_out, out_slot, tc.c_zero_s32),
+                LoadIndexedVec4(in_ptr, var_gl_in, src_slot, tc.c_zero_s32));
     }
 
-    std::vector<u32> locations;
-    Id main;
-    Id void_id;
-    Id bool_id;
-    Id int_id;
-    Id uint_id;
-    Id float_id;
-    Id vec4_id;
-    Id vec3_id;
-    Id vec2_id;
-    Id bvec2_id;
-    Id float_one;
-    Id float_min_one;
-    Id int_zero;
-    Id per_vertex_type;
-    Id gl_in;
-    Id gl_out;
-    Id gl_per_vertex;
-    Id gl_tess_level_inner;
-    Id gl_tess_level_outer;
-    Id gl_tess_coord;
-    Id gl_invocation_id;
-    std::vector<Id> outputs;
-    std::vector<Id> inputs;
-    std::vector<Id> interfaces;
+    void EmitTesBody() {
+        const Id in_f32_ptr = TypePointer(spv::StorageClass::Input, tc.t_f32);
+        const Id u_f = OpLoad(tc.t_f32, OpAccessChain(in_f32_ptr, var_tess_coord, tc.c_zero_s32));
+        const Id v_f = OpLoad(tc.t_f32, OpAccessChain(in_f32_ptr, var_tess_coord, ConstS32(1)));
+        const Id row = OpIMul(tc.t_s32, OpConvertFToS(tc.t_s32, v_f), ConstS32(2));
+        const Id cp = OpIAdd(tc.t_s32, row, OpConvertFToS(tc.t_s32, u_f));
+
+        const Id in_vec4_ptr = TypePointer(spv::StorageClass::Input, tc.t_vec4);
+        const Id out_vec4_ptr = TypePointer(spv::StorageClass::Output, tc.t_vec4);
+        for (size_t a = 0; a < var_in_attrs.size(); ++a) {
+            OpStore(var_out_attrs[a], LoadIndexedVec4(in_vec4_ptr, var_in_attrs[a], cp));
+        }
+        OpStore(OpAccessChain(out_vec4_ptr, var_gl_vertex_out, tc.c_zero_s32),
+                LoadIndexedVec4(in_vec4_ptr, var_gl_in, cp, tc.c_zero_s32));
+    }
+
+    std::vector<u32> attr_locations;
+    TypeCache tc{};
+    Id var_gl_in{};
+    Id var_gl_out{};
+    Id var_gl_vertex_out{};
+    Id var_tess_inner{};
+    Id var_tess_outer{};
+    Id var_tess_coord{};
+    Id var_invoc_id{};
+    std::vector<Id> var_in_attrs;
+    std::vector<Id> var_out_attrs;
+    std::vector<Id> iface_vars;
 };
 
-/// Reads the vec4 inputs holding clip distances; demotes the invocation for each negative one.
-class DiscardShader : public Sirit::Module {
+class ClipDiscardFragmentEmitter final : public Sirit::Module {
 public:
-    explicit DiscardShader(std::span<const std::pair<u8, u8>> components)
-        : Sirit::Module{SpirvVersion1_5} {
-        void_id = TypeVoid();
-        bool_id = TypeBool();
-        float_id = TypeFloat(32);
-        vec4_id = TypeVector(float_id, 4);
-        float_zero = Constant(float_id, 0.0f);
-        for (const auto& [location, elem] : components) {
-            clip_components.emplace_back(location, elem);
-        }
-    }
+    explicit ClipDiscardFragmentEmitter(std::span<const std::pair<u8, u8>> planes)
+        : Sirit::Module{kSpirv15}, entries(planes.begin(), planes.end()) {}
 
-    void Emit() {
-        std::set<u8> locations;
-        for (const auto& [location, elem] : clip_components) {
-            locations.insert(location);
-        }
-        assert(locations.size() <= 2 && "more than 2 clip planes locations");
-
-        AddCapability(spv::Capability::Shader);
+    void EmitClipHeader(Id entry_fn, std::span<const Id> iface) {
         AddExtension("SPV_EXT_demote_to_helper_invocation");
+        AddCapability(spv::Capability::Shader);
         AddCapability(spv::Capability::DemoteToHelperInvocation);
         SetMemoryModel(spv::AddressingModel::Logical, spv::MemoryModel::GLSL450);
-        const Id void_function{TypeFunction(void_id)};
-        const Id main = OpFunction(void_id, spv::FunctionControlMask::MaskNone, void_function);
-
-        const Id input_vec4 = TypePointer(spv::StorageClass::Input, vec4_id);
-        const std::vector<u8> location_list(locations.begin(), locations.end());
-        std::array<Id, 2> inputs{};
-        for (size_t i = 0; i < location_list.size(); ++i) {
-            inputs[i] = AddGlobalVariable(input_vec4, spv::StorageClass::Input);
-            Decorate(inputs[i], spv::Decoration::Location, location_list[i]);
-            Name(inputs[i], fmt::format("ccdist{}_in", i));
-        }
-        AddEntryPoint(spv::ExecutionModel::Fragment, main, "main",
-                      std::span(inputs).first(location_list.size()));
-        AddExecutionMode(main, spv::ExecutionMode::OriginUpperLeft);
+        AddEntryPoint(spv::ExecutionModel::Fragment, entry_fn, "main", iface);
+        AddExecutionMode(entry_fn, spv::ExecutionMode::OriginUpperLeft);
         AddLabel(OpLabel());
+    }
 
-        std::map<u8, Id> values;
-        for (size_t i = 0; i < location_list.size(); ++i) {
-            const Id value = OpLoad(vec4_id, inputs[i]);
-            values[location_list[i]] = value;
-            Name(value, fmt::format("ccdist{}", i));
+    void Build() {
+        std::set<u8> loc_set;
+        for (const auto& [loc, comp] : entries) {
+            loc_set.insert(loc);
         }
-        for (const auto& [location, elem] : clip_components) {
-            const Id plane = OpCompositeExtract(float_id, values[location], elem);
-            Name(plane, fmt::format("plane{}", location * 4 + elem));
-            const Id clipped = OpFOrdLessThan(bool_id, plane, float_zero);
-            const Id kill_label{OpLabel()};
-            const Id merge_label{OpLabel()};
-            OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
-            OpBranchConditional(clipped, kill_label, merge_label);
-            AddLabel(kill_label);
+        assert(loc_set.size() <= 2 && "clip discard supports at most two vec4 locations");
+
+        const Id t_void = TypeVoid();
+        const Id t_bool = TypeBool();
+        const Id t_f32 = TypeFloat(32U);
+        const Id t_vec4 = TypeVector(t_f32, 4U);
+        const Id c_zero = Constant(t_f32, 0.0f);
+
+        const Id fn = OpFunction(t_void, spv::FunctionControlMask::MaskNone, TypeFunction(t_void));
+        const Id ptr_in = TypePointer(spv::StorageClass::Input, t_vec4);
+
+        const std::vector<u8> locs(loc_set.begin(), loc_set.end());
+        std::array<Id, 2> input_syms{};
+        for (size_t idx = 0; idx < locs.size(); ++idx) {
+            input_syms[idx] = AddGlobalVariable(ptr_in, spv::StorageClass::Input);
+            Decorate(input_syms[idx], spv::Decoration::Location, locs[idx]);
+            Name(input_syms[idx], fmt::format("ccdist{}_in", idx));
+        }
+        EmitClipHeader(fn, std::span<const Id>(input_syms.data(), locs.size()));
+
+        std::map<u8, Id> loaded_vecs;
+        for (size_t idx = 0; idx < locs.size(); ++idx) {
+            const Id vec_id = OpLoad(t_vec4, input_syms[idx]);
+            Name(vec_id, fmt::format("ccdist{}", idx));
+            loaded_vecs.emplace(locs[idx], vec_id);
+        }
+
+        for (const auto& [loc, comp] : entries) {
+            const Id comp_val = OpCompositeExtract(t_f32, loaded_vecs.at(loc), comp);
+            Name(comp_val, fmt::format("plane{}", static_cast<u32>(loc) * 4U + comp));
+            const Id below_zero = OpFOrdLessThan(t_bool, comp_val, c_zero);
+            const Id bb_kill = OpLabel();
+            const Id bb_keep = OpLabel();
+            OpSelectionMerge(bb_keep, spv::SelectionControlMask::MaskNone);
+            OpBranchConditional(below_zero, bb_kill, bb_keep);
+            AddLabel(bb_kill);
             OpDemoteToHelperInvocationEXT();
-            OpBranch(merge_label);
-            AddLabel(merge_label);
+            OpBranch(bb_keep);
+            AddLabel(bb_keep);
         }
         OpReturn();
         OpFunctionEnd();
     }
 
 private:
-    Id void_id;
-    Id bool_id;
-    Id float_id;
-    Id vec4_id;
-    Id float_zero;
-    std::vector<std::tuple<u8, u8>> clip_components;
+    std::vector<std::pair<u8, u8>> entries;
 };
 
 } // namespace
 
 std::vector<u32> EmitAuxTessShader(AuxTessKind kind, std::span<const u32> param_locations) {
-    AuxTessShader shader{param_locations};
-    switch (kind) {
-    case AuxTessKind::QuadListTCS:
-        shader.EmitQuadListTCS();
-        break;
-    case AuxTessKind::RectListTCS:
-        shader.EmitRectListTCS();
-        break;
-    case AuxTessKind::PassthroughTES:
-        shader.EmitPassthroughTES();
-        break;
-    }
-    return shader.Assemble();
+    PatchPassthroughEmitter emitter{param_locations};
+    emitter.Build(kind);
+    return emitter.Assemble();
 }
 
 std::vector<u32> EmitDiscardFragmentShader(std::span<const std::pair<u8, u8>> clip_components) {
-    DiscardShader shader{clip_components};
-    shader.Emit();
-    return shader.Assemble();
+    ClipDiscardFragmentEmitter emitter{clip_components};
+    emitter.Build();
+    return emitter.Assemble();
 }
 
 } // namespace GcnV2::Spirv
