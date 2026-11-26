@@ -7,6 +7,7 @@
 #include <numbers>
 #include <optional>
 
+#include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/ir/emitter.h"
 
 namespace GcnV2::Ir {
@@ -90,8 +91,8 @@ u32 Emitter::ReadRaw(const GcnV2::InstOperand& operand, u32 bits) {
         }
         switch (operand.field) {
         case OperandField::ScalarGPR: {
-            const u32 lo_var = VariableId(VarKind::Sgpr, operand.code);
-            const u32 hi_var = VariableId(VarKind::Sgpr, operand.code + 1);
+            const u32 lo_var = GcnReg::Sgpr(u16(operand.code));
+            const u32 hi_var = GcnReg::Sgpr(u16(operand.code + 1));
             if (lo_var == NoVar || hi_var == NoVar) {
                 return program.Undef(Type::B64, true);
             }
@@ -100,8 +101,8 @@ u32 Emitter::ReadRaw(const GcnV2::InstOperand& operand, u32 bits) {
             return Emit(Op::Make64, Type::B64, true, {lo, hi});
         }
         case OperandField::VectorGPR: {
-            const u32 lo_var = VariableId(VarKind::Vgpr, operand.code);
-            const u32 hi_var = VariableId(VarKind::Vgpr, operand.code + 1);
+            const u32 lo_var = GcnReg::Vgpr(u16(operand.code));
+            const u32 hi_var = GcnReg::Vgpr(u16(operand.code + 1));
             if (lo_var == NoVar || hi_var == NoVar) {
                 return program.Undef(Type::B64, false);
             }
@@ -110,9 +111,9 @@ u32 Emitter::ReadRaw(const GcnV2::InstOperand& operand, u32 bits) {
             return Emit(Op::Make64, Type::B64, false, {lo, hi});
         }
         case OperandField::VccLo:
-            return ValueOfVar(VariableId(VarKind::Vcc, 0));
+            return ValueOfVar(GcnReg::Vcc());
         case OperandField::ExecLo:
-            return ValueOfVar(VariableId(VarKind::Exec, 0));
+            return ValueOfVar(GcnReg::Exec());
         default:
             return program.Undef(Type::B64, false);
         }
@@ -123,36 +124,36 @@ u32 Emitter::ReadRaw(const GcnV2::InstOperand& operand, u32 bits) {
     }
     switch (operand.field) {
     case OperandField::ScalarGPR: {
-        const u32 var = VariableId(VarKind::Sgpr, operand.code);
+        const u32 var = GcnReg::Sgpr(u16(operand.code));
         return var == NoVar ? program.Undef(Type::B32, true) : ValueOfVar(var);
     }
     case OperandField::VectorGPR: {
-        const u32 var = VariableId(VarKind::Vgpr, operand.code);
+        const u32 var = GcnReg::Vgpr(u16(operand.code));
         return var == NoVar ? program.Undef(Type::B32, false) : ValueOfVar(var);
     }
     case OperandField::VccLo:
         return Emit(Op::Lo32, Type::B32, true,
-                    {ValueOfVar(VariableId(VarKind::Vcc, 0))});
+                    {ValueOfVar(GcnReg::Vcc())});
     case OperandField::VccHi:
         return Emit(Op::Hi32, Type::B32, true,
-                    {ValueOfVar(VariableId(VarKind::Vcc, 0))});
+                    {ValueOfVar(GcnReg::Vcc())});
     case OperandField::ExecLo:
         return Emit(Op::Lo32, Type::B32, true,
-                    {ValueOfVar(VariableId(VarKind::Exec, 0))});
+                    {ValueOfVar(GcnReg::Exec())});
     case OperandField::ExecHi:
         return Emit(Op::Hi32, Type::B32, true,
-                    {ValueOfVar(VariableId(VarKind::Exec, 0))});
+                    {ValueOfVar(GcnReg::Exec())});
     case OperandField::M0:
-        return ValueOfVar(VariableId(VarKind::M0, 0));
+        return ValueOfVar(GcnReg::M0());
     case OperandField::Scc:
-        return ValueOfVar(VariableId(VarKind::Scc, 0));
+        return ValueOfVar(GcnReg::Scc());
     case OperandField::VccZ: {
-        const u32 vcc = ValueOfVar(VariableId(VarKind::Vcc, 0));
+        const u32 vcc = ValueOfVar(GcnReg::Vcc());
         const u32 zero = Const64(0);
         return Emit(Op::ICmp, Type::U1, true, {vcc, zero}, u32(IntCond::Eq));
     }
     case OperandField::ExecZ: {
-        const u32 exec = ValueOfVar(VariableId(VarKind::Exec, 0));
+        const u32 exec = ValueOfVar(GcnReg::Exec());
         const u32 zero = Const64(0);
         return Emit(Op::ICmp, Type::U1, true, {exec, zero}, u32(IntCond::Eq));
     }

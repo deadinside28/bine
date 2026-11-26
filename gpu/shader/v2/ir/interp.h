@@ -15,17 +15,31 @@ namespace GcnV2::Ir {
 
 inline constexpr u32 WaveLanes = 64;
 
-struct MachineState {
-    std::array<u32, SgprCount> sgpr{};
-    std::array<std::array<u32, WaveLanes>, VgprCount> vgpr{};
-    u64 vcc = 0;
-    u64 exec = ~u64{0};
-    bool scc = false;
-    u32 m0 = 0;
-};
-
 struct LaneValue {
     std::array<u64, WaveLanes> lanes{};
+};
+
+struct MachineState {
+    u32 wave_lanes = WaveLanes;
+    std::vector<LaneValue> regs;
+    u64 exec = ~u64{0};
+
+    explicit MachineState(u32 var_count = 512, u64 initial_exec = ~u64{0})
+        : regs(var_count), exec{initial_exec} {}
+
+    void SetUniform(u16 var, u64 value) noexcept {
+        if (var < regs.size()) {
+            regs[var].lanes.fill(value);
+        }
+    }
+    void SetLane(u16 var, u32 lane, u64 value) noexcept {
+        if (var < regs.size() && lane < WaveLanes) {
+            regs[var].lanes[lane] = value;
+        }
+    }
+    [[nodiscard]] u64 GetLane(u16 var, u32 lane) const noexcept {
+        return (var < regs.size() && lane < WaveLanes) ? regs[var].lanes[lane] : 0;
+    }
 };
 
 class Interpreter {

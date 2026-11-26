@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/plan/motion_plan.h"
 
 #include <algorithm>
@@ -11,10 +12,10 @@ namespace GcnV2::Plan {
 
 namespace {
 
+using Ir::GcnReg;
 using Ir::MemKind;
 using Ir::Op;
 using Ir::ValueKind;
-using Ir::VarKind;
 
 constexpr u32 NoDistance = std::numeric_limits<u32>::max();
 
@@ -184,17 +185,17 @@ IndexTrace TraceIndexImpl(const Ir::Program& program, u32 value, u32 depth) {
         if (info.var == Ir::NoVar) {
             return {};
         }
-        const Ir::VarRef var = Ir::VariableOf(info.var);
-        if (var.kind == VarKind::Sgpr) {
+        if (GcnReg::IsSgpr(u16(info.var))) {
             return {IndexOrigin::Uniform, 0};
         }
-        if (var.kind != VarKind::Vgpr) {
+        if (!GcnReg::IsVgpr(u16(info.var))) {
             return {};
         }
-        if (var.index == 1 || var.index == 2 || var.index == 3) {
+        const u16 vindex = GcnReg::VgprIndex(u16(info.var));
+        if (vindex == 1 || vindex == 2 || vindex == 3) {
             return {IndexOrigin::Instance, 0};
         }
-        if (var.index == 0) {
+        if (vindex == 0) {
             return {IndexOrigin::Vertex, 0};
         }
         // The fetch shader writes the attributes over the prologue's v0..v3 (v2 SPIR-V

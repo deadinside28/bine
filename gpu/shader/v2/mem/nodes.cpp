@@ -3,6 +3,7 @@
 // bbport translator v2, step 4: appending typed memory nodes and defining their result words.
 #include <utility>
 
+#include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/ir/emitter.h"
 
 namespace GcnV2::Ir {
@@ -56,8 +57,8 @@ void Emitter::DefineMemoryWords(const GcnV2::Inst& inst, const GcnV2::InstOperan
         // `offset` stays the instruction's base offset; the planner adds 4*word for the
         // consecutive results of scalar/buffer loads.
         const u32 value = AddMemory(inst, word, args, Type::B32, scalar ? true : uniform_kind);
-        const VarKind kind = scalar ? VarKind::Sgpr : VarKind::Vgpr;
-        const u32 var = VariableId(kind, dst.code + i);
+        const u32 var = scalar ? GcnReg::Sgpr(u16(dst.code + i))
+                               : GcnReg::Vgpr(u16(dst.code + i));
         // EXEC masks a vector load's writeback like an ALU result: a lane outside the mask
         // keeps the register's previous value (a light colour loaded in a branch must not
         // reach the lanes that skipped it and kept the zero written before the branch).

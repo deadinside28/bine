@@ -9,8 +9,6 @@ namespace GcnV2::Cfg {
 
 namespace {
 
-using GcnV2::Inst;
-
 class Builder {
 public:
     /// `rotated_headers`: a conditional in a loop may take a guard's continuation as its merge

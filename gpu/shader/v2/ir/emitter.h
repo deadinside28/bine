@@ -16,6 +16,7 @@
 #include "shader/v2/cfg/dominators.h"
 #include "shader/v2/decode/isa.h"
 #include "shader/v2/ir/program.h"
+#include "shader/v2/ir/rename.h"
 
 namespace GcnV2::Cfg {
 struct ExecLiftInfo;
@@ -29,9 +30,8 @@ public:
             const Cfg::Dominators& dominators, Program& program,
             const Cfg::ExecLiftInfo* exec_lifts = nullptr)
         : insts{insts}, cfg{cfg}, dominators{dominators}, program{program},
-          exec_lifts{exec_lifts} {
-        entry_values.fill(NoValue);
-    }
+          exec_lifts{exec_lifts}, stacks(program.VarCount()),
+          entry_values(program.VarCount(), NoValue) {}
 
     /// Renames every reachable block in dominator-tree order and translates its instructions.
     void Run();
@@ -118,8 +118,8 @@ private:
     const Cfg::Dominators& dominators;
     Program& program;
     const Cfg::ExecLiftInfo* exec_lifts = nullptr;
-    std::array<std::vector<u32>, VarCount> stacks;
-    std::array<u32, VarCount> entry_values{};
+    std::vector<std::vector<u32>> stacks;
+    std::vector<u32> entry_values;
     std::vector<std::vector<u32>> dom_children;
     std::vector<std::pair<u32, u32>> changes; ///< variable -> stack size before a push
     Block* block = nullptr;

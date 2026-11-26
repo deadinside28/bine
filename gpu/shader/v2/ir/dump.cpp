@@ -19,7 +19,7 @@ std::string ValueText(const Program& program, u32 id) {
         text += "u";
     }
     if (info.var != NoVar) {
-        text += "(" + VariableName(info.var) + ")";
+        text += "(" + program.VarName(info.var) + ")";
     }
     return text;
 }
@@ -51,7 +51,7 @@ std::string Dump(const Program& program, u32 max_blocks) {
         out += line;
         for (const Phi& phi : block.phis) {
             std::snprintf(line, sizeof(line), "  phi %s = %s [", ValueText(program, phi.result).c_str(),
-                          VariableName(phi.var).c_str());
+                          program.VarName(phi.var).c_str());
             out += line;
             const auto incoming = program.Incoming(phi);
             for (u32 i = 0; i < incoming.size(); ++i) {

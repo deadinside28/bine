@@ -1,0 +1,27 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+#pragma once
+
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "common/types.h"
+
+namespace GcnV2 {
+
+/// Host-provided policy hooks so `gpu/shader/v2/` stays decoupled from game profiles
+/// and loader mod-registry symbols. Unset callbacks fall back to neutral defaults.
+struct ShaderHostCallbacks {
+    bool (*defer_lane_select)() = nullptr;
+    bool (*lane_regions)() = nullptr;
+    bool (*access_words)() = nullptr;
+    bool (*export_f16_direct)() = nullptr;
+    bool (*enumerate_mod_folders)(std::vector<std::string>& folders) = nullptr;
+    bool (*resolve_shader_alias)(std::string_view alias, std::string_view stage, u64& hash) = nullptr;
+};
+
+void SetShaderHostCallbacks(const ShaderHostCallbacks& callbacks);
+[[nodiscard]] const ShaderHostCallbacks& GetShaderHostCallbacks();
+
+} // namespace GcnV2
