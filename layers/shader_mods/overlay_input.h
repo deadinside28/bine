@@ -12,14 +12,24 @@
 //     `bine-mod-ctl overlay toggle` or by a test. The first poll records the file without
 //     applying it; later changes are read and executed one command per line.
 //
-// Polling is time-sliced (30 ms X11, 100 ms control file) so a closed menu costs a clock read per
-// present, not an X round trip.
+// Polling runs on a dedicated background thread (30 ms cadence) so vkQueuePresentKHR never
+// performs XQueryKeymap IPC round-trips or control-file stat/open syscalls; detected key edges are
+// queued in an atomic bitmask and drained on present.
 
 #pragma once
 
 namespace BineShaderMods::Overlay {
 
-/// Polls X11/control-file edges and applies them to the menu model. Safe to call on every present.
+using StatusWriter = void (*)();
+
+/// Registers the periodic status-file writer invoked by the background input/status thread.
+void SetStatusWriter(StatusWriter writer);
+
+/// Starts the background input/status thread (once) and drains any queued X11/toggle actions into
+/// the menu model. Performs zero syscalls and zero blocking IPC on the calling thread.
 void PollInput();
+
+/// Stops and joins the background input/status thread (safe to call multiple times).
+void ShutdownInput();
 
 } // namespace BineShaderMods::Overlay
