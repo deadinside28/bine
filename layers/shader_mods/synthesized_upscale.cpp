@@ -8,11 +8,13 @@
 #include "shader_roles.h"
 #include "layer_state.h"
 #include "implicit_profile.h"
+#include "overlay_model.h"
 
 #include <vector>
 #include <unordered_map>
 #include <string>
 #include <mutex>
+#include <shared_mutex>
 #include <map>
 #include <cstring>
 #include <cstdlib>
@@ -35,7 +37,7 @@ struct DeviceDrsTelemetry {
 };
 
 struct DrsTelemetryRegistry {
-    std::mutex mutex;
+    std::shared_mutex mutex;
     std::unordered_map<VkDevice, DeviceDrsTelemetry> per_device;
     DeviceDrsTelemetry fallback;
 };
@@ -67,7 +69,7 @@ void SetDrsUpscaledInFrame(bool active, uint64_t frame, VkDevice device) {
 }
 bool IsDrsUpscaledInFrame(uint64_t frame, VkDevice device) {
     DrsTelemetryRegistry& reg = GetDrsTelemetry();
-    std::scoped_lock guard{reg.mutex};
+    std::shared_lock guard{reg.mutex};
     if (device != VK_NULL_HANDLE) {
         const auto it = reg.per_device.find(device);
         if (it != reg.per_device.end()) {
@@ -94,7 +96,7 @@ void SetDrsPassesInFrame(uint32_t count, VkDevice device) {
 }
 uint32_t DrsPassesInFrame(VkDevice device) {
     DrsTelemetryRegistry& reg = GetDrsTelemetry();
-    std::scoped_lock guard{reg.mutex};
+    std::shared_lock guard{reg.mutex};
     if (device != VK_NULL_HANDLE) {
         const auto it = reg.per_device.find(device);
         if (it != reg.per_device.end()) {
@@ -305,7 +307,7 @@ const char* ScaleModeName(ScaleMode mode) {
 }
 
 float RenderScale() {
-    static const float scale = [] {
+    static const float configured = [] {
         const char* value = ProfileOrEnv("BINE_RENDER_SCALE", "render_scale");
         if (value == nullptr || value[0] == '\0') {
             return 0.0f;
@@ -319,7 +321,10 @@ float RenderScale() {
         }
         return parsed;
     }();
-    return scale;
+    // The Insert menu's preset is a live override; the profile value stays authoritative until the
+    // user changes it (overlay=0 or a closed menu keeps the configured value).
+    const float runtime = Overlay::RuntimeRenderScale();
+    return runtime > 0.0f ? runtime : configured;
 }
 
 uint32_t ScaledEven(uint32_t display_dim, float scale) {
@@ -348,7 +353,7 @@ bool ExplicitDisplayResolution(uint32_t* width, uint32_t* height) {
 }
 
 bool Active() {
-    static const bool active = [] {
+    static const bool configured = [] {
         if (GetScaleMode() != ScaleMode::kNativeSplit) {
             return true;
         }
@@ -362,7 +367,19 @@ bool Active() {
         return scenario != nullptr && (Equals(scenario, "synthesized") ||
                                        Equals(scenario, "synthesized_layer"));
     }();
-    return active;
+    // The Insert menu can turn the upscaler off/on without a restart. With the menu disabled the
+    // profile stays authoritative, and an untouched menu starts in the profile's mode (off when
+    // the profile configured no upscaler), so existing launches keep their behaviour.
+    if (Overlay::Enabled()) {
+        if (Overlay::Upscaler() != Overlay::UpscalerMode::kOff) {
+            return true;
+        }
+        // The menu starts in "off" for a profile that configured no frame-plugin upscaler. Its
+        // scale_mode (drs_viewport/swapchain_upscale) is a layer-owned upscaler and must keep
+        // working; only an explicit menu "off" turns the synthesized path off.
+        return !Overlay::UpscalerChoiceExplicit() && configured;
+    }
+    return configured;
 }
 
 bool UiBypass() {
@@ -1076,7 +1093,7 @@ struct UniformBinding {
 };
 
 struct Registry {
-    std::mutex mutex;
+    std::shared_mutex mutex;
     std::unordered_map<VkBuffer, BufferInfo> buffers;
     std::unordered_map<VkDeviceMemory, MemoryMap> maps;
     std::unordered_map<VkBuffer, std::vector<UpdateBytes>> updates;
@@ -1761,7 +1778,6 @@ void NoteUniformTemplate(VkDevice device, VkDescriptorSet set, uint32_t binding,
     std::vector<UniformBinding>& bindings = registry.sets[set];
     RemoveUniformRange(&bindings, binding, first, count);
     const unsigned char* base = static_cast<const unsigned char*>(data);
-    const bool uniform = flags.is_uniform;
     const bool storage_dynamic = flags.is_storage_dynamic;
     const bool dynamic = flags.is_dynamic;
     for (uint32_t element = 0; element < count; ++element) {
@@ -1852,7 +1868,7 @@ uint32_t DynamicDescriptorCount(VkDescriptorSet set) {
         return 0;
     }
     Registry& registry = GetRegistry();
-    std::scoped_lock guard{registry.mutex};
+    std::shared_lock guard{registry.mutex};
     const auto it = registry.sets.find(set);
     if (it == registry.sets.end()) {
         return 0;
@@ -1873,7 +1889,7 @@ void CollectUniforms(VkDevice device, const std::vector<VkDescriptorSet>& sets,
         return;
     }
     Registry& registry = GetRegistry();
-    std::scoped_lock guard{registry.mutex};
+    std::shared_lock guard{registry.mutex};
     for (size_t set_index = 0; set_index < sets.size(); ++set_index) {
         const auto it = registry.sets.find(sets[set_index]);
         if (it == registry.sets.end()) {

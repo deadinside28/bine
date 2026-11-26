@@ -641,9 +641,13 @@ bool Initialize(State* state) {
 const char* HostBackendPath(const State& state) {
     if (state.host != nullptr &&
         state.host->struct_size >= offsetof(BineFrameHostInfo, upscaler_backend) +
-                                      sizeof(state.host->upscaler_backend) &&
-        state.host->upscaler_backend != nullptr && state.host->upscaler_backend[0] != '\0') {
-        return state.host->upscaler_backend;
+                                      sizeof(state.host->upscaler_backend)) {
+        // The host resolves BINE_UPSCALER_BACKEND/profile itself. An empty string is the Insert
+        // menu's explicit "built-in temporal" choice and must not fall back to a stale
+        // environment value.
+        return state.host->upscaler_backend != nullptr && state.host->upscaler_backend[0] != '\0'
+                   ? state.host->upscaler_backend
+                   : nullptr;
     }
     const char* environment = std::getenv("BINE_UPSCALER_BACKEND");
     return environment != nullptr && environment[0] != '\0' ? environment : nullptr;

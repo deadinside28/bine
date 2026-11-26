@@ -26,6 +26,9 @@ enum class Reason {
 void NoteUnresolved(VkDevice device, Reason reason, uint32_t w, uint32_t h, VkFormat fmt);
 bool Vetoed(VkDevice device);
 void OnPresent(VkDevice device, bool upscaled, bool had_drs_scene);
+void OnSwapchainChanged(VkDevice device, uint32_t width, uint32_t height);
+void GetSummary(VkDevice device, bool* out_vetoed, uint32_t* out_veto_remaining,
+                uint32_t* out_next_duration, const char** out_reason);
 void ClearDevice(VkDevice device);
 
 } // namespace BineShaderMods::DrsViewport::Verdict

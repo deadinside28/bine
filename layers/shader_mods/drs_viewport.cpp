@@ -4,6 +4,8 @@
 // bine shader mods: `scale_mode=drs_viewport` public Vulkan hook facade (drs_viewport.h).
 
 #include "drs_viewport_internal.h"
+#include "drs_frame_verdict.h"
+#include "overlay_render.h"
 
 #include <algorithm>
 #include <cmath>
@@ -15,6 +17,58 @@ namespace BineShaderMods::DrsViewport {
 GlobalState& State() {
     static GlobalState state;
     return state;
+}
+
+namespace {
+
+struct DrsCmdTlsCache {
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    CommandState* ptr = nullptr;
+    uint64_t epoch = 0;
+};
+
+thread_local DrsCmdTlsCache tls_drs_cmd_cache;
+
+DrsCmdShard& ShardFor(GlobalState& state, VkCommandBuffer cmd) {
+    const size_t idx =
+        (reinterpret_cast<uintptr_t>(cmd) >> 4) * 0x9e3779b97f4a7c15ull >> 58;
+    return state.cmd_shards[idx];
+}
+
+void EraseCommandStateLocked(GlobalState& state, VkCommandBuffer cmd) {
+    DrsCmdShard& shard = ShardFor(state, cmd);
+    std::scoped_lock guard{shard.mutex};
+    if (shard.commands.erase(cmd) != 0) {
+        state.cmd_epoch.fetch_add(1, std::memory_order_acq_rel);
+    }
+}
+
+} // namespace
+
+CommandState* LockCommandState(GlobalState& state, VkCommandBuffer cmd,
+                               std::unique_lock<std::mutex>* guard, bool create_if_missing) {
+    DrsCmdShard& shard = ShardFor(state, cmd);
+    *guard = std::unique_lock<std::mutex>(shard.mutex);
+    uint64_t ep = state.cmd_epoch.load(std::memory_order_acquire);
+    if (tls_drs_cmd_cache.epoch == ep && tls_drs_cmd_cache.cmd == cmd &&
+        tls_drs_cmd_cache.ptr != nullptr) {
+        return tls_drs_cmd_cache.ptr;
+    }
+    const auto it = shard.commands.find(cmd);
+    if (it != shard.commands.end()) {
+        CommandState* ptr = it->second.get();
+        tls_drs_cmd_cache = DrsCmdTlsCache{cmd, ptr, ep};
+        return ptr;
+    }
+    if (!create_if_missing) {
+        return nullptr;
+    }
+    ep = state.cmd_epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+    auto cs = std::make_unique<CommandState>();
+    CommandState* ptr = cs.get();
+    shard.commands.emplace(cmd, std::move(cs));
+    tls_drs_cmd_cache = DrsCmdTlsCache{cmd, ptr, ep};
+    return ptr;
 }
 
 DeviceFrameState& FrameStateForLocked(GlobalState& state, VkDevice device) {
@@ -138,16 +192,20 @@ void ForgetImage(VkDevice /*device*/, VkImage image) {
             ds.last_drs_depth = Frames::FrameImage{};
         }
     }
-    for (auto& entry : state.commands) {
-        entry.second.drs_scaled_images.erase(image);
-        if (entry.second.last_drs_color.image == image) {
-            entry.second.last_drs_color = Frames::FrameImage{};
-        }
-        if (entry.second.last_drs_any_color.image == image) {
-            entry.second.last_drs_any_color = Frames::FrameImage{};
-        }
-        if (entry.second.last_drs_depth.image == image) {
-            entry.second.last_drs_depth = Frames::FrameImage{};
+    for (size_t i = 0; i < kDrsCmdShardCount; ++i) {
+        std::scoped_lock shard_guard{state.cmd_shards[i].mutex};
+        for (auto& entry : state.cmd_shards[i].commands) {
+            CommandState& cs = *entry.second;
+            cs.drs_scaled_images.erase(image);
+            if (cs.last_drs_color.image == image) {
+                cs.last_drs_color = Frames::FrameImage{};
+            }
+            if (cs.last_drs_any_color.image == image) {
+                cs.last_drs_any_color = Frames::FrameImage{};
+            }
+            if (cs.last_drs_depth.image == image) {
+                cs.last_drs_depth = Frames::FrameImage{};
+            }
         }
     }
 }
@@ -158,9 +216,6 @@ void ForgetImageView(VkImageView view) {
     }
     GlobalState& state = State();
     std::scoped_lock guard{state.mutex};
-    if (state.device_frames.empty() && state.commands.empty()) {
-        return;
-    }
     for (auto& [dev, ds] : state.device_frames) {
         if (ds.last_drs_color.view == view) {
             ds.last_drs_color.view = VK_NULL_HANDLE;
@@ -172,15 +227,19 @@ void ForgetImageView(VkImageView view) {
             ds.last_drs_depth.view = VK_NULL_HANDLE;
         }
     }
-    for (auto& entry : state.commands) {
-        if (entry.second.last_drs_color.view == view) {
-            entry.second.last_drs_color.view = VK_NULL_HANDLE;
-        }
-        if (entry.second.last_drs_any_color.view == view) {
-            entry.second.last_drs_any_color.view = VK_NULL_HANDLE;
-        }
-        if (entry.second.last_drs_depth.view == view) {
-            entry.second.last_drs_depth.view = VK_NULL_HANDLE;
+    for (size_t i = 0; i < kDrsCmdShardCount; ++i) {
+        std::scoped_lock shard_guard{state.cmd_shards[i].mutex};
+        for (auto& entry : state.cmd_shards[i].commands) {
+            CommandState& cs = *entry.second;
+            if (cs.last_drs_color.view == view) {
+                cs.last_drs_color.view = VK_NULL_HANDLE;
+            }
+            if (cs.last_drs_any_color.view == view) {
+                cs.last_drs_any_color.view = VK_NULL_HANDLE;
+            }
+            if (cs.last_drs_depth.view == view) {
+                cs.last_drs_depth.view = VK_NULL_HANDLE;
+            }
         }
     }
 }
@@ -268,42 +327,44 @@ void BeginCommandBuffer(VkCommandBuffer cmd) {
     const uint64_t cur_frame = Frames::CurrentFrame();
     DeviceFrameState& ds = FrameStateForLocked(state, dev);
     SyncFrameNumberLocked(ds, dev, cur_frame);
-    CommandState cs;
-    cs.device = dev;
+    auto cs = std::make_unique<CommandState>();
+    cs->device = dev;
     // If an earlier command buffer in the same frame recorded a 3D scene pass without yet reaching
     // the pre-UI upscaler boundary, inherit its pending scene state.
     if (ds.had_drs_scene_in_frame && !ds.upscaled_in_current_frame) {
-        cs.had_drs_scene = true;
-        cs.had_hdr = ds.had_hdr_in_frame;
-        cs.drs_passes = ds.drs_passes_in_frame;
-        cs.scene_display_w = ds.scene_display_w_in_frame;
-        cs.scene_display_h = ds.scene_display_h_in_frame;
-        cs.drs_scaled_images = ds.drs_scaled_images;
-        cs.last_drs_color = ds.last_drs_color;
-        cs.last_drs_any_color = ds.last_drs_any_color;
-        cs.last_drs_depth = ds.last_drs_depth;
-        cs.last_scene_uniforms = ds.last_scene_uniforms;
-        cs.last_scene_pass_mrt = ds.last_scene_pass_mrt_in_frame;
+        cs->had_drs_scene = true;
+        cs->ds_had_drs_scene_cached = true;
+        cs->had_hdr = ds.had_hdr_in_frame;
+        cs->drs_passes = ds.drs_passes_in_frame;
+        cs->scene_display_w = ds.scene_display_w_in_frame;
+        cs->scene_display_h = ds.scene_display_h_in_frame;
+        cs->drs_scaled_images = ds.drs_scaled_images;
+        cs->last_drs_color = ds.last_drs_color;
+        cs->last_drs_any_color = ds.last_drs_any_color;
+        cs->last_drs_depth = ds.last_drs_depth;
+        cs->last_scene_uniforms = ds.last_scene_uniforms;
+        cs->last_scene_pass_mrt = ds.last_scene_pass_mrt_in_frame;
     }
-    state.commands[cmd] = std::move(cs);
+    {
+        DrsCmdShard& shard = ShardFor(state, cmd);
+        std::scoped_lock shard_guard{shard.mutex};
+        state.cmd_epoch.fetch_add(1, std::memory_order_acq_rel);
+        shard.commands[cmd] = std::move(cs);
+    }
 }
 
 void ResetCommandBuffer(VkCommandBuffer cmd) {
     if (!Active()) {
         return;
     }
-    GlobalState& state = State();
-    std::scoped_lock guard{state.mutex};
-    state.commands.erase(cmd);
+    EraseCommandStateLocked(State(), cmd);
 }
 
 void ForgetCommandBuffer(VkCommandBuffer cmd) {
     if (!Active()) {
         return;
     }
-    GlobalState& state = State();
-    std::scoped_lock guard{state.mutex};
-    state.commands.erase(cmd);
+    EraseCommandStateLocked(State(), cmd);
 }
 
 void NoteCommandBuffers(VkCommandPool pool, uint32_t count, const VkCommandBuffer* buffers) {
@@ -311,11 +372,11 @@ void NoteCommandBuffers(VkCommandPool pool, uint32_t count, const VkCommandBuffe
         return;
     }
     GlobalState& state = State();
-    std::scoped_lock guard{state.mutex};
+    std::scoped_lock pool_guard{state.pool_mutex};
     std::unordered_set<VkCommandBuffer>& children = state.command_pool_buffers[pool];
     for (uint32_t i = 0; i < count; ++i) {
         children.insert(buffers[i]);
-        state.commands.erase(buffers[i]);
+        EraseCommandStateLocked(state, buffers[i]);
     }
 }
 
@@ -324,10 +385,10 @@ void ReleaseCommandBuffers(VkCommandPool pool, uint32_t count, const VkCommandBu
         return;
     }
     GlobalState& state = State();
-    std::scoped_lock guard{state.mutex};
+    std::scoped_lock pool_guard{state.pool_mutex};
     const auto it = state.command_pool_buffers.find(pool);
     for (uint32_t i = 0; i < count; ++i) {
-        state.commands.erase(buffers[i]);
+        EraseCommandStateLocked(state, buffers[i]);
         if (it != state.command_pool_buffers.end()) {
             it->second.erase(buffers[i]);
         }
@@ -342,13 +403,13 @@ void ResetCommandPool(VkCommandPool pool) {
         return;
     }
     GlobalState& state = State();
-    std::scoped_lock guard{state.mutex};
+    std::scoped_lock pool_guard{state.pool_mutex};
     const auto it = state.command_pool_buffers.find(pool);
     if (it == state.command_pool_buffers.end()) {
         return;
     }
     for (VkCommandBuffer cmd : it->second) {
-        state.commands.erase(cmd);
+        EraseCommandStateLocked(state, cmd);
     }
 }
 
@@ -357,13 +418,13 @@ void ForgetCommandPool(VkCommandPool pool) {
         return;
     }
     GlobalState& state = State();
-    std::scoped_lock guard{state.mutex};
+    std::scoped_lock pool_guard{state.pool_mutex};
     const auto it = state.command_pool_buffers.find(pool);
     if (it == state.command_pool_buffers.end()) {
         return;
     }
     for (VkCommandBuffer cmd : it->second) {
-        state.commands.erase(cmd);
+        EraseCommandStateLocked(state, cmd);
     }
     state.command_pool_buffers.erase(it);
 }
@@ -382,11 +443,10 @@ void NotePipelineBarrier(VkCommandBuffer cmd, uint32_t count,
         }
         if (barriers[i].image != VK_NULL_HANDLE &&
             barriers[i].newLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) {
-            // Preparing a swapchain image for present is end-of-frame evidence even when the game
-            // writes it with a copy/clear instead of a render pass.
-            const auto it = state.commands.find(cmd);
-            if (it != state.commands.end()) {
-                it->second.saw_swapchain_pass = true;
+            std::unique_lock<std::mutex> cmd_guard;
+            if (CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false);
+                cs != nullptr) {
+                cs->saw_swapchain_pass = true;
             }
         }
     }
@@ -405,9 +465,10 @@ void NotePipelineBarrier2(VkCommandBuffer cmd, const VkDependencyInfo* info) {
             state.image_layouts[b.image] = b.newLayout;
         }
         if (b.image != VK_NULL_HANDLE && b.newLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) {
-            const auto it = state.commands.find(cmd);
-            if (it != state.commands.end()) {
-                it->second.saw_swapchain_pass = true;
+            std::unique_lock<std::mutex> cmd_guard;
+            if (CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false);
+                cs != nullptr) {
+                cs->saw_swapchain_pass = true;
             }
         }
     }
@@ -512,19 +573,21 @@ void AfterBeginRenderPass(VkCommandBuffer cmd) {
     bool had_outside_bind = false;
     {
         GlobalState& state = State();
-        std::scoped_lock guard{state.mutex};
-        const auto cmd_it = state.commands.find(cmd);
-        if (cmd_it == state.commands.end()) {
+        std::shared_lock guard{state.mutex};
+        std::unique_lock<std::mutex> cmd_guard;
+        CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false);
+        if (cs == nullptr) {
             return;
         }
-        CommandState& cs = cmd_it->second;
-        if (cs.graphics_bound_outside_pass && cs.bound_graphics != VK_NULL_HANDLE) {
+        if (cs->graphics_bound_outside_pass && cs->bound_graphics != VK_NULL_HANDLE) {
             had_outside_bind = true;
-            cs.graphics_bound_outside_pass = false;
-            cs.vp_sc_dirty = true;
-            const auto pit = state.graphics_pipelines.find(cs.bound_graphics);
+            cs->graphics_bound_outside_pass = false;
+            cs->vp_sc_dirty = true;
+            const auto pit = state.graphics_pipelines.find(cs->bound_graphics);
             if (pit != state.graphics_pipelines.end()) {
-                if (cs.in_drs_pass) {
+                cs->bound_pipe_skip_non_drs =
+                    pit->second.is_ui || pit->second.is_depth_only || pit->second.is_shadow;
+                if (cs->in_drs_pass) {
                     // The per-mask shader variant is selected at the next draw, when the bound
                     // descriptors are known; the pass only needs the compressed viewport now.
                     to_bind = pit->second.drs_viewport_only != VK_NULL_HANDLE
@@ -533,10 +596,10 @@ void AfterBeginRenderPass(VkCommandBuffer cmd) {
                 } else {
                     to_bind = pit->second.original;
                 }
-                if (to_bind == cs.active_hw_graphics) {
+                if (to_bind == cs->active_hw_graphics) {
                     to_bind = VK_NULL_HANDLE;
                 } else {
-                    cs.active_hw_graphics = to_bind;
+                    cs->active_hw_graphics = to_bind;
                 }
             }
         }
@@ -557,14 +620,14 @@ void EndRenderPass(VkCommandBuffer cmd) {
     VkFramebuffer fb_handle = VK_NULL_HANDLE;
     {
         GlobalState& state = State();
-        std::scoped_lock guard{state.mutex};
-        const auto cmd_it = state.commands.find(cmd);
-        if (cmd_it != state.commands.end()) {
-            rp_handle = cmd_it->second.current_render_pass;
-            fb_handle = cmd_it->second.current_framebuffer;
-            EndPassCommonLocked(cmd_it->second);
-            cmd_it->second.current_render_pass = VK_NULL_HANDLE;
-            cmd_it->second.current_framebuffer = VK_NULL_HANDLE;
+        std::unique_lock<std::mutex> cmd_guard;
+        CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false);
+        if (cs != nullptr) {
+            rp_handle = cs->current_render_pass;
+            fb_handle = cs->current_framebuffer;
+            EndPassCommonLocked(*cs);
+            cs->current_render_pass = VK_NULL_HANDLE;
+            cs->current_framebuffer = VK_NULL_HANDLE;
         }
     }
     if (rp_handle != VK_NULL_HANDLE && fb_handle != VK_NULL_HANDLE) {
@@ -641,10 +704,10 @@ void EndRendering(VkCommandBuffer cmd) {
         return;
     }
     GlobalState& state = State();
-    std::scoped_lock guard{state.mutex};
-    const auto cmd_it = state.commands.find(cmd);
-    if (cmd_it != state.commands.end()) {
-        EndPassCommonLocked(cmd_it->second);
+    std::unique_lock<std::mutex> cmd_guard;
+    CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false);
+    if (cs != nullptr) {
+        EndPassCommonLocked(*cs);
     }
 }
 
@@ -653,28 +716,31 @@ VkPipeline OnBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipe
         return pipeline;
     }
     GlobalState& state = State();
-    std::scoped_lock guard{state.mutex};
-    auto& cs = state.commands[cmd];
+    std::shared_lock guard{state.mutex};
+    std::unique_lock<std::mutex> cmd_guard;
+    CommandState* cs = LockCommandState(state, cmd, &cmd_guard, true);
     if (point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
-        cs.bound_graphics = pipeline;
-        // A bind returns the base clone to the caller; the per-mask variant has to be selected
-        // again on the next draw, otherwise a rebind of the same pipeline would drop the UV
-        // rewrite while the cached mask (same pipeline, same descriptor generation) stays valid.
-        cs.mask_cache_valid = false;
-        cs.graphics_bound_outside_pass = !cs.in_pass;
-        cs.vp_sc_dirty = true;
+        cs->bound_graphics = pipeline;
+        cs->mask_cache_valid = false;
+        cs->graphics_bound_outside_pass = !cs->in_pass;
+        cs->vp_sc_dirty = true;
         const auto pit = state.graphics_pipelines.find(pipeline);
-        if (pit != state.graphics_pipelines.end() && cs.in_drs_pass) {
-            // Descriptor-dependent shader variants are chosen in BeforeDraw.
-            VkPipeline chosen = pit->second.drs_viewport_only != VK_NULL_HANDLE
-                                    ? pit->second.drs_viewport_only
-                                    : pipeline;
-            cs.active_hw_graphics = chosen;
-            return chosen;
+        if (pit != state.graphics_pipelines.end()) {
+            cs->bound_pipe_skip_non_drs =
+                pit->second.is_ui || pit->second.is_depth_only || pit->second.is_shadow;
+            if (cs->in_drs_pass) {
+                VkPipeline chosen = pit->second.drs_viewport_only != VK_NULL_HANDLE
+                                        ? pit->second.drs_viewport_only
+                                        : pit->second.original;
+                cs->active_hw_graphics = chosen;
+                return chosen;
+            }
+        } else {
+            cs->bound_pipe_skip_non_drs = false;
         }
-        cs.active_hw_graphics = pipeline;
+        cs->active_hw_graphics = pipeline;
     } else if (point == VK_PIPELINE_BIND_POINT_COMPUTE) {
-        cs.bound_compute = pipeline;
+        cs->bound_compute = pipeline;
     }
     return pipeline;
 }
@@ -692,16 +758,15 @@ void OnBindDescriptorSets(VkCommandBuffer cmd, VkPipelineBindPoint point) {
         return;
     }
     GlobalState& state = State();
-    std::scoped_lock guard{state.mutex};
-    const auto it = state.commands.find(cmd);
-    if (it == state.commands.end()) {
+    std::unique_lock<std::mutex> cmd_guard;
+    CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false);
+    if (cs == nullptr) {
         return;
     }
-    ++it->second.descriptor_generation;
-    it->second.mask_cache_valid = false;
-    if (it->second.in_drs_pass && it->second.pass_is_3d_scene) {
-        // A new descriptor set may add UBOs: re-query once at the next draw, then cache the result.
-        it->second.captured_pass_uniforms = false;
+    ++cs->descriptor_generation;
+    cs->mask_cache_valid = false;
+    if (cs->in_drs_pass && cs->pass_is_3d_scene) {
+        cs->captured_pass_uniforms = false;
     }
 }
 
@@ -716,33 +781,38 @@ void CmdSetViewport(VkCommandBuffer cmd, uint32_t first, uint32_t count,
     }
     bool in_drs = false;
     bool is_3d_scene = false;
+    bool need_resolve = false;
     uint32_t render_w = 0, render_h = 0, display_w = 0, display_h = 0;
     float scale_x = 1.0f, scale_y = 1.0f;
     {
         GlobalState& state = State();
-        std::scoped_lock guard{state.mutex};
-        auto& cs = state.commands[cmd];
-        if (cs.app_viewports.size() < first + count) {
-            cs.app_viewports.resize(first + count);
-            cs.app_viewport_set.resize(first + count, false);
+        std::unique_lock<std::mutex> cmd_guard;
+        CommandState* cs = LockCommandState(state, cmd, &cmd_guard, true);
+        if (cs->app_viewports.size() < first + count) {
+            cs->app_viewports.resize(first + count);
+            cs->app_viewport_set.resize(first + count, false);
         }
         for (uint32_t i = 0; i < count; ++i) {
-            cs.app_viewports[first + i] = viewports[i];
-            cs.app_viewport_set[first + i] = true;
+            cs->app_viewports[first + i] = viewports[i];
+            cs->app_viewport_set[first + i] = true;
         }
-        cs.vp_sc_dirty = false;
-        in_drs = cs.in_drs_pass;
-        is_3d_scene = cs.pass_is_3d_scene;
-        ResolveExtentsLocked(state, cs.pass_display_w, cs.pass_display_h, &render_w, &render_h,
-                             &display_w, &display_h, &scale_x, &scale_y);
-        if (cs.pass_display_w != 0 && cs.pass_display_h != 0 && cs.pass_render_w != 0 &&
-            cs.pass_render_h != 0) {
-            display_w = cs.pass_display_w;
-            display_h = cs.pass_display_h;
-            render_w = cs.pass_render_w;
-            render_h = cs.pass_render_h;
-            scale_x = static_cast<float>(render_w) / static_cast<float>(display_w);
-            scale_y = static_cast<float>(render_h) / static_cast<float>(display_h);
+        cs->vp_sc_dirty = false;
+        in_drs = cs->in_drs_pass;
+        is_3d_scene = cs->pass_is_3d_scene;
+        if (in_drs) {
+            if (cs->pass_display_w != 0 && cs->pass_display_h != 0 && cs->pass_render_w != 0 &&
+                cs->pass_render_h != 0) {
+                display_w = cs->pass_display_w;
+                display_h = cs->pass_display_h;
+                render_w = cs->pass_render_w;
+                render_h = cs->pass_render_h;
+                scale_x = static_cast<float>(render_w) / static_cast<float>(display_w);
+                scale_y = static_cast<float>(render_h) / static_cast<float>(display_h);
+            } else {
+                need_resolve = true;
+                display_w = cs->pass_display_w;
+                display_h = cs->pass_display_h;
+            }
         }
     }
     if (!in_drs) {
@@ -750,6 +820,12 @@ void CmdSetViewport(VkCommandBuffer cmd, uint32_t first, uint32_t count,
             d.cmd_set_viewport(cmd, first, count, viewports);
         }
         return;
+    }
+    if (need_resolve) {
+        GlobalState& state = State();
+        std::shared_lock guard{state.mutex};
+        ResolveExtentsLocked(state, display_w, display_h, &render_w, &render_h, &display_w,
+                             &display_h, &scale_x, &scale_y);
     }
     float jitter[2] = {0.0f, 0.0f};
     float prev_jitter[2] = {0.0f, 0.0f};
@@ -759,12 +835,18 @@ void CmdSetViewport(VkCommandBuffer cmd, uint32_t first, uint32_t count,
         FramePipeline::Synthesized::JitterPixels(Frames::CurrentFrame(), phases, jitter,
                                                  prev_jitter);
     }
-    std::vector<VkViewport> scaled(count);
+    VkViewport stack_scaled[16];
+    std::vector<VkViewport> heap_scaled;
+    VkViewport* scaled = stack_scaled;
+    if (count > 16) {
+        heap_scaled.resize(count);
+        scaled = heap_scaled.data();
+    }
     for (uint32_t i = 0; i < count; ++i) {
         scaled[i] = ScaleViewport(viewports[i], scale_x, scale_y, jitter[0], jitter[1]);
     }
     if (d.cmd_set_viewport != nullptr) {
-        d.cmd_set_viewport(cmd, first, count, scaled.data());
+        d.cmd_set_viewport(cmd, first, count, scaled);
     }
 }
 
@@ -778,32 +860,37 @@ void CmdSetScissor(VkCommandBuffer cmd, uint32_t first, uint32_t count,
         return;
     }
     bool in_drs = false;
+    bool need_resolve = false;
     uint32_t render_w = 0, render_h = 0, display_w = 0, display_h = 0;
     float scale_x = 1.0f, scale_y = 1.0f;
     {
         GlobalState& state = State();
-        std::scoped_lock guard{state.mutex};
-        auto& cs = state.commands[cmd];
-        if (cs.app_scissors.size() < first + count) {
-            cs.app_scissors.resize(first + count);
-            cs.app_scissor_set.resize(first + count, false);
+        std::unique_lock<std::mutex> cmd_guard;
+        CommandState* cs = LockCommandState(state, cmd, &cmd_guard, true);
+        if (cs->app_scissors.size() < first + count) {
+            cs->app_scissors.resize(first + count);
+            cs->app_scissor_set.resize(first + count, false);
         }
         for (uint32_t i = 0; i < count; ++i) {
-            cs.app_scissors[first + i] = scissors[i];
-            cs.app_scissor_set[first + i] = true;
+            cs->app_scissors[first + i] = scissors[i];
+            cs->app_scissor_set[first + i] = true;
         }
-        cs.vp_sc_dirty = false;
-        in_drs = cs.in_drs_pass;
-        ResolveExtentsLocked(state, cs.pass_display_w, cs.pass_display_h, &render_w, &render_h,
-                             &display_w, &display_h, &scale_x, &scale_y);
-        if (cs.pass_display_w != 0 && cs.pass_display_h != 0 && cs.pass_render_w != 0 &&
-            cs.pass_render_h != 0) {
-            display_w = cs.pass_display_w;
-            display_h = cs.pass_display_h;
-            render_w = cs.pass_render_w;
-            render_h = cs.pass_render_h;
-            scale_x = static_cast<float>(render_w) / static_cast<float>(display_w);
-            scale_y = static_cast<float>(render_h) / static_cast<float>(display_h);
+        cs->vp_sc_dirty = false;
+        in_drs = cs->in_drs_pass;
+        if (in_drs) {
+            if (cs->pass_display_w != 0 && cs->pass_display_h != 0 && cs->pass_render_w != 0 &&
+                cs->pass_render_h != 0) {
+                display_w = cs->pass_display_w;
+                display_h = cs->pass_display_h;
+                render_w = cs->pass_render_w;
+                render_h = cs->pass_render_h;
+                scale_x = static_cast<float>(render_w) / static_cast<float>(display_w);
+                scale_y = static_cast<float>(render_h) / static_cast<float>(display_h);
+            } else {
+                need_resolve = true;
+                display_w = cs->pass_display_w;
+                display_h = cs->pass_display_h;
+            }
         }
     }
     if (!in_drs) {
@@ -812,13 +899,25 @@ void CmdSetScissor(VkCommandBuffer cmd, uint32_t first, uint32_t count,
         }
         return;
     }
-    std::vector<VkRect2D> scaled(count);
+    if (need_resolve) {
+        GlobalState& state = State();
+        std::shared_lock guard{state.mutex};
+        ResolveExtentsLocked(state, display_w, display_h, &render_w, &render_h, &display_w,
+                             &display_h, &scale_x, &scale_y);
+    }
+    VkRect2D stack_scaled[16];
+    std::vector<VkRect2D> heap_scaled;
+    VkRect2D* scaled = stack_scaled;
+    if (count > 16) {
+        heap_scaled.resize(count);
+        scaled = heap_scaled.data();
+    }
     for (uint32_t i = 0; i < count; ++i) {
         scaled[i] =
             ScaleRect(scissors[i], scale_x, scale_y, render_w, render_h, display_w, display_h);
     }
     if (d.cmd_set_scissor != nullptr) {
-        d.cmd_set_scissor(cmd, first, count, scaled.data());
+        d.cmd_set_scissor(cmd, first, count, scaled);
     }
 }
 
@@ -834,27 +933,32 @@ void CmdSetViewportWithCount(VkCommandBuffer cmd, uint32_t count, const VkViewpo
     }
     bool in_drs = false;
     bool is_3d_scene = false;
+    bool need_resolve = false;
     uint32_t render_w = 0, render_h = 0, display_w = 0, display_h = 0;
     float scale_x = 1.0f, scale_y = 1.0f;
     {
         GlobalState& state = State();
-        std::scoped_lock guard{state.mutex};
-        auto& cs = state.commands[cmd];
-        cs.app_viewports_with_count.assign(viewports, viewports + count);
-        cs.viewport_with_count_ext = ext;
-        cs.vp_sc_dirty = false;
-        in_drs = cs.in_drs_pass;
-        is_3d_scene = cs.pass_is_3d_scene;
-        ResolveExtentsLocked(state, cs.pass_display_w, cs.pass_display_h, &render_w, &render_h,
-                             &display_w, &display_h, &scale_x, &scale_y);
-        if (cs.pass_display_w != 0 && cs.pass_display_h != 0 && cs.pass_render_w != 0 &&
-            cs.pass_render_h != 0) {
-            display_w = cs.pass_display_w;
-            display_h = cs.pass_display_h;
-            render_w = cs.pass_render_w;
-            render_h = cs.pass_render_h;
-            scale_x = static_cast<float>(render_w) / static_cast<float>(display_w);
-            scale_y = static_cast<float>(render_h) / static_cast<float>(display_h);
+        std::unique_lock<std::mutex> cmd_guard;
+        CommandState* cs = LockCommandState(state, cmd, &cmd_guard, true);
+        cs->app_viewports_with_count.assign(viewports, viewports + count);
+        cs->viewport_with_count_ext = ext;
+        cs->vp_sc_dirty = false;
+        in_drs = cs->in_drs_pass;
+        is_3d_scene = cs->pass_is_3d_scene;
+        if (in_drs) {
+            if (cs->pass_display_w != 0 && cs->pass_display_h != 0 && cs->pass_render_w != 0 &&
+                cs->pass_render_h != 0) {
+                display_w = cs->pass_display_w;
+                display_h = cs->pass_display_h;
+                render_w = cs->pass_render_w;
+                render_h = cs->pass_render_h;
+                scale_x = static_cast<float>(render_w) / static_cast<float>(display_w);
+                scale_y = static_cast<float>(render_h) / static_cast<float>(display_h);
+            } else {
+                need_resolve = true;
+                display_w = cs->pass_display_w;
+                display_h = cs->pass_display_h;
+            }
         }
     }
     if (!in_drs) {
@@ -862,6 +966,12 @@ void CmdSetViewportWithCount(VkCommandBuffer cmd, uint32_t count, const VkViewpo
             fn(cmd, count, viewports);
         }
         return;
+    }
+    if (need_resolve) {
+        GlobalState& state = State();
+        std::shared_lock guard{state.mutex};
+        ResolveExtentsLocked(state, display_w, display_h, &render_w, &render_h, &display_w,
+                             &display_h, &scale_x, &scale_y);
     }
     float jitter[2] = {0.0f, 0.0f};
     float prev_jitter[2] = {0.0f, 0.0f};
@@ -871,12 +981,18 @@ void CmdSetViewportWithCount(VkCommandBuffer cmd, uint32_t count, const VkViewpo
         FramePipeline::Synthesized::JitterPixels(Frames::CurrentFrame(), phases, jitter,
                                                  prev_jitter);
     }
-    std::vector<VkViewport> scaled(count);
+    VkViewport stack_scaled[16];
+    std::vector<VkViewport> heap_scaled;
+    VkViewport* scaled = stack_scaled;
+    if (count > 16) {
+        heap_scaled.resize(count);
+        scaled = heap_scaled.data();
+    }
     for (uint32_t i = 0; i < count; ++i) {
         scaled[i] = ScaleViewport(viewports[i], scale_x, scale_y, jitter[0], jitter[1]);
     }
     if (fn != nullptr) {
-        fn(cmd, count, scaled.data());
+        fn(cmd, count, scaled);
     }
 }
 
@@ -891,26 +1007,31 @@ void CmdSetScissorWithCount(VkCommandBuffer cmd, uint32_t count, const VkRect2D*
         return;
     }
     bool in_drs = false;
+    bool need_resolve = false;
     uint32_t render_w = 0, render_h = 0, display_w = 0, display_h = 0;
     float scale_x = 1.0f, scale_y = 1.0f;
     {
         GlobalState& state = State();
-        std::scoped_lock guard{state.mutex};
-        auto& cs = state.commands[cmd];
-        cs.app_scissors_with_count.assign(scissors, scissors + count);
-        cs.scissor_with_count_ext = ext;
-        cs.vp_sc_dirty = false;
-        in_drs = cs.in_drs_pass;
-        ResolveExtentsLocked(state, cs.pass_display_w, cs.pass_display_h, &render_w, &render_h,
-                             &display_w, &display_h, &scale_x, &scale_y);
-        if (cs.pass_display_w != 0 && cs.pass_display_h != 0 && cs.pass_render_w != 0 &&
-            cs.pass_render_h != 0) {
-            display_w = cs.pass_display_w;
-            display_h = cs.pass_display_h;
-            render_w = cs.pass_render_w;
-            render_h = cs.pass_render_h;
-            scale_x = static_cast<float>(render_w) / static_cast<float>(display_w);
-            scale_y = static_cast<float>(render_h) / static_cast<float>(display_h);
+        std::unique_lock<std::mutex> cmd_guard;
+        CommandState* cs = LockCommandState(state, cmd, &cmd_guard, true);
+        cs->app_scissors_with_count.assign(scissors, scissors + count);
+        cs->scissor_with_count_ext = ext;
+        cs->vp_sc_dirty = false;
+        in_drs = cs->in_drs_pass;
+        if (in_drs) {
+            if (cs->pass_display_w != 0 && cs->pass_display_h != 0 && cs->pass_render_w != 0 &&
+                cs->pass_render_h != 0) {
+                display_w = cs->pass_display_w;
+                display_h = cs->pass_display_h;
+                render_w = cs->pass_render_w;
+                render_h = cs->pass_render_h;
+                scale_x = static_cast<float>(render_w) / static_cast<float>(display_w);
+                scale_y = static_cast<float>(render_h) / static_cast<float>(display_h);
+            } else {
+                need_resolve = true;
+                display_w = cs->pass_display_w;
+                display_h = cs->pass_display_h;
+            }
         }
     }
     if (!in_drs) {
@@ -919,13 +1040,25 @@ void CmdSetScissorWithCount(VkCommandBuffer cmd, uint32_t count, const VkRect2D*
         }
         return;
     }
-    std::vector<VkRect2D> scaled(count);
+    if (need_resolve) {
+        GlobalState& state = State();
+        std::shared_lock guard{state.mutex};
+        ResolveExtentsLocked(state, display_w, display_h, &render_w, &render_h, &display_w,
+                             &display_h, &scale_x, &scale_y);
+    }
+    VkRect2D stack_scaled[16];
+    std::vector<VkRect2D> heap_scaled;
+    VkRect2D* scaled = stack_scaled;
+    if (count > 16) {
+        heap_scaled.resize(count);
+        scaled = heap_scaled.data();
+    }
     for (uint32_t i = 0; i < count; ++i) {
         scaled[i] =
             ScaleRect(scissors[i], scale_x, scale_y, render_w, render_h, display_w, display_h);
     }
     if (fn != nullptr) {
-        fn(cmd, count, scaled.data());
+        fn(cmd, count, scaled);
     }
 }
 
@@ -938,47 +1071,25 @@ void BeforeDraw(VkCommandBuffer cmd) {
     bool apply_vp_sc = false;
     {
         GlobalState& state = State();
-        std::scoped_lock guard{state.mutex};
-        const auto cmd_it = state.commands.find(cmd);
-        if (cmd_it == state.commands.end()) {
+        std::unique_lock<std::mutex> cmd_guard;
+        CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false);
+        if (cs == nullptr || Verdict::Vetoed(cs->device)) {
             return;
         }
-        const CommandState& cs = cmd_it->second;
-        apply_vp_sc = cs.vp_sc_dirty;
-        if (cs.bound_graphics == VK_NULL_HANDLE) {
-            if (apply_vp_sc) {
-                ApplyActiveViewportScissor(cmd);
-            }
-            return;
-        }
-        const auto pit = state.graphics_pipelines.find(cs.bound_graphics);
-        if (pit == state.graphics_pipelines.end()) {
-            if (apply_vp_sc) {
-                ApplyActiveViewportScissor(cmd);
-            }
-            return;
-        }
-        const GraphicsPipelineRecord& rec = pit->second;
-        if (cs.in_drs_pass) {
-            // One QueryBoundResources per descriptor binding in a 3D pass is enough: a
-            // push-constant-only pass has no UBOs, and querying every draw is pure CPU cost.
-            if (cs.pass_is_3d_scene && !cs.captured_pass_uniforms) {
-                need_uniforms = true;
-            }
-            need_sampled = !cs.mask_cache_valid ||
-                           cs.mask_cache_pipeline != cs.bound_graphics ||
-                           cs.mask_cache_generation != cs.descriptor_generation;
-        } else if (!rec.is_ui && !rec.is_depth_only && !rec.is_shadow) {
-            // A pass that is not compressed itself (bloom, AO, outline, a display-sized post-FX)
-            // still reads the compressed scene. Query once per bind state instead of per draw.
-            const DeviceFrameState* ds =
-                cs.device != VK_NULL_HANDLE ? &FrameStateForLocked(state, cs.device) : nullptr;
-            const bool had_drs_scene =
-                cs.had_drs_scene || (ds != nullptr && ds->had_drs_scene_in_frame);
-            if (had_drs_scene) {
-                need_sampled = !cs.mask_cache_valid ||
-                               cs.mask_cache_pipeline != cs.bound_graphics ||
-                               cs.mask_cache_generation != cs.descriptor_generation;
+        apply_vp_sc = cs->vp_sc_dirty;
+        if (cs->bound_graphics != VK_NULL_HANDLE) {
+            if (cs->in_drs_pass) {
+                if (cs->pass_is_3d_scene && !cs->captured_pass_uniforms) {
+                    need_uniforms = true;
+                }
+                need_sampled = !cs->mask_cache_valid ||
+                               cs->mask_cache_pipeline != cs->bound_graphics ||
+                               cs->mask_cache_generation != cs->descriptor_generation;
+            } else if (!cs->bound_pipe_skip_non_drs &&
+                       (cs->had_drs_scene || cs->ds_had_drs_scene_cached)) {
+                need_sampled = !cs->mask_cache_valid ||
+                               cs->mask_cache_pipeline != cs->bound_graphics ||
+                               cs->mask_cache_generation != cs->descriptor_generation;
             }
         }
     }
@@ -1003,20 +1114,18 @@ void BeforeDraw(VkCommandBuffer cmd) {
     {
         GlobalState& state = State();
         std::scoped_lock guard{state.mutex};
-        const auto cmd_it = state.commands.find(cmd);
-        if (cmd_it != state.commands.end()) {
-            CommandState& cs = cmd_it->second;
-            if (cs.in_drs_pass && cs.pass_is_3d_scene) {
-                // Cache the pass uniforms after the first query, even when the pass binds none
-                // (push-constant-only passes must not query on every draw).
-                cs.captured_pass_uniforms = true;
+        std::unique_lock<std::mutex> cmd_guard;
+        CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false);
+        if (cs != nullptr) {
+            if (cs->in_drs_pass && cs->pass_is_3d_scene) {
+                cs->captured_pass_uniforms = true;
                 if (!bound_uniforms.empty()) {
-                    if (cs.last_scene_uniforms.empty()) {
-                        cs.last_scene_uniforms = bound_uniforms;
+                    if (cs->last_scene_uniforms.empty()) {
+                        cs->last_scene_uniforms = bound_uniforms;
                     } else {
                         for (const Frames::FrameUniform& u : bound_uniforms) {
                             bool replaced = false;
-                            for (Frames::FrameUniform& existing : cs.last_scene_uniforms) {
+                            for (Frames::FrameUniform& existing : cs->last_scene_uniforms) {
                                 if (existing.set == u.set && existing.binding == u.binding) {
                                     existing = u;
                                     replaced = true;
@@ -1024,44 +1133,42 @@ void BeforeDraw(VkCommandBuffer cmd) {
                                 }
                             }
                             if (!replaced) {
-                                cs.last_scene_uniforms.push_back(u);
+                                cs->last_scene_uniforms.push_back(u);
                             }
                         }
                     }
-                    if (cs.device != VK_NULL_HANDLE) {
-                        FrameStateForLocked(state, cs.device).last_scene_uniforms =
-                            cs.last_scene_uniforms;
+                    if (cs->device != VK_NULL_HANDLE) {
+                        FrameStateForLocked(state, cs->device).last_scene_uniforms =
+                            cs->last_scene_uniforms;
                     }
                 }
             }
-            if (need_sampled && cs.bound_graphics != VK_NULL_HANDLE) {
+            if (need_sampled && cs->bound_graphics != VK_NULL_HANDLE) {
                 const DeviceFrameState* ds =
-                    cs.device != VK_NULL_HANDLE ? &FrameStateForLocked(state, cs.device) : nullptr;
-                bool all_bindings_fallback = BuildDrsBindingMask(cs, ds, sampled, &mask);
+                    cs->device != VK_NULL_HANDLE ? &FrameStateForLocked(state, cs->device)
+                                                 : nullptr;
+                bool all_bindings_fallback = BuildDrsBindingMask(*cs, ds, sampled, &mask);
                 if (!all_bindings_fallback && mask.empty() && sampled.empty()) {
-                    // The shader declares a sampled image but the recorder saw no image binding
-                    // at all. Leaving 2D samples unscaled avoids corrupting LUTs, color ramps, and
-                    // material textures by reading only their [0..scale] top-left corner.
-                    const auto pit = state.graphics_pipelines.find(cs.bound_graphics);
+                    const auto pit = state.graphics_pipelines.find(cs->bound_graphics);
                     const bool had_drs_scene =
-                        cs.in_drs_pass || cs.had_drs_scene ||
+                        cs->in_drs_pass || cs->had_drs_scene ||
                         (ds != nullptr && ds->had_drs_scene_in_frame);
                     const bool already_upscaled =
-                        cs.upscaled_in_cmd ||
+                        cs->upscaled_in_cmd ||
                         (ds != nullptr && ds->upscaled_in_current_frame &&
                          ds->upscaled_frame == ds->current_frame);
                     if (pit != state.graphics_pipelines.end() && had_drs_scene &&
                         pit->second.has_sampled_image_bindings) {
                         const size_t drs_imgs =
-                            cs.drs_scaled_images.size() +
+                            cs->drs_scaled_images.size() +
                             (ds != nullptr ? ds->drs_scaled_images.size() : 0);
                         LogAllBindingsFallbackOnce(
                             cmd, sampled.size(), drs_imgs, mask.keys.size(),
                             static_cast<uint32_t>(pit->second.stage_code.size()),
                             pit->second.libraries.size(), pit->second.has_fragment_stage);
-                        if (!cs.in_drs_pass && !already_upscaled) {
-                            Verdict::NoteUnresolved(cs.device, Verdict::Reason::BlindConsumer,
-                                                    cs.pass_display_w, cs.pass_display_h,
+                        if (!cs->in_drs_pass && !already_upscaled) {
+                            Verdict::NoteUnresolved(cs->device, Verdict::Reason::BlindConsumer,
+                                                    cs->pass_display_w, cs->pass_display_h,
                                                     VK_FORMAT_UNDEFINED);
                         }
                     }
@@ -1069,69 +1176,63 @@ void BeforeDraw(VkCommandBuffer cmd) {
                 if (all_bindings_fallback) {
                     mask.keys.assign(1, kAllBindingsMaskKey);
                 }
-                cs.mask_cache_valid = true;
-                cs.mask_cache_pipeline = cs.bound_graphics;
-                cs.mask_cache_generation = cs.descriptor_generation;
-                cs.mask_cache = mask;
-                const auto pit = state.graphics_pipelines.find(cs.bound_graphics);
+                cs->mask_cache_valid = true;
+                cs->mask_cache_pipeline = cs->bound_graphics;
+                cs->mask_cache_generation = cs->descriptor_generation;
+                cs->mask_cache = mask;
+                const auto pit = state.graphics_pipelines.find(cs->bound_graphics);
                 if (pit != state.graphics_pipelines.end() && !mask.empty()) {
-                    mask_pipeline = cs.bound_graphics;
-                    mask_scaled_viewport = cs.in_drs_pass;
+                    mask_pipeline = cs->bound_graphics;
+                    mask_scaled_viewport = cs->in_drs_pass;
                 }
             }
-            apply_vp_sc = cs.vp_sc_dirty;
+            apply_vp_sc = cs->vp_sc_dirty;
         }
     }
 
     if (mask_pipeline != VK_NULL_HANDLE) {
-        const VkPipeline variant = GetOrCreateMaskedGraphicsVariant(
-            mask_pipeline, mask, mask_scaled_viewport);
+        const VkPipeline variant =
+            GetOrCreateMaskedGraphicsVariant(mask_pipeline, mask, mask_scaled_viewport);
         if (variant != VK_NULL_HANDLE) {
             GlobalState& state = State();
-            std::scoped_lock guard{state.mutex};
-            const auto cmd_it = state.commands.find(cmd);
-            if (cmd_it != state.commands.end()) {
-                CommandState& cs = cmd_it->second;
-                if (variant != cs.active_hw_graphics) {
-                    cs.active_hw_graphics = variant;
-                    cs.vp_sc_dirty = true;
+            std::unique_lock<std::mutex> cmd_guard;
+            CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false);
+            if (cs != nullptr) {
+                if (variant != cs->active_hw_graphics) {
+                    cs->active_hw_graphics = variant;
+                    cs->vp_sc_dirty = true;
                     rebind = variant;
                 }
-                apply_vp_sc = cs.vp_sc_dirty;
+                apply_vp_sc = cs->vp_sc_dirty;
             }
         } else {
-            // No rewrite is needed for this draw (for example every DRS sample uses a
-            // gl_FragCoord-derived coordinate). Fall through to the base-pipeline restore so a
-            // variant compiled for an earlier descriptor mask is not left bound.
             mask_pipeline = VK_NULL_HANDLE;
         }
     }
     if (rebind == VK_NULL_HANDLE && mask_pipeline == VK_NULL_HANDLE) {
-        // No mask variant: fall back to the compressed-viewport clone inside a DRS pass.
         GlobalState& state = State();
-        std::scoped_lock guard{state.mutex};
-        const auto cmd_it = state.commands.find(cmd);
-        if (cmd_it != state.commands.end()) {
-            CommandState& cs = cmd_it->second;
-            const auto pit = state.graphics_pipelines.find(cs.bound_graphics);
-            if (cs.in_drs_pass && pit != state.graphics_pipelines.end()) {
+        std::shared_lock guard{state.mutex};
+        std::unique_lock<std::mutex> cmd_guard;
+        CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false);
+        if (cs != nullptr) {
+            const auto pit = state.graphics_pipelines.find(cs->bound_graphics);
+            if (cs->in_drs_pass && pit != state.graphics_pipelines.end()) {
                 const VkPipeline desired = pit->second.drs_viewport_only != VK_NULL_HANDLE
                                                ? pit->second.drs_viewport_only
                                                : pit->second.original;
-                if (desired != VK_NULL_HANDLE && desired != cs.active_hw_graphics) {
-                    cs.active_hw_graphics = desired;
-                    cs.vp_sc_dirty = true;
+                if (desired != VK_NULL_HANDLE && desired != cs->active_hw_graphics) {
+                    cs->active_hw_graphics = desired;
+                    cs->vp_sc_dirty = true;
                     rebind = desired;
                 }
-            } else if (!cs.in_drs_pass && pit != state.graphics_pipelines.end() &&
-                       cs.active_hw_graphics != pit->second.original &&
+            } else if (!cs->in_drs_pass && pit != state.graphics_pipelines.end() &&
+                       cs->active_hw_graphics != pit->second.original &&
                        pit->second.original != VK_NULL_HANDLE) {
-                // Leaving the DRS pass must restore the game's pipeline, not keep a clone.
-                cs.active_hw_graphics = pit->second.original;
-                cs.vp_sc_dirty = true;
+                cs->active_hw_graphics = pit->second.original;
+                cs->vp_sc_dirty = true;
                 rebind = pit->second.original;
             }
-            apply_vp_sc = cs.vp_sc_dirty;
+            apply_vp_sc = cs->vp_sc_dirty;
         }
     }
     if (rebind != VK_NULL_HANDLE && Device(cmd).cmd_bind_pipeline != nullptr) {
@@ -1146,6 +1247,14 @@ bool AdjustDispatch(VkCommandBuffer cmd, uint32_t* group_x, uint32_t* group_y,
                     uint32_t* /*group_z*/) {
     if (!Active() || group_x == nullptr || group_y == nullptr) {
         return false;
+    }
+    {
+        GlobalState& state = State();
+        std::unique_lock<std::mutex> cmd_guard;
+        if (CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false);
+            cs != nullptr && (cs->in_pass || cs->upscaled_in_cmd || Verdict::Vetoed(cs->device))) {
+            return false;
+        }
     }
     std::vector<Frames::FrameImage> sampled;
     std::vector<Frames::FrameImage> storage;
@@ -1162,7 +1271,8 @@ bool AdjustDispatch(VkCommandBuffer cmd, uint32_t* group_x, uint32_t* group_y,
     {
         GlobalState& state = State();
         std::scoped_lock guard{state.mutex};
-        auto& cs = state.commands[cmd];
+        std::unique_lock<std::mutex> cmd_guard;
+        CommandState& cs = *LockCommandState(state, cmd, &cmd_guard, true);
         if (cs.device == VK_NULL_HANDLE) {
             cs.device = Device(cmd).device;
         }
@@ -1170,6 +1280,7 @@ bool AdjustDispatch(VkCommandBuffer cmd, uint32_t* group_x, uint32_t* group_y,
         const uint64_t cur_frame = Frames::CurrentFrame();
         DeviceFrameState& ds = FrameStateForLocked(state, device);
         SyncFrameNumberLocked(ds, device, cur_frame);
+        cs.ds_had_drs_scene_cached = ds.had_drs_scene_in_frame;
         cs.had_pass_or_dispatch = true;
         const bool already_upscaled =
             cs.upscaled_in_cmd || (ds.upscaled_in_current_frame && ds.upscaled_frame == cur_frame);
@@ -1228,8 +1339,6 @@ bool AdjustDispatch(VkCommandBuffer cmd, uint32_t* group_x, uint32_t* group_y,
             }
             compute_mask_pipeline = cs.bound_compute;
         }
-        // Same conservative fallback as BeforeDraw: a screen-sized dispatch whose shader samples
-        // an image, in a frame with a DRS scene, but with no attributed descriptors at all.
         bool untracked_sampling_dispatch = false;
         if (!touches_drs_image && sampled.empty() && had_drs_scene &&
             cs.bound_compute != VK_NULL_HANDLE) {
@@ -1296,9 +1405,6 @@ bool AdjustDispatch(VkCommandBuffer cmd, uint32_t* group_x, uint32_t* group_y,
                     }
                     cs.last_drs_any_color = img;
                     ds.last_drs_any_color = img;
-                    // Only guess GENERAL when the application never recorded a barrier for this
-                    // image; overwriting a tracked layout would make the pre-UI barrier lie about
-                    // oldLayout.
                     const auto layout_it = state.image_layouts.find(img.image);
                     if (layout_it == state.image_layouts.end() ||
                         layout_it->second == VK_IMAGE_LAYOUT_UNDEFINED) {
@@ -1335,10 +1441,10 @@ void AfterDispatch(VkCommandBuffer cmd, bool was_drs) {
     VkPipeline orig = VK_NULL_HANDLE;
     {
         GlobalState& state = State();
-        std::scoped_lock guard{state.mutex};
-        const auto it = state.commands.find(cmd);
-        if (it != state.commands.end()) {
-            orig = it->second.bound_compute;
+        std::unique_lock<std::mutex> cmd_guard;
+        if (const CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false);
+            cs != nullptr) {
+            orig = cs->bound_compute;
         }
     }
     if (orig != VK_NULL_HANDLE && Device(cmd).cmd_bind_pipeline != nullptr) {
@@ -1349,11 +1455,12 @@ void AfterDispatch(VkCommandBuffer cmd, bool was_drs) {
 namespace {
 
 void MergeSubmittedCommandStateLocked(GlobalState& state, VkCommandBuffer cmd, bool* out_any_work) {
-    const auto it = state.commands.find(cmd);
-    if (it == state.commands.end()) {
+    std::unique_lock<std::mutex> cmd_guard;
+    const CommandState* cs_ptr = LockCommandState(state, cmd, &cmd_guard, false);
+    if (cs_ptr == nullptr) {
         return;
     }
-    const CommandState& cs = it->second;
+    const CommandState& cs = *cs_ptr;
     if (!cs.had_pass_or_dispatch) {
         return;
     }
@@ -1448,29 +1555,81 @@ void OnPresent(VkDevice device) {
     if (!Active()) {
         return;
     }
-    GlobalState& state = State();
-    std::scoped_lock guard{state.mutex};
-    const uint64_t presented_frame = Frames::CurrentFrame();
-    bool called_for_device = false;
-    for (auto& [dev, ds] : state.device_frames) {
-        // A present on one device must not clear another device's unfinished frame.
-        if (device != VK_NULL_HANDLE && dev != device) {
-            continue;
+    VkDevice report_device = device;
+    bool upscaled_this_frame = false;
+    uint32_t drs_passes = 0;
+    uint32_t display_w = 0;
+    uint32_t display_h = 0;
+    uint32_t render_w = 0;
+    uint32_t render_h = 0;
+    {
+        GlobalState& state = State();
+        std::scoped_lock guard{state.mutex};
+        const uint64_t presented_frame = Frames::CurrentFrame();
+        bool called_for_device = false;
+        display_w = state.last_swapchain_w;
+        display_h = state.last_swapchain_h;
+        for (auto& [dev, ds] : state.device_frames) {
+            // A present on one device must not clear another device's unfinished frame.
+            if (device != VK_NULL_HANDLE && dev != device) {
+                continue;
+            }
+            if (report_device == VK_NULL_HANDLE) {
+                report_device = dev;
+            }
+            // A device that already started recording frame N+1 before this present keeps its early
+            // state; resetting it here would mix full-res and scaled-res targets in that frame.
+            if (ds.early_next_frame_active && ds.current_frame == presented_frame + 1) {
+                continue;
+            }
+            upscaled_this_frame |= ds.upscaled_in_current_frame;
+            drs_passes += ds.drs_passes_in_frame;
+            if (display_w == 0 && ds.scene_display_w_in_frame != 0) {
+                display_w = ds.scene_display_w_in_frame;
+                display_h = ds.scene_display_h_in_frame;
+            }
+            Verdict::OnPresent(dev, ds.upscaled_in_current_frame, ds.had_drs_scene_in_frame);
+            if (dev == device) {
+                called_for_device = true;
+            }
+            ResetDeviceFrameStateLocked(ds, dev);
         }
-        // A device that already started recording frame N+1 before this present keeps its early
-        // state; resetting it here would mix full-res and scaled-res targets in that frame.
-        if (ds.early_next_frame_active && ds.current_frame == presented_frame + 1) {
-            continue;
+        if (device != VK_NULL_HANDLE && !called_for_device) {
+            Verdict::OnPresent(device, false, false);
         }
-        Verdict::OnPresent(dev, ds.upscaled_in_current_frame, ds.had_drs_scene_in_frame);
-        if (dev == device) {
-            called_for_device = true;
+        if (display_w != 0 && display_h != 0) {
+            float sx = 1.0f;
+            float sy = 1.0f;
+            ResolveExtentsLocked(state, display_w, display_h, &render_w, &render_h, &display_w,
+                                 &display_h, &sx, &sy);
         }
-        ResetDeviceFrameStateLocked(ds, dev);
     }
-    if (device != VK_NULL_HANDLE && !called_for_device) {
-        Verdict::OnPresent(device, false, false);
+    bool vetoed = false;
+    uint32_t veto_remaining = 0;
+    const char* veto_reason = nullptr;
+    if (report_device != VK_NULL_HANDLE) {
+        Verdict::GetSummary(report_device, &vetoed, &veto_remaining, nullptr, &veto_reason);
     }
+    Overlay::NoteDrsStatus(true, vetoed, veto_remaining, veto_reason, drs_passes,
+                           PatchedShaderCount(), upscaled_this_frame);
+    if (render_w != 0 && render_h != 0 && display_w != 0 && display_h != 0) {
+        Overlay::NoteExtents(render_w, render_h, display_w, display_h);
+    }
+}
+
+void NoteSwapchain(VkDevice device, uint32_t width, uint32_t height) {
+    if (!Active() || device == VK_NULL_HANDLE) {
+        return;
+    }
+    {
+        GlobalState& state = State();
+        std::scoped_lock guard{state.mutex};
+        if (width != 0 && height != 0) {
+            state.last_swapchain_w = width;
+            state.last_swapchain_h = height;
+        }
+    }
+    Verdict::OnSwapchainChanged(device, width, height);
 }
 
 void ForgetDevice(VkDevice device) {
@@ -1542,22 +1701,39 @@ void ForgetDevice(VkDevice device) {
                 ++it;
             }
         }
-        for (auto it = state.commands.begin(); it != state.commands.end();) {
-            if (it->second.device == device) {
-                for (auto& p : state.command_pool_buffers) {
-                    p.second.erase(it->first);
+        for (size_t i = 0; i < kDrsCmdShardCount; ++i) {
+            std::vector<VkCommandBuffer> erased;
+            {
+                std::scoped_lock shard_guard{state.cmd_shards[i].mutex};
+                for (auto it = state.cmd_shards[i].commands.begin();
+                     it != state.cmd_shards[i].commands.end();) {
+                    if (it->second->device == device) {
+                        erased.push_back(it->first);
+                        state.cmd_epoch.fetch_add(1, std::memory_order_acq_rel);
+                        it = state.cmd_shards[i].commands.erase(it);
+                    } else {
+                        ++it;
+                    }
                 }
-                it = state.commands.erase(it);
-            } else {
-                ++it;
+            }
+            if (!erased.empty()) {
+                std::scoped_lock pool_guard{state.pool_mutex};
+                for (VkCommandBuffer c : erased) {
+                    for (auto& p : state.command_pool_buffers) {
+                        p.second.erase(c);
+                    }
+                }
             }
         }
-        for (auto it = state.command_pool_buffers.begin();
-             it != state.command_pool_buffers.end();) {
-            if (it->second.empty()) {
-                it = state.command_pool_buffers.erase(it);
-            } else {
-                ++it;
+        {
+            std::scoped_lock pool_guard{state.pool_mutex};
+            for (auto it = state.command_pool_buffers.begin();
+                 it != state.command_pool_buffers.end();) {
+                if (it->second.empty()) {
+                    it = state.command_pool_buffers.erase(it);
+                } else {
+                    ++it;
+                }
             }
         }
         for (auto it = state.images.begin(); it != state.images.end();) {
@@ -1595,8 +1771,17 @@ void Reset() {
     state.drs_module_cache.clear();
     state.graphics_pipelines.clear();
     state.compute_pipelines.clear();
-    state.commands.clear();
-    state.command_pool_buffers.clear();
+    for (size_t i = 0; i < kDrsCmdShardCount; ++i) {
+        std::scoped_lock shard_guard{state.cmd_shards[i].mutex};
+        if (!state.cmd_shards[i].commands.empty()) {
+            state.cmd_epoch.fetch_add(1, std::memory_order_acq_rel);
+            state.cmd_shards[i].commands.clear();
+        }
+    }
+    {
+        std::scoped_lock pool_guard{state.pool_mutex};
+        state.command_pool_buffers.clear();
+    }
     state.image_layouts.clear();
     state.device_frames.clear();
     state.largest_color_w = 0;

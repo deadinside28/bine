@@ -24,7 +24,7 @@ bool HideDescriptorBufferEnabled() {
         return false;
     }
     const char* env = std::getenv("BINE_DRS_HIDE_DESCRIPTOR_BUFFER");
-    return env != nullptr && std::strcmp(env, "1") == 0;
+    return env == nullptr || std::strcmp(env, "0") != 0;
 }
 
 } // namespace

@@ -106,6 +106,7 @@ void AfterDispatch(VkCommandBuffer cmd, bool was_drs);
 void OnQueueSubmit(uint32_t count, const VkSubmitInfo* submits);
 void OnQueueSubmit2(uint32_t count, const VkSubmitInfo2* submits);
 void OnPresent(VkDevice device);
+void NoteSwapchain(VkDevice device, uint32_t width, uint32_t height);
 
 void ForgetDevice(VkDevice device);
 void Reset();
