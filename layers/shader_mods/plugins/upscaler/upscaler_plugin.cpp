@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -1412,7 +1413,21 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
         push.p2[0] += 8.0f;
     }
     push.p2[1] = spatial_only ? 0.0f : 0.9f;
-    push.p2[2] = 1.0f;
+    // Pre-UI RCAS strength: BINE_UPSCALER_RCAS overrides (0 disables); otherwise use inputs.sharpness
+    // if positive, or default to 0.35 when upscaling so 3D scenes stay crisp without touching UI.
+    float rcas_strength = (render_width < output_width) ? 0.35f : 0.0f;
+    if (inputs.sharpness > 0.0f) {
+        rcas_strength = std::clamp(inputs.sharpness, 0.0f, 1.0f);
+    }
+    if (const char* rcas_env = std::getenv("BINE_UPSCALER_RCAS");
+        rcas_env != nullptr && rcas_env[0] != '\0') {
+        char* end = nullptr;
+        const float parsed = std::strtof(rcas_env, &end);
+        if (end != rcas_env) {
+            rcas_strength = std::clamp(parsed, 0.0f, 1.0f);
+        }
+    }
+    push.p2[2] = rcas_strength;
     push.p2[3] = (inputs.flags & BINE_FRAME_DISPATCH_JITTER_IN_NDC) != 0u ? 1.0f : 0.0f;
     push.p3[0] = use_game_motion ? inputs.mv_scale_x : 1.0f;
     push.p3[1] = use_game_motion ? inputs.mv_scale_y : 1.0f;
