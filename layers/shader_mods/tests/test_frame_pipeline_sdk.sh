@@ -128,6 +128,10 @@ nix-shell -p gcc vulkan-headers --run "
     gcc -std=c11 -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=all \
         -I'$here/../../../include' '$work/c11_check.c' -o '$work/c11_check_ubsan' && \
         '$work/c11_check_ubsan' && \
+    gcc -std=c99 -pedantic -Wall -Wextra -Werror -I'$here/../../../include' -fsyntax-only -x c \
+        '$here/../../../include/bine/frame_plugin.h' && \
+    g++ -std=c++20 -Wall -Wextra -Werror -I'$here/../../../include' -fsyntax-only -x c++ \
+        '$here/../../../include/bine/frame_plugin.h' && \
     g++ -std=c++20 -Wall -Wextra -Werror -I'$here/../../../include' -fsyntax-only -x c++ \
         '$here/../../../include/bine/frame_pipeline_sdk.h'"
 

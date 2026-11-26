@@ -22,7 +22,12 @@ patches.json
 mods.last
 # Never in the repository: game files, SDKs, AMD / NVIDIA binaries and models
 /game_files/
-/sdk/
+/sdk/*
+!/sdk/CMakeLists.txt
+!/sdk/BineSdkConfig.cmake.in
+!/sdk/bine-sdk.pc.in
+!/sdk/tests/
+!/sdk/tools/
 *.dll
 fsr4_411/
 fsr4_shaders/

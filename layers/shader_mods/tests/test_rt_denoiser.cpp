@@ -25,7 +25,7 @@
 
 #include <vulkan/vulkan.h>
 
-#include "bine/frame_pipeline_sdk.h"
+#include "bine/frame_plugin.h"
 
 namespace {
 
@@ -627,34 +627,33 @@ std::vector<uint16_t> UniformNormals(uint32_t width, uint32_t height) {
 }
 
 int RunDirect(Context& context, const char* plugin_path) {
-    using GetPlugin = const bine_frame_plugin_v1_t* (*)();
     void* handle = dlopen(plugin_path, RTLD_NOW | RTLD_LOCAL);
     if (handle == nullptr) {
         return FailMessage(std::string("dlopen: ") + (dlerror() != nullptr ? dlerror() : "?"));
     }
-    GetPlugin get_plugin = reinterpret_cast<GetPlugin>(dlsym(handle, BINE_FRAME_PLUGIN_ENTRY_POINT));
+    BineFramePluginGetVtableFn get_plugin = reinterpret_cast<BineFramePluginGetVtableFn>(
+        reinterpret_cast<void (*)()>(dlsym(handle, BINE_FRAME_PLUGIN_ENTRY_POINT)));
     if (get_plugin == nullptr) {
         dlclose(handle);
-        return FailMessage("bine_frame_plugin_get_v1 not found");
+        return FailMessage("BineFramePluginGetVtable not found");
     }
-    const bine_frame_plugin_v1_t* plugin = get_plugin();
+    const BineFramePluginVtable* plugin = get_plugin();
     if (plugin == nullptr || plugin->query_caps == nullptr || plugin->init == nullptr ||
-        plugin->evaluate == nullptr) {
+        plugin->dispatch_denoiser == nullptr) {
         dlclose(handle);
         return FailMessage("plugin interface is incomplete");
     }
-    bine_frame_plugin_caps_t caps;
-    caps.struct_size = sizeof(caps);
-    caps.abi_version = BINE_FRAME_PIPELINE_SDK_VERSION;
-    if (plugin->query_caps(&caps) != VK_SUCCESS || (caps.roles & BINE_FRAME_ROLE_DENOISER) == 0 ||
+    BineFramePluginCaps caps;
+    bine_frame_plugin_caps_vtable_init(&caps);
+    if (plugin->query_caps(&caps) != static_cast<int32_t>(VK_SUCCESS) ||
+        (caps.roles & BINE_FRAME_ROLE_RT_DENOISER) == 0 ||
         (caps.required_channels & bine_frame_channel_bit(BINE_FRAME_CHANNEL_NORMALS_ROUGHNESS)) ==
             0) {
         dlclose(handle);
         return FailMessage("plugin caps do not claim the denoiser role and normals_roughness");
     }
-    bine_frame_host_v1_t host{};
-    host.struct_size = sizeof(host);
-    host.abi_version = BINE_FRAME_PIPELINE_SDK_VERSION;
+    BineFrameHostInfo host;
+    bine_frame_host_info_init(&host);
     host.instance = context.instance;
     host.physical_device = context.physical;
     host.device = context.device;
@@ -663,7 +662,7 @@ int RunDirect(Context& context, const char* plugin_path) {
     host.get_instance_proc_addr = &vkGetInstanceProcAddr;
     host.get_device_proc_addr = &vkGetDeviceProcAddr;
     void* user = nullptr;
-    if (plugin->init(&host, &user) != VK_SUCCESS) {
+    if (plugin->init(&host, &user) != static_cast<int32_t>(VK_SUCCESS)) {
         dlclose(handle);
         return FailMessage("plugin init failed");
     }
@@ -693,42 +692,41 @@ int RunDirect(Context& context, const char* plugin_path) {
     std::vector<uint16_t> normals_half = UniformNormals(32, 32);
     std::vector<uint16_t> motion_half(32 * 32 * 2, FloatToHalf(0.0f));
 
-    auto make_contract = [&](VkImageLayout output_layout, bool camera_cut, bool with_normals) {
-        bine_frame_contract_t contract;
-        bine_frame_contract_init(&contract);
-        contract.active_role = BINE_FRAME_ROLE_DENOISER;
-        contract.render_width = 32;
-        contract.render_height = 32;
-        contract.mv_scale[0] = 1.0f;
-        contract.mv_scale[1] = 1.0f;
+    auto make_desc = [&](VkCommandBuffer cmd, VkImageLayout output_layout, bool camera_cut,
+                         bool with_normals) {
+        BineRtDenoiserDispatchDesc desc;
+        bine_rt_denoiser_dispatch_desc_init(&desc);
+        desc.command_buffer = cmd;
+        desc.tier = BINE_INPUT_TIER_NATIVE_UPSCALER;
+        desc.inputs.signal_kind = BINE_RT_SIGNAL_DIFFUSE;
+        desc.inputs.width = 32;
+        desc.inputs.height = 32;
+        desc.inputs.mv_scale_x = 1.0f;
+        desc.inputs.mv_scale_y = 1.0f;
         if (camera_cut) {
-            contract.flags |= BINE_FRAME_FLAG_CAMERA_CUT;
+            desc.inputs.flags |= BINE_FRAME_DISPATCH_CAMERA_CUT;
         }
-        auto fill = [&](bine_frame_image_slot_t* slot, const Image& image,
+        auto fill = [&](BineFrameImage* slot, const Image& image,
                         VkImageLayout layout, uint32_t flags) {
             slot->image = image.image;
             slot->view = image.view;
-            slot->format = image.format;
+            slot->format = static_cast<uint32_t>(image.format);
             slot->width = image.width;
             slot->height = image.height;
-            slot->layout_before = layout;
-            slot->layout_after = layout;
-            slot->quality = BINE_CHANNEL_EXACT;
+            slot->layout_before = static_cast<uint32_t>(layout);
+            slot->layout_after = static_cast<uint32_t>(layout);
+            slot->quality = BINE_CHANNEL_QUALITY_EXACT;
             slot->slot_flags = flags;
         };
-        fill(bine_frame_contract_channel(&contract, BINE_FRAME_CHANNEL_NOISY_DIFFUSE), color,
-             color.layout, BINE_FRAME_SLOT_READ);
-        fill(bine_frame_contract_channel(&contract, BINE_FRAME_CHANNEL_DEPTH), depth,
-             depth.layout, BINE_FRAME_SLOT_READ);
+        fill(&desc.inputs.noisy_signal, color, color.layout, BINE_FRAME_IMAGE_READ);
+        fill(&desc.inputs.depth, depth, depth.layout, BINE_FRAME_IMAGE_READ);
         if (with_normals) {
-            fill(bine_frame_contract_channel(&contract, BINE_FRAME_CHANNEL_NORMALS_ROUGHNESS),
-                 normals, normals.layout, BINE_FRAME_SLOT_READ);
+            fill(&desc.inputs.guide_normal_roughness, normals, normals.layout,
+                 BINE_FRAME_IMAGE_READ);
         }
-        fill(bine_frame_contract_channel(&contract, BINE_FRAME_CHANNEL_MOTION_VECTORS), motion,
-             motion.layout, BINE_FRAME_SLOT_READ);
-        fill(bine_frame_contract_channel(&contract, BINE_FRAME_CHANNEL_DENOISED_OUTPUT), output,
-             output_layout, BINE_FRAME_SLOT_WRITE);
-        return contract;
+        fill(&desc.inputs.motion_vectors, motion, motion.layout, BINE_FRAME_IMAGE_READ);
+        fill(&desc.denoised_out, output, output_layout, BINE_FRAME_IMAGE_WRITE);
+        return desc;
     };
 
     auto upload_inputs = [&](float value) {
@@ -776,10 +774,10 @@ int RunDirect(Context& context, const char* plugin_path) {
                            {0.9f, true, "camera-cut-b"}, {0.9f, false, "after-cut-b"}};
     for (const Step& step : steps) {
         upload_inputs(step.value);
-        bine_frame_contract_t contract =
-            make_contract(output.layout, step.camera_cut, true);
         BeginCommand(context);
-        const bine_frame_eval_status_t status = plugin->evaluate(user, context.cmd, &contract);
+        BineRtDenoiserDispatchDesc desc =
+            make_desc(context.cmd, output.layout, step.camera_cut, true);
+        const BineFrameEvalStatus status = plugin->dispatch_denoiser(user, &desc);
         if (status != BINE_FRAME_EVAL_EXECUTED) {
             SubmitAndWait(context);
             dlclose(handle);
@@ -809,10 +807,10 @@ int RunDirect(Context& context, const char* plugin_path) {
 
     // Missing normals_roughness: the plugin must decline before recording anything.
     upload_inputs(0.9f);
-    bine_frame_contract_t fallback = make_contract(VK_IMAGE_LAYOUT_GENERAL, false, false);
     BeginCommand(context);
-    const bine_frame_eval_status_t fallback_status =
-        plugin->evaluate(user, context.cmd, &fallback);
+    BineRtDenoiserDispatchDesc fallback = make_desc(context.cmd, VK_IMAGE_LAYOUT_GENERAL, false, false);
+    const BineFrameEvalStatus fallback_status =
+        plugin->dispatch_denoiser(user, &fallback);
     if (fallback_status != BINE_FRAME_EVAL_FALLBACK_NATIVE) {
         SubmitAndWait(context);
         dlclose(handle);
