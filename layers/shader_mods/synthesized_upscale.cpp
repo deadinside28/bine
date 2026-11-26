@@ -5,21 +5,21 @@
 
 #include "synthesized_upscale.h"
 
-#include <algorithm>
-#include <atomic>
-#include <cmath>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <map>
-#include <mutex>
-#include <string>
-#include <unordered_map>
-#include <vector>
-
-#include "implicit_profile.h"
-#include "layer_state.h"
 #include "shader_roles.h"
+#include "layer_state.h"
+#include "implicit_profile.h"
+
+#include <vector>
+#include <unordered_map>
+#include <string>
+#include <mutex>
+#include <map>
+#include <cstring>
+#include <cstdlib>
+#include <cstdio>
+#include <cmath>
+#include <atomic>
+#include <algorithm>
 
 namespace BineShaderMods::FramePipeline::Synthesized {
 
@@ -1332,47 +1332,49 @@ bool LooksView(const float m[16]) {
 }
 
 bool Invert(const float in[16], float out[16]) {
-    float inverse[16];
-    inverse[0] = in[5] * in[10] * in[15] - in[5] * in[11] * in[14] - in[9] * in[6] * in[15] +
-                 in[9] * in[7] * in[14] + in[13] * in[6] * in[11] - in[13] * in[7] * in[10];
-    inverse[4] = -in[4] * in[10] * in[15] + in[4] * in[11] * in[14] + in[8] * in[6] * in[15] -
-                 in[8] * in[7] * in[14] - in[12] * in[6] * in[11] + in[12] * in[7] * in[10];
-    inverse[8] = in[4] * in[9] * in[15] - in[4] * in[11] * in[13] - in[8] * in[5] * in[15] +
-                 in[8] * in[7] * in[13] + in[12] * in[5] * in[11] - in[12] * in[7] * in[9];
-    inverse[12] = -in[4] * in[9] * in[14] + in[4] * in[10] * in[13] + in[8] * in[5] * in[14] -
-                  in[8] * in[6] * in[13] - in[12] * in[5] * in[10] + in[12] * in[6] * in[9];
-    inverse[1] = -in[1] * in[10] * in[15] + in[1] * in[11] * in[14] + in[9] * in[2] * in[15] -
-                 in[9] * in[3] * in[14] - in[13] * in[2] * in[11] + in[13] * in[3] * in[10];
-    inverse[5] = in[0] * in[10] * in[15] - in[0] * in[11] * in[14] - in[8] * in[2] * in[15] +
-                 in[8] * in[3] * in[14] + in[12] * in[2] * in[11] - in[12] * in[3] * in[10];
-    inverse[9] = -in[0] * in[9] * in[15] + in[0] * in[11] * in[13] + in[8] * in[1] * in[15] -
-                 in[8] * in[3] * in[13] - in[12] * in[1] * in[11] + in[12] * in[3] * in[9];
-    inverse[13] = in[0] * in[9] * in[14] - in[0] * in[10] * in[13] - in[8] * in[1] * in[14] +
-                  in[8] * in[2] * in[13] + in[12] * in[1] * in[10] - in[12] * in[2] * in[9];
-    inverse[2] = in[1] * in[6] * in[15] - in[1] * in[7] * in[14] - in[5] * in[2] * in[15] +
-                 in[5] * in[3] * in[14] + in[13] * in[2] * in[7] - in[13] * in[3] * in[6];
-    inverse[6] = -in[0] * in[6] * in[15] + in[0] * in[7] * in[14] + in[4] * in[2] * in[15] -
-                 in[4] * in[3] * in[14] - in[12] * in[2] * in[7] + in[12] * in[3] * in[6];
-    inverse[10] = in[0] * in[5] * in[15] - in[0] * in[7] * in[13] - in[4] * in[1] * in[15] +
-                  in[4] * in[3] * in[13] + in[12] * in[1] * in[7] - in[12] * in[3] * in[5];
-    inverse[14] = -in[0] * in[5] * in[14] + in[0] * in[6] * in[13] + in[4] * in[1] * in[14] -
-                  in[4] * in[2] * in[13] - in[12] * in[1] * in[6] + in[12] * in[2] * in[5];
-    inverse[3] = -in[1] * in[6] * in[11] + in[1] * in[7] * in[10] + in[5] * in[2] * in[11] -
-                 in[5] * in[3] * in[10] - in[9] * in[2] * in[7] + in[9] * in[3] * in[6];
-    inverse[7] = in[0] * in[6] * in[11] - in[0] * in[7] * in[10] - in[4] * in[2] * in[11] +
-                 in[4] * in[3] * in[10] + in[8] * in[2] * in[7] - in[8] * in[3] * in[6];
-    inverse[11] = -in[0] * in[5] * in[11] + in[0] * in[7] * in[9] + in[4] * in[1] * in[11] -
-                  in[4] * in[3] * in[9] - in[8] * in[1] * in[7] + in[8] * in[3] * in[5];
-    inverse[15] = in[0] * in[5] * in[10] - in[0] * in[6] * in[9] - in[4] * in[1] * in[10] +
-                  in[4] * in[2] * in[9] + in[8] * in[1] * in[6] - in[8] * in[2] * in[5];
-    const float determinant = in[0] * inverse[0] + in[1] * inverse[4] + in[2] * inverse[8] +
-                              in[3] * inverse[12];
-    if (std::fabs(determinant) < 1e-12f) {
-        return false;
+    double aug[4][8]{};
+    for (int col = 0; col < 4; ++col) {
+        for (int row = 0; row < 4; ++row) {
+            aug[row][col] = static_cast<double>(in[col * 4 + row]);
+        }
+        aug[col][col + 4] = 1.0;
     }
-    const float scale = 1.0f / determinant;
-    for (uint32_t i = 0; i < 16; ++i) {
-        out[i] = inverse[i] * scale;
+    for (int col = 0; col < 4; ++col) {
+        int pivot = col;
+        double best = std::abs(aug[col][col]);
+        for (int row = col + 1; row < 4; ++row) {
+            const double val = std::abs(aug[row][col]);
+            if (val > best) {
+                best = val;
+                pivot = row;
+            }
+        }
+        if (best < 1e-12) {
+            return false;
+        }
+        if (pivot != col) {
+            for (int k = 0; k < 8; ++k) {
+                std::swap(aug[col][k], aug[pivot][k]);
+            }
+        }
+        const double inv_diag = 1.0 / aug[col][col];
+        for (int k = 0; k < 8; ++k) {
+            aug[col][k] *= inv_diag;
+        }
+        for (int row = 0; row < 4; ++row) {
+            if (row == col) {
+                continue;
+            }
+            const double factor = aug[row][col];
+            for (int k = 0; k < 8; ++k) {
+                aug[row][k] -= factor * aug[col][k];
+            }
+        }
+    }
+    for (int col = 0; col < 4; ++col) {
+        for (int row = 0; row < 4; ++row) {
+            out[col * 4 + row] = static_cast<float>(aug[row][col + 4]);
+        }
     }
     return true;
 }
@@ -1681,6 +1683,29 @@ void NoteCmdUpdateBuffer(VkDevice device, VkBuffer buffer, VkDeviceSize offset, 
     updates.push_back(std::move(update));
 }
 
+struct DescriptorKindFlags {
+    bool is_uniform = false;
+    bool is_storage_dynamic = false;
+    bool is_dynamic = false;
+};
+
+DescriptorKindFlags ClassifyUniformDescriptor(VkDescriptorType kind) {
+    DescriptorKindFlags out;
+    out.is_storage_dynamic = (kind == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC);
+    out.is_uniform = (kind == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+                      kind == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC);
+    out.is_dynamic = out.is_storage_dynamic || (kind == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC);
+    return out;
+}
+
+void ClearOrDropUniformSlot(Registry& registry, VkDescriptorSet set, uint32_t binding,
+                            uint32_t first, uint32_t count) {
+    const auto it = registry.sets.find(set);
+    if (it != registry.sets.end()) {
+        RemoveUniformRange(&it->second, binding, first, count);
+    }
+}
+
 void NoteDescriptorWrites(VkDevice device, uint32_t count, const VkWriteDescriptorSet* writes) {
     if (!Active() || writes == nullptr || count == 0) {
         return;
@@ -1689,71 +1714,56 @@ void NoteDescriptorWrites(VkDevice device, uint32_t count, const VkWriteDescript
     std::scoped_lock guard{registry.mutex};
     for (uint32_t i = 0; i < count; ++i) {
         const VkWriteDescriptorSet& write = writes[i];
-        const bool uniform = write.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
-                             write.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
-        const bool storage_dynamic =
-            write.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
         if (write.dstSet == VK_NULL_HANDLE) {
             continue;
         }
-        if (!uniform && !storage_dynamic) {
-            // A different descriptor type overwrites the slots: a stale uniform/dynamic entry
-            // must not survive it (it would skew DynamicDescriptorCount and pDynamicOffsets).
-            const auto existing = registry.sets.find(write.dstSet);
-            if (existing != registry.sets.end()) {
-                RemoveUniformRange(&existing->second, write.dstBinding, write.dstArrayElement,
+        const DescriptorKindFlags flags = ClassifyUniformDescriptor(write.descriptorType);
+        if (!flags.is_uniform && !flags.is_storage_dynamic) {
+            ClearOrDropUniformSlot(registry, write.dstSet, write.dstBinding, write.dstArrayElement,
                                    write.descriptorCount);
-            }
             continue;
         }
-        const bool dynamic =
-            write.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC || storage_dynamic;
         std::vector<UniformBinding>& bindings = registry.sets[write.dstSet];
         RemoveUniformRange(&bindings, write.dstBinding, write.dstArrayElement,
                            write.descriptorCount);
         for (uint32_t element = 0; element < write.descriptorCount; ++element) {
-            VkBuffer buffer = VK_NULL_HANDLE;
-            VkDeviceSize offset = 0;
-            VkDeviceSize range = 0;
-            if (!storage_dynamic && write.pBufferInfo != nullptr) {
+            VkBuffer buf = VK_NULL_HANDLE;
+            VkDeviceSize off = 0;
+            VkDeviceSize rng = 0;
+            if (!flags.is_storage_dynamic && write.pBufferInfo != nullptr) {
                 const VkDescriptorBufferInfo& info = write.pBufferInfo[element];
-                buffer = info.buffer;
-                offset = info.offset;
-                range = info.range;
+                buf = info.buffer;
+                off = info.offset;
+                rng = info.range;
             }
-            if (buffer == VK_NULL_HANDLE && !dynamic) {
+            if (buf == VK_NULL_HANDLE && !flags.is_dynamic) {
                 continue;
             }
-            // A dynamic binding consumes a dynamic offset even when the layer could not read its
-            // buffer info; the placeholder keeps offset attribution correct and is not collected.
-            UpsertUniform(&bindings,
-                          UniformBinding{write.dstBinding, write.dstArrayElement + element, buffer,
-                                         offset, range, dynamic, storage_dynamic, device});
+            UpsertUniform(&bindings, UniformBinding{write.dstBinding, write.dstArrayElement + element,
+                                                    buf, off, rng, flags.is_dynamic,
+                                                    flags.is_storage_dynamic, device});
         }
     }
 }
 
 void NoteUniformTemplate(VkDevice device, VkDescriptorSet set, uint32_t binding, uint32_t first,
                          uint32_t count, VkDescriptorType type, const void* data, size_t stride) {
-    const bool uniform =
-        type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
-    const bool storage_dynamic = type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
     if (!Active() || set == VK_NULL_HANDLE || count == 0) {
         return;
     }
-    const bool dynamic = type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC || storage_dynamic;
+    const DescriptorKindFlags flags = ClassifyUniformDescriptor(type);
     Registry& registry = GetRegistry();
     std::scoped_lock guard{registry.mutex};
-    if (!uniform && !storage_dynamic) {
-        const auto existing = registry.sets.find(set);
-        if (existing != registry.sets.end()) {
-            RemoveUniformRange(&existing->second, binding, first, count);
-        }
+    if (!flags.is_uniform && !flags.is_storage_dynamic) {
+        ClearOrDropUniformSlot(registry, set, binding, first, count);
         return;
     }
     std::vector<UniformBinding>& bindings = registry.sets[set];
     RemoveUniformRange(&bindings, binding, first, count);
     const unsigned char* base = static_cast<const unsigned char*>(data);
+    const bool uniform = flags.is_uniform;
+    const bool storage_dynamic = flags.is_storage_dynamic;
+    const bool dynamic = flags.is_dynamic;
     for (uint32_t element = 0; element < count; ++element) {
         VkBuffer buffer = VK_NULL_HANDLE;
         VkDeviceSize offset = 0;

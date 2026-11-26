@@ -9,26 +9,26 @@
 //
 // The summary goes to stdout; the module lines go to CATALOG.jsonl.
 
-#include <algorithm>
-#include <cctype>
-#include <cinttypes>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <filesystem>
-#include <fstream>
-#include <map>
-#include <set>
-#include <string>
-#include <unordered_set>
-#include <utility>
-#include <vector>
-
 #include <xxhash.h>
 
-#include "shader_json.h"
-#include "shader_roles.h"
 #include "spirv_info.h"
+#include "shader_roles.h"
+#include "shader_json.h"
+
+#include <vector>
+#include <utility>
+#include <unordered_set>
+#include <string>
+#include <set>
+#include <map>
+#include <fstream>
+#include <filesystem>
+#include <cstring>
+#include <cstdlib>
+#include <cstdio>
+#include <cinttypes>
+#include <cctype>
+#include <algorithm>
 
 namespace {
 
@@ -60,18 +60,21 @@ struct Entry {
 };
 
 bool ReadSpirv(const std::string& path, std::vector<uint32_t>* words) {
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
-    if (!file) {
+    std::error_code ec;
+    const std::uintmax_t byte_len = std::filesystem::file_size(path, ec);
+    if (ec || byte_len < 20u || (byte_len % sizeof(uint32_t)) != 0u ||
+        byte_len > (uint64_t{1} << 30)) {
         return false;
     }
-    const std::streamsize bytes = file.tellg();
-    if (bytes < 20 || bytes % 4 != 0 || bytes > (1 << 30)) {
+    FILE* fp = std::fopen(path.c_str(), "rb");
+    if (fp == nullptr) {
         return false;
     }
-    words->resize(static_cast<size_t>(bytes) / 4);
-    file.seekg(0);
-    file.read(reinterpret_cast<char*>(words->data()), bytes);
-    return words->at(0) == 0x07230203u;
+    words->resize(static_cast<size_t>(byte_len / sizeof(uint32_t)));
+    const size_t nread = std::fread(words->data(), 1, static_cast<size_t>(byte_len), fp);
+    std::fclose(fp);
+    return nread == static_cast<size_t>(byte_len) && !words->empty() &&
+           words->front() == 0x07230203u;
 }
 
 // --- reading back a catalog with BINE_SHADER_FRAMES lines -------------------------------------
@@ -121,44 +124,29 @@ bool ParseStringAt(const std::string& line, size_t pos, std::string* out) {
     }
     ++pos;
     out->clear();
-    while (pos < line.size()) {
-        const char character = line[pos++];
-        if (character == '"') {
+    for (; pos < line.size(); ++pos) {
+        const char ch = line[pos];
+        if (ch == '"') {
             return true;
         }
-        if (character == '\\' && pos < line.size()) {
-            const char escaped = line[pos++];
-            switch (escaped) {
-            case 'n':
-                out->push_back('\n');
-                break;
-            case 'r':
-                out->push_back('\r');
-                break;
-            case 't':
-                out->push_back('\t');
-                break;
-            case 'b':
-                out->push_back('\b');
-                break;
-            case 'f':
-                out->push_back('\f');
-                break;
-            case 'u': {
-                // The layer only escapes control characters; keep a placeholder for the rest.
-                if (pos + 4 <= line.size()) {
-                    pos += 4;
-                }
-                out->push_back('?');
-                break;
-            }
-            default:
-                out->push_back(escaped);
-                break;
-            }
-        } else {
-            out->push_back(character);
+        if (ch != '\\' || pos + 1 >= line.size()) {
+            out->push_back(ch);
+            continue;
         }
+        const char esc = line[++pos];
+        if (esc == 'u') {
+            if (pos + 4 < line.size()) {
+                pos += 4;
+            } else {
+                pos = line.size();
+            }
+            out->push_back('?');
+            continue;
+        }
+        constexpr std::string_view kEscKeys = "nrtbf";
+        constexpr std::string_view kEscVals = "\n\r\t\b\f";
+        const size_t kidx = kEscKeys.find(esc);
+        out->push_back(kidx != std::string_view::npos ? kEscVals[kidx] : esc);
     }
     return false;
 }
@@ -430,22 +418,27 @@ int Summary(const std::string& path) {
         const std::string& right = b->name.empty() ? b->hash : b->name;
         return left != right ? left < right : a->hash < b->hash;
     });
+    const auto join_roles = [](const std::map<std::string, std::string>& role_map) {
+        std::string text;
+        for (const auto& [name_str, conf_str] : role_map) {
+            if (!text.empty()) {
+                text += ", ";
+            }
+            text += name_str;
+            if (!conf_str.empty()) {
+                text += ' ';
+                text += conf_str;
+            }
+        }
+        return text;
+    };
     std::printf("%-40s %-10s %-60s %s\n", "shader", "stage", "roles", "frame placement");
     for (const ShaderRow* row : sorted) {
         std::string label = row->name.empty() ? row->hash : row->name;
         if (!row->name.empty() && row->name != row->hash) {
             label += " (" + row->hash + ")";
         }
-        std::string roles;
-        for (const auto& [role, confidence] : row->roles) {
-            if (!roles.empty()) {
-                roles += ", ";
-            }
-            roles += role;
-            if (!confidence.empty()) {
-                roles += " " + confidence;
-            }
-        }
+        const std::string roles = join_roles(row->roles);
         std::string where;
         for (const std::string& placement : row->placements) {
             if (!where.empty()) {

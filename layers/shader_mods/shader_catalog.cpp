@@ -5,29 +5,29 @@
 
 #include "shader_catalog.h"
 
-#include <algorithm>
-#include <atomic>
-#include <cinttypes>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <mutex>
-#include <string>
-#include <unordered_map>
-#include <unordered_set>
-#include <utility>
-#include <vector>
+#include "swapchain_upscale.h"
+#include "spirv_info.h"
+#include "shader_names.h"
+#include "shader_json.h"
+#include "layer_state.h"
+#include "implicit_profile.h"
+#include "frame_plugin_host.h"
+#include "drs_viewport.h"
 
 #include <xxhash.h>
 
-#include "drs_viewport.h"
-#include "frame_plugin_host.h"
-#include "implicit_profile.h"
-#include "layer_state.h"
-#include "shader_json.h"
-#include "shader_names.h"
-#include "spirv_info.h"
-#include "swapchain_upscale.h"
+#include <vector>
+#include <utility>
+#include <unordered_set>
+#include <unordered_map>
+#include <string>
+#include <mutex>
+#include <cstring>
+#include <cstdlib>
+#include <cstdio>
+#include <cinttypes>
+#include <atomic>
+#include <algorithm>
 
 namespace BineShaderMods::Catalog {
 
@@ -89,32 +89,21 @@ void WriteLine(const std::string& line) { // mutex held
 
 void Quote(std::string& out, const std::string& value) {
     out.push_back('"');
-    for (const unsigned char character : value) {
-        switch (character) {
-        case '"':
-            out += "\\\"";
-            break;
-        case '\\':
-            out += "\\\\";
-            break;
-        case '\n':
-            out += "\\n";
-            break;
-        case '\r':
-            out += "\\r";
-            break;
-        case '\t':
-            out += "\\t";
-            break;
-        default:
-            if (character < 0x20) {
-                char escape[8];
-                std::snprintf(escape, sizeof(escape), "\\u%04x", character);
-                out += escape;
-            } else {
-                out.push_back(static_cast<char>(character));
-            }
-            break;
+    for (const unsigned char ch : value) {
+        const char* esc = nullptr;
+        if (ch == '"') esc = "\\\"";
+        else if (ch == '\\') esc = "\\\\";
+        else if (ch == '\n') esc = "\\n";
+        else if (ch == '\r') esc = "\\r";
+        else if (ch == '\t') esc = "\\t";
+        if (esc != nullptr) {
+            out += esc;
+        } else if (ch < 0x20u) {
+            char hex_buf[8];
+            std::snprintf(hex_buf, sizeof(hex_buf), "\\u%04x", ch);
+            out += hex_buf;
+        } else {
+            out.push_back(static_cast<char>(ch));
         }
     }
     out.push_back('"');
@@ -137,14 +126,14 @@ std::string HashText(uint64_t hash) {
 
 uint64_t StageHash(const VkPipelineShaderStageCreateInfo& stage) {
     if (stage.module != VK_NULL_HANDLE) {
-        const uint64_t catalog_hash = ModuleHash(stage.module);
-        return catalog_hash != 0 ? catalog_hash : Names::ModuleHash(stage.module);
+        const uint64_t cat_hash = ModuleHash(stage.module);
+        return cat_hash != 0 ? cat_hash : Names::ModuleHash(stage.module);
     }
-    for (auto* node = static_cast<const VkBaseInStructure*>(stage.pNext); node;
-         node = node->pNext) {
-        if (node->sType == VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO) {
-            const auto* module = reinterpret_cast<const VkShaderModuleCreateInfo*>(node);
-            return XXH3_64bits(module->pCode, module->codeSize);
+    for (const auto* ext = static_cast<const VkBaseInStructure*>(stage.pNext); ext != nullptr;
+         ext = ext->pNext) {
+        if (ext->sType == VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO) {
+            const auto* mod_ci = reinterpret_cast<const VkShaderModuleCreateInfo*>(ext);
+            return XXH3_64bits(mod_ci->pCode, mod_ci->codeSize);
         }
     }
     return 0;
@@ -157,21 +146,20 @@ void AppendStages(std::string& out, bool& first, const char* key,
     }
     Key(out, first, key);
     out.push_back('[');
-    bool first_stage = true;
-    for (const StageRef& stage : stages) {
-        if (!first_stage) {
+    for (size_t idx = 0; idx < stages.size(); ++idx) {
+        if (idx != 0) {
             out.push_back(',');
         }
-        first_stage = false;
+        const StageRef& st = stages[idx];
         out.push_back('{');
-        bool first_field = true;
-        Key(out, first_field, "stage");
-        Quote(out, StageName(stage.stage));
-        Key(out, first_field, "hash");
-        Quote(out, HashText(stage.hash));
-        if (!stage.name.empty()) {
-            Key(out, first_field, "name");
-            Quote(out, stage.name);
+        bool first_kv = true;
+        Key(out, first_kv, "stage");
+        Quote(out, StageName(st.stage));
+        Key(out, first_kv, "hash");
+        Quote(out, HashText(st.hash));
+        if (!st.name.empty()) {
+            Key(out, first_kv, "name");
+            Quote(out, st.name);
         }
         out.push_back('}');
     }
@@ -185,82 +173,73 @@ std::string PipelineJson(const char* type, uint64_t id, const std::vector<StageR
     out.reserve(512);
     out.push_back('{');
     bool first = true;
-    Key(out, first, "kind");
-    Quote(out, "pipeline");
+    const auto emit_str = [&](const char* k, const std::string& v) {
+        Key(out, first, k);
+        Quote(out, v);
+    };
+    const auto emit_bool = [&](const char* k, bool v) {
+        Key(out, first, k);
+        out += v ? "true" : "false";
+    };
+    emit_str("kind", "pipeline");
     Key(out, first, "id");
     out += std::to_string(id);
-    Key(out, first, "pipeline_type");
-    Quote(out, type);
+    emit_str("pipeline_type", type);
     AppendStages(out, first, "stages", stages);
     AppendStages(out, first, "library_stages", library_stages);
     if (facts.valid) {
         Key(out, first, "color_formats");
         out.push_back('[');
-        bool first_format = true;
-        for (const uint32_t format : facts.color_formats) {
-            if (!first_format) {
+        for (size_t idx = 0; idx < facts.color_formats.size(); ++idx) {
+            if (idx != 0) {
                 out.push_back(',');
             }
-            first_format = false;
-            Quote(out, FormatName(format));
+            Quote(out, FormatName(facts.color_formats[idx]));
         }
         out.push_back(']');
         if (facts.depth_format != 0) {
-            Key(out, first, "depth_format");
-            Quote(out, FormatName(facts.depth_format));
+            emit_str("depth_format", FormatName(facts.depth_format));
         }
         if (facts.stencil_format != 0) {
-            Key(out, first, "stencil_format");
-            Quote(out, FormatName(facts.stencil_format));
+            emit_str("stencil_format", FormatName(facts.stencil_format));
         }
         if (facts.depth_known) {
-            Key(out, first, "depth_test");
-            out += facts.depth_test ? "true" : "false";
-            Key(out, first, "depth_write");
-            out += facts.depth_write ? "true" : "false";
+            emit_bool("depth_test", facts.depth_test);
+            emit_bool("depth_write", facts.depth_write);
             if (facts.depth_compare_known) {
-                Key(out, first, "depth_compare");
-                Quote(out, CompareOpName(facts.depth_compare));
+                emit_str("depth_compare", CompareOpName(facts.depth_compare));
             }
         }
         if (facts.blend_known) {
             Key(out, first, "blend");
             out.push_back('[');
-            bool first_blend = true;
-            for (const bool enabled : facts.blend_enabled) {
-                if (!first_blend) {
+            for (size_t idx = 0; idx < facts.blend_enabled.size(); ++idx) {
+                if (idx != 0) {
                     out.push_back(',');
                 }
-                first_blend = false;
-                out += enabled ? "true" : "false";
+                out += facts.blend_enabled[idx] ? "true" : "false";
             }
             out.push_back(']');
-        }
-        if (facts.blend_known && facts.blend_any) {
-            Key(out, first, "blend_any");
-            out += "true";
+            if (facts.blend_any) {
+                emit_bool("blend_any", true);
+            }
         }
         if (facts.topology != 0) {
-            Key(out, first, "topology");
-            Quote(out, TopologyName(facts.topology));
+            emit_str("topology", TopologyName(facts.topology));
         }
         if (facts.samples != 0) {
             Key(out, first, "samples");
             out += std::to_string(facts.samples);
         }
     }
-    // Dynamic state is worth knowing even when the attachment formats are not.
     if (facts.dynamic_depth) {
-        Key(out, first, "depth_dynamic");
-        out += "true";
+        emit_bool("depth_dynamic", true);
     }
     if (facts.blend_dynamic) {
-        Key(out, first, "blend_dynamic");
-        out += "true";
+        emit_bool("blend_dynamic", true);
     }
     if (facts.dynamic_topology) {
-        Key(out, first, "topology_dynamic");
-        out += "true";
+        emit_bool("topology_dynamic", true);
     }
     AppendRolesJson(out, first, roles);
     out.push_back('}');
@@ -271,53 +250,60 @@ void SetDepthFormat(SubpassFacts& facts, uint32_t format) {
     if (format == 0 || format == VK_FORMAT_UNDEFINED) {
         return;
     }
-    if (format == VK_FORMAT_S8_UINT) {
+    switch (static_cast<VkFormat>(format)) {
+    case VK_FORMAT_S8_UINT:
         facts.stencil_format = format;
         return;
-    }
-    facts.depth_format = format;
-    if (format == VK_FORMAT_D16_UNORM_S8_UINT || format == VK_FORMAT_D24_UNORM_S8_UINT ||
-        format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+    case VK_FORMAT_D16_UNORM_S8_UINT:
+    case VK_FORMAT_D24_UNORM_S8_UINT:
+    case VK_FORMAT_D32_SFLOAT_S8_UINT:
         facts.stencil_format = format;
+        facts.depth_format = format;
+        return;
+    default:
+        facts.depth_format = format;
+        return;
     }
 }
 
-std::vector<SubpassFacts> FactsFrom(const VkRenderPassCreateInfo* info) {
+template <typename RenderPassCreateInfoT>
+std::vector<SubpassFacts> ExtractSubpassFacts(const RenderPassCreateInfoT* info) {
     std::vector<SubpassFacts> subpasses;
-    if (info == nullptr) {
+    if (info == nullptr || info->pSubpasses == nullptr) {
         return subpasses;
     }
-    for (uint32_t s = 0; s < info->subpassCount; ++s) {
-        const VkSubpassDescription& subpass = info->pSubpasses[s];
-        SubpassFacts facts;
-        for (uint32_t i = 0; i < subpass.colorAttachmentCount; ++i) {
-            const uint32_t index = subpass.pColorAttachments[i].attachment;
-            if (index == VK_ATTACHMENT_UNUSED || index >= info->attachmentCount) {
+    subpasses.reserve(info->subpassCount);
+    for (uint32_t sp = 0; sp < info->subpassCount; ++sp) {
+        const auto& sub = info->pSubpasses[sp];
+        SubpassFacts facts{};
+        for (uint32_t slot = 0; slot < sub.colorAttachmentCount; ++slot) {
+            const uint32_t attach_idx = sub.pColorAttachments[slot].attachment;
+            if (attach_idx == VK_ATTACHMENT_UNUSED || attach_idx >= info->attachmentCount) {
                 continue;
             }
-            const VkAttachmentDescription& attachment = info->pAttachments[index];
-            if (attachment.format == VK_FORMAT_UNDEFINED) {
+            const auto& att = info->pAttachments[attach_idx];
+            if (att.format == VK_FORMAT_UNDEFINED) {
                 continue;
             }
-            facts.color_formats.push_back(attachment.format);
-            facts.color_load_ops.push_back(attachment.loadOp);
-            facts.color_store_ops.push_back(attachment.storeOp);
-            facts.color_layouts.push_back(subpass.pColorAttachments[i].layout);
-            facts.color_final_layouts.push_back(attachment.finalLayout);
-            facts.color_attachment_indices.push_back(index);
-            facts.samples = std::max(facts.samples, static_cast<uint32_t>(attachment.samples));
+            facts.color_store_ops.push_back(att.storeOp);
+            facts.color_load_ops.push_back(att.loadOp);
+            facts.color_final_layouts.push_back(att.finalLayout);
+            facts.color_layouts.push_back(sub.pColorAttachments[slot].layout);
+            facts.color_formats.push_back(att.format);
+            facts.color_attachment_indices.push_back(attach_idx);
+            facts.samples = std::max(facts.samples, static_cast<uint32_t>(att.samples));
         }
-        if (subpass.pDepthStencilAttachment != nullptr) {
-            const uint32_t index = subpass.pDepthStencilAttachment->attachment;
-            if (index != VK_ATTACHMENT_UNUSED && index < info->attachmentCount) {
-                const VkAttachmentDescription& attachment = info->pAttachments[index];
-                SetDepthFormat(facts, attachment.format);
-                facts.depth_load_op = attachment.loadOp;
-                facts.depth_store_op = attachment.storeOp;
-                facts.depth_attachment_index = index;
-                facts.depth_layout = subpass.pDepthStencilAttachment->layout;
-                facts.depth_final_layout = attachment.finalLayout;
-                facts.samples = std::max(facts.samples, static_cast<uint32_t>(attachment.samples));
+        if (sub.pDepthStencilAttachment != nullptr) {
+            const uint32_t ds_idx = sub.pDepthStencilAttachment->attachment;
+            if (ds_idx != VK_ATTACHMENT_UNUSED && ds_idx < info->attachmentCount) {
+                const auto& att = info->pAttachments[ds_idx];
+                SetDepthFormat(facts, att.format);
+                facts.depth_store_op = att.storeOp;
+                facts.depth_load_op = att.loadOp;
+                facts.depth_final_layout = att.finalLayout;
+                facts.depth_layout = sub.pDepthStencilAttachment->layout;
+                facts.depth_attachment_index = ds_idx;
+                facts.samples = std::max(facts.samples, static_cast<uint32_t>(att.samples));
             }
         }
         subpasses.push_back(std::move(facts));
@@ -325,100 +311,61 @@ std::vector<SubpassFacts> FactsFrom(const VkRenderPassCreateInfo* info) {
     return subpasses;
 }
 
-std::vector<SubpassFacts> FactsFrom(const VkRenderPassCreateInfo2* info) {
-    std::vector<SubpassFacts> subpasses;
-    if (info == nullptr) {
-        return subpasses;
-    }
-    for (uint32_t s = 0; s < info->subpassCount; ++s) {
-        const VkSubpassDescription2& subpass = info->pSubpasses[s];
-        SubpassFacts facts;
-        for (uint32_t i = 0; i < subpass.colorAttachmentCount; ++i) {
-            const uint32_t index = subpass.pColorAttachments[i].attachment;
-            if (index == VK_ATTACHMENT_UNUSED || index >= info->attachmentCount) {
-                continue;
-            }
-            const VkAttachmentDescription2& attachment = info->pAttachments[index];
-            if (attachment.format == VK_FORMAT_UNDEFINED) {
-                continue;
-            }
-            facts.color_formats.push_back(attachment.format);
-            facts.color_load_ops.push_back(attachment.loadOp);
-            facts.color_store_ops.push_back(attachment.storeOp);
-            facts.color_layouts.push_back(subpass.pColorAttachments[i].layout);
-            facts.color_final_layouts.push_back(attachment.finalLayout);
-            facts.color_attachment_indices.push_back(index);
-            facts.samples = std::max(facts.samples, static_cast<uint32_t>(attachment.samples));
+void ApplyRenderingAttachmentFormats(const VkPipelineRenderingCreateInfo* dyn,
+                                     PipelineFacts* facts) {
+    for (uint32_t i = 0; i < dyn->colorAttachmentCount; ++i) {
+        if (dyn->pColorAttachmentFormats[i] != VK_FORMAT_UNDEFINED) {
+            facts->color_formats.push_back(dyn->pColorAttachmentFormats[i]);
         }
-        if (subpass.pDepthStencilAttachment != nullptr) {
-            const uint32_t index = subpass.pDepthStencilAttachment->attachment;
-            if (index != VK_ATTACHMENT_UNUSED && index < info->attachmentCount) {
-                const VkAttachmentDescription2& attachment = info->pAttachments[index];
-                SetDepthFormat(facts, attachment.format);
-                facts.depth_load_op = attachment.loadOp;
-                facts.depth_store_op = attachment.storeOp;
-                facts.depth_attachment_index = index;
-                facts.depth_layout = subpass.pDepthStencilAttachment->layout;
-                facts.depth_final_layout = attachment.finalLayout;
-                facts.samples = std::max(facts.samples, static_cast<uint32_t>(attachment.samples));
-            }
-        }
-        subpasses.push_back(std::move(facts));
     }
-    return subpasses;
+    facts->depth_format =
+        (dyn->depthAttachmentFormat != VK_FORMAT_UNDEFINED) ? dyn->depthAttachmentFormat : 0;
+    facts->stencil_format =
+        (dyn->stencilAttachmentFormat != VK_FORMAT_UNDEFINED) ? dyn->stencilAttachmentFormat : 0;
+    facts->valid = true;
+}
+
+void ApplyDynamicStates(const VkPipelineDynamicStateCreateInfo* dyn_state, PipelineFacts* facts) {
+    if (dyn_state == nullptr) {
+        return;
+    }
+    for (uint32_t i = 0; i < dyn_state->dynamicStateCount; ++i) {
+        const VkDynamicState st = dyn_state->pDynamicStates[i];
+        if (st == VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE || st == VK_DYNAMIC_STATE_DEPTH_COMPARE_OP ||
+            st == VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE) {
+            facts->dynamic_depth = true;
+        } else if (st == VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY) {
+            facts->dynamic_topology = true;
+        } else if (st == VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT) {
+            facts->blend_dynamic = true;
+            facts->blend_known = false;
+            facts->blend_any = false;
+            facts->blend_enabled.clear();
+        }
+    }
 }
 
 PipelineFacts GraphicsFacts(const VkGraphicsPipelineCreateInfo& info) {
     PipelineFacts facts;
-    bool attachments_known = false;
     if (info.renderPass != VK_NULL_HANDLE) {
         const auto it = render_passes.find(info.renderPass);
         if (it != render_passes.end() && !it->second.empty()) {
-            const uint32_t index = info.subpass < it->second.size() ? info.subpass : 0;
-            const SubpassFacts& subpass = it->second[index];
-            facts.color_formats = subpass.color_formats;
-            facts.depth_format = subpass.depth_format;
-            facts.stencil_format = subpass.stencil_format;
-            facts.samples = subpass.samples;
-            attachments_known = true;
+            const SubpassFacts& sp =
+                it->second[info.subpass < it->second.size() ? info.subpass : 0];
+            facts.color_formats = sp.color_formats;
+            facts.depth_format = sp.depth_format;
+            facts.stencil_format = sp.stencil_format;
+            facts.samples = sp.samples;
+            facts.valid = true;
         }
     } else {
-        for (auto* node = static_cast<const VkBaseInStructure*>(info.pNext); node;
-             node = node->pNext) {
-            if (node->sType != VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO) {
-                continue;
+        for (const auto* ext = static_cast<const VkBaseInStructure*>(info.pNext); ext != nullptr;
+             ext = ext->pNext) {
+            if (ext->sType == VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO) {
+                ApplyRenderingAttachmentFormats(
+                    reinterpret_cast<const VkPipelineRenderingCreateInfo*>(ext), &facts);
+                break;
             }
-            const auto* rendering = reinterpret_cast<const VkPipelineRenderingCreateInfo*>(node);
-            for (uint32_t i = 0; i < rendering->colorAttachmentCount; ++i) {
-                if (rendering->pColorAttachmentFormats[i] != VK_FORMAT_UNDEFINED) {
-                    facts.color_formats.push_back(rendering->pColorAttachmentFormats[i]);
-                }
-            }
-            facts.depth_format = rendering->depthAttachmentFormat == VK_FORMAT_UNDEFINED
-                                     ? 0
-                                     : rendering->depthAttachmentFormat;
-            facts.stencil_format = rendering->stencilAttachmentFormat == VK_FORMAT_UNDEFINED
-                                       ? 0
-                                       : rendering->stencilAttachmentFormat;
-            attachments_known = true;
-            break;
-        }
-    }
-    facts.valid = attachments_known;
-    if (info.pDepthStencilState != nullptr) {
-        facts.depth_test = info.pDepthStencilState->depthTestEnable != VK_FALSE;
-        facts.depth_write = info.pDepthStencilState->depthWriteEnable != VK_FALSE;
-        facts.depth_compare = info.pDepthStencilState->depthCompareOp;
-        facts.depth_compare_known = true;
-        facts.depth_known = true;
-    }
-    if (info.pColorBlendState != nullptr) {
-        facts.blend_known = true;
-        for (uint32_t i = 0; i < info.pColorBlendState->attachmentCount; ++i) {
-            const bool enabled =
-                info.pColorBlendState->pAttachments[i].blendEnable != VK_FALSE;
-            facts.blend_enabled.push_back(enabled);
-            facts.blend_any = facts.blend_any || enabled;
         }
     }
     if (info.pInputAssemblyState != nullptr) {
@@ -427,31 +374,55 @@ PipelineFacts GraphicsFacts(const VkGraphicsPipelineCreateInfo& info) {
     if (info.pMultisampleState != nullptr) {
         facts.samples = info.pMultisampleState->rasterizationSamples;
     }
-    if (info.pDynamicState != nullptr) {
-        for (uint32_t i = 0; i < info.pDynamicState->dynamicStateCount; ++i) {
-            switch (info.pDynamicState->pDynamicStates[i]) {
-            case VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE:
-            case VK_DYNAMIC_STATE_DEPTH_COMPARE_OP:
-            case VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE:
-                facts.dynamic_depth = true;
-                break;
-            case VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY:
-                facts.dynamic_topology = true;
-                break;
-            case VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT:
-                facts.blend_known = false;
-                facts.blend_dynamic = true;
-                facts.blend_any = false;
-                facts.blend_enabled.clear();
-                break;
-            default:
-                break;
-            }
+    if (info.pDepthStencilState != nullptr) {
+        const auto& ds = *info.pDepthStencilState;
+        facts.depth_compare = ds.depthCompareOp;
+        facts.depth_write = ds.depthWriteEnable != VK_FALSE;
+        facts.depth_test = ds.depthTestEnable != VK_FALSE;
+        facts.depth_compare_known = true;
+        facts.depth_known = true;
+    }
+    if (info.pColorBlendState != nullptr) {
+        const auto& cb = *info.pColorBlendState;
+        facts.blend_known = true;
+        for (uint32_t i = 0; i < cb.attachmentCount; ++i) {
+            const bool on = cb.pAttachments[i].blendEnable != VK_FALSE;
+            facts.blend_enabled.push_back(on);
+            facts.blend_any = facts.blend_any || on;
         }
     }
-    // The static depth state is not what the draw uses when it is dynamic.
+    ApplyDynamicStates(info.pDynamicState, &facts);
     facts.depth_known = facts.depth_known && !facts.dynamic_depth;
     return facts;
+}
+
+Stage TranslateVkStage(VkShaderStageFlagBits flag) {
+    struct StageEntry {
+        VkShaderStageFlagBits bit;
+        Stage value;
+    };
+    constexpr StageEntry kTable[] = {
+        {VK_SHADER_STAGE_VERTEX_BIT, Stage::Vertex},
+        {VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, Stage::TessControl},
+        {VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, Stage::TessEval},
+        {VK_SHADER_STAGE_GEOMETRY_BIT, Stage::Geometry},
+        {VK_SHADER_STAGE_FRAGMENT_BIT, Stage::Fragment},
+        {VK_SHADER_STAGE_COMPUTE_BIT, Stage::Compute},
+        {VK_SHADER_STAGE_TASK_BIT_EXT, Stage::Task},
+        {VK_SHADER_STAGE_MESH_BIT_EXT, Stage::Mesh},
+        {VK_SHADER_STAGE_RAYGEN_BIT_KHR, Stage::RayGen},
+        {VK_SHADER_STAGE_INTERSECTION_BIT_KHR, Stage::Intersect},
+        {VK_SHADER_STAGE_ANY_HIT_BIT_KHR, Stage::AnyHit},
+        {VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR, Stage::ClosestHit},
+        {VK_SHADER_STAGE_MISS_BIT_KHR, Stage::Miss},
+        {VK_SHADER_STAGE_CALLABLE_BIT_KHR, Stage::Callable},
+    };
+    for (const auto& entry : kTable) {
+        if (entry.bit == flag) {
+            return entry.value;
+        }
+    }
+    return Stage::Unknown;
 }
 
 std::vector<StageRef> StagesOf(const VkPipelineShaderStageCreateInfo* stages, uint32_t count) {
@@ -464,53 +435,7 @@ std::vector<StageRef> StagesOf(const VkPipelineShaderStageCreateInfo* stages, ui
             continue;
         }
         ref.name = Names::Of(ref.hash);
-        switch (stages[i].stage) {
-        case VK_SHADER_STAGE_VERTEX_BIT:
-            ref.stage = Stage::Vertex;
-            break;
-        case VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT:
-            ref.stage = Stage::TessControl;
-            break;
-        case VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT:
-            ref.stage = Stage::TessEval;
-            break;
-        case VK_SHADER_STAGE_GEOMETRY_BIT:
-            ref.stage = Stage::Geometry;
-            break;
-        case VK_SHADER_STAGE_FRAGMENT_BIT:
-            ref.stage = Stage::Fragment;
-            break;
-        case VK_SHADER_STAGE_COMPUTE_BIT:
-            ref.stage = Stage::Compute;
-            break;
-        case VK_SHADER_STAGE_TASK_BIT_EXT:
-            ref.stage = Stage::Task;
-            break;
-        case VK_SHADER_STAGE_MESH_BIT_EXT:
-            ref.stage = Stage::Mesh;
-            break;
-        case VK_SHADER_STAGE_RAYGEN_BIT_KHR:
-            ref.stage = Stage::RayGen;
-            break;
-        case VK_SHADER_STAGE_INTERSECTION_BIT_KHR:
-            ref.stage = Stage::Intersect;
-            break;
-        case VK_SHADER_STAGE_ANY_HIT_BIT_KHR:
-            ref.stage = Stage::AnyHit;
-            break;
-        case VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR:
-            ref.stage = Stage::ClosestHit;
-            break;
-        case VK_SHADER_STAGE_MISS_BIT_KHR:
-            ref.stage = Stage::Miss;
-            break;
-        case VK_SHADER_STAGE_CALLABLE_BIT_KHR:
-            ref.stage = Stage::Callable;
-            break;
-        default:
-            ref.stage = Stage::Unknown;
-            break;
-        }
+        ref.stage = TranslateVkStage(stages[i].stage);
         refs.push_back(std::move(ref));
     }
     return refs;
@@ -557,34 +482,33 @@ std::vector<RoleVerdict> MergeRoles(const std::vector<StageRef>& refs, const Pip
     return merged;
 }
 
-std::vector<PipelineRecord> LibraryRecordsFrom(const VkPipelineLibraryCreateInfoKHR* libraries) {
-    std::vector<PipelineRecord> records;
-    if (libraries == nullptr || libraries->libraryCount == 0 ||
-        libraries->pLibraries == nullptr) {
-        return records;
+std::vector<PipelineRecord> LibraryRecordsFrom(const VkPipelineLibraryCreateInfoKHR* libs) {
+    std::vector<PipelineRecord> collected;
+    if (!libs || libs->libraryCount == 0 || !libs->pLibraries) {
+        return collected;
     }
-    for (uint32_t i = 0; i < libraries->libraryCount; ++i) {
-        const auto it = pipelines.find(libraries->pLibraries[i]);
-        if (it == pipelines.end()) {
-            continue;
+    collected.reserve(libs->libraryCount);
+    for (uint32_t idx = 0; idx < libs->libraryCount; ++idx) {
+        if (const auto found = pipelines.find(libs->pLibraries[idx]); found != pipelines.end()) {
+            collected.push_back(found->second);
         }
-        records.push_back(it->second);
     }
-    return records;
+    return collected;
 }
 
 std::vector<PipelineRecord> LibraryRecords(const void* pnext) {
-    std::vector<PipelineRecord> records;
-    for (auto* node = static_cast<const VkBaseInStructure*>(pnext); node;
-         node = node->pNext) {
-        if (node->sType != VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR) {
+    std::vector<PipelineRecord> collected;
+    for (const auto* item = static_cast<const VkBaseInStructure*>(pnext); item != nullptr;
+         item = item->pNext) {
+        if (item->sType != VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR) {
             continue;
         }
-        const auto* libraries = reinterpret_cast<const VkPipelineLibraryCreateInfoKHR*>(node);
-        std::vector<PipelineRecord> batch = LibraryRecordsFrom(libraries);
-        records.insert(records.end(), batch.begin(), batch.end());
+        const auto* libs = reinterpret_cast<const VkPipelineLibraryCreateInfoKHR*>(item);
+        auto entries = LibraryRecordsFrom(libs);
+        collected.insert(collected.end(), std::make_move_iterator(entries.begin()),
+                         std::make_move_iterator(entries.end()));
     }
-    return records;
+    return collected;
 }
 
 /// Fills the gaps of a linked pipeline's facts from a pipeline library (DXVK 2.x puts the vertex
@@ -597,20 +521,23 @@ PipelineFacts MergeFacts(PipelineFacts own, const PipelineFacts& library) {
     if (own.depth_format == 0 && library.depth_format != 0) {
         own.depth_format = library.depth_format;
     }
-    if (own.stencil_format == 0 && library.stencil_format != 0) {
-        own.stencil_format = library.stencil_format;
-    }
-    if (own.samples <= 1 && library.samples > 1) {
-        own.samples = library.samples;
-    }
-    if (!own.dynamic_depth && !own.depth_known && library.depth_known) {
+    own.stencil_format = own.stencil_format ? own.stencil_format : library.stencil_format;
+    own.samples = std::max(own.samples, library.samples);
+    own.dynamic_depth = own.dynamic_depth || library.dynamic_depth;
+    own.dynamic_topology = own.dynamic_topology || library.dynamic_topology;
+    own.blend_dynamic = own.blend_dynamic || library.blend_dynamic;
+    if (own.dynamic_depth) {
+        own.depth_known = false;
+    } else if (!own.depth_known && library.depth_known) {
         own.depth_test = library.depth_test;
         own.depth_write = library.depth_write;
         own.depth_compare = library.depth_compare;
         own.depth_compare_known = library.depth_compare_known;
         own.depth_known = true;
     }
-    if (!own.blend_dynamic && !own.blend_known && library.blend_known) {
+    if (own.blend_dynamic) {
+        own.blend_known = false;
+    } else if (!own.blend_known && library.blend_known) {
         own.blend_known = true;
         own.blend_any = library.blend_any;
         own.blend_enabled = library.blend_enabled;
@@ -618,37 +545,28 @@ PipelineFacts MergeFacts(PipelineFacts own, const PipelineFacts& library) {
     if (own.topology == 0 && !own.dynamic_topology) {
         own.topology = library.topology;
     }
-    own.dynamic_depth = own.dynamic_depth || library.dynamic_depth;
-    own.dynamic_topology = own.dynamic_topology || library.dynamic_topology;
-    own.blend_dynamic = own.blend_dynamic || library.blend_dynamic;
-    if (own.dynamic_depth) {
-        own.depth_known = false;
-    }
-    if (own.blend_dynamic) {
-        own.blend_known = false;
-    }
     return own;
 }
 
 void NoteNameLocked(uint64_t hash, const std::string& name) { // mutex held
-    auto it = infos.find(hash);
-    if (it == infos.end()) {
+    const auto entry = infos.find(hash);
+    if (entry == infos.end()) {
         earlier_names[hash] = name;
         return;
     }
-    if (it->second.name == name) {
+    if (entry->second.name == name) {
         return;
     }
-    it->second.name = name;
-    if (written.count(hash) == 0) {
+    entry->second.name = name;
+    if (!written.contains(hash)) {
         return;
     }
-    std::string line = "{\"kind\":\"module_name\",\"hash\":";
-    Quote(line, HashText(hash));
-    line += ",\"name\":";
-    Quote(line, name);
-    line += "}";
-    WriteLine(line);
+    std::string record = "{\"kind\":\"module_name\",\"hash\":";
+    Quote(record, HashText(hash));
+    record += ",\"name\":";
+    Quote(record, name);
+    record += "}";
+    WriteLine(record);
 }
 
 } // namespace
@@ -735,7 +653,7 @@ void NoteRenderPass(VkRenderPass pass, const VkRenderPassCreateInfo* info) {
     if (!TrackingEnabled() || pass == VK_NULL_HANDLE || info == nullptr) {
         return;
     }
-    std::vector<SubpassFacts> facts = FactsFrom(info);
+    std::vector<SubpassFacts> facts = ExtractSubpassFacts(info);
     std::scoped_lock guard{mutex};
     render_passes[pass] = std::move(facts);
 }
@@ -744,7 +662,7 @@ void NoteRenderPass(VkRenderPass pass, const VkRenderPassCreateInfo2* info) {
     if (!TrackingEnabled() || pass == VK_NULL_HANDLE || info == nullptr) {
         return;
     }
-    std::vector<SubpassFacts> facts = FactsFrom(info);
+    std::vector<SubpassFacts> facts = ExtractSubpassFacts(info);
     std::scoped_lock guard{mutex};
     render_passes[pass] = std::move(facts);
 }
@@ -819,35 +737,33 @@ void NotePipelines(uint32_t count, const VkGraphicsPipelineCreateInfo* infos,
         record.all = std::move(all);
         record.facts = std::move(facts);
         if (infos[i].pViewportState != nullptr) {
-            const VkPipelineViewportStateCreateInfo& viewport = *infos[i].pViewportState;
-            if (viewport.viewportCount > 0 && viewport.pViewports != nullptr) {
+            const VkPipelineViewportStateCreateInfo& vp_state = *infos[i].pViewportState;
+            if (vp_state.pViewports != nullptr && vp_state.viewportCount > 0) {
+                const VkViewport& v = vp_state.pViewports[0];
                 record.viewport_known = true;
-                record.viewport[0] = viewport.pViewports[0].x;
-                record.viewport[1] = viewport.pViewports[0].y;
-                record.viewport[2] = viewport.pViewports[0].width;
-                record.viewport[3] = viewport.pViewports[0].height;
+                record.viewport[0] = v.x;
+                record.viewport[1] = v.y;
+                record.viewport[2] = v.width;
+                record.viewport[3] = v.height;
             }
-            if (viewport.scissorCount > 0 && viewport.pScissors != nullptr) {
+            if (vp_state.pScissors != nullptr && vp_state.scissorCount > 0) {
+                const VkRect2D& s = vp_state.pScissors[0];
                 record.scissor_known = true;
-                record.scissor[0] = viewport.pScissors[0].offset.x;
-                record.scissor[1] = viewport.pScissors[0].offset.y;
-                record.scissor[2] = static_cast<int32_t>(viewport.pScissors[0].extent.width);
-                record.scissor[3] = static_cast<int32_t>(viewport.pScissors[0].extent.height);
+                record.scissor[0] = s.offset.x;
+                record.scissor[1] = s.offset.y;
+                record.scissor[2] = static_cast<int32_t>(s.extent.width);
+                record.scissor[3] = static_cast<int32_t>(s.extent.height);
             }
         }
         if (infos[i].pDynamicState != nullptr) {
-            for (uint32_t d = 0; d < infos[i].pDynamicState->dynamicStateCount; ++d) {
-                switch (infos[i].pDynamicState->pDynamicStates[d]) {
-                case VK_DYNAMIC_STATE_VIEWPORT:
-                case VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT:
+            const auto* dyn = infos[i].pDynamicState;
+            for (uint32_t d = 0; d < dyn->dynamicStateCount; ++d) {
+                const VkDynamicState s = dyn->pDynamicStates[d];
+                if (s == VK_DYNAMIC_STATE_VIEWPORT || s == VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT) {
                     record.dynamic_viewport = true;
-                    break;
-                case VK_DYNAMIC_STATE_SCISSOR:
-                case VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT:
+                } else if (s == VK_DYNAMIC_STATE_SCISSOR ||
+                           s == VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT) {
                     record.dynamic_scissor = true;
-                    break;
-                default:
-                    break;
                 }
             }
         }
@@ -980,25 +896,25 @@ bool LookupPipeline(VkPipeline pipeline, PipelineSnapshot* snapshot) {
     if (it == pipelines.end()) {
         return false;
     }
-    const PipelineRecord& record = it->second;
-    snapshot->id = record.id;
-    snapshot->compute = record.compute;
-    snapshot->ray_tracing = record.ray_tracing;
-    snapshot->layout = record.layout;
-    snapshot->local_size[0] = record.local_size[0];
-    snapshot->local_size[1] = record.local_size[1];
-    snapshot->local_size[2] = record.local_size[2];
-    snapshot->stages = record.stages;
-    snapshot->library_stages = record.library_stages;
-    snapshot->all_stages = record.all;
-    snapshot->facts = record.facts;
+    const PipelineRecord& rec = it->second;
+    *snapshot = PipelineSnapshot{
+        .id = rec.id,
+        .compute = rec.compute,
+        .ray_tracing = rec.ray_tracing,
+        .layout = rec.layout,
+        .local_size = {rec.local_size[0], rec.local_size[1], rec.local_size[2]},
+        .stages = rec.stages,
+        .library_stages = rec.library_stages,
+        .all_stages = rec.all,
+        .facts = rec.facts,
+        .viewport_known = rec.viewport_known,
+        .viewport = {rec.viewport[0], rec.viewport[1], rec.viewport[2], rec.viewport[3]},
+        .scissor_known = rec.scissor_known,
+        .scissor = {rec.scissor[0], rec.scissor[1], rec.scissor[2], rec.scissor[3]},
+        .dynamic_viewport = rec.dynamic_viewport,
+        .dynamic_scissor = rec.dynamic_scissor,
+    };
     snapshot->facts.frame = nullptr;
-    snapshot->viewport_known = record.viewport_known;
-    std::memcpy(snapshot->viewport, record.viewport, sizeof(snapshot->viewport));
-    snapshot->scissor_known = record.scissor_known;
-    std::memcpy(snapshot->scissor, record.scissor, sizeof(snapshot->scissor));
-    snapshot->dynamic_viewport = record.dynamic_viewport;
-    snapshot->dynamic_scissor = record.dynamic_scissor;
     return true;
 }
 
@@ -1016,27 +932,29 @@ bool StageReadsColor(const std::vector<StageRef>& stages, Stage stage) {
         return true;
     }
     std::scoped_lock guard{mutex};
-    bool found = false;
+    bool matched_stage = false;
     for (const StageRef& ref : stages) {
         if (ref.stage != stage) {
             continue;
         }
-        found = true;
+        matched_stage = true;
         const ModuleInfo* module = Find(ref.hash);
         if (module == nullptr) {
             return true;
         }
-        for (const Descriptor& descriptor : module->descriptors) {
-            if (descriptor.kind == DescriptorKind::SampledImage ||
-                descriptor.kind == DescriptorKind::InputAttachment ||
-                descriptor.kind == DescriptorKind::StorageImage ||
-                descriptor.kind == DescriptorKind::TexelBuffer) {
-                return true;
-            }
+        const bool reads_image =
+            std::any_of(module->descriptors.begin(), module->descriptors.end(),
+                        [](const Descriptor& d) {
+                            return d.kind == DescriptorKind::SampledImage ||
+                                   d.kind == DescriptorKind::InputAttachment ||
+                                   d.kind == DescriptorKind::StorageImage ||
+                                   d.kind == DescriptorKind::TexelBuffer;
+                        });
+        if (reads_image) {
+            return true;
         }
     }
-    // A stage with no module record is unknown, not "no reads".
-    return !found;
+    return !matched_stage;
 }
 
 void AppendLine(const std::string& line) {

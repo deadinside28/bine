@@ -21,29 +21,29 @@ enum class ResourceKind : u8 {
 };
 
 enum ResourceUsage : u32 {
-    UsageRead = 1u << 0,
-    UsageWrite = 1u << 1,
-    UsageAtomic = 1u << 2,
-    UsageSample = 1u << 3,
-    UsageGather = 1u << 4,
-    UsageLoad = 1u << 5,
-    UsageStore = 1u << 6,
-    UsageQuery = 1u << 7,
-    UsageCompare = 1u << 8,
-    UsageFormatted = 1u << 9,
-    UsageTyped = 1u << 10,
-    UsageR128 = 1u << 11,
-    UsageArray = 1u << 12,
-    UsageGatherLevelZero = 1u << 13,
+    UsageRead = 0x0001u,
+    UsageWrite = 0x0002u,
+    UsageAtomic = 0x0004u,
+    UsageSample = 0x0008u,
+    UsageGather = 0x0010u,
+    UsageLoad = 0x0020u,
+    UsageStore = 0x0040u,
+    UsageQuery = 0x0080u,
+    UsageCompare = 0x0100u,
+    UsageFormatted = 0x0200u,
+    UsageTyped = 0x0400u,
+    UsageR128 = 0x0800u,
+    UsageArray = 0x1000u,
+    UsageGatherLevelZero = 0x2000u,
 };
 
 enum class ComponentSwizzle : u8 {
-    Zero = 0,
-    One = 1,
-    Red = 4,
-    Green = 5,
-    Blue = 6,
-    Alpha = 7,
+    Zero = 0u,
+    One = 1u,
+    Red = 4u,
+    Green = 5u,
+    Blue = 6u,
+    Alpha = 7u,
 };
 
 struct SwizzleMapping {
@@ -55,99 +55,104 @@ struct SwizzleMapping {
     };
 
     [[nodiscard]] constexpr bool IsIdentity() const noexcept {
-        return components[0] == ComponentSwizzle::Red &&
-               components[1] == ComponentSwizzle::Green &&
-               components[2] == ComponentSwizzle::Blue &&
-               components[3] == ComponentSwizzle::Alpha;
+        constexpr std::array<ComponentSwizzle, 4> kDefault{
+            ComponentSwizzle::Red,
+            ComponentSwizzle::Green,
+            ComponentSwizzle::Blue,
+            ComponentSwizzle::Alpha,
+        };
+        return components == kDefault;
     }
 
     [[nodiscard]] constexpr u16 Pack() const noexcept {
         if (IsIdentity()) {
-            return 0;
+            return 0u;
         }
-        u16 packed = 0;
-        for (u32 i = 0; i < 4; ++i) {
-            packed |= u16((u32(components[i]) & 7u) << (3 * i));
+        u32 bits = 0u;
+        u32 shift = 0u;
+        for (const ComponentSwizzle swz : components) {
+            bits |= (static_cast<u32>(swz) & 7u) << shift;
+            shift += 3u;
         }
-        return packed;
+        return static_cast<u16>(bits);
     }
 
     [[nodiscard]] static constexpr SwizzleMapping Unpack(u16 packed) noexcept {
-        if (packed == 0) {
-            return {};
+        SwizzleMapping out{};
+        if (packed != 0u) {
+            for (u32 slot = 0u; slot < 4u; ++slot) {
+                const u32 code = (static_cast<u32>(packed) >> (slot * 3u)) & 7u;
+                out.components[slot] = static_cast<ComponentSwizzle>(code);
+            }
         }
-        SwizzleMapping m{};
-        for (u32 i = 0; i < 4; ++i) {
-            m.components[i] = ComponentSwizzle((packed >> (3 * i)) & 7u);
-        }
-        return m;
+        return out;
     }
 
     bool operator==(const SwizzleMapping&) const noexcept = default;
 };
 
 enum class NumericFormat : u8 {
-    Unknown = 0,
-    Unorm,
-    Snorm,
-    Uscaled,
-    Sscaled,
-    Uint,
-    Sint,
-    Srgb,
-    Float,
-    SnormNz,
+    Unknown = 0u,
+    Unorm = 1u,
+    Snorm = 2u,
+    Uscaled = 3u,
+    Sscaled = 4u,
+    Uint = 5u,
+    Sint = 6u,
+    Srgb = 7u,
+    Float = 8u,
+    SnormNz = 9u,
 };
 
 enum class NumberConversion : u32 {
-    None = 0,
-    UintToUscaled = 1,
-    SintToSscaled = 2,
-    UnormToUbnorm = 3,
-    Sint8ToSnormNz = 4,
-    Sint16ToSnormNz = 5,
-    Uint32ToUnorm = 6,
-    SrgbToNorm = 7,
+    None = 0u,
+    UintToUscaled = 1u,
+    SintToSscaled = 2u,
+    UnormToUbnorm = 3u,
+    Sint8ToSnormNz = 4u,
+    Sint16ToSnormNz = 5u,
+    Uint32ToUnorm = 6u,
+    SrgbToNorm = 7u,
 };
 
 enum class ImageDim : u8 {
-    Dim1D,
-    Dim2D,
-    Dim3D,
+    Dim1D = 0u,
+    Dim2D = 1u,
+    Dim3D = 2u,
 };
 
 enum class SampleClass : u8 {
-    Float,
-    UInt,
-    SInt,
+    Float = 0u,
+    UInt = 1u,
+    SInt = 2u,
 };
 
 enum class ImageFormatClass : u8 {
-    Unknown,
-    R32Uint,
-    R32Sint,
-    R32Float,
+    Unknown = 0u,
+    R32Uint = 1u,
+    R32Sint = 2u,
+    R32Float = 3u,
 };
 
 enum class BindlessImageClass : u32 {
-    Plain2D = 0,
-    Array2D = 1,
-    Depth2D = 2,
-    Depth2DArray = 3,
-    UInt2D = 4,
-    UInt2DArray = 5,
-    SInt2D = 6,
-    SInt2DArray = 7,
-    Float1D = 8,
-    Float1DArray = 9,
-    UInt1D = 10,
-    UInt1DArray = 11,
-    SInt1D = 12,
-    SInt1DArray = 13,
-    Float3D = 14,
-    UInt3D = 15,
-    SInt3D = 16,
-    Count = 17,
+    Plain2D = 0x00u,
+    Array2D = 0x01u,
+    Depth2D = 0x02u,
+    Depth2DArray = 0x03u,
+    UInt2D = 0x04u,
+    UInt2DArray = 0x05u,
+    SInt2D = 0x06u,
+    SInt2DArray = 0x07u,
+    Float1D = 0x08u,
+    Float1DArray = 0x09u,
+    UInt1D = 0x0Au,
+    UInt1DArray = 0x0Bu,
+    SInt1D = 0x0Cu,
+    SInt1DArray = 0x0Du,
+    Float3D = 0x0Eu,
+    UInt3D = 0x0Fu,
+    SInt3D = 0x10u,
+    Count = 0x11u,
 };
 
 inline constexpr u32 NoResourceSlot = 0xFFFFFFFFu;

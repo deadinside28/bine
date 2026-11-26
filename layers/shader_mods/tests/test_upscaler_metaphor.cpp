@@ -15,17 +15,18 @@
 //
 // usage: test_upscaler_metaphor e2e|backend|fallback scene.vert scene.frag upscale.comp ui.vert ui.frag
 
-#include <algorithm>
-#include <cmath>
-#include <cstdint>
+#include <vulkan/vulkan.h>
+
+#include <limits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <cmath>
+#include <algorithm>
+#include <cstdint>
 #include <string>
 #include <vector>
-
-#include <vulkan/vulkan.h>
 
 namespace {
 
@@ -123,63 +124,60 @@ struct Image {
 
 Image CreateImage(VkDevice device, VkPhysicalDevice physical, VkFormat format, uint32_t width,
                   uint32_t height, VkImageUsageFlags usage, bool depth) {
-    Image result;
-    VkImageCreateInfo info{};
-    info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    info.imageType = VK_IMAGE_TYPE_2D;
-    info.format = format;
-    info.extent = {width, height, 1};
-    info.mipLevels = 1;
-    info.arrayLayers = 1;
-    info.samples = VK_SAMPLE_COUNT_1_BIT;
-    info.tiling = VK_IMAGE_TILING_OPTIMAL;
-    info.usage = usage;
-    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (vkCreateImage(device, &info, nullptr, &result.image) != VK_SUCCESS) {
+    Image result{};
+    const VkImageCreateInfo img_ci{
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = format,
+        .extent = VkExtent3D{width, height, 1},
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = usage,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+    if (vkCreateImage(device, &img_ci, nullptr, &result.image) != VK_SUCCESS) {
         return Image{};
     }
-    VkMemoryRequirements requirements{};
-    vkGetImageMemoryRequirements(device, result.image, &requirements);
-    uint32_t type = MemoryType(physical, requirements.memoryTypeBits,
-                               VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (type == UINT32_MAX) {
-        type = MemoryType(physical, requirements.memoryTypeBits, 0);
+    VkMemoryRequirements reqs{};
+    vkGetImageMemoryRequirements(device, result.image, &reqs);
+    uint32_t mem_type = MemoryType(physical, reqs.memoryTypeBits,
+                                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mem_type == UINT32_MAX) {
+        mem_type = MemoryType(physical, reqs.memoryTypeBits, 0);
     }
-    VkMemoryAllocateInfo allocate{};
-    allocate.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    allocate.allocationSize = requirements.size;
-    allocate.memoryTypeIndex = type;
-    if (vkAllocateMemory(device, &allocate, nullptr, &result.memory) != VK_SUCCESS ||
+    const VkMemoryAllocateInfo alloc_ci{
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = reqs.size,
+        .memoryTypeIndex = mem_type,
+    };
+    if (vkAllocateMemory(device, &alloc_ci, nullptr, &result.memory) != VK_SUCCESS ||
         vkBindImageMemory(device, result.image, result.memory, 0) != VK_SUCCESS) {
         return Image{};
     }
-    VkImageViewCreateInfo view{};
-    view.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    view.image = result.image;
-    view.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    view.format = format;
-    view.subresourceRange = {depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
-                             0, 1};
-    if (vkCreateImageView(device, &view, nullptr, &result.view) != VK_SUCCESS) {
+    const VkImageViewCreateInfo view_ci{
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = result.image,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .format = format,
+        .subresourceRange =
+            {
+                .aspectMask = depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
+                .baseMipLevel = 0,
+                .levelCount = 1,
+                .baseArrayLayer = 0,
+                .layerCount = 1,
+            },
+    };
+    if (vkCreateImageView(device, &view_ci, nullptr, &result.view) != VK_SUCCESS) {
         return Image{};
     }
     result.format = format;
     result.width = width;
     result.height = height;
-    switch (format) {
-    case VK_FORMAT_R16G16B16A16_SFLOAT:
-    case VK_FORMAT_R32G32B32A32_SFLOAT:
-        result.channels = 4;
-        break;
-    case VK_FORMAT_B8G8R8A8_UNORM:
-    case VK_FORMAT_R8G8B8A8_UNORM:
-        result.channels = 4;
-        break;
-    default:
-        result.channels = 4;
-        break;
-    }
+    result.channels = 4;
     return result;
 }
 
@@ -197,37 +195,35 @@ void DestroyImage(VkDevice device, Image* image) {
 }
 
 VkRenderPass CreateRenderPass(VkDevice device, VkFormat color, VkFormat depth) {
-    VkAttachmentDescription attachments[2]{};
-    uint32_t count = 0;
-    attachments[count].format = color;
-    attachments[count].samples = VK_SAMPLE_COUNT_1_BIT;
-    attachments[count].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    attachments[count].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    attachments[count].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-    attachments[count].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    attachments[count].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    attachments[count].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    ++count;
+    const auto make_attach = [](VkFormat fmt, VkImageLayout final_layout) {
+        return VkAttachmentDescription{
+            .format = fmt,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+            .finalLayout = final_layout,
+        };
+    };
+    VkAttachmentDescription attachments[2]{
+        make_attach(color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL),
+        {},
+    };
+    uint32_t count = 1;
     if (depth != VK_FORMAT_UNDEFINED) {
-        attachments[count].format = depth;
-        attachments[count].samples = VK_SAMPLE_COUNT_1_BIT;
-        attachments[count].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-        attachments[count].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        attachments[count].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-        attachments[count].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        attachments[count].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        attachments[count].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-        ++count;
+        attachments[count++] =
+            make_attach(depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
     }
-    VkAttachmentReference color_ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
-    VkAttachmentReference depth_ref{1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
-    VkSubpassDescription subpass{};
-    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-    subpass.colorAttachmentCount = 1;
-    subpass.pColorAttachments = &color_ref;
-    if (depth != VK_FORMAT_UNDEFINED) {
-        subpass.pDepthStencilAttachment = &depth_ref;
-    }
+    const VkAttachmentReference color_ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    const VkAttachmentReference depth_ref{1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription subpass{
+        .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+        .colorAttachmentCount = 1,
+        .pColorAttachments = &color_ref,
+        .pDepthStencilAttachment = (depth != VK_FORMAT_UNDEFINED) ? &depth_ref : nullptr,
+    };
     VkSubpassDependency dependency{};
     dependency.srcSubpass = VK_SUBPASS_EXTERNAL;
     dependency.dstSubpass = 0;
@@ -345,56 +341,46 @@ VkPipeline CreateCompute(VkDevice device, VkPipelineLayout layout, VkShaderModul
 }
 
 void Barrier(VkCommandBuffer cmd, const std::vector<VkImageMemoryBarrier>& barriers) {
-    if (barriers.empty()) {
-        return;
+    if (!barriers.empty()) {
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr,
+                             static_cast<uint32_t>(barriers.size()), barriers.data());
     }
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr,
-                         static_cast<uint32_t>(barriers.size()), barriers.data());
 }
 
 VkImageMemoryBarrier ImageBarrier(VkImage image, VkFormat format, VkImageLayout old_layout,
                                   VkImageLayout new_layout) {
     VkImageMemoryBarrier barrier{};
     barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-    barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    barrier.image = image;
     barrier.oldLayout = old_layout;
     barrier.newLayout = new_layout;
+    barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    barrier.image = image;
-    barrier.subresourceRange = {format == VK_FORMAT_D32_SFLOAT ? VK_IMAGE_ASPECT_DEPTH_BIT
-                                                               : VK_IMAGE_ASPECT_COLOR_BIT,
-                                0, 1, 0, 1};
+    barrier.subresourceRange.aspectMask =
+        format == VK_FORMAT_D32_SFLOAT ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+    barrier.subresourceRange.levelCount = 1;
+    barrier.subresourceRange.layerCount = 1;
     return barrier;
 }
 
-float HalfToFloat(uint16_t half) {
-    const uint32_t sign = (half >> 15) & 1u;
-    const uint32_t exponent = (half >> 10) & 0x1fu;
-    const uint32_t mantissa = half & 0x3ffu;
-    uint32_t bits = 0;
-    if (exponent == 0) {
-        if (mantissa == 0) {
-            bits = sign << 31;
-        } else {
-            uint32_t value = mantissa;
-            int shift = -1;
-            while ((value & 0x400u) == 0) {
-                value <<= 1;
-                ++shift;
-            }
-            bits = (sign << 31) | ((127 - 15 - shift) << 23) | ((value & 0x3ffu) << 13);
-        }
-    } else if (exponent == 0x1fu) {
-        bits = (sign << 31) | 0x7f800000u | (mantissa << 13);
+float HalfToFloat(uint16_t raw) {
+    const bool neg = (raw & 0x8000u) != 0;
+    const int exp = static_cast<int>((raw >> 10) & 0x1fu);
+    const int frac = static_cast<int>(raw & 0x3ffu);
+    float mag = 0.0f;
+    if (exp == 0) {
+        mag = std::ldexp(static_cast<float>(frac), -24);
+    } else if (exp == 31) {
+        return frac ? std::numeric_limits<float>::quiet_NaN()
+                    : (neg ? -std::numeric_limits<float>::infinity()
+                           : std::numeric_limits<float>::infinity());
     } else {
-        bits = (sign << 31) | ((exponent + 112u) << 23) | (mantissa << 13);
+        mag = std::ldexp(static_cast<float>(frac + 1024), exp - 25);
     }
-    float result = 0.0f;
-    std::memcpy(&result, &bits, sizeof(result));
-    return result;
+    return neg ? -mag : mag;
 }
 
 struct ImageData {
@@ -497,92 +483,114 @@ int main(int argc, char** argv) {
     const bool backend_mode = mode == "backend";
     const bool pillarbox_mode = mode == "pillarbox";
 
-    const VkApplicationInfo app_info{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "bine-upscaler",
-                                    1, nullptr, 0, VK_API_VERSION_1_3};
-    const char* layers[] = {"VK_LAYER_BINE_shader_mods"};
-    const char* layer_setting = std::getenv("BINE_TEST_LAYER");
-    const std::string layer_name =
-        layer_setting != nullptr ? std::string{layer_setting} : std::string{"VK_LAYER_BINE_shader_mods"};
-    VkInstanceCreateInfo instance_info{};
-    instance_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
-    instance_info.pApplicationInfo = &app_info;
-    if (layer_name == "VK_LAYER_BINE_shader_mods") {
-        instance_info.enabledLayerCount = 1;
-        instance_info.ppEnabledLayerNames = layers;
-    }
+    const VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "bine-upscaler", 1,
+                                nullptr, 0, VK_API_VERSION_1_3};
+    const char* const default_layers[] = {"VK_LAYER_BINE_shader_mods"};
+    const char* env_layer = std::getenv("BINE_TEST_LAYER");
+    const std::string chosen_layer =
+        env_layer != nullptr ? std::string{env_layer} : std::string{default_layers[0]};
+    const bool use_default_layer = chosen_layer == default_layers[0];
+    const VkInstanceCreateInfo inst_ci{
+        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .pApplicationInfo = &app,
+        .enabledLayerCount = use_default_layer ? 1u : 0u,
+        .ppEnabledLayerNames = use_default_layer ? default_layers : nullptr,
+    };
     VkInstance instance = VK_NULL_HANDLE;
-    VkResult result = vkCreateInstance(&instance_info, nullptr, &instance);
+    VkResult result = vkCreateInstance(&inst_ci, nullptr, &instance);
     if (result != VK_SUCCESS) {
         return Fail("vkCreateInstance", result);
     }
-    uint32_t physical_count = 0;
-    vkEnumeratePhysicalDevices(instance, &physical_count, nullptr);
-    if (physical_count == 0) {
+
+    uint32_t gpu_count = 0;
+    vkEnumeratePhysicalDevices(instance, &gpu_count, nullptr);
+    if (gpu_count == 0) {
         return Fail("vkEnumeratePhysicalDevices", VK_ERROR_INITIALIZATION_FAILED);
     }
-    std::vector<VkPhysicalDevice> physicals(physical_count);
-    vkEnumeratePhysicalDevices(instance, &physical_count, physicals.data());
-    VkPhysicalDevice physical = physicals[0];
-    for (VkPhysicalDevice candidate : physicals) {
-        VkPhysicalDeviceProperties properties{};
-        vkGetPhysicalDeviceProperties(candidate, &properties);
-        if (properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) {
-            physical = candidate;
+    std::vector<VkPhysicalDevice> gpus(gpu_count);
+    vkEnumeratePhysicalDevices(instance, &gpu_count, gpus.data());
+    VkPhysicalDevice physical = gpus.front();
+    for (VkPhysicalDevice gpu : gpus) {
+        VkPhysicalDeviceProperties props{};
+        vkGetPhysicalDeviceProperties(gpu, &props);
+        if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) {
+            physical = gpu;
             break;
         }
     }
-    uint32_t family_count = 0;
-    vkGetPhysicalDeviceQueueFamilyProperties(physical, &family_count, nullptr);
-    std::vector<VkQueueFamilyProperties> families(family_count);
-    vkGetPhysicalDeviceQueueFamilyProperties(physical, &family_count, families.data());
+
+    uint32_t qf_count = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(physical, &qf_count, nullptr);
+    std::vector<VkQueueFamilyProperties> qf_props(qf_count);
+    vkGetPhysicalDeviceQueueFamilyProperties(physical, &qf_count, qf_props.data());
+    constexpr VkQueueFlags kNeededQueues = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
     uint32_t family = UINT32_MAX;
-    for (uint32_t i = 0; i < family_count; ++i) {
-        if ((families[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) ==
-            (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) {
-            family = i;
+    for (uint32_t idx = 0; idx < qf_count; ++idx) {
+        if ((qf_props[idx].queueFlags & kNeededQueues) == kNeededQueues) {
+            family = idx;
             break;
         }
     }
     if (family == UINT32_MAX) {
         return Fail("no graphics+compute queue", VK_ERROR_INITIALIZATION_FAILED);
     }
-    const float priority = 1.0f;
-    VkDeviceQueueCreateInfo queue_info{};
-    queue_info.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
-    queue_info.queueFamilyIndex = family;
-    queue_info.queueCount = 1;
-    queue_info.pQueuePriorities = &priority;
-    VkDeviceCreateInfo device_info{};
-    device_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-    device_info.queueCreateInfoCount = 1;
-    device_info.pQueueCreateInfos = &queue_info;
+
+    const float queue_priority = 1.0f;
+    const VkDeviceQueueCreateInfo queue_ci{
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .queueFamilyIndex = family,
+        .queueCount = 1,
+        .pQueuePriorities = &queue_priority,
+    };
+    const VkDeviceCreateInfo device_ci{
+        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .queueCreateInfoCount = 1,
+        .pQueueCreateInfos = &queue_ci,
+    };
     VkDevice device = VK_NULL_HANDLE;
-    result = vkCreateDevice(physical, &device_info, nullptr, &device);
+    result = vkCreateDevice(physical, &device_ci, nullptr, &device);
     if (result != VK_SUCCESS) {
         return Fail("vkCreateDevice", result);
     }
     VkQueue queue = VK_NULL_HANDLE;
     vkGetDeviceQueue(device, family, 0, &queue);
-    VkCommandPoolCreateInfo pool_info{};
-    pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-    pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-    pool_info.queueFamilyIndex = family;
+
+    const VkCommandPoolCreateInfo pool_ci{
+        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+        .queueFamilyIndex = family,
+    };
     VkCommandPool command_pool = VK_NULL_HANDLE;
-    vkCreateCommandPool(device, &pool_info, nullptr, &command_pool);
-    VkCommandBufferAllocateInfo command_alloc{};
-    command_alloc.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    command_alloc.commandPool = command_pool;
-    command_alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    command_alloc.commandBufferCount = 1;
+    vkCreateCommandPool(device, &pool_ci, nullptr, &command_pool);
+    const VkCommandBufferAllocateInfo cmd_alloc_ci{
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = command_pool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1,
+    };
     VkCommandBuffer command_buffer = VK_NULL_HANDLE;
-    vkAllocateCommandBuffers(device, &command_alloc, &command_buffer);
+    vkAllocateCommandBuffers(device, &cmd_alloc_ci, &command_buffer);
 
     const VkSamplerCreateInfo sampler_info{
-        VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, nullptr, 0, VK_FILTER_LINEAR, VK_FILTER_LINEAR,
-        VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-        VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, 0.0f,
-        VK_FALSE, 1.0f, VK_FALSE, VK_COMPARE_OP_NEVER, 0.0f, 0.0f,
-        VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, VK_FALSE};
+        .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .pNext = nullptr,
+        .flags = 0,
+        .magFilter = VK_FILTER_LINEAR,
+        .minFilter = VK_FILTER_LINEAR,
+        .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .mipLodBias = 0.0f,
+        .anisotropyEnable = VK_FALSE,
+        .maxAnisotropy = 1.0f,
+        .compareEnable = VK_FALSE,
+        .compareOp = VK_COMPARE_OP_NEVER,
+        .minLod = 0.0f,
+        .maxLod = 0.0f,
+        .borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
+        .unnormalizedCoordinates = VK_FALSE,
+    };
     VkSampler sampler = VK_NULL_HANDLE;
     vkCreateSampler(device, &sampler_info, nullptr, &sampler);
 
@@ -646,21 +654,23 @@ int main(int argc, char** argv) {
     VkDeviceMemory camera_memory = VK_NULL_HANDLE;
     void* camera_mapped = nullptr;
     {
-        VkBufferCreateInfo info{};
-        info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        info.size = camera_size;
-        info.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
-        info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        vkCreateBuffer(device, &info, nullptr, &camera_buffer);
-        VkMemoryRequirements requirements{};
-        vkGetBufferMemoryRequirements(device, camera_buffer, &requirements);
-        VkMemoryAllocateInfo allocate{};
-        allocate.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        allocate.allocationSize = requirements.size;
-        allocate.memoryTypeIndex = MemoryType(physical, requirements.memoryTypeBits,
-                                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                                  VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        vkAllocateMemory(device, &allocate, nullptr, &camera_memory);
+        const VkBufferCreateInfo buf_ci{
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .size = camera_size,
+            .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        };
+        vkCreateBuffer(device, &buf_ci, nullptr, &camera_buffer);
+        VkMemoryRequirements mem_reqs{};
+        vkGetBufferMemoryRequirements(device, camera_buffer, &mem_reqs);
+        const VkMemoryAllocateInfo alloc_ci{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = mem_reqs.size,
+            .memoryTypeIndex = MemoryType(physical, mem_reqs.memoryTypeBits,
+                                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                              VK_MEMORY_PROPERTY_HOST_COHERENT_BIT),
+        };
+        vkAllocateMemory(device, &alloc_ci, nullptr, &camera_memory);
         vkBindBufferMemory(device, camera_buffer, camera_memory, 0);
         vkMapMemory(device, camera_memory, 0, VK_WHOLE_SIZE, 0, &camera_mapped);
         std::memset(camera_mapped, 0, camera_size);
