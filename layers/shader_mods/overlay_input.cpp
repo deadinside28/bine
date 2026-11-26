@@ -6,12 +6,15 @@
 #include "overlay_input.h"
 
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 
 #include <dlfcn.h>
 #include <sys/stat.h>
@@ -54,11 +57,23 @@ struct X11Api {
 
 X11Api g_x11;
 std::once_flag g_x11_once;
-Clock::time_point g_last_x11_poll{};
 
-// vkQueuePresentKHR can be called from several threads; the X11 state and the control-file
-// baseline are shared, so the whole poll runs under one mutex.
-std::mutex g_poll_mutex;
+enum ActionBit : uint32_t {
+    kActionToggle = 1u << 0,
+    kActionUp = 1u << 1,
+    kActionDown = 1u << 2,
+    kActionLeft = 1u << 3,
+    kActionRight = 1u << 4,
+    kActionEnter = 1u << 5,
+    kActionEscape = 1u << 6,
+};
+
+std::atomic<uint32_t> g_pending_actions{0};
+std::atomic<StatusWriter> g_status_writer{nullptr};
+
+void QueueAction(uint32_t bit) {
+    g_pending_actions.fetch_or(bit, std::memory_order_release);
+}
 
 bool EqualsNoCase(const char* left, const char* right) {
     if (left == nullptr || right == nullptr) {
@@ -168,12 +183,6 @@ void PollX11() {
     if (!g_x11.ready || g_x11.query_keymap == nullptr) {
         return;
     }
-    const Clock::time_point now = Clock::now();
-    if (g_last_x11_poll.time_since_epoch().count() != 0 &&
-        now - g_last_x11_poll < std::chrono::milliseconds(30)) {
-        return;
-    }
-    g_last_x11_poll = now;
     unsigned char keys[32] = {};
     g_x11.query_keymap(g_x11.display, reinterpret_cast<char*>(keys));
     const bool toggle = Down(keys, g_x11.toggle_code);
@@ -207,39 +216,32 @@ void PollX11() {
         g_x11.previous_escape = escape;
         return;
     }
+    uint32_t actions = 0;
     if ((toggle && !g_x11.previous_toggle) || fallback_edge) {
-        Toggle();
+        actions |= kActionToggle;
     }
-    if (!IsOpen()) {
-        g_x11.previous_toggle = toggle;
-        for (size_t i = 0; i < g_x11.toggle_fallback_count; ++i) {
-            g_x11.previous_fallbacks[i] = fallback_down[i];
+    if (IsOpen()) {
+        if (up && !g_x11.previous_up) {
+            actions |= kActionUp;
         }
-        g_x11.previous_up = up;
-        g_x11.previous_down = down;
-        g_x11.previous_left = left;
-        g_x11.previous_right = right;
-        g_x11.previous_enter = enter;
-        g_x11.previous_escape = escape;
-        return;
+        if (down && !g_x11.previous_down) {
+            actions |= kActionDown;
+        }
+        if (left && !g_x11.previous_left) {
+            actions |= kActionLeft;
+        }
+        if (right && !g_x11.previous_right) {
+            actions |= kActionRight;
+        }
+        if (enter && !g_x11.previous_enter) {
+            actions |= kActionEnter;
+        }
+        if (escape && !g_x11.previous_escape) {
+            actions |= kActionEscape;
+        }
     }
-    if (up && !g_x11.previous_up) {
-        MoveSelection(-1);
-    }
-    if (down && !g_x11.previous_down) {
-        MoveSelection(1);
-    }
-    if (left && !g_x11.previous_left) {
-        Adjust(-1);
-    }
-    if (right && !g_x11.previous_right) {
-        Adjust(1);
-    }
-    if (enter && !g_x11.previous_enter) {
-        Activate();
-    }
-    if (escape && !g_x11.previous_escape) {
-        Close();
+    if (actions != 0) {
+        QueueAction(actions);
     }
     g_x11.previous_toggle = toggle;
     for (size_t i = 0; i < g_x11.toggle_fallback_count; ++i) {
@@ -299,16 +301,10 @@ void PollToggleTrigger(const char* ctl_path) {
     }
     unlink(trigger_path.c_str());
     g_toggle_trigger.initialized = false;
-    Toggle();
+    QueueAction(kActionToggle);
 }
 
 void PollControlFile() {
-    const Clock::time_point now = Clock::now();
-    if (g_control.last_check.time_since_epoch().count() != 0 &&
-        now - g_control.last_check < std::chrono::milliseconds(100)) {
-        return;
-    }
-    g_control.last_check = now;
     const char* path = ControlPath();
     if (path == nullptr || path[0] == '\0') {
         return;
@@ -383,15 +379,104 @@ void PollControlFile() {
     }
 }
 
+struct InputWorker {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::thread thread;
+    bool stop = false;
+    std::atomic<bool> running{false};
+
+    ~InputWorker() {
+        Stop();
+    }
+
+    void Start() {
+        std::scoped_lock guard{mutex};
+        if (thread.joinable()) {
+            return;
+        }
+        stop = false;
+        running.store(true, std::memory_order_release);
+        thread = std::thread([this] { Run(); });
+    }
+
+    void Stop() {
+        std::thread to_join;
+        {
+            std::scoped_lock guard{mutex};
+            if (!thread.joinable()) {
+                return;
+            }
+            stop = true;
+            running.store(false, std::memory_order_release);
+            cv.notify_all();
+            to_join = std::move(thread);
+        }
+        to_join.join();
+    }
+
+    void Run() {
+        for (;;) {
+            PollControlFile();
+            PollX11();
+            if (StatusWriter writer = g_status_writer.load(std::memory_order_acquire)) {
+                writer();
+            }
+            std::unique_lock lock{mutex};
+            if (cv.wait_for(lock, std::chrono::milliseconds(30), [this] { return stop; })) {
+                break;
+            }
+        }
+    }
+};
+
+InputWorker g_worker;
+
 } // namespace
+
+void SetStatusWriter(StatusWriter writer) {
+    g_status_writer.store(writer, std::memory_order_release);
+}
 
 void PollInput() {
     if (!Enabled()) {
         return;
     }
-    std::scoped_lock guard{g_poll_mutex};
-    PollControlFile();
-    PollX11();
+    if (!g_worker.running.load(std::memory_order_acquire)) {
+        g_worker.Start();
+    }
+    const uint32_t actions = g_pending_actions.exchange(0, std::memory_order_acq_rel);
+    if (actions == 0) {
+        return;
+    }
+    if ((actions & kActionToggle) != 0) {
+        Toggle();
+    }
+    if (!IsOpen()) {
+        return;
+    }
+    if ((actions & kActionUp) != 0) {
+        MoveSelection(-1);
+    }
+    if ((actions & kActionDown) != 0) {
+        MoveSelection(1);
+    }
+    if ((actions & kActionLeft) != 0) {
+        Adjust(-1);
+    }
+    if ((actions & kActionRight) != 0) {
+        Adjust(1);
+    }
+    if ((actions & kActionEnter) != 0) {
+        Activate();
+    }
+    if ((actions & kActionEscape) != 0) {
+        Close();
+    }
+}
+
+void ShutdownInput() {
+    g_worker.Stop();
 }
 
 } // namespace BineShaderMods::Overlay

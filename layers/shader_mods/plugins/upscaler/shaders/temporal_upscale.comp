@@ -80,9 +80,12 @@ vec3 Reconstruct(vec2 uv) {
             }
         }
     }
-    // Anti-ringing: keep the bicubic result inside the range of the four texels bilinear would
-    // blend, so sharpening cannot invent colours the low-res frame does not contain.
-    return clamp(result, low, high);
+    // Controlled overshoot: preserve Catmull-Rom sharpening lobes (up to 25% of the local 2x2
+    // range) instead of clamping strictly to [low, high], so 2x upscaling does not soften into
+    // bilinear-like edges.
+    const vec3 span = high - low;
+    const vec3 margin = span * 0.25;
+    return clamp(result, max(low - margin, vec3(0.0)), high + margin);
 }
 
 /// History validity: a depth mismatch means the pixel was occluded or the camera cut.
@@ -93,21 +96,13 @@ float DepthWeight(float current, float previous) {
     return abs(current - previous) < 0.1 ? 1.0 : 0.0;
 }
 
-void main() {
-    const ivec2 full = imageSize(out_color);
-    const ivec2 offset = ivec2(pc.p4.xy);
-    const ivec2 extent = ivec2(pc.p4.zw);
-    const ivec2 local = ivec2(gl_GlobalInvocationID.xy);
-    if (local.x >= extent.x || local.y >= extent.y) {
-        return;
-    }
-    const ivec2 p = offset + local;
-    if (p.x >= full.x || p.y >= full.y) {
-        return;
-    }
+shared vec3 s_tile[10][10];
+
+vec3 ComputeUpscaled(ivec2 local_coord, ivec2 offset, ivec2 extent, ivec2 full) {
+    const ivec2 clamped_local = clamp(local_coord, ivec2(0), extent - 1);
     // The scene covers only the region, so the low-res/UV inputs map to it; the history is
     // display-sized and addressed in the full output frame.
-    const vec2 uv = (vec2(local) + vec2(0.5)) / vec2(extent);
+    const vec2 uv = (vec2(clamped_local) + vec2(0.5)) / vec2(extent);
     // Viewport jitter shifted the 3D scene by pc.p1.xy render pixels inside every render-sized
     // input. Unjitter when sampling them; the display-sized history already lives in unjittered
     // display space. pc.p2.w reports NDC offsets, which are not in render pixels.
@@ -163,7 +158,70 @@ void main() {
                 mix(RgbToYCoCg(current), history, clamp(history_weight, 0.0, 1.0)));
         }
     }
-    result = max(result, vec3(0.0));
-    imageStore(out_history, p, vec4(result, 1.0));
-    imageStore(out_color, p, vec4(result, 1.0));
+    return max(result, vec3(0.0));
+}
+
+vec3 ApplyRcas(vec3 c, vec3 n, vec3 s, vec3 w, vec3 r, float strength) {
+    const vec3 mn4 = min(min(n, s), min(w, r));
+    const vec3 mx4 = max(max(n, s), max(w, r));
+    const vec3 range = max(mx4 - mn4, vec3(1e-4));
+    const float lum_range = dot(range, vec3(0.2126, 0.7152, 0.0722));
+    const float peak = -0.1875 * clamp(strength, 0.0, 1.0);
+    const float w_rcas = peak / (1.0 + lum_range * 4.0);
+    vec3 sharpened = (c + w_rcas * (n + s + w + r)) / (1.0 + 4.0 * w_rcas);
+    const vec3 lo = min(c, mn4);
+    const vec3 hi = max(c, mx4);
+    const vec3 headroom = (hi - lo) * 0.1;
+    return clamp(sharpened, max(lo - headroom, vec3(0.0)), hi + headroom);
+}
+
+void main() {
+    const ivec2 full = imageSize(out_color);
+    const ivec2 offset = ivec2(pc.p4.xy);
+    const ivec2 extent = ivec2(pc.p4.zw);
+    const ivec2 local = ivec2(gl_GlobalInvocationID.xy);
+    const uint lx = gl_LocalInvocationID.x;
+    const uint ly = gl_LocalInvocationID.y;
+    const bool valid_pixel = local.x < extent.x && local.y < extent.y &&
+                             (offset.x + local.x) < full.x && (offset.y + local.y) < full.y;
+
+    vec3 center = valid_pixel ? ComputeUpscaled(local, offset, extent, full) : vec3(0.0);
+    // Keep temporal history unsharpened so RCAS never feedback-amplifies across frames.
+    if (valid_pixel) {
+        imageStore(out_history, offset + local, vec4(center, 1.0));
+    }
+
+    const float rcas_strength = pc.p2.z;
+    if (rcas_strength > 0.001) {
+        s_tile[ly + 1][lx + 1] = center;
+        const uint lidx = gl_LocalInvocationIndex;
+        if (lidx < 32u) {
+            const ivec2 wg_base = ivec2(gl_WorkGroupID.xy) * 8;
+            ivec2 b_off;
+            ivec2 t_idx;
+            if (lidx < 8u) {
+                b_off = ivec2(int(lidx), -1);
+                t_idx = ivec2(int(lidx) + 1, 0);
+            } else if (lidx < 16u) {
+                b_off = ivec2(int(lidx - 8u), 8);
+                t_idx = ivec2(int(lidx - 8u) + 1, 9);
+            } else if (lidx < 24u) {
+                b_off = ivec2(-1, int(lidx - 16u));
+                t_idx = ivec2(0, int(lidx - 16u) + 1);
+            } else {
+                b_off = ivec2(8, int(lidx - 24u));
+                t_idx = ivec2(9, int(lidx - 24u) + 1);
+            }
+            s_tile[t_idx.y][t_idx.x] = ComputeUpscaled(wg_base + b_off, offset, extent, full);
+        }
+        barrier();
+        if (valid_pixel) {
+            center = ApplyRcas(s_tile[ly + 1][lx + 1], s_tile[ly][lx + 1], s_tile[ly + 2][lx + 1],
+                               s_tile[ly + 1][lx], s_tile[ly + 1][lx + 2], rcas_strength);
+        }
+    }
+
+    if (valid_pixel) {
+        imageStore(out_color, offset + local, vec4(center, 1.0));
+    }
 }

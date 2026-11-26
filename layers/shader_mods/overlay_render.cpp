@@ -249,6 +249,8 @@ std::atomic<float> g_fps{0.0f};
 
 std::mutex g_status_mutex;
 std::mutex g_status_file_mutex; // one temp file per pid: serialize the rename across presenters
+std::atomic<bool> g_present_seen{false};
+std::once_flag g_status_writer_once;
 Clock::time_point g_last_status_write{};
 std::string g_last_status_content;
 
@@ -511,6 +513,15 @@ void MaybeWriteStatus(uint32_t width, uint32_t height, bool mesh_open) {
     }
     std::scoped_lock file_guard{g_status_file_mutex};
     WriteTextFile(path, buffer);
+}
+
+void MaybeWriteStatusFromWorker() {
+    if (!g_present_seen.load(std::memory_order_acquire)) {
+        return;
+    }
+    const uint32_t width = g_display_width.load(std::memory_order_relaxed);
+    const uint32_t height = g_display_height.load(std::memory_order_relaxed);
+    MaybeWriteStatus(width, height, IsOpen());
 }
 
 bool CreateBuffer(const DeviceState& state, VkDeviceSize size, VkBufferUsageFlags usage,
@@ -1633,28 +1644,35 @@ void ForgetDevice(VkDevice device) {
     if (device == VK_NULL_HANDLE) {
         return;
     }
-    std::scoped_lock guard{g_mutex};
-    const auto it = g_devices.find(device);
-    if (it != g_devices.end()) {
-        DestroyDeviceState(&it->second);
-        g_devices.erase(it);
-    }
-    for (auto queue = g_queues.begin(); queue != g_queues.end();) {
-        queue = queue->second.device == device ? g_queues.erase(queue) : std::next(queue);
-    }
-    for (auto slot = g_slots.begin(); slot != g_slots.end();) {
-        if (slot->second.device == device) {
-            slot = g_slots.erase(slot);
-        } else {
-            ++slot;
+    bool no_devices = false;
+    {
+        std::scoped_lock guard{g_mutex};
+        const auto it = g_devices.find(device);
+        if (it != g_devices.end()) {
+            DestroyDeviceState(&it->second);
+            g_devices.erase(it);
         }
-    }
-    for (auto swapchain = g_swapchains.begin(); swapchain != g_swapchains.end();) {
-        if (swapchain->second.device == device) {
-            swapchain = g_swapchains.erase(swapchain);
-        } else {
-            ++swapchain;
+        for (auto queue = g_queues.begin(); queue != g_queues.end();) {
+            queue = queue->second.device == device ? g_queues.erase(queue) : std::next(queue);
         }
+        for (auto slot = g_slots.begin(); slot != g_slots.end();) {
+            if (slot->second.device == device) {
+                slot = g_slots.erase(slot);
+            } else {
+                ++slot;
+            }
+        }
+        for (auto swapchain = g_swapchains.begin(); swapchain != g_swapchains.end();) {
+            if (swapchain->second.device == device) {
+                swapchain = g_swapchains.erase(swapchain);
+            } else {
+                ++swapchain;
+            }
+        }
+        no_devices = g_devices.empty();
+    }
+    if (no_devices) {
+        ShutdownInput();
     }
 }
 
@@ -1739,12 +1757,13 @@ VkResult PresentImage(VkQueue queue, const VkPresentInfoKHR* info, VkImage image
     if (!Enabled() || info == nullptr) {
         return next_present(queue, info);
     }
+    std::call_once(g_status_writer_once, [] { SetStatusWriter(&MaybeWriteStatusFromWorker); });
     PollInput();
     NotePresentInternal();
     g_display_width.store(width, std::memory_order_relaxed);
     g_display_height.store(height, std::memory_order_relaxed);
+    g_present_seen.store(true, std::memory_order_release);
     const bool menu_open = IsOpen();
-    MaybeWriteStatus(width, height, menu_open);
     const float sharpness = Sharpness();
     if (!menu_open && sharpness <= 0.0f) {
         return next_present(queue, info);
