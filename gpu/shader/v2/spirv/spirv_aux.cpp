@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include <map>
 #include <set>
+#include <span>
 #include <tuple>
+#include <utility>
 
 #include <fmt/format.h>
 #include <sirit/sirit.h>
 
-#include "common/assert.h"
+#include <cassert>
 #include "shader/v2/spirv/spirv_aux.h"
 
 namespace GcnV2::Spirv {
@@ -23,8 +25,8 @@ constexpr u32 SpirvVersion1_5 = 0x00010500;
 /// for the quad domain, and the evaluation stage passes the control points through.
 class AuxTessShader : public Sirit::Module {
 public:
-    explicit AuxTessShader(const Shader::HwFragmentRuntimeInfo& info)
-        : Sirit::Module{SpirvVersion1_5}, fs{info} {
+    explicit AuxTessShader(std::span<const u32> param_locations)
+        : Sirit::Module{SpirvVersion1_5}, locations(param_locations.begin(), param_locations.end()) {
         void_id = TypeVoid();
         bool_id = TypeBool();
         float_id = TypeFloat(32U);
@@ -212,14 +214,10 @@ private:
         const Id per_vertex_array{TypeArray(per_vertex_type, Constant(uint_id, 32U))};
         gl_in = AddInterface(spv::StorageClass::Input, per_vertex_array);
         const Id param_array{TypeArray(vec4_id, S32(32))};
-        inputs.reserve(fs.num_inputs);
-        for (u32 k = 0; k < fs.num_inputs; ++k) {
-            const auto& input = fs.inputs[k];
-            if (input.IsDefault()) {
-                continue;
-            }
+        inputs.reserve(locations.size());
+        for (const u32 location : locations) {
             inputs.push_back(AddInterface(spv::StorageClass::Input, param_array));
-            Decorate(inputs.back(), spv::Decoration::Location, input.param_index);
+            Decorate(inputs.back(), spv::Decoration::Location, location);
         }
     }
 
@@ -239,19 +237,15 @@ private:
         } else {
             gl_per_vertex = AddInterface(spv::StorageClass::Output, per_vertex_type);
         }
-        outputs.reserve(fs.num_inputs);
-        for (u32 k = 0; k < fs.num_inputs; ++k) {
-            const auto& input = fs.inputs[k];
-            if (input.IsDefault()) {
-                continue;
-            }
+        outputs.reserve(locations.size());
+        for (const u32 location : locations) {
             const Id param_array_type{is_tcs ? TypeArray(vec4_id, S32(4)) : vec4_id};
             outputs.push_back(AddInterface(spv::StorageClass::Output, param_array_type));
-            Decorate(outputs.back(), spv::Decoration::Location, input.param_index);
+            Decorate(outputs.back(), spv::Decoration::Location, location);
         }
     }
 
-    Shader::HwFragmentRuntimeInfo fs;
+    std::vector<u32> locations;
     Id main;
     Id void_id;
     Id bool_id;
@@ -278,26 +272,18 @@ private:
     std::vector<Id> interfaces;
 };
 
-bool IsClipDistance(Shader::Output output) {
-    return output >= Shader::Output::ClipDist0 && output <= Shader::Output::ClipDist7;
-}
-
 /// Reads the vec4 inputs holding clip distances; demotes the invocation for each negative one.
 class DiscardShader : public Sirit::Module {
 public:
-    explicit DiscardShader(const std::array<Shader::OutputMap, 3>& outputs)
+    explicit DiscardShader(std::span<const std::pair<u8, u8>> components)
         : Sirit::Module{SpirvVersion1_5} {
         void_id = TypeVoid();
         bool_id = TypeBool();
         float_id = TypeFloat(32);
         vec4_id = TypeVector(float_id, 4);
         float_zero = Constant(float_id, 0.0f);
-        for (u8 location = 0; location < 3; ++location) {
-            for (u8 elem = 0; elem < 4; ++elem) {
-                if (IsClipDistance(outputs.at(location).at(elem))) {
-                    clip_components.emplace_back(location, elem);
-                }
-            }
+        for (const auto& [location, elem] : components) {
+            clip_components.emplace_back(location, elem);
         }
     }
 
@@ -306,7 +292,7 @@ public:
         for (const auto& [location, elem] : clip_components) {
             locations.insert(location);
         }
-        ASSERT_MSG(locations.size() <= 2, "more than 2 clip planes locations");
+        assert(locations.size() <= 2 && "more than 2 clip planes locations");
 
         AddCapability(spv::Capability::Shader);
         AddExtension("SPV_EXT_demote_to_helper_invocation");
@@ -362,8 +348,8 @@ private:
 
 } // namespace
 
-std::vector<u32> EmitAuxTessShader(AuxTessKind kind, const Shader::HwFragmentRuntimeInfo& fs_info) {
-    AuxTessShader shader{fs_info};
+std::vector<u32> EmitAuxTessShader(AuxTessKind kind, std::span<const u32> param_locations) {
+    AuxTessShader shader{param_locations};
     switch (kind) {
     case AuxTessKind::QuadListTCS:
         shader.EmitQuadListTCS();
@@ -378,8 +364,8 @@ std::vector<u32> EmitAuxTessShader(AuxTessKind kind, const Shader::HwFragmentRun
     return shader.Assemble();
 }
 
-std::vector<u32> EmitDiscardFragmentShader(const std::array<Shader::OutputMap, 3>& outputs) {
-    DiscardShader shader{outputs};
+std::vector<u32> EmitDiscardFragmentShader(std::span<const std::pair<u8, u8>> clip_components) {
+    DiscardShader shader{clip_components};
     shader.Emit();
     return shader.Assemble();
 }

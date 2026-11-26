@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // bine shader injections: the DSL's statements as SPIR-V inside a v2 vertex module. The emitter
 // runs after EmitVertexEpilogue, so `clip` is the final clip-space position; it writes the same
-// built-in back. Variables are SSA values (the injection has no branches), and the push block is
-// declared here from Shader::AbiV2::ModPushData.
+// built-in back. Variables are SSA values (the injection has no branches), and the push-constant
+// parameter layout comes from StageInterfaceDesc.
 #include <array>
 #include <functional>
 #include <vector>
@@ -11,7 +11,6 @@
 #include <spirv/unified1/GLSL.std.450.h>
 #include <spirv/unified1/spirv.hpp11>
 
-#include "shader/abi_v2/mod_params.h"
 #include "shader/v2/inject.h"
 #include "shader/v2/spirv/spirv_builder.h"
 
@@ -30,8 +29,7 @@ bool Builder::EmitInjection() {
     const Sirit::Id f32 = T(Basic::F32);
     const Sirit::Id vec4 = Vec(f32, 4);
     // The block is PushData()'s: SPIR-V has one PushConstant variable per entry point, so the
-    // injection's five vec4 (AbiV2::ModPushData) are the members after PushData's eight. Its
-    // offsets start at AbiV2::ModPushOffset, which PushData() decorates.
+    // injection's vec4 params follow PushData's eight base members.
     constexpr u32 FirstModMember = 8;
     const Sirit::Id push = PushData();
     const auto load_param = [&](u32 index) {
@@ -40,20 +38,16 @@ bool Builder::EmitInjection() {
         return module_.OpLoad(vec4, ptr);
     };
 
-    // `vertex_pos`: xyz of the fetch attribute with the lowest input location that converts to
-    // float (the engine-conventional POSITION stream), read through the program's own VGPR path
-    // so the fetch shader's DST_SEL swizzle and number conversion apply. Without draw state
-    // (a synthetic module) it is attribute 0, like the generic input form. The unmatched case,
-    // a program with no float attribute, is the zero vector rather than a miscompile.
+    // `vertex_pos`: xyz of the input attribute with the lowest location that converts to float,
+    // read through its per-component entry variable when provided, or attribute 0 otherwise.
+    // A program with no float attribute yields the zero vector.
     const auto vertex_position = [&]() {
         const Sirit::Id f32_type = T(Basic::F32);
-        u32 base_vgpr = 0;
-        if (vertex_ != nullptr) {
-            const VertexInputAttribute* chosen = nullptr;
-            for (const auto& attribute : vertex_->attributes) {
-                const auto number_class = Gcn::GetNumberClass(attribute.number_format);
-                if (number_class == Gcn::NumberClass::Sint ||
-                    number_class == Gcn::NumberClass::Uint) {
+        const Core::StageInputAttr* chosen = nullptr;
+        if (!stage_interface_.inputs.empty()) {
+            for (const auto& attribute : stage_interface_.inputs) {
+                if (attribute.numeric_class == Core::NumericClass::Sint ||
+                    attribute.numeric_class == Core::NumericClass::Uint) {
                     continue;
                 }
                 if (chosen == nullptr || attribute.location < chosen->location) {
@@ -65,11 +59,17 @@ bool Builder::EmitInjection() {
                 return module_.OpCompositeConstruct(Vec(f32_type, 3),
                                                     std::vector<Sirit::Id>(3, zero));
             }
-            base_vgpr = chosen->dest_vgpr;
         }
         std::vector<Sirit::Id> parts;
+        parts.reserve(3);
         for (u32 component = 0; component < 3; ++component) {
-            parts.push_back(module_.OpBitcast(f32_type, VertexInputValue(base_vgpr + component)));
+            if (chosen != nullptr && chosen->component_entry_vars[component] != 0xFFFFFFFFu) {
+                parts.push_back(module_.OpBitcast(
+                    f32_type,
+                    EntryValueOfVar(chosen->component_entry_vars[component], Ir::Type::B32)));
+            } else {
+                parts.push_back(module_.OpBitcast(f32_type, VertexInputValue(component)));
+            }
         }
         return module_.OpCompositeConstruct(Vec(f32_type, 3), parts);
     };
@@ -171,7 +171,7 @@ bool Builder::EmitInjection() {
         case Inject::ExprOp::Time: {
             const Sirit::Id clock_ptr = module_.OpAccessChain(
                 Ptr(spv::StorageClass::PushConstant, vec4), push,
-                ConstU32(FirstModMember + Shader::AbiV2::ModParamVectors));
+                ConstU32(FirstModMember + stage_interface_.mod_param_vectors));
             const Sirit::Id clock = module_.OpLoad(vec4, clock_ptr);
             return InjectValue{module_.OpCompositeExtract(f32, clock, 0), Inject::Type::Float};
         }

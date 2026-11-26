@@ -19,7 +19,6 @@
 #include <unordered_map>
 
 #include "shader/v2/host.h"
-#include "shim/bb_env.h"
 
 namespace GcnV2::Inject {
 namespace {
@@ -766,7 +765,9 @@ std::vector<std::filesystem::path> ModFolders() {
             return folders;
         }
     }
-    const char* root = bb_env("BB_MODS_DIR");
+    const char* root = GetShaderHostCallbacks().mods_dir != nullptr
+                           ? GetShaderHostCallbacks().mods_dir()
+                           : std::getenv("BB_MODS_DIR");
     if (root == nullptr || root[0] == '\0') {
         return folders;
     }
@@ -1016,7 +1017,14 @@ bool ReadParams(std::string_view manifest, std::array<float, 16>& params) {
 }
 
 bool Active() {
-    return std::strcmp(bb_shader_v2_mode(), "on") == 0;
+    if (const auto& cb = GetShaderHostCallbacks(); cb.inject_active != nullptr) {
+        return cb.inject_active();
+    }
+    const char* value = std::getenv("BB_SHADER_V2");
+    if (value == nullptr || value[0] == '\0') {
+        return true;
+    }
+    return std::strcmp(value, "on") == 0;
 }
 
 const Program* Find(u64 pgm_hash) {
