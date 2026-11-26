@@ -30,9 +30,10 @@ size_t PoolOffset(const std::vector<u32>& pool, const u32* data, size_t count) n
 } // namespace
 
 Program::Program(const Program& other)
-    : values{other.values}, blocks{other.blocks}, block_of_cfg{other.block_of_cfg},
-      opaque_names{other.opaque_names}, unsupported{other.unsupported}, mem{other.mem},
-      mem_names{other.mem_names}, undef_cache{other.undef_cache}, arg_pool{other.arg_pool},
+    : reg_model{other.reg_model}, values{other.values}, blocks{other.blocks},
+      block_of_cfg{other.block_of_cfg}, opaque_names{other.opaque_names},
+      unsupported{other.unsupported}, mem{other.mem}, mem_names{other.mem_names},
+      undef_cache{other.undef_cache}, arg_pool{other.arg_pool},
       machine_instructions{other.machine_instructions}, alu_translated{other.alu_translated},
       alu_unsupported{other.alu_unsupported}, memory_nodes{other.memory_nodes},
       memory_unsupported{other.memory_unsupported}, control_ignored{other.control_ignored},
@@ -41,15 +42,15 @@ Program::Program(const Program& other)
 }
 
 Program::Program(Program&& other) noexcept
-    : values{std::move(other.values)}, blocks{std::move(other.blocks)},
-      block_of_cfg{std::move(other.block_of_cfg)}, opaque_names{std::move(other.opaque_names)},
-      unsupported{std::move(other.unsupported)}, mem{std::move(other.mem)},
-      mem_names{std::move(other.mem_names)}, undef_cache{std::move(other.undef_cache)},
-      arg_pool{std::move(other.arg_pool)}, machine_instructions{other.machine_instructions},
-      alu_translated{other.alu_translated}, alu_unsupported{other.alu_unsupported},
-      memory_nodes{other.memory_nodes}, memory_unsupported{other.memory_unsupported},
-      control_ignored{other.control_ignored}, other_nodes{other.other_nodes},
-      order_fallback{other.order_fallback} {
+    : reg_model{other.reg_model}, values{std::move(other.values)},
+      blocks{std::move(other.blocks)}, block_of_cfg{std::move(other.block_of_cfg)},
+      opaque_names{std::move(other.opaque_names)}, unsupported{std::move(other.unsupported)},
+      mem{std::move(other.mem)}, mem_names{std::move(other.mem_names)},
+      undef_cache{std::move(other.undef_cache)}, arg_pool{std::move(other.arg_pool)},
+      machine_instructions{other.machine_instructions}, alu_translated{other.alu_translated},
+      alu_unsupported{other.alu_unsupported}, memory_nodes{other.memory_nodes},
+      memory_unsupported{other.memory_unsupported}, control_ignored{other.control_ignored},
+      other_nodes{other.other_nodes}, order_fallback{other.order_fallback} {
     RebindArgViews();
 }
 
@@ -57,6 +58,7 @@ Program& Program::operator=(const Program& other) {
     if (this == &other) {
         return *this;
     }
+    reg_model = other.reg_model;
     values = other.values;
     blocks = other.blocks;
     block_of_cfg = other.block_of_cfg;
@@ -82,6 +84,7 @@ Program& Program::operator=(Program&& other) noexcept {
     if (this == &other) {
         return *this;
     }
+    reg_model = other.reg_model;
     values = std::move(other.values);
     blocks = std::move(other.blocks);
     block_of_cfg = std::move(other.block_of_cfg);

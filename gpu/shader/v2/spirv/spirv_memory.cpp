@@ -9,15 +9,30 @@
 #include <bit>
 #include <string_view>
 
-#include "games/game_profile.h"
 #include "shader/abi_v2/bindings.h"
+#include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/decode/mimg_modifiers.h"
+#include "shader/v2/host.h"
 #include "shader/v2/spirv/spirv_builder.h"
 #include "shader/abi_v2/spec_constants.h"
 
 namespace GcnV2::Spirv {
 
 namespace {
+
+bool AccessWordsEnabled() {
+    if (const auto fn = GetShaderHostCallbacks().access_words) {
+        return fn();
+    }
+    return false;
+}
+
+bool ExportF16DirectEnabled() {
+    if (const auto fn = GetShaderHostCallbacks().export_f16_direct) {
+        return fn();
+    }
+    return false;
+}
 
 /// Constant bits behind an IR value: a bare Const or a copy/bitcast of one. The plan tracer has
 /// the same fold, but it is private to the planner; the image offset needs it in the emitter to
@@ -36,8 +51,7 @@ bool ConstantBits(const Ir::Program& program, u32 value, u32& bits, u32 depth = 
         if (!patch_base_zero || info.type != Ir::Type::B32 || info.var == Ir::NoVar) {
             return false;
         }
-        const Ir::VarRef var = Ir::VariableOf(info.var);
-        if (var.kind != Ir::VarKind::Vgpr || var.index != 1) {
+        if (!Ir::GcnReg::IsVgpr(u16(info.var)) || Ir::GcnReg::VgprIndex(u16(info.var)) != 1) {
             return false;
         }
         bits = 0;
@@ -432,7 +446,7 @@ bool Builder::EmitScalarLoad(const Ir::Inst& inst, const Ir::MemInfo& mem) {
             return true;
         }
     }
-    if (Game::V2AccessWords() && mem.words >= 2) {
+    if (AccessWordsEnabled() && mem.words >= 2) {
         // One dword index for the whole run: the words stay adjacent, so the driver widens
         // them into one wide load (BB_V2_ACCESS_WORDS).
         Sirit::Id buffer{};
@@ -547,7 +561,7 @@ bool Builder::EmitBufferLoad(const Ir::Inst& inst, const Ir::MemInfo& mem) {
             return true;
         }
     }
-    if (Game::V2AccessWords() && mem.words >= 2) {
+    if (AccessWordsEnabled() && mem.words >= 2) {
         // BB_V2_ACCESS_WORDS: one dword index for the run (see EmitScalarLoad).
         Sirit::Id buffer{};
         if (PlainWordBuffer(inst, mem, buffer)) {
@@ -661,7 +675,7 @@ bool Builder::EmitBufferStore(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     // BB_V2_ACCESS_WORDS: one dword index for the whole store run (see EmitScalarLoad). A paged
     // store keeps its byte offset (the page walker takes the guest byte address).
     const bool words =
-        Game::V2AccessWords() && !paged && mem.data_words >= 2 && buffer.value != 0;
+        AccessWordsEnabled() && !paged && mem.data_words >= 2 && buffer.value != 0;
     const Sirit::Id word_index = words ? WordIndex(address) : Sirit::Id{};
     for (u32 word = 0; word < mem.data_words; ++word) {
         const Sirit::Id offset = word == 0 ? address : AddU32(address, ConstU32(word * 4));
@@ -2167,7 +2181,7 @@ bool Builder::EmitExport(const Ir::Block& block, const Ir::Inst& inst, const Ir:
     // unpacking the guest's half pair only to have the driver convert the f32 back is wasted
     // VALU and live range. The unpack stays as the other arm of the format specialization.
     const auto pack_source = [&](u32 value_id, std::array<Sirit::Id, 2>& out) -> bool {
-        if (!Game::V2ExportF16Direct()) {
+        if (!ExportF16DirectEnabled()) {
             return false;
         }
         u32 id = value_id;

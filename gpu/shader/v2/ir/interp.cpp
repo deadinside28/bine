@@ -231,31 +231,16 @@ bool Interpreter::RunBlock(u32 ir_block, MachineState& state, std::string* error
             value.lanes.fill(info.entry_bits & MaskOf(info.type));
             continue;
         }
-        const VarRef var = VariableOf(info.var);
-        u64 bits = 0;
-        switch (var.kind) {
-        case VarKind::Sgpr:
-            bits = state.sgpr[var.index];
-            break;
-        case VarKind::Vgpr:
-            for (u32 lane = 0; lane < WaveLanes; ++lane) {
-                value.lanes[lane] = state.vgpr[var.index][lane];
-            }
+        const u64 mask = MaskOf(info.type);
+        if (program.IsExecVar(info.var)) {
+            value.lanes.fill(state.exec & mask);
             continue;
-        case VarKind::Vcc:
-            bits = state.vcc;
-            break;
-        case VarKind::Exec:
-            bits = state.exec;
-            break;
-        case VarKind::Scc:
-            bits = state.scc ? 1 : 0;
-            break;
-        case VarKind::M0:
-            bits = state.m0;
-            break;
         }
-        value.lanes.fill(bits & MaskOf(info.type));
+        if (info.var < state.regs.size()) {
+            for (u32 lane = 0; lane < WaveLanes; ++lane) {
+                value.lanes[lane] = state.regs[info.var].lanes[lane] & mask;
+            }
+        }
     }
 
     for (const Inst& inst : block.insts) {
@@ -1063,7 +1048,7 @@ bool Interpreter::RunBlock(u32 ir_block, MachineState& state, std::string* error
             break;
         }
         values[inst.result] = result;
-        if (program.values[inst.result].var == VariableId(VarKind::Exec, 0)) {
+        if (program.IsExecVar(program.values[inst.result].var)) {
             live_exec = result.lanes[0];
         }
     }
@@ -1073,29 +1058,11 @@ bool Interpreter::RunBlock(u32 ir_block, MachineState& state, std::string* error
         if (info.var == NoVar || info.kind == ValueKind::Entry) {
             continue;
         }
-        const VarRef var = VariableOf(info.var);
         const LaneValue& value = values[id];
-        switch (var.kind) {
-        case VarKind::Sgpr:
-            state.sgpr[var.index] = u32(value.lanes[0]);
-            break;
-        case VarKind::Vgpr:
-            for (u32 lane = 0; lane < WaveLanes; ++lane) {
-                state.vgpr[var.index][lane] = u32(value.lanes[lane]);
-            }
-            break;
-        case VarKind::Vcc:
-            state.vcc = value.lanes[0];
-            break;
-        case VarKind::Exec:
+        if (program.IsExecVar(info.var)) {
             state.exec = value.lanes[0];
-            break;
-        case VarKind::Scc:
-            state.scc = (value.lanes[0] & 1) != 0;
-            break;
-        case VarKind::M0:
-            state.m0 = u32(value.lanes[0]);
-            break;
+        } else if (info.var < state.regs.size()) {
+            state.regs[info.var] = value;
         }
     }
     return true;

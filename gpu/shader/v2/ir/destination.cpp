@@ -3,6 +3,7 @@
 // bbport translator v2, step 3: typed values -> machine registers. A 64-bit value becomes two
 // adjacent 32-bit variables (SGPR/VGPR pairs); VCC/EXEC half writes rebuild the whole mask; the
 // result modifiers (omod/clamp) are applied before this step by the vector translator.
+#include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/ir/emitter.h"
 
 namespace GcnV2::Ir {
@@ -60,8 +61,7 @@ void Emitter::WriteDstOperand(const GcnV2::InstOperand& operand, u32 value) {
         }
         return ExtendValue(v, Type::B64, false);
     };
-    const auto write_mask = [&](VarKind kind, u32 v) {
-        const u32 var = VariableId(kind, 0);
+    const auto write_mask = [&](u16 var, u32 v) {
         if (wide) {
             DefineVar(var, store64(v));
             return;
@@ -79,14 +79,14 @@ void Emitter::WriteDstOperand(const GcnV2::InstOperand& operand, u32 value) {
 
     switch (operand.field) {
     case OperandField::ScalarGPR: {
-        const u32 var = VariableId(VarKind::Sgpr, operand.code);
+        const u32 var = GcnReg::Sgpr(u16(operand.code));
         if (wide) {
             const u32 raw = store64(value);
             const u32 lo = Emit(Op::Lo32, Type::B32, true, {raw});
             const u32 hi = Emit(Op::Hi32, Type::B32, true, {raw});
             DefineVar(var, lo);
-            if (operand.code + 1 < SgprCount) {
-                DefineVar(VariableId(VarKind::Sgpr, operand.code + 1), hi);
+            if (operand.code + 1 < GcnReg::SgprCount) {
+                DefineVar(GcnReg::Sgpr(u16(operand.code + 1)), hi);
             }
         } else {
             DefineVar(var, store32(value));
@@ -94,7 +94,7 @@ void Emitter::WriteDstOperand(const GcnV2::InstOperand& operand, u32 value) {
         break;
     }
     case OperandField::VectorGPR: {
-        const u32 var = VariableId(VarKind::Vgpr, operand.code);
+        const u32 var = GcnReg::Vgpr(u16(operand.code));
         // EXEC masks the writeback of a vector instruction: a lane outside the current mask
         // keeps the register's previous value. The structured branch around a saveexec is
         // uniform (EXEC is wave-wide), so without the select every invocation would take the
@@ -122,8 +122,8 @@ void Emitter::WriteDstOperand(const GcnV2::InstOperand& operand, u32 value) {
             const u32 lo = Emit(Op::Lo32, Type::B32, false, {raw});
             const u32 hi = Emit(Op::Hi32, Type::B32, false, {raw});
             define_word(var, lo);
-            if (operand.code + 1 < VgprCount) {
-                define_word(VariableId(VarKind::Vgpr, operand.code + 1), hi);
+            if (operand.code + 1 < GcnReg::VgprCount) {
+                define_word(GcnReg::Vgpr(u16(operand.code + 1)), hi);
             }
         } else {
             define_word(var, store32(value));
@@ -132,14 +132,14 @@ void Emitter::WriteDstOperand(const GcnV2::InstOperand& operand, u32 value) {
     }
     case OperandField::VccLo:
     case OperandField::VccHi:
-        write_mask(VarKind::Vcc, value);
+        write_mask(GcnReg::Vcc(), value);
         break;
     case OperandField::ExecLo:
     case OperandField::ExecHi:
-        write_mask(VarKind::Exec, value);
+        write_mask(GcnReg::Exec(), value);
         break;
     case OperandField::Scc: {
-        const u32 var = VariableId(VarKind::Scc, 0);
+        const u32 var = GcnReg::Scc();
         if (program.Value(value).type == Type::U1) {
             DefineVar(var, value);
         } else {
@@ -150,7 +150,7 @@ void Emitter::WriteDstOperand(const GcnV2::InstOperand& operand, u32 value) {
         break;
     }
     case OperandField::M0:
-        DefineVar(VariableId(VarKind::M0, 0), store32(value));
+        DefineVar(GcnReg::M0(), store32(value));
         break;
     default:
         break;

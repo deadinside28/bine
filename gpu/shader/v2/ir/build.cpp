@@ -7,6 +7,7 @@
 #include "shader/v2/cfg/exec.h"
 #include "shader/v2/cfg/exec_lift.h"
 #include "shader/v2/cfg/loops.h"
+#include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/ir/defs.h"
 #include "shader/v2/ir/dominance.h"
 #include "shader/v2/ir/emitter.h"
@@ -17,7 +18,7 @@ namespace GcnV2::Ir {
 bool BuildIr(std::span<const GcnV2::Inst> insts, const Cfg::Program& cfg,
              const Cfg::Dominators& dominators, const Cfg::Tree& tree, Program& out,
              BuildError* error, const Cfg::ExecLiftInfo* exec_lifts) {
-    out = Program{};
+    out = Program{&GcnRegisterModel()};
     out.machine_instructions = insts.size();
     std::vector<u32> order;
     bool fallback = false;

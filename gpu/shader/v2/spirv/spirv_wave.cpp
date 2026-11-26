@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/spirv/spirv_builder.h"
 
 namespace GcnV2::Spirv {
@@ -10,7 +11,7 @@ void Builder::CollectWaveMasks() {
         const auto& value = program_.Value(i);
         // VCC is also an ordinary scalar register pair. Only ballot-derived VCC values
         // are masks: treating a scalar VCC_HI loop counter as a mask pins it to zero.
-        wave_masks_[i] = value.var == Ir::VariableId(Ir::VarKind::Exec, 0);
+        wave_masks_[i] = value.var == Ir::GcnReg::Exec();
     }
     // Saved EXEC masks live in SGPRs and still feed SCC-based waterfall loops. Follow their
     // mask operations too; plain 64-bit addresses and counters must retain their full width.

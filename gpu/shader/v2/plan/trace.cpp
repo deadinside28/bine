@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/plan/trace.h"
 
 #include <utility>
@@ -8,9 +9,9 @@ namespace GcnV2::Plan {
 
 namespace {
 
+using Ir::GcnReg;
 using Ir::Op;
 using Ir::ValueKind;
-using Ir::VarKind;
 
 /// Constant bits behind a value (a bare Const, the halves of a Make64, or a copy of one).
 bool ConstBits(const Ir::Program& program, u32 value, u64& bits) {
@@ -242,11 +243,10 @@ Origin Tracer::TraceImpl(u32 value) {
         if (info.var == Ir::NoVar) {
             return Dynamic(DynamicReason::Missing);
         }
-        const Ir::VarRef var = Ir::VariableOf(info.var);
-        if (var.kind == VarKind::Sgpr) {
+        if (GcnReg::IsSgpr(u16(info.var))) {
             Origin origin;
             origin.kind = RefKind::UserData;
-            origin.root = var.index;
+            origin.root = GcnReg::SgprIndex(u16(info.var));
             return origin;
         }
         return Dynamic(DynamicReason::Vgpr);

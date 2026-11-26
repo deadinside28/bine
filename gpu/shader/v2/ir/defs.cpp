@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/ir/defs.h"
 
 #include <algorithm>
@@ -36,12 +37,11 @@ bool Is64BitType(ScalarType type) {
            type == ScalarType::Float64;
 }
 
-void AddVar(std::vector<u32>& out, VarKind kind, u32 index) {
-    const u32 var = VariableId(kind, index);
-    if (var == NoVar) {
+void AddVar(std::vector<u32>& out, u16 var) {
+    if (var == kInvalidVar) {
         return;
     }
-    if (std::find(out.begin(), out.end(), var) == out.end()) {
+    if (std::find(out.begin(), out.end(), u32(var)) == out.end()) {
         out.push_back(var);
     }
 }
@@ -49,30 +49,30 @@ void AddVar(std::vector<u32>& out, VarKind kind, u32 index) {
 void AddDestination(const GcnV2::InstOperand& dst, std::vector<u32>& out) {
     switch (dst.field) {
     case OperandField::ScalarGPR:
-        AddVar(out, VarKind::Sgpr, dst.code);
-        if (Is64BitType(dst.type) && dst.code + 1 < SgprCount) {
-            AddVar(out, VarKind::Sgpr, dst.code + 1);
+        AddVar(out, GcnReg::Sgpr(u16(dst.code)));
+        if (Is64BitType(dst.type) && dst.code + 1 < GcnReg::SgprCount) {
+            AddVar(out, GcnReg::Sgpr(u16(dst.code + 1)));
         }
         break;
     case OperandField::VectorGPR:
-        AddVar(out, VarKind::Vgpr, dst.code);
-        if (Is64BitType(dst.type) && dst.code + 1 < VgprCount) {
-            AddVar(out, VarKind::Vgpr, dst.code + 1);
+        AddVar(out, GcnReg::Vgpr(u16(dst.code)));
+        if (Is64BitType(dst.type) && dst.code + 1 < GcnReg::VgprCount) {
+            AddVar(out, GcnReg::Vgpr(u16(dst.code + 1)));
         }
         break;
     case OperandField::VccLo:
     case OperandField::VccHi:
-        AddVar(out, VarKind::Vcc, 0);
+        AddVar(out, GcnReg::Vcc());
         break;
     case OperandField::ExecLo:
     case OperandField::ExecHi:
-        AddVar(out, VarKind::Exec, 0);
+        AddVar(out, GcnReg::Exec());
         break;
     case OperandField::Scc:
-        AddVar(out, VarKind::Scc, 0);
+        AddVar(out, GcnReg::Scc());
         break;
     case OperandField::M0:
-        AddVar(out, VarKind::M0, 0);
+        AddVar(out, GcnReg::M0());
         break;
     default:
         break;
@@ -94,9 +94,9 @@ void AddMemoryWrites(const Inst& inst, std::vector<u32>& out) {
         AddDestination(*dst, out);
         return;
     }
-    const VarKind kind = dst->field == OperandField::ScalarGPR ? VarKind::Sgpr : VarKind::Vgpr;
+    const bool scalar = dst->field == OperandField::ScalarGPR;
     for (u32 i = 0; i < words; ++i) {
-        AddVar(out, kind, dst->code + i);
+        AddVar(out, scalar ? GcnReg::Sgpr(u16(dst->code + i)) : GcnReg::Vgpr(u16(dst->code + i)));
     }
 }
 
@@ -231,7 +231,7 @@ void CollectWrites(const GcnV2::Inst& inst, std::vector<u32>& out) {
             AddDestination(*dst, out);
         }
         if (IsCmpx(inst)) {
-            AddVar(out, VarKind::Exec, 0);
+            AddVar(out, GcnReg::Exec());
         }
         return;
     }
@@ -254,13 +254,13 @@ void CollectWrites(const GcnV2::Inst& inst, std::vector<u32>& out) {
         }
     }
     if (WritesScc(inst)) {
-        AddVar(out, VarKind::Scc, 0);
+        AddVar(out, GcnReg::Scc());
     }
     if (IsSaveExec(inst)) {
-        AddVar(out, VarKind::Exec, 0);
+        AddVar(out, GcnReg::Exec());
     }
     if (IsCmpx(inst)) {
-        AddVar(out, VarKind::Exec, 0);
+        AddVar(out, GcnReg::Exec());
     }
 }
 
@@ -304,7 +304,7 @@ void CollectDefinitionBlocks(std::span<const GcnV2::Inst> insts, const Cfg::Prog
                              std::vector<std::vector<u32>>& def_blocks,
                              std::span<const u8> skip_inst,
                              std::span<const u8> demote_inst) {
-    def_blocks.assign(VarCount, {});
+    def_blocks.assign(GcnReg::TotalVars, {});
     std::vector<u32> writes;
     for (u32 b = 0; b < cfg.blocks.size(); ++b) {
         if (!cfg.IsReachable(b)) {
