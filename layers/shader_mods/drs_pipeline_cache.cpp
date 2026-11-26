@@ -281,6 +281,20 @@ VkPipeline GetOrCreateMaskedGraphicsVariant(VkPipeline original, const DrsBindin
     VkDevice device = VK_NULL_HANDLE;
     {
         GlobalState& state = State();
+        std::shared_lock guard{state.mutex};
+        const auto it = state.graphics_pipelines.find(original);
+        if (it == state.graphics_pipelines.end()) {
+            return VK_NULL_HANDLE;
+        }
+        const GraphicsPipelineRecord& rec = it->second;
+        const auto& cache = scaled_viewport ? rec.scaled_variants : rec.unscaled_variants;
+        const auto hit = cache.find(mask);
+        if (hit != cache.end()) {
+            return hit->second;
+        }
+    }
+    {
+        GlobalState& state = State();
         std::scoped_lock guard{state.mutex};
         const auto it = state.graphics_pipelines.find(original);
         if (it == state.graphics_pipelines.end()) {
@@ -472,6 +486,9 @@ VkPipeline GetOrCreateMaskedGraphicsVariant(VkPipeline original, const DrsBindin
     auto& cache = scaled_viewport ? rec.scaled_variants : rec.unscaled_variants;
     const auto [inserted, ok] = cache.emplace(mask, variant);
     if (!ok) {
+        if (scaled_viewport) {
+            rec.last_scaled_variant = inserted->second;
+        }
         // Another thread won the race; keep its pipeline.
         if (variant != VK_NULL_HANDLE && d.destroy_pipeline != nullptr) {
             d.destroy_pipeline(device, variant, nullptr);
@@ -487,6 +504,9 @@ VkPipeline GetOrCreateMaskedGraphicsVariant(VkPipeline original, const DrsBindin
             }
         }
         return inserted->second;
+    }
+    if (scaled_viewport) {
+        rec.last_scaled_variant = variant;
     }
     for (VkPipeline lib : owned_libraries) {
         rec.owned_libraries.push_back(lib);
@@ -509,6 +529,19 @@ VkPipeline GetOrCreateMaskedComputeVariant(VkPipeline original, const DrsBinding
     float scale_x = 1.0f;
     float scale_y = 1.0f;
     VkDevice device = VK_NULL_HANDLE;
+    {
+        GlobalState& state = State();
+        std::shared_lock guard{state.mutex};
+        const auto it = state.compute_pipelines.find(original);
+        if (it == state.compute_pipelines.end()) {
+            return VK_NULL_HANDLE;
+        }
+        const ComputePipelineRecord& rec = it->second;
+        const auto hit = rec.variants.find(mask);
+        if (hit != rec.variants.end()) {
+            return hit->second;
+        }
+    }
     {
         GlobalState& state = State();
         std::scoped_lock guard{state.mutex};
