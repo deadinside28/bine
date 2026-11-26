@@ -231,35 +231,29 @@ bool LoadLocked(PluginState* state, const Frames::FrameDeviceInfo& device) {
     void* user_ctx = nullptr;
     int32_t init_result = static_cast<int32_t>(VK_ERROR_INITIALIZATION_FAILED);
 
+    auto fill_common_host = [&](auto& host_struct) {
+        host_struct.instance = device.instance;
+        host_struct.physical_device = device.physical;
+        host_struct.device = device.device;
+        host_struct.queue = device.queue;
+        host_struct.queue_family_index = device.queue_family;
+        host_struct.get_instance_proc_addr = device.get_instance_proc_addr;
+        host_struct.get_device_proc_addr = device.get_device_proc_addr;
+        host_struct.log_fn = HostLog;
+        host_struct.user_data = nullptr;
+        host_struct.upscaler_backend = upscaler_backend;
+        host_struct.upscaler_assets_dir = upscaler_assets_dir;
+    };
+
     if (state->vtable != nullptr) {
         bine_frame_host_info_init(&state->host);
-        state->host.instance = device.instance;
-        state->host.physical_device = device.physical;
-        state->host.device = device.device;
-        state->host.queue = device.queue;
-        state->host.queue_family_index = device.queue_family;
-        state->host.get_instance_proc_addr = device.get_instance_proc_addr;
-        state->host.get_device_proc_addr = device.get_device_proc_addr;
-        state->host.log_fn = HostLog;
-        state->host.user_data = nullptr;
-        state->host.upscaler_backend = upscaler_backend;
-        state->host.upscaler_assets_dir = upscaler_assets_dir;
+        fill_common_host(state->host);
         init_result = state->vtable->init(&state->host, &user_ctx);
     } else {
         state->legacy_host = bine_frame_host_v1_t{};
         state->legacy_host.struct_size = static_cast<uint32_t>(sizeof(state->legacy_host));
         state->legacy_host.abi_version = BINE_FRAME_PIPELINE_SDK_VERSION;
-        state->legacy_host.instance = device.instance;
-        state->legacy_host.physical_device = device.physical;
-        state->legacy_host.device = device.device;
-        state->legacy_host.queue = device.queue;
-        state->legacy_host.queue_family_index = device.queue_family;
-        state->legacy_host.get_instance_proc_addr = device.get_instance_proc_addr;
-        state->legacy_host.get_device_proc_addr = device.get_device_proc_addr;
-        state->legacy_host.log_fn = HostLog;
-        state->legacy_host.user_data = nullptr;
-        state->legacy_host.upscaler_backend = upscaler_backend;
-        state->legacy_host.upscaler_assets_dir = upscaler_assets_dir;
+        fill_common_host(state->legacy_host);
         init_result = static_cast<int32_t>(
             state->legacy_plugin->init(&state->legacy_host, &user_ctx));
     }
