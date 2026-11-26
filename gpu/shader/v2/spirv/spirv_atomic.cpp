@@ -105,7 +105,7 @@ bool Builder::EmitBufferAtomic(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     // BB_LAYER_MEMORY: a paged slot's binding is its record, not the V# range; the atomic
     // addressing has no page-table lowering here.
     if (const u32 paged_slot = MemSlot(inst);
-        paged_slot != Plan::NoSlot && PagedSlot(paged_slot)) {
+        paged_slot != Core::NoResourceSlot && PagedSlot(paged_slot)) {
         return Fail("paged_atomic", std::string(name));
     }
     AtomicOp op{};
@@ -216,7 +216,7 @@ bool Builder::EmitSharedAtomic(const Ir::Inst& inst, const Ir::MemInfo& mem) {
                                              : std::string_view("?");
     AtomicOp op{};
     const auto args = program_.Args(inst);
-    if (stage_ != Stage::Compute || mem.size != 4 || (mem.flags & Ir::MemDual) != 0 ||
+    if (stage_ != Core::ShaderStage::Compute || mem.size != 4 || (mem.flags & Ir::MemDual) != 0 ||
         mem.address_arg == Ir::NoArg || mem.address_arg >= args.size() ||
         !ParseSharedAtomic(name, op)) {
         return Fail("shared_atomic", std::string(name));

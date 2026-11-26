@@ -81,6 +81,28 @@ struct RegisterModel {
         return aux_var != kInvalidVar && var == aux_var;
     }
 
+    [[nodiscard]] constexpr bool IsControlVar(u16 var) const noexcept {
+        return IsExecVar(var) || IsCondVar(var) || IsCarryVar(var);
+    }
+
+    [[nodiscard]] constexpr bool IsUniformReg(u16 var, u16& index) const noexcept {
+        const RegBankDesc* b = FindBank(var);
+        if (b != nullptr && b->is_uniform && b->count > 1) {
+            index = u16(var - b->base_var);
+            return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] constexpr bool IsLaneReg(u16 var, u16& index) const noexcept {
+        const RegBankDesc* b = FindBank(var);
+        if (b != nullptr && !b->is_uniform && b->count > 1) {
+            index = u16(var - b->base_var);
+            return true;
+        }
+        return false;
+    }
+
     const char* VarName(u16 var, char* buf, size_t n) const noexcept {
         if (buf == nullptr || n == 0) {
             return "";

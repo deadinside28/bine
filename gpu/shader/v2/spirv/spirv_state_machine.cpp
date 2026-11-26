@@ -9,7 +9,6 @@
 #include <utility>
 #include <vector>
 
-#include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/spirv/spirv_builder.h"
 
 namespace GcnV2::Spirv {
@@ -67,7 +66,7 @@ void Builder::CollectStateMachineSpills() {
             continue;
         }
         const u16 v = u16(info.var);
-        if (Ir::GcnReg::IsScc(v) || Ir::GcnReg::IsVcc(v) || Ir::GcnReg::IsExec(v)) {
+        if (program_.reg_model != nullptr && program_.reg_model->IsControlVar(v)) {
             sm_spill_[id] = 1;
         }
     }
@@ -201,29 +200,32 @@ Sirit::Id Builder::BranchCondition(const Ir::Block& block) {
         }
         return EntryValueOfVar(var, type);
     };
+    if (program_.reg_model == nullptr) {
+        return ConstBool(true);
+    }
     switch (block.cond) {
     case Cfg::BranchCond::Scc0:
         return module_.OpLogicalNot(T(Basic::Bool),
-                                    value_of_var(Ir::GcnReg::Scc(), Ir::Type::U1));
+                                    value_of_var(program_.reg_model->cond_var, Ir::Type::U1));
     case Cfg::BranchCond::Scc1:
-        return value_of_var(Ir::GcnReg::Scc(), Ir::Type::U1);
+        return value_of_var(program_.reg_model->cond_var, Ir::Type::U1);
     case Cfg::BranchCond::Vccz:
     case Cfg::BranchCond::Execz: {
         const Sirit::Id v = value_of_var(block.cond == Cfg::BranchCond::Vccz
-                                             ? Ir::GcnReg::Vcc()
-                                             : Ir::GcnReg::Exec(),
+                                             ? program_.reg_model->carry_var
+                                             : program_.reg_model->exec_var,
                                          Ir::Type::B64);
-        const auto mask = stage_ != Stage::Compute && subgroup_size_ == 32
+        const auto mask = stage_ != Core::ShaderStage::Compute && subgroup_size_ == 32
                               ? module_.OpBitwiseAnd(T(Basic::U64), AsU64(v), live_mask_) : AsU64(v);
         return module_.OpIEqual(T(Basic::Bool), mask, ConstU64(0));
     }
     case Cfg::BranchCond::Vccnz:
     case Cfg::BranchCond::Execnz: {
         const Sirit::Id v = value_of_var(block.cond == Cfg::BranchCond::Vccnz
-                                             ? Ir::GcnReg::Vcc()
-                                             : Ir::GcnReg::Exec(),
+                                             ? program_.reg_model->carry_var
+                                             : program_.reg_model->exec_var,
                                          Ir::Type::B64);
-        const auto mask = stage_ != Stage::Compute && subgroup_size_ == 32
+        const auto mask = stage_ != Core::ShaderStage::Compute && subgroup_size_ == 32
                               ? module_.OpBitwiseAnd(T(Basic::U64), AsU64(v), live_mask_) : AsU64(v);
         return module_.OpINotEqual(T(Basic::Bool), mask, ConstU64(0));
     }

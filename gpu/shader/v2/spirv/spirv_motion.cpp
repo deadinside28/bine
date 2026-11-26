@@ -1,18 +1,12 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-// bbport translator v2, step 5: object motion vectors in a vertex module. The module writes its
-// clip position for this frame and reads the one of the previous frame (same draw, same vertex)
-// through the session's motion buffers, addressed by buffer device addresses as the old
-// backend's EmitVertexMotion does (backend/spirv/emit_spirv_special.cpp). The two extra outputs
-// are the varyings MotionVectors::CurrentLocation/PreviousLocation the fragment stage reads.
-#include "shader/abi_v2/ready_gpu_prep.h"
-#include "shader/runtime_info.h"
+// Platform-neutral SPIR-V motion vector instrumentation.
 #include "shader/v2/spirv/spirv_builder.h"
 
 namespace GcnV2::Spirv {
 
 bool Builder::EmitVertexMotion() {
-    if (stage_ != Stage::Vertex || vertex_ == nullptr || !vertex_->motion_vectors) {
+    if (stage_ != Core::ShaderStage::Vertex || !stage_interface_.motion_vectors) {
         return true;
     }
     const Sirit::Id f32_type = T(Basic::F32);
@@ -21,10 +15,10 @@ bool Builder::EmitVertexMotion() {
     const Sirit::Id bool_type = T(Basic::Bool);
     const Sirit::Id vec4 = Vec(f32_type, 4);
     const Sirit::Id position = module_.OpLoad(vec4, PositionOutput());
-    const Sirit::Id param_index =
-        (ready_ != nullptr && ready_->gpu_flat_prep && ready_->motion_param_from_row)
-            ? ReadyRowWord(::Shader::AbiV2::ReadyGpuRowMotionParamOffset(ready_->multistage))
-            : MotionParam();
+    Sirit::Id param_index{};
+    if (custom_emitter_ == nullptr || !custom_emitter_->TryReadMotionParam(*this, param_index)) {
+        param_index = MotionParam();
+    }
     const auto address = [&](u64 base, Sirit::Id index, u32 stride) {
         const Sirit::Id scaled =
             module_.OpIMul(u64_type, module_.OpUConvert(u64_type, index), ConstU64(stride));
@@ -32,14 +26,8 @@ bool Builder::EmitVertexMotion() {
     };
     const Sirit::Id u32x4_ptr = Ptr(spv::StorageClass::PhysicalStorageBuffer, Vec(u32_type, 4));
     const Sirit::Id f32x4_ptr = Ptr(spv::StorageClass::PhysicalStorageBuffer, vec4);
-    const u64 params_base = vertex_->motion_params_address != 0
-                                ? vertex_->motion_params_address
-                                : ::Shader::MotionVectors::params_address;
-    const u64 positions_base = vertex_->motion_positions_address != 0
-                                   ? vertex_->motion_positions_address
-                                   : ::Shader::MotionVectors::positions_address;
-    // Per-draw parameters (u32x4 store base, load base, vertices per instance, flags) and the
-    // draw's vertex offsets, at MotionVectors::params_address + index * 32.
+    const u64 params_base = stage_interface_.motion_params_address;
+    const u64 positions_base = stage_interface_.motion_positions_address;
     const Sirit::Id params = module_.OpLoad(
         Vec(u32_type, 4),
         module_.OpConvertUToPtr(u32x4_ptr, address(params_base, param_index, 32)),
@@ -55,7 +43,6 @@ bool Builder::EmitVertexMotion() {
     const Sirit::Id first_vertex = module_.OpCompositeExtract(u32_type, offsets, 0u);
     const Sirit::Id first_instance = module_.OpCompositeExtract(u32_type, offsets, 1u);
     const Sirit::Id instances = module_.OpCompositeExtract(u32_type, offsets, 2u);
-    // gl_VertexIndex/gl_InstanceIndex already include the draw's first vertex/instance.
     const Sirit::Id vertex = module_.OpISub(
         u32_type, VertexBuiltin(spv::BuiltIn::VertexIndex), first_vertex);
     const Sirit::Id instance = module_.OpISub(
@@ -72,14 +59,10 @@ bool Builder::EmitVertexMotion() {
                 bool_type,
                 module_.OpBitwiseAnd(u32_type, flags, ConstU32(bit)), ConstU32(0)));
     };
-    // FlagInstanceTable (BB_V2_INSTANCE_MOTION): the instance's table entry says whether it
-    // stores, and which slot of last frame's store is its own (instances are matched by the
-    // hash of their world matrices, so the load slot is not the store slot). The load without a
-    // branch: a draw without a table reads the table's first entry, which always exists.
-    const Sirit::Id use_table = flag(::Shader::MotionVectors::FlagInstanceTable);
+    const Sirit::Id use_table = flag(stage_interface_.motion_flag_instance_table);
     const Sirit::Id table_index = module_.OpIAdd(
         u32_type, module_.OpCompositeExtract(u32_type, offsets, 3u), instance);
-    const u64 table_base = params_base + ::Shader::MotionVectors::TableOffset;
+    const u64 table_base = params_base + stage_interface_.motion_table_offset;
     const Sirit::Id table_address = module_.OpSelect(
         u64_type, use_table, address(table_base, table_index, 4), ConstU64(table_base));
     const Sirit::Id entry = module_.OpSelect(
@@ -96,10 +79,10 @@ bool Builder::EmitVertexMotion() {
         module_.OpINotEqual(bool_type, entry, ConstU32(0)));
     const Sirit::Id not_skip = module_.OpLogicalNot(bool_type, skip);
     const Sirit::Id do_store = module_.OpLogicalAnd(
-        bool_type, flag(::Shader::MotionVectors::FlagStore), not_skip);
+        bool_type, flag(stage_interface_.motion_flag_store), not_skip);
     const Sirit::Id do_load = module_.OpLogicalAnd(
         bool_type,
-        module_.OpLogicalAnd(bool_type, flag(::Shader::MotionVectors::FlagLoad), not_skip),
+        module_.OpLogicalAnd(bool_type, flag(stage_interface_.motion_flag_load), not_skip),
         has_history);
     const Sirit::Id load_instance = module_.OpSelect(
         u32_type, use_table, module_.OpISub(u32_type, entry, ConstU32(1)), instance);
@@ -112,8 +95,6 @@ bool Builder::EmitVertexMotion() {
     AddLabel(store_label);
     const Sirit::Id store_address =
         address(positions_base, module_.OpIAdd(u32_type, store_base, slot), 16);
-    // Indexed draws may invoke the same vertex more than once. Atomic component stores avoid
-    // write/write races; all these invocations store the same clip position.
     const Sirit::Id scalar_ptr = Ptr(spv::StorageClass::PhysicalStorageBuffer, u32_type);
     for (u32 i = 0; i < 4; ++i) {
         const Sirit::Id pointer = module_.OpConvertUToPtr(
@@ -141,19 +122,18 @@ bool Builder::EmitVertexMotion() {
         spv::MemoryAccessMask::Aligned, 16u);
     module_.OpBranch(load_merge);
     AddLabel(load_merge);
-    // z carries the validity flag the fragment stage tests; x/y are the previous position.
     Sirit::Id previous = module_.OpPhi(vec4, position, store_merge, loaded, load_label);
     const Sirit::Id valid =
         module_.OpSelect(f32_type, do_load, ConstF32(1.0f), ConstF32(0.0f));
     previous = module_.OpCompositeInsert(vec4, valid, previous, 2u);
-    module_.OpStore(VertexOutputAt(::Shader::MotionVectors::CurrentLocation, false), position);
-    module_.OpStore(VertexOutputAt(::Shader::MotionVectors::PreviousLocation, false), previous);
+    module_.OpStore(VertexOutputAt(stage_interface_.motion_current_location, false), position);
+    module_.OpStore(VertexOutputAt(stage_interface_.motion_previous_location, false), previous);
     return true;
 }
 
 bool Builder::EmitFragmentMotion() {
-    if (stage_ != Stage::Fragment || fragment_ == nullptr || !fragment_->motion_vectors ||
-        mrt_outputs_.contains(::Shader::MotionVectors::Output)) {
+    if (stage_ != Core::ShaderStage::Fragment || !stage_interface_.motion_vectors ||
+        mrt_outputs_.contains(stage_interface_.motion_output_location)) {
         return true;
     }
     const Sirit::Id f32_type = T(Basic::F32);
@@ -166,19 +146,21 @@ bool Builder::EmitFragmentMotion() {
     const Sirit::Id in_ptr = Ptr(spv::StorageClass::Input, vec4);
     const Sirit::Id cur_var = module_.AddGlobalVariable(in_ptr, spv::StorageClass::Input);
     module_.Name(cur_var, "mv_in_cur");
-    module_.Decorate(cur_var, spv::Decoration::Location, ::Shader::MotionVectors::CurrentLocation);
+    module_.Decorate(cur_var, spv::Decoration::Location,
+                     stage_interface_.motion_current_location);
     AddInterface(cur_var);
 
     const Sirit::Id prev_var = module_.AddGlobalVariable(in_ptr, spv::StorageClass::Input);
     module_.Name(prev_var, "mv_in_prev");
     module_.Decorate(prev_var, spv::Decoration::Location,
-                     ::Shader::MotionVectors::PreviousLocation);
+                     stage_interface_.motion_previous_location);
     AddInterface(prev_var);
 
     const Sirit::Id out_ptr = Ptr(spv::StorageClass::Output, uvec2);
     const Sirit::Id out_var = module_.AddGlobalVariable(out_ptr, spv::StorageClass::Output);
     module_.Name(out_var, "motion_vector");
-    module_.Decorate(out_var, spv::Decoration::Location, ::Shader::MotionVectors::Output);
+    module_.Decorate(out_var, spv::Decoration::Location,
+                     stage_interface_.motion_output_location);
     AddInterface(out_var);
 
     const Sirit::Id current = module_.OpLoad(vec4, cur_var);

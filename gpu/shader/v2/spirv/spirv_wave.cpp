@@ -1,6 +1,5 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-#include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/spirv/spirv_builder.h"
 
 namespace GcnV2::Spirv {
@@ -11,7 +10,8 @@ void Builder::CollectWaveMasks() {
         const auto& value = program_.Value(i);
         // VCC is also an ordinary scalar register pair. Only ballot-derived VCC values
         // are masks: treating a scalar VCC_HI loop counter as a mask pins it to zero.
-        wave_masks_[i] = value.var == Ir::GcnReg::Exec();
+        wave_masks_[i] = value.var != Ir::NoVar && program_.reg_model != nullptr &&
+                         program_.reg_model->IsExecVar(u16(value.var));
     }
     // Saved EXEC masks live in SGPRs and still feed SCC-based waterfall loops. Follow their
     // mask operations too; plain 64-bit addresses and counters must retain their full width.
@@ -52,14 +52,15 @@ Sirit::Id Builder::LocalLinearId() {
     const auto y = ComputeBuiltin(spv::BuiltIn::LocalInvocationId, 1);
     const auto z = ComputeBuiltin(spv::BuiltIn::LocalInvocationId, 2);
     return module_.OpIAdd(T(Basic::U32), x,
-        module_.OpIMul(T(Basic::U32), ConstU32(compute_->num_thread[0]),
+        module_.OpIMul(T(Basic::U32), ConstU32(stage_interface_.local_size[0]),
             module_.OpIAdd(T(Basic::U32), y,
-                module_.OpIMul(T(Basic::U32), z, ConstU32(compute_->num_thread[1])))));
+                module_.OpIMul(T(Basic::U32), z, ConstU32(stage_interface_.local_size[1])))));
 }
 
 Sirit::Id Builder::WaveScratch() {
     if (wave_scratch_.value == 0) {
-        const u32 threads = compute_->num_thread[0] * compute_->num_thread[1] * compute_->num_thread[2];
+        const u32 threads = stage_interface_.local_size[0] * stage_interface_.local_size[1] *
+                            stage_interface_.local_size[2];
         const auto array = module_.TypeArray(T(Basic::U32), ConstU32((threads + 63) & ~63u));
         wave_scratch_ = module_.AddGlobalVariable(Ptr(spv::StorageClass::Workgroup, array),
                                                  spv::StorageClass::Workgroup);
@@ -69,10 +70,11 @@ Sirit::Id Builder::WaveScratch() {
 }
 
 Sirit::Id Builder::WaveLiveMask() {
-    if (stage_ != Stage::Compute) {
+    if (stage_ != Core::ShaderStage::Compute) {
         return live_mask_;
     }
-    const u32 threads = compute_->num_thread[0] * compute_->num_thread[1] * compute_->num_thread[2];
+    const u32 threads = stage_interface_.local_size[0] * stage_interface_.local_size[1] *
+                        stage_interface_.local_size[2];
     if (threads % 64 == 0) {
         return ConstU64(~u64{0});
     }
@@ -92,7 +94,8 @@ Sirit::Id Builder::WaveShuffle(Sirit::Id value, Sirit::Id lane) {
     module_.OpStore(module_.OpAccessChain(pointer_type, scratch, linear), value);
     WaveRendezvous();
     const auto index = module_.OpIAdd(T(Basic::U32), base, lane);
-    const u32 threads = compute_->num_thread[0] * compute_->num_thread[1] * compute_->num_thread[2];
+    const u32 threads = stage_interface_.local_size[0] * stage_interface_.local_size[1] *
+                        stage_interface_.local_size[2];
     const auto present = module_.OpULessThan(T(Basic::Bool), index, ConstU32(threads));
     // An absent source is undefined on GCN. Still avoid an uninitialised/OOB LDS read.
     const auto safe = module_.OpSelect(T(Basic::U32), present, index, linear);

@@ -11,6 +11,12 @@
 
 namespace GcnV2::Ir {
 
+/// Platform-neutral IR type adaptation helpers.
+[[nodiscard]] u32 BitcastInBlock(Program& program, Block& block, u32 value, Type want, u32 pc = 0);
+[[nodiscard]] u32 ExtendInBlock(Program& program, Block& block, u32 value, Type want, bool sign,
+                                u32 pc = 0);
+[[nodiscard]] u32 EnsureInBlock(Program& program, Block& block, u32 value, Type want, u32 pc = 0);
+
 /// Platform-neutral SSA variable stack renamer over `Program::reg_model`.
 class RenameContext {
 public:

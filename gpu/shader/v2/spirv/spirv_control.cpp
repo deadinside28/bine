@@ -415,8 +415,7 @@ bool Builder::CollectControl(const Cfg::Node& node) {
         // header any more. Give such a header its body label exactly as the rendezvous and
         // memory-guard loops take one.
         const bool ready_inline_read =
-            ready_ != nullptr && ready_->ReadsRealData() &&
-            (ready_->page_cache || ready_->srt_direct);
+            custom_emitter_ != nullptr && custom_emitter_->RequiresInlineLoopControl();
         if ((SplitComputeWave() || memory_guard || ready_inline_read || has_lane_region) &&
             controls_[node.header].loop_body_label.value == 0) {
             // Rendezvous loops and memory EXEC guards need their own merge. Keep them inside

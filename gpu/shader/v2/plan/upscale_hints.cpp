@@ -5,23 +5,17 @@
 #include <bit>
 #include <vector>
 
-#include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/ir/program.h"
-#include "shader/v2/plan/plan.h"
-#include "shader/v2/spirv/spirv.h"
 
 namespace GcnV2::Plan {
 
 namespace {
 
 // Where a value comes from, propagated forward through the whole program.
-constexpr u8 FromVarying = 1;  // a VINTRP result
-constexpr u8 FromFragCoord = 2; // the pos_x / pos_y prologue VGPRs
-constexpr u8 FromAttribute = 4; // a fetch-shader attribute VGPR
+constexpr u8 FromVarying = 1;  // an interpolated input result
+constexpr u8 FromFragCoord = 2; // the FragCoord entry variable(s)
+constexpr u8 FromAttribute = 4; // a vertex attribute entry variable
 
-constexpr u32 NullTarget = 9;
-constexpr u32 Pos0Target = 12;
-constexpr u32 FirstParamTarget = 32;
 constexpr u32 AlphaOne = 0x3f800000u;
 
 struct Analysis {
@@ -41,12 +35,11 @@ struct Analysis {
         }
     }
 
-    // Both vectors are indexed by value id, so the value ids of a loop's phis may be defined after
-    // their use in block order: iterate until the bits stop growing.
     void Propagate(const std::vector<u8>& entry_bits) {
         for (u32 id = 0; id < program.values.size(); ++id) {
             const auto& info = program.values[id];
-            if (info.kind == Ir::ValueKind::Entry && info.var != Ir::NoVar) {
+            if (info.kind == Ir::ValueKind::Entry && info.var != Ir::NoVar &&
+                info.var < entry_bits.size()) {
                 origin[id] = entry_bits[info.var];
             }
         }
@@ -71,8 +64,6 @@ struct Analysis {
                         continue;
                     }
                     if (inst.op == Ir::Op::Interp) {
-                        // The attribute value is what the vertex stage wrote; the barycentric
-                        // arguments (and a pos_x VGPR next to them) say nothing about the UV.
                         merge(inst.result, FromVarying);
                         continue;
                     }
@@ -86,7 +77,6 @@ struct Analysis {
         }
     }
 
-    // Follows Copy/Bitcast so `v_mov z, w` compares equal to w.
     [[nodiscard]] u32 Canonical(u32 value) const {
         while (value != Ir::NoValue && defs[value] != nullptr &&
                (defs[value]->op == Ir::Op::Copy || defs[value]->op == Ir::Op::Bitcast) &&
@@ -96,9 +86,6 @@ struct Analysis {
         return value;
     }
 
-    // The wave mask a value stands for once the save/restore of a divergent branch is folded away:
-    // `exec_then | saved` where exec_then = `saved & cond` is `saved` again. A mask that still
-    // differs from the entry mask at an export was narrowed for good, which is a kill.
     [[nodiscard]] u32 CanonicalMask(u32 value, u32 depth = 0) const {
         value = Canonical(value);
         if (value == Ir::NoValue || depth > 24) {
@@ -126,12 +113,9 @@ struct Analysis {
         }
         const auto def_args = program.Args(*def);
         if (def->op == Ir::Op::QuadMask && def_args.size() == 1) {
-            // The pixel program prologue (`s_wqm_b64 exec, exec`) widens the mask to whole quads
-            // for the derivatives; no lane is dropped by it.
             return CanonicalMask(def_args[0], depth + 1);
         }
         if (def->op == Ir::Op::Make64 && def_args.size() == 2) {
-            // A mask split into its 32-bit halves and joined again.
             const u32 lo_id = Canonical(def_args[0]);
             const u32 hi_id = Canonical(def_args[1]);
             const Ir::Inst* lo = lo_id != Ir::NoValue ? defs[lo_id] : nullptr;
@@ -146,7 +130,6 @@ struct Analysis {
             }
         }
         if (def->op == Ir::Op::And && def_args.size() == 2) {
-            // `s_and exec, exec, saved` after the quad widening puts the original mask back.
             const u32 a = CanonicalMask(def_args[0], depth + 1);
             if (a == CanonicalMask(def_args[1], depth + 1)) {
                 return a;
@@ -192,7 +175,6 @@ struct Analysis {
     }
 };
 
-// The value of component `comp` of an uncompressed export, or NoValue when it is not enabled.
 u32 ExportComponent(const Ir::Program& program, const Ir::Inst& inst, const Ir::MemInfo& info,
                     u32 comp) {
     if ((info.flags & Ir::MemCompr) != 0 || ((info.exp_en >> comp) & 1) == 0) {
@@ -207,23 +189,26 @@ void SetBit(std::array<u64, 2>& mask, u32 slot) {
     mask[slot >> 6] |= u64(1) << (slot & 63);
 }
 
-void AnalyzeVertex(const Ir::Program& program, const Analysis& a, UpscaleHints& hints) {
+void AnalyzeVertex(const Ir::Program& program, const Analysis& a,
+                   const Core::StageInterfaceDesc& iface, UpscaleHints& hints) {
     u8 reach = 0;
     u32 w = Ir::NoValue;
     u32 z = Ir::NoValue;
+    const u32 pos0_target = iface.export_pos0_target;
+    const u32 first_param_target = iface.export_first_param_target;
     for (const auto& block : program.blocks) {
         for (const auto& inst : block.insts) {
             if (inst.op != Ir::Op::Export || inst.imm >= program.mem.size()) {
                 continue;
             }
             const auto& info = program.mem[inst.imm];
-            if (info.exp_target != Pos0Target && info.exp_target < FirstParamTarget) {
+            if (info.exp_target != pos0_target && info.exp_target < first_param_target) {
                 continue;
             }
             for (const u32 arg : program.Args(inst)) {
                 reach |= arg != Ir::NoValue ? a.origin[arg] : u8(0);
             }
-            if (info.exp_target == Pos0Target) {
+            if (info.exp_target == pos0_target) {
                 z = ExportComponent(program, inst, info, 2);
                 w = ExportComponent(program, inst, info, 3);
             }
@@ -243,23 +228,9 @@ void AnalyzeVertex(const Ir::Program& program, const Analysis& a, UpscaleHints& 
     }
 }
 
-// The first VGPR index of the pos_x / pos_y prologue slots (-1: not allocated).
-void FragCoordVgprs(const Spirv::FragmentStageInfo& fs, int& pos_x, int& pos_y) {
-    u32 at = 0;
-    at += fs.persp_sample ? 2u : 0u;
-    at += fs.persp_center ? 2u : 0u;
-    at += fs.persp_centroid ? 2u : 0u;
-    at += fs.persp_pull_model ? 3u : 0u;
-    at += fs.linear_sample ? 2u : 0u;
-    at += fs.linear_center ? 2u : 0u;
-    at += fs.linear_centroid ? 2u : 0u;
-    at += fs.line_stipple ? 1u : 0u;
-    pos_x = fs.pos_x ? int(at++) : -1;
-    pos_y = fs.pos_y ? int(at++) : -1;
-}
-
-void AnalyzeFragment(const Ir::Program& program, const Plan& plan, const Analysis& a,
-                     UpscaleHints& hints) {
+void AnalyzeFragment(const Ir::Program& program, std::span<const u32> node_slots,
+                     std::span<const u32> node_sampler_slots, const Analysis& a,
+                     const Core::StageInterfaceDesc& iface, UpscaleHints& hints) {
     constexpr u8 Used = 1;
     constexpr u8 NotSurface = 2;
     std::array<u8, UpscaleHintSlots> image_state{};
@@ -268,6 +239,8 @@ void AnalyzeFragment(const Ir::Program& program, const Plan& plan, const Analysi
     bool screen_sample = false;
     u32 color_targets = 0;
     bool alpha_variable = false;
+    const u32 null_target = iface.export_null_target;
+    const u32 num_color_exports = iface.num_color_exports;
 
     for (const auto& block : program.blocks) {
         for (const auto& inst : block.insts) {
@@ -278,9 +251,7 @@ void AnalyzeFragment(const Ir::Program& program, const Plan& plan, const Analysi
             const auto args = program.Args(inst);
             switch (inst.op) {
             case Ir::Op::Export: {
-                // VM is set on the exports of nearly every pixel program; only an EXEC that was
-                // narrowed before the export (v_cmpx, s_and exec) is a kill.
-                if (info.exp_target == NullTarget) {
+                if (info.exp_target == null_target) {
                     killed = true;
                 } else if ((info.flags & Ir::MemVm) != 0 && info.exec_arg != Ir::NoArg &&
                            info.exec_arg < args.size()) {
@@ -288,7 +259,7 @@ void AnalyzeFragment(const Ir::Program& program, const Plan& plan, const Analysi
                     killed |= mask != Ir::NoValue &&
                               program.values[mask].kind != Ir::ValueKind::Entry;
                 }
-                if (info.exp_target < 8) {
+                if (info.exp_target < num_color_exports) {
                     color_targets |= 1u << info.exp_target;
                     if (info.exp_target == 0) {
                         u32 bits = 0;
@@ -306,11 +277,11 @@ void AnalyzeFragment(const Ir::Program& program, const Plan& plan, const Analysi
             case Ir::Op::ImageSample:
             case Ir::Op::ImageGather:
             case Ir::Op::ImageLoad: {
-                const u32 image = inst.imm < plan.node_slots.size() ? plan.node_slots[inst.imm]
-                                                                    : NoSlot;
-                const u32 sampler = inst.imm < plan.node_sampler_slots.size()
-                                        ? plan.node_sampler_slots[inst.imm]
-                                        : NoSlot;
+                const u32 image = inst.imm < node_slots.size() ? node_slots[inst.imm]
+                                                               : Core::NoResourceSlot;
+                const u32 sampler = inst.imm < node_sampler_slots.size()
+                                        ? node_sampler_slots[inst.imm]
+                                        : Core::NoResourceSlot;
                 u8 reach = 0;
                 if (info.address_arg != Ir::NoArg) {
                     for (u32 i = 0; i < info.address_words &&
@@ -320,8 +291,6 @@ void AnalyzeFragment(const Ir::Program& program, const Plan& plan, const Analysi
                         reach |= arg != Ir::NoValue ? a.origin[arg] : u8(0);
                     }
                 }
-                // A gather and a shadow comparison never take the LOD bias; a texel load has no
-                // sampler. Both are listed so the image mask says "not a surface" for them.
                 const bool surface = inst.op == Ir::Op::ImageSample &&
                                      (info.flags & Ir::MemCompare) == 0 &&
                                      (reach & FromVarying) != 0 && (reach & FromFragCoord) == 0;
@@ -354,8 +323,6 @@ void AnalyzeFragment(const Ir::Program& program, const Plan& plan, const Analysi
     if (killed) {
         hints.ps_class = PsMaterialClass::AlphaTest;
     } else if (screen_sample || (color_targets == 1 && alpha_variable)) {
-        // A forward pass writes one colour target with a meaningful alpha; a G-buffer pass writes
-        // several and its alpha is a material channel.
         hints.ps_class = PsMaterialClass::TranslucentOrRefractive;
     }
 }
@@ -388,43 +355,63 @@ const char* PsMaterialClassName(PsMaterialClass cls) noexcept {
     }
 }
 
-UpscaleHints AnalyzeUpscale(const Ir::Program& program, const Plan& plan, Spirv::Stage stage,
-                            const Spirv::VertexStageInfo* vertex,
-                            const Spirv::FragmentStageInfo* fragment) {
+UpscaleHints AnalyzeUpscale(const Ir::Program& program,
+                            std::span<const Core::ResourceBindingDesc> resources,
+                            std::span<const u32> node_slots,
+                            std::span<const u32> node_sampler_slots,
+                            const Core::StageInterfaceDesc& stage_interface) {
+    (void)resources;
     UpscaleHints hints;
-    if (stage != Spirv::Stage::Vertex && stage != Spirv::Stage::Fragment) {
+    if (stage_interface.stage != Core::ShaderStage::Vertex &&
+        stage_interface.stage != Core::ShaderStage::Fragment) {
         return hints;
     }
+    const u32 var_count = program.VarCount() > 0 ? program.VarCount() : 512u;
     Analysis analysis{program};
-    std::vector<u8> entry_bits(Ir::GcnReg::TotalVars, 0);
-    if (stage == Spirv::Stage::Vertex) {
-        for (u32 v = 0; v < Ir::GcnReg::VgprCount; ++v) {
-            bool attribute = vertex == nullptr && v >= 4;
-            if (vertex != nullptr) {
-                for (const auto& at : vertex->attributes) {
-                    attribute |= v >= at.dest_vgpr && v < at.dest_vgpr + 4;
+    std::vector<u8> entry_bits(var_count, 0);
+    if (stage_interface.stage == Core::ShaderStage::Vertex) {
+        if (!stage_interface.inputs.empty()) {
+            for (const auto& attr : stage_interface.inputs) {
+                if (attr.entry_var == 0xFFFFFFFFu) {
+                    continue;
+                }
+                const u32 comp_count =
+                    attr.component_mask != 0
+                        ? u32(32 - std::countl_zero(attr.component_mask & 0xFu))
+                        : 4u;
+                for (u32 c = 0; c < comp_count && attr.entry_var + c < var_count; ++c) {
+                    entry_bits[attr.entry_var + c] = FromAttribute;
                 }
             }
-            if (attribute) {
-                entry_bits[Ir::GcnReg::Vgpr(u16(v))] = FromAttribute;
+        } else if (program.reg_model != nullptr) {
+            // Default vector-bank attributes start after the 4 system input slots.
+            for (u8 b = 0; b < program.reg_model->bank_count && b < Ir::kMaxRegBanks; ++b) {
+                const Ir::RegBankDesc& bank = program.reg_model->banks[b];
+                if (bank.is_uniform) {
+                    continue;
+                }
+                for (u16 v = 4; v < bank.count; ++v) {
+                    const u32 var = u32(bank.base_var) + v;
+                    if (var < var_count) {
+                        entry_bits[var] = FromAttribute;
+                    }
+                }
+                break;
             }
         }
         analysis.Propagate(entry_bits);
-        AnalyzeVertex(program, analysis, hints);
+        AnalyzeVertex(program, analysis, stage_interface, hints);
         return hints;
     }
-    if (fragment != nullptr) {
-        int pos_x = -1;
-        int pos_y = -1;
-        FragCoordVgprs(*fragment, pos_x, pos_y);
-        for (const int v : {pos_x, pos_y}) {
-            if (v >= 0) {
-                entry_bits[Ir::GcnReg::Vgpr(u16(v))] = FromFragCoord;
-            }
+
+    for (const auto& sys : stage_interface.system_inputs) {
+        if (sys.enabled && sys.kind == Core::SystemValueKind::FragCoord &&
+            (sys.component == 0 || sys.component == 1) && sys.entry_var < var_count) {
+            entry_bits[sys.entry_var] = FromFragCoord;
         }
     }
     analysis.Propagate(entry_bits);
-    AnalyzeFragment(program, plan, analysis, hints);
+    AnalyzeFragment(program, node_slots, node_sampler_slots, analysis, stage_interface, hints);
     return hints;
 }
 
