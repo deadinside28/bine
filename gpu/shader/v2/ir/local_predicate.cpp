@@ -28,8 +28,7 @@ bool IsEntryExec(const Program& program, u32 value_id) noexcept {
         return false;
     }
     const ValueInfo& val = program.values[value_id];
-    return val.kind == ValueKind::Entry && val.var != NoVar &&
-           VariableOf(val.var).kind == VarKind::Exec;
+    return val.kind == ValueKind::Entry && val.var != NoVar && program.IsExecVar(val.var);
 }
 
 const Inst* DefiningInst(const Program& program, u32 value_id) noexcept {
@@ -155,9 +154,8 @@ void EliminateLocalBallots(Program& program) {
         if (val.var == NoVar || val.kind == ValueKind::Entry) {
             return false;
         }
-        const VarKind vk = VariableOf(val.var).kind;
-        return (has_vcc_branch && vk == VarKind::Vcc) ||
-               (has_exec_branch && vk == VarKind::Exec);
+        return (has_vcc_branch && program.IsCarryVar(val.var)) ||
+               (has_exec_branch && program.IsExecVar(val.var));
     };
 
     for (u32 id = 0; id < num_values; ++id) {

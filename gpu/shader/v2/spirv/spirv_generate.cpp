@@ -8,6 +8,7 @@
 #include <array>
 #include <cstdio>
 
+#include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/decode/mimg_modifiers.h"
 #include "shader/v2/spirv/spirv_builder.h"
 #include "shader/abi_v2/spec_constants.h"
@@ -642,7 +643,7 @@ bool Builder::CheckSupported() {
         for (const bool enabled : compute_->tgid_enable) {
             system += enabled ? 1 : 0;
         }
-        if (system > Ir::SgprCount) {
+        if (system > Ir::GcnReg::SgprCount) {
             return Fail("compute_userdata", std::to_string(compute_->user_data_dwords));
         }
     }
@@ -653,9 +654,9 @@ bool Builder::CheckSupported() {
             if (id >= program_.values.size()) return;
             const auto& value = program_.Value(id);
             if (value.var == Ir::NoVar) return;
-            const auto kind = Ir::VariableOf(value.var).kind;
-            varying_control |= !value.uniform && (kind == Ir::VarKind::Scc ||
-                kind == Ir::VarKind::Exec || kind == Ir::VarKind::Vcc);
+            const u16 v = u16(value.var);
+            varying_control |= !value.uniform && (Ir::GcnReg::IsScc(v) ||
+                Ir::GcnReg::IsExec(v) || Ir::GcnReg::IsVcc(v));
         };
         for (const auto& block : program_.blocks) {
             for (const auto& phi : block.phis) check_control(phi.result);

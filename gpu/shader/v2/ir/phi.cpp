@@ -10,9 +10,10 @@ u32 InsertPhis(const Cfg::Program& cfg, Program& program,
                const std::vector<std::vector<u32>>& def_blocks,
                const std::vector<std::vector<u32>>& frontier) {
     const size_t block_count = cfg.blocks.size();
-    std::vector<std::vector<u8>> has_phi(block_count, std::vector<u8>(VarCount, 0));
+    const u32 var_count = std::min<u32>(program.VarCount(), u32(def_blocks.size()));
+    std::vector<std::vector<u8>> has_phi(block_count, std::vector<u8>(var_count, 0));
     u32 count = 0;
-    for (u32 var = 0; var < VarCount; ++var) {
+    for (u32 var = 0; var < var_count; ++var) {
         if (def_blocks[var].empty()) {
             continue;
         }
@@ -38,8 +39,8 @@ u32 InsertPhis(const Cfg::Program& cfg, Program& program,
                 Block& block = program.blocks[program.block_of_cfg[d]];
                 Phi phi;
                 phi.var = var;
-                phi.type = VariableType(var);
-                phi.uniform = VariableUniform(var);
+                phi.type = program.VarType(var);
+                phi.uniform = program.VarUniform(var);
                 phi.result = program.AddValue(phi.type, phi.uniform, ValueKind::Phi, var);
                 program.Value(phi.result).block = block.order;
                 program.Value(phi.result).index = u32(block.phis.size());

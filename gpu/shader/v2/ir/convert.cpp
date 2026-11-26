@@ -3,8 +3,68 @@
 #include <bit>
 
 #include "shader/v2/ir/emitter.h"
+#include "shader/v2/ir/rename.h"
 
 namespace GcnV2::Ir {
+
+namespace {
+
+u32 BitcastInBlock(Program& program, Block& block, u32 value, Type want, u32 pc) {
+    if (program.Value(value).type == want) {
+        return value;
+    }
+    return program.AddInst(block, Op::Bitcast, want, program.Value(value).uniform, {value}, 0, 0,
+                           pc);
+}
+
+u32 ExtendInBlock(Program& program, Block& block, u32 value, Type want, bool sign, u32 pc) {
+    if (program.Value(value).type == want) {
+        return value;
+    }
+    return program.AddInst(block, sign ? Op::SignExtend : Op::ZeroExtend, want,
+                           program.Value(value).uniform, {value}, 0, 0, pc);
+}
+
+u32 EnsureInBlock(Program& program, Block& block, u32 value, Type want, u32 pc) {
+    const Type from = program.Value(value).type;
+    if (from == want) {
+        return value;
+    }
+    const u32 from_bits = BitWidth(from);
+    const u32 want_bits = BitWidth(want);
+    if (from_bits == want_bits) {
+        return BitcastInBlock(program, block, value, want, pc);
+    }
+    if (from_bits == 1 && want_bits > 1) {
+        return ExtendInBlock(program, block, value, want, false, pc);
+    }
+    if (from_bits < want_bits && !IsFloat(from)) {
+        return ExtendInBlock(program, block, value, want, false, pc);
+    }
+    if (want_bits == 32 && from_bits == 64) {
+        return program.AddInst(block, Op::Lo32, Type::B32, program.Value(value).uniform, {value}, 0,
+                               0, pc);
+    }
+    if (want_bits == 16 && from_bits == 32) {
+        return program.AddInst(block, Op::Bitcast, Type::F16, program.Value(value).uniform,
+                               {value}, 0, 0, pc);
+    }
+    return BitcastInBlock(program, block, value, want, pc);
+}
+
+} // namespace
+
+u32 RenameContext::BitcastValue(u32 value, Type want, Block& block, u32 pc) {
+    return BitcastInBlock(program, block, value, want, pc);
+}
+
+u32 RenameContext::ExtendValue(u32 value, Type want, bool sign, Block& block, u32 pc) {
+    return ExtendInBlock(program, block, value, want, sign, pc);
+}
+
+u32 RenameContext::EnsureType(u32 value, Type want, Block& block, u32 pc) {
+    return EnsureInBlock(program, block, value, want, pc);
+}
 
 u32 Emitter::Emit(Op op, Type type, bool uniform, ArgList args, u32 imm, u32 flags,
                   u32 pc) {
@@ -49,44 +109,24 @@ u32 Emitter::ConstU1(bool value, bool uniform) {
 }
 
 u32 Emitter::BitcastValue(u32 value, Type want) {
-    if (program.Value(value).type == want) {
+    if (block == nullptr) {
         return value;
     }
-    return Emit(Op::Bitcast, want, program.Value(value).uniform, {value});
+    return BitcastInBlock(program, *block, value, want, 0);
 }
 
 u32 Emitter::ExtendValue(u32 value, Type want, bool sign) {
-    if (program.Value(value).type == want) {
+    if (block == nullptr) {
         return value;
     }
-    return Emit(sign ? Op::SignExtend : Op::ZeroExtend, want, program.Value(value).uniform,
-                {value});
+    return ExtendInBlock(program, *block, value, want, sign, 0);
 }
 
 u32 Emitter::EnsureType(u32 value, Type want) {
-    const Type from = program.Value(value).type;
-    if (from == want) {
+    if (block == nullptr) {
         return value;
     }
-    const u32 from_bits = BitWidth(from);
-    const u32 want_bits = BitWidth(want);
-    if (from_bits == want_bits) {
-        return BitcastValue(value, want);
-    }
-    if (from_bits == 1 && want_bits > 1) {
-        return ExtendValue(value, want, false);
-    }
-    if (from_bits < want_bits && !IsFloat(from)) {
-        return ExtendValue(value, want, false);
-    }
-    if (want_bits == 32 && from_bits == 64) {
-        return Emit(Op::Lo32, Type::B32, program.Value(value).uniform, {value});
-    }
-    if (want_bits == 16 && from_bits == 32) {
-        // The low 16 bits of a register, used by the f16 conversions.
-        return Emit(Op::Bitcast, Type::F16, program.Value(value).uniform, {value});
-    }
-    return BitcastValue(value, want);
+    return EnsureInBlock(program, *block, value, want, 0);
 }
 
 } // namespace GcnV2::Ir

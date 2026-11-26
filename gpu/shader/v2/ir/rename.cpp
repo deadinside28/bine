@@ -4,6 +4,7 @@
 // dominator tree pushes definitions and restores the stack at block exit, and every edge
 // records the current value into the successor's phi.
 #include "shader/v2/ir/emitter.h"
+#include "shader/v2/ir/rename.h"
 
 #include <algorithm>
 #include <atomic>
@@ -15,32 +16,83 @@
 #include <fmt/format.h>
 #include <string_view>
 
-#include "games/game_profile.h"
 #include "shader/v2/cfg/exec_lift.h"
+#include "shader/v2/host.h"
 #include "shim/bb_env.h"
 
 namespace GcnV2::Ir {
 
-u64 Emitter::EntryBits(u32 var) const {
-    switch (VariableOf(var).kind) {
-    case VarKind::Exec:
-        return ~u64{0};
-    case VarKind::Vcc:
-    case VarKind::Scc:
-    case VarKind::M0:
-        return 0;
-    default:
-        return 0;
+RenameContext::RenameContext(const Cfg::Program& cfg, const Cfg::Dominators& dominators,
+                             Program& program)
+    : cfg{cfg}, dominators{dominators}, program{program}, stacks(program.VarCount()),
+      entry_values(program.VarCount(), NoValue), dom_children(cfg.blocks.size()) {
+    for (u32 b = 0; b < cfg.blocks.size(); ++b) {
+        if (!cfg.IsReachable(b) || b == cfg.entry) {
+            continue;
+        }
+        const u32 parent = dominators.idom[b];
+        if (parent < dom_children.size() && parent != b) {
+            dom_children[parent].push_back(b);
+        }
     }
 }
 
-u32 Emitter::ValueOfVar(u32 var) {
+u64 RenameContext::EntryBits(u32 var) const noexcept {
+    return program.IsExecVar(var) ? program.InitialExecMask() : 0;
+}
+
+u32 RenameContext::ValueOfVar(u32 var) {
+    if (var >= stacks.size()) {
+        return program.Undef(Type::B32, true);
+    }
     auto& stack = stacks[var];
     if (!stack.empty()) {
         return stack.back();
     }
     if (entry_values[var] == NoValue) {
-        entry_values[var] = program.AddValue(VariableType(var), VariableUniform(var),
+        entry_values[var] = program.AddValue(program.VarType(var), program.VarUniform(var),
+                                             ValueKind::Entry, var, EntryBits(var));
+    }
+    stack.push_back(entry_values[var]);
+    return entry_values[var];
+}
+
+void RenameContext::DefineVar(u32 var, u32 value) {
+    if (var == NoVar || var >= stacks.size()) {
+        return;
+    }
+    program.Value(value).var = var;
+    auto& stack = stacks[var];
+    changes.emplace_back(var, u32(stack.size()));
+    stack.push_back(value);
+}
+
+void RenameContext::FinishPhis() {
+    for (Block& ir_block : program.blocks) {
+        for (Phi& phi : ir_block.phis) {
+            for (u32& incoming : program.MutableIncoming(phi)) {
+                if (incoming == NoValue) {
+                    incoming = program.Undef(phi.type, phi.uniform);
+                }
+            }
+        }
+    }
+}
+
+u64 Emitter::EntryBits(u32 var) const {
+    return program.IsExecVar(var) ? program.InitialExecMask() : 0;
+}
+
+u32 Emitter::ValueOfVar(u32 var) {
+    if (var >= stacks.size()) {
+        return program.Undef(Type::B32, true);
+    }
+    auto& stack = stacks[var];
+    if (!stack.empty()) {
+        return stack.back();
+    }
+    if (entry_values[var] == NoValue) {
+        entry_values[var] = program.AddValue(program.VarType(var), program.VarUniform(var),
                                              ValueKind::Entry, var, EntryBits(var));
     }
     stack.push_back(entry_values[var]);
@@ -48,7 +100,7 @@ u32 Emitter::ValueOfVar(u32 var) {
 }
 
 void Emitter::DefineVar(u32 var, u32 value) {
-    if (var == NoVar || var >= VarCount) {
+    if (var == NoVar || var >= stacks.size()) {
         return;
     }
     program.Value(value).var = var;
@@ -66,7 +118,10 @@ namespace {
 /// BB_V2_DEFER_LANE_SELECT, else the game profile (Game::V2DeferLaneSelect): see
 /// Emitter::defer_lane_select.
 bool DeferLaneSelectEnabled() {
-    return Game::V2DeferLaneSelect();
+    if (const auto fn = GetShaderHostCallbacks().defer_lane_select) {
+        return fn();
+    }
+    return true;
 }
 
 /// A decoded destination slot. The decoders keep a VOPC or VOP2 carry result in dst[1] while
@@ -119,7 +174,10 @@ bool BlockIsLoopHeader(const Cfg::Program& cfg, const Cfg::Dominators& dominator
 /// BB_V2_LANE_REGIONS (with BB_V2_DEFER_LANE_SELECT): a stretch's safe instructions run inside a
 /// structured if on the lane's EXEC bit instead of selecting every written register.
 bool LaneRegionsEnabled() {
-    return Game::V2LaneRegions(); // the variable, else the game profile
+    if (const auto fn = GetShaderHostCallbacks().lane_regions) {
+        return fn();
+    }
+    return true;
 }
 
 /// Whether `inst` may run inside a lane region: it writes vector registers only (a uniform value

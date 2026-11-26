@@ -6,6 +6,7 @@
 // the draw-time user-data record until step 6 writes the real table.
 #include "shader/abi_v2/bindings.h"
 #include "shader/abi_v2/bindless.h"
+#include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/spirv/spirv_builder.h"
 
 namespace GcnV2::Spirv {
@@ -119,8 +120,8 @@ u32 Builder::ConstantRoot(u32 value) {
         }
         const Ir::ValueInfo& info = program_.Value(value);
         if (info.kind == Ir::ValueKind::Entry) {
-            if (info.var != Ir::NoVar && Ir::VariableOf(info.var).kind == Ir::VarKind::Sgpr) {
-                return Ir::VariableOf(info.var).index;
+            if (info.var != Ir::NoVar && Ir::GcnReg::IsSgpr(u16(info.var))) {
+                return Ir::GcnReg::SgprIndex(u16(info.var));
             }
             break;
         }

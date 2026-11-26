@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/spirv/spirv_builder.h"
 
 namespace GcnV2::Spirv {
@@ -65,9 +66,8 @@ void Builder::CollectStateMachineSpills() {
         if (info.kind == Ir::ValueKind::Entry || info.var == Ir::NoVar) {
             continue;
         }
-        const Ir::VarRef var = Ir::VariableOf(info.var);
-        if (var.kind == Ir::VarKind::Scc || var.kind == Ir::VarKind::Vcc ||
-            var.kind == Ir::VarKind::Exec) {
+        const u16 v = u16(info.var);
+        if (Ir::GcnReg::IsScc(v) || Ir::GcnReg::IsVcc(v) || Ir::GcnReg::IsExec(v)) {
             sm_spill_[id] = 1;
         }
     }
@@ -157,8 +157,7 @@ void Builder::EmitStateMachineTerminator(const Ir::Block& block) {
 
 Sirit::Id Builder::BranchCondition(const Ir::Block& block) {
     const u32 cfg_block = block.cfg_block;
-    const auto value_of_var = [&](Ir::VarKind kind, Ir::Type type) -> Sirit::Id {
-        const u32 var = Ir::VariableId(kind, 0);
+    const auto value_of_var = [&](u32 var, Ir::Type type) -> Sirit::Id {
         for (auto it = block.insts.rbegin(); it != block.insts.rend(); ++it) {
             if (it->result != Ir::NoValue && program_.Value(it->result).var == var) {
                 return Value(it->result);
@@ -205,14 +204,14 @@ Sirit::Id Builder::BranchCondition(const Ir::Block& block) {
     switch (block.cond) {
     case Cfg::BranchCond::Scc0:
         return module_.OpLogicalNot(T(Basic::Bool),
-                                    value_of_var(Ir::VarKind::Scc, Ir::Type::U1));
+                                    value_of_var(Ir::GcnReg::Scc(), Ir::Type::U1));
     case Cfg::BranchCond::Scc1:
-        return value_of_var(Ir::VarKind::Scc, Ir::Type::U1);
+        return value_of_var(Ir::GcnReg::Scc(), Ir::Type::U1);
     case Cfg::BranchCond::Vccz:
     case Cfg::BranchCond::Execz: {
         const Sirit::Id v = value_of_var(block.cond == Cfg::BranchCond::Vccz
-                                             ? Ir::VarKind::Vcc
-                                             : Ir::VarKind::Exec,
+                                             ? Ir::GcnReg::Vcc()
+                                             : Ir::GcnReg::Exec(),
                                          Ir::Type::B64);
         const auto mask = stage_ != Stage::Compute && subgroup_size_ == 32
                               ? module_.OpBitwiseAnd(T(Basic::U64), AsU64(v), live_mask_) : AsU64(v);
@@ -221,8 +220,8 @@ Sirit::Id Builder::BranchCondition(const Ir::Block& block) {
     case Cfg::BranchCond::Vccnz:
     case Cfg::BranchCond::Execnz: {
         const Sirit::Id v = value_of_var(block.cond == Cfg::BranchCond::Vccnz
-                                             ? Ir::VarKind::Vcc
-                                             : Ir::VarKind::Exec,
+                                             ? Ir::GcnReg::Vcc()
+                                             : Ir::GcnReg::Exec(),
                                          Ir::Type::B64);
         const auto mask = stage_ != Stage::Compute && subgroup_size_ == 32
                               ? module_.OpBitwiseAnd(T(Basic::U64), AsU64(v), live_mask_) : AsU64(v);

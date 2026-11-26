@@ -7,6 +7,7 @@
 // not resolve is zero, and that read keeps the page-table reader (spirv_ready.cpp).
 #include "shader/abi_v2/ready.h"
 #include "shader/abi_v2/ready_gpu_prep.h"
+#include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/spirv/spirv_builder.h"
 
 namespace GcnV2::Spirv {
@@ -44,8 +45,8 @@ u32 SgprOf(const Ir::Program& program, u32 value) {
     if (info.kind != Ir::ValueKind::Entry || info.var == Ir::NoVar) {
         return ~0u;
     }
-    const Ir::VarRef var = Ir::VariableOf(info.var);
-    return var.kind == Ir::VarKind::Sgpr ? var.index : ~0u;
+    const u16 v = u16(info.var);
+    return Ir::GcnReg::IsSgpr(v) ? Ir::GcnReg::SgprIndex(v) : ~0u;
 }
 
 bool Level1SrtLoad(const Ir::Program& program, u32 value, u32& out_root, u32& out_offset) {

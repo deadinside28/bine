@@ -1,109 +1,79 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-// bbport translator v2: bytes of a decoded program -> basic blocks and edges.
+// bbport translator v2: neutral FlowInst stream -> basic blocks and edges.
 #include "shader/v2/cfg/cfg.h"
 
 #include <algorithm>
-#include <string_view>
 
 namespace GcnV2::Cfg {
 
 namespace {
 
-using GcnV2::Inst;
-using GcnV2::OperandField;
-
-bool Is(const Inst& inst, std::string_view name) {
-    return std::string_view{inst.name} == name;
-}
-
-bool IsCmpx(const Inst& inst) {
-    const std::string_view name{inst.name};
-    return name.starts_with("V_CMPX") || name.starts_with("V_CMPSX");
-}
-
 struct Flow {
     bool terminator = false;
     bool conditional = false;
     bool end = false;
-    bool returns = false; ///< s_swappc: the block after the call is reachable on return
+    bool returns = false; ///< indirect call: the block after the call is reachable on return
     BranchCond cond = BranchCond::None;
     u32 target = NoBlock;
 };
 
-[[nodiscard]] s64 BranchTarget(const Inst& inst, u32 pc) {
-    return s64(pc) + s64(inst.control.sopp.simm) * 4 + 4;
-}
-
-/// The target of s_setpc_b64 in the s_getpc_b64 / s_add_u32|s_sub_u32 / s_setpc_b64 pattern the
-/// PS4 compiler emits for position-independent jumps. NoBlock when the pattern does not match.
-u32 SetPcTarget(std::span<const Inst> insts, std::span<const u32> pc_of, u32 index) {
-    if (index < 3) {
-        return NoBlock;
-    }
-    const Inst& getpc = insts[index - 3];
-    const Inst& arith = insts[index - 2];
-    const Inst& setpc = insts[index];
-    if (!Is(getpc, "S_GETPC_B64") || !Is(setpc, "S_SETPC_B64") ||
-        (!Is(arith, "S_ADD_U32") && !Is(arith, "S_SUB_U32"))) {
-        return NoBlock;
-    }
-    if (getpc.dst_count == 0 || arith.dst_count == 0 || setpc.src_count == 0 ||
-        arith.src_count < 2) {
-        return NoBlock;
-    }
-    if (getpc.dst[0].field != OperandField::ScalarGPR ||
-        arith.dst[0].field != OperandField::ScalarGPR ||
-        setpc.src[0].field != OperandField::ScalarGPR ||
-        arith.src[0].field != OperandField::ScalarGPR ||
-        getpc.dst[0].code != setpc.src[0].code || arith.dst[0].code != setpc.src[0].code ||
-        arith.src[0].code != getpc.dst[0].code ||
-        arith.src[1].field != OperandField::LiteralConst) {
-        return NoBlock;
-    }
-    // The literal is a signed 32-bit offset; s64(u32) would turn -16 into 4294967280.
-    const s64 literal = s64(s32(arith.src[1].code));
-    const s64 offset = Is(arith, "S_ADD_U32") ? literal : -literal;
-    const s64 base = s64(pc_of[index - 3]) + s64(getpc.length);
-    return u32((base + offset) & ~s64(3));
-}
-
-void CountFlow(const Inst& inst, FlowCounts& counts) {
-    const std::string_view name{inst.name};
-    if (name == "S_BRANCH") {
-        ++counts.s_branch;
-    } else if (name == "S_CBRANCH_SCC0") {
-        ++counts.s_cbranch_scc0;
-    } else if (name == "S_CBRANCH_SCC1") {
-        ++counts.s_cbranch_scc1;
-    } else if (name == "S_CBRANCH_VCCZ") {
-        ++counts.s_cbranch_vccz;
-    } else if (name == "S_CBRANCH_VCCNZ") {
-        ++counts.s_cbranch_vccnz;
-    } else if (name == "S_CBRANCH_EXECZ") {
-        ++counts.s_cbranch_execz;
-    } else if (name == "S_CBRANCH_EXECNZ") {
-        ++counts.s_cbranch_execnz;
-    } else if (name == "S_SETPC_B64") {
-        ++counts.s_setpc;
-    } else if (name == "S_GETPC_B64") {
-        ++counts.s_getpc;
-    } else if (name == "S_SWAPPC_B64") {
-        ++counts.s_swappc;
-    } else if (name == "S_ENDPGM") {
-        ++counts.s_endpgm;
-    } else if (name == "S_CBRANCH_I_FORK" || name == "S_CBRANCH_G_FORK" ||
-               name == "S_CBRANCH_JOIN") {
-        ++counts.s_fork;
-    } else if (name == "S_AND_SAVEEXEC_B64") {
-        ++counts.saveexec;
-    } else if (IsCmpx(inst)) {
-        ++counts.cmpx;
+void CountFlow(const FlowInst& inst, FlowCounts& counts) {
+    switch (inst.kind) {
+    case FlowKind::Branch:
+        ++counts.branch;
+        break;
+    case FlowKind::CondBranch:
+        switch (inst.branch_cond) {
+        case BranchCond::CondZero:
+            ++counts.cbranch_cond0;
+            break;
+        case BranchCond::CondNonZero:
+            ++counts.cbranch_cond1;
+            break;
+        case BranchCond::CarryZero:
+            ++counts.cbranch_carry0;
+            break;
+        case BranchCond::CarryNonZero:
+            ++counts.cbranch_carry1;
+            break;
+        case BranchCond::ExecZero:
+            ++counts.cbranch_exec0;
+            break;
+        case BranchCond::ExecNonZero:
+            ++counts.cbranch_exec1;
+            break;
+        default:
+            break;
+        }
+        break;
+    case FlowKind::IndirectJump:
+        ++counts.indirect_jump;
+        break;
+    case FlowKind::GetPc:
+        ++counts.getpc;
+        break;
+    case FlowKind::IndirectCall:
+        ++counts.indirect_call;
+        break;
+    case FlowKind::EndProgram:
+        ++counts.end_program;
+        break;
+    case FlowKind::UnsupportedFork:
+        ++counts.unsupported_fork;
+        break;
+    case FlowKind::Normal:
+        if (inst.exec_op == ExecOpKind::SaveAndMask) {
+            ++counts.exec_save_mask;
+        } else if (inst.exec_op == ExecOpKind::CompareWrite) {
+            ++counts.exec_compare_write;
+        }
+        break;
     }
 }
 
 /// A short block that ends the program and is entered from several blocks (the
-/// `exec = 0; exp null; s_endpgm` kill path a pixel shader jumps to from each early-out) gets a
+/// early-out null-export / discard kill path a fragment shader jumps to) gets a
 /// copy per extra predecessor. The shared tail is not structured (it is reached from two
 /// branches before their post-dominator) and the whole program would fall back to the state
 /// machine, which is many times slower on the GPU; each copy is a plain exit of its branch.
@@ -146,7 +116,7 @@ void CopySharedTails(Program& out) {
 
 } // namespace
 
-bool Build(std::span<const Inst> insts, Program& out, BuildError* error) {
+bool Build(std::span<const FlowInst> insts, Program& out, BuildError* error) {
     out = Program{};
     const auto fail = [error](u32 pc, std::string message) {
         if (error != nullptr) {
@@ -166,58 +136,58 @@ bool Build(std::span<const Inst> insts, Program& out, BuildError* error) {
     std::vector<u32> labels{0};
     u32 pc = 0;
     for (u32 i = 0; i < insts.size(); ++i) {
-        const Inst& inst = insts[i];
+        const FlowInst& inst = insts[i];
         if (inst.length == 0) {
             return fail(pc, "zero-length instruction");
         }
         pc_of[i] = pc;
         Flow& flow = flows[i];
         CountFlow(inst, out.counts);
-        const std::string_view name{inst.name};
-        if (name == "S_BRANCH") {
+        switch (inst.kind) {
+        case FlowKind::Branch:
             flow.terminator = true;
             flow.cond = BranchCond::None;
-            flow.target = u32(BranchTarget(inst, pc));
+            flow.target = inst.branch_target;
             labels.push_back(flow.target);
             labels.push_back(pc + inst.length);
-        } else if (name == "S_CBRANCH_SCC0" || name == "S_CBRANCH_SCC1" ||
-                   name == "S_CBRANCH_VCCZ" || name == "S_CBRANCH_VCCNZ" ||
-                   name == "S_CBRANCH_EXECZ" || name == "S_CBRANCH_EXECNZ") {
+            break;
+        case FlowKind::CondBranch:
             flow.terminator = true;
             flow.conditional = true;
-            flow.cond = name == "S_CBRANCH_SCC0"  ? BranchCond::Scc0
-                        : name == "S_CBRANCH_SCC1" ? BranchCond::Scc1
-                        : name == "S_CBRANCH_VCCZ" ? BranchCond::Vccz
-                        : name == "S_CBRANCH_VCCNZ" ? BranchCond::Vccnz
-                        : name == "S_CBRANCH_EXECZ" ? BranchCond::Execz
-                                                    : BranchCond::Execnz;
-            flow.target = u32(BranchTarget(inst, pc));
+            flow.cond = inst.branch_cond;
+            flow.target = inst.branch_target;
             labels.push_back(flow.target);
             labels.push_back(pc + inst.length);
-        } else if (name == "S_SETPC_B64") {
+            break;
+        case FlowKind::IndirectJump:
             flow.terminator = true;
-            flow.target = SetPcTarget(insts, pc_of, i);
+            flow.target = inst.branch_target;
             flow.cond = BranchCond::Indirect;
             if (flow.target == NoBlock) {
                 ++out.counts.unresolved_indirect;
-                return fail(pc, "s_setpc_b64 without the getpc/add pattern");
+                return fail(pc, "indirect jump without a statically resolved target");
             }
             labels.push_back(flow.target);
             labels.push_back(pc + inst.length);
-        } else if (name == "S_SWAPPC_B64") {
-            // A call: the following block is the return path; the call target is an SGPR.
+            break;
+        case FlowKind::IndirectCall:
+            // A call: the following block is the return path; the call target is a uniform reg.
             flow.terminator = true;
             flow.returns = true;
             flow.cond = BranchCond::Indirect;
             labels.push_back(pc + inst.length);
-        } else if (name == "S_ENDPGM") {
+            break;
+        case FlowKind::EndProgram:
             flow.terminator = true;
             flow.end = true;
             flow.cond = BranchCond::End;
             labels.push_back(pc + inst.length);
-        } else if (name == "S_CBRANCH_I_FORK" || name == "S_CBRANCH_G_FORK" ||
-                   name == "S_CBRANCH_JOIN") {
+            break;
+        case FlowKind::UnsupportedFork:
             return fail(pc, "fork/join branch is not supported by the CFG");
+        case FlowKind::GetPc:
+        case FlowKind::Normal:
+            break;
         }
         pc += inst.length;
         if (pc < pc_of[i]) {
@@ -306,8 +276,6 @@ bool Build(std::span<const Inst> insts, Program& out, BuildError* error) {
             continue;
         }
         if (flow.conditional) {
-            // Both the taken target and the fallthrough stay live even when one of them is the
-            // end of the code; only the setpc case below is a pure indirect exit.
             const u32 target = block_at(flow.target);
             const u32 fallthrough = block_at(block.end_pc);
             if (target == fallthrough) {

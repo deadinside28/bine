@@ -5,6 +5,7 @@
 // and the previous value in VDST, V_INTERP_MOV_F32 one of P10/P20/P0 selected by its source.
 #include <string_view>
 
+#include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/ir/emitter.h"
 #include "shader/v2/mem/common.h"
 
@@ -37,7 +38,7 @@ void Emitter::EmitInterpInst(const GcnV2::Inst& inst) {
         args.push_back(ReadVgprDword(*this, inst.dst[0].code));
     }
     const u32 value = AddMemory(inst, info, args, Type::B32, false);
-    DefineVar(VariableId(VarKind::Vgpr, inst.dst[0].code), value);
+    DefineVar(GcnReg::Vgpr(u16(inst.dst[0].code)), value);
 }
 
 } // namespace GcnV2::Ir

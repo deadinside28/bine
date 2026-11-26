@@ -15,6 +15,8 @@
 #include "shader/v2/cfg/cfg.h"
 #include "shader/v2/cfg/exec_lift.h"
 #include "shader/v2/decode/decode.h"
+#include "shader/v2/decode/gcn_cfg_adapter.h"
+#include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/ir/build.h"
 #include "shader/v2/ir/integer_interpolation.h"
 #include "shader/v2/ir/local_predicate.h"
@@ -65,13 +67,14 @@ bool BuildFrontEnd(std::span<const u32> code, FrontEnd& out) {
             break;
         }
     }
+    const auto flow_insts = BuildGcnFlowInsts(insts);
     Cfg::BuildError cfg_error;
-    if (!Cfg::Build(insts, out.cfg, &cfg_error)) {
+    if (!Cfg::Build(flow_insts, out.cfg, &cfg_error)) {
         out.reason = "cfg";
         out.detail = Trim(cfg_error.message);
         return false;
     }
-    Cfg::AnalyzeExec(insts, out.cfg);
+    Cfg::AnalyzeExec(flow_insts, out.cfg);
     Cfg::DomError dom_error;
     if (!Cfg::ComputeDominators(out.cfg, out.dominators, &dom_error)) {
         out.reason = "dominators";
@@ -97,9 +100,9 @@ bool BuildFrontEnd(std::span<const u32> code, FrontEnd& out) {
     if (structured_exec || structured_exec_loop) {
         static const bool lift_stats = bb_env_on("BB_V2_EXEC_LIFT_STATS") != 0;
         Cfg::ExecLiftStats stats;
-        Cfg::LiftStructuredExec(insts, out.cfg, out.dominators, loops, out.tree, exec_lifts,
+        Cfg::LiftStructuredExec(flow_insts, out.cfg, out.dominators, loops, out.tree, exec_lifts,
                                 lift_stats ? &stats : nullptr, structured_exec,
-                                structured_exec_loop);
+                                structured_exec_loop, &Ir::GcnRegisterModel());
         if (lift_stats) {
             static std::atomic<u64> g_cand{0}, g_if{0}, g_ifelse{0}, g_demote{0}, g_lcand{0},
                 g_loop{0}, g_xlane{0}, g_sgpr{0}, g_wqm{0}, g_execrd{0}, g_unbal{0}, g_shape{0};

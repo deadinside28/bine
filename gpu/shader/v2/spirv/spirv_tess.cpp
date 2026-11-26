@@ -15,6 +15,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/spirv/spirv_builder.h"
 
 namespace GcnV2::Spirv {
@@ -70,8 +71,7 @@ bool Builder::TessFold(u32 value, u32& bits, u32 depth) const {
         // The domain shader's V2 is the patch id within the VGT group; Vulkan evaluates one
         // patch per invocation, so the old frontend pins it to 0 (translate.cpp:317).
         if (stage_ == Stage::Domain && info.type == Ir::Type::B32 && info.var != Ir::NoVar) {
-            const Ir::VarRef var = Ir::VariableOf(info.var);
-            if (var.kind == Ir::VarKind::Vgpr && var.index == 2) {
+            if (Ir::GcnReg::IsVgpr(u16(info.var)) && Ir::GcnReg::VgprIndex(u16(info.var)) == 2) {
                 bits = 0;
                 return true;
             }
@@ -140,8 +140,8 @@ bool Builder::TessFold(u32 value, u32& bits, u32 depth) const {
                 const Ir::ValueInfo& source_info = program_.Value(args[0]);
                 if (source_info.kind == Ir::ValueKind::Entry && source_info.type == Ir::Type::B32 &&
                     source_info.var != Ir::NoVar) {
-                    const Ir::VarRef source_var = Ir::VariableOf(source_info.var);
-                    if (source_var.kind == Ir::VarKind::Vgpr && source_var.index == 1) {
+                    if (Ir::GcnReg::IsVgpr(u16(source_info.var)) &&
+                        Ir::GcnReg::VgprIndex(u16(source_info.var)) == 1) {
                         if (field_offset == 0 && field_count <= 8) {
                             bits = 0;
                             return true;
@@ -517,7 +517,7 @@ bool Builder::TessFoldAddress(u32 value, u32& bits) {
 }
 
 bool Builder::TessFactorBuffer(u32 value) const {
-    if (tess_ == nullptr || tess_->factor_buffer_sgpr >= Ir::SgprCount) {
+    if (tess_ == nullptr || tess_->factor_buffer_sgpr >= Ir::GcnReg::SgprCount) {
         return false;
     }
     // The prologue may move the register through a copy; an arithmetic expression is not the
@@ -531,8 +531,8 @@ bool Builder::TessFactorBuffer(u32 value) const {
             if (info.type != Ir::Type::B32 || info.var == Ir::NoVar) {
                 return false;
             }
-            const Ir::VarRef var = Ir::VariableOf(info.var);
-            return var.kind == Ir::VarKind::Sgpr && var.index == tess_->factor_buffer_sgpr;
+            return Ir::GcnReg::IsSgpr(u16(info.var)) &&
+                   Ir::GcnReg::SgprIndex(u16(info.var)) == tess_->factor_buffer_sgpr;
         }
         const Ir::Inst* const inst = InstOf(program_, value);
         if (inst == nullptr || program_.Args(*inst).empty() ||

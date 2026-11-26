@@ -18,26 +18,8 @@
 #include <sstream>
 #include <unordered_map>
 
-#include "games/game_profile.h"
+#include "shader/v2/host.h"
 #include "shim/bb_env.h"
-
-extern "C" {
-#if defined(__GNUC__) && !defined(_WIN32)
-__attribute__((weak)) int runtime_mods_count(void);
-__attribute__((weak)) const char* runtime_mods_root(void);
-__attribute__((weak)) int runtime_mods_enabled(int index);
-__attribute__((weak)) int runtime_mods_usable(int index);
-__attribute__((weak)) int runtime_mods_locked(int index);
-__attribute__((weak)) const char* runtime_mods_folder(int index);
-#else
-int runtime_mods_count(void);
-const char* runtime_mods_root(void);
-int runtime_mods_enabled(int index);
-int runtime_mods_usable(int index);
-int runtime_mods_locked(int index);
-const char* runtime_mods_folder(int index);
-#endif
-}
 
 namespace GcnV2::Inject {
 namespace {
@@ -774,25 +756,15 @@ Registry& State() {
 
 std::vector<std::filesystem::path> ModFolders() {
     std::vector<std::filesystem::path> folders;
-    if (runtime_mods_count != nullptr && runtime_mods_root != nullptr &&
-        runtime_mods_enabled != nullptr && runtime_mods_folder != nullptr) {
-        const int count = runtime_mods_count();
-        for (int i = 0; i < count; ++i) {
-            // A mod the manifest layer refused (API range, dependencies, conflicts) must not
-            // inject shader code either; a GPU tool without that layer uses `enabled`.  A mod the
-            // launcher already merged into the game files (`locked`, no mod.toml) keeps the old
-            // enabled-only rule: its shaders/ are read here, not applied by the manifest layer.
-            const bool locked = runtime_mods_locked != nullptr && runtime_mods_locked(i) != 0;
-            if (!locked && (runtime_mods_usable ? !runtime_mods_usable(i)
-                                                : !runtime_mods_enabled(i))) {
-                continue;
+    if (const auto enumerate = GetShaderHostCallbacks().enumerate_mod_folders) {
+        std::vector<std::string> host_folders;
+        if (enumerate(host_folders)) {
+            folders.reserve(host_folders.size());
+            for (auto& path : host_folders) {
+                folders.emplace_back(std::move(path));
             }
-            const char* folder = runtime_mods_folder(i);
-            if (folder != nullptr) {
-                folders.emplace_back(std::filesystem::path{runtime_mods_root()} / folder);
-            }
+            return folders;
         }
-        return folders;
     }
     const char* root = bb_env("BB_MODS_DIR");
     if (root == nullptr || root[0] == '\0') {
@@ -854,10 +826,11 @@ void ApplyMod(const std::filesystem::path& folder, Registry& state,
             }
         }
         if (hash == 0 && hash_text.starts_with("@")) {
-            // @grass.vs.inject.glsl: the game profile says which program "grass" is, so the mod
+            // @grass.vs.inject.glsl: the host resolves which program "grass" is, so the mod
             // has no hash of its own (docs/MODDING.md). This is the only place a mod's file name
             // becomes a program hash; the translator below still sees a hash only.
-            if (!Game::ResolveShaderAlias(std::string_view(hash_text).substr(1), "vs", hash)) {
+            const auto resolve = GetShaderHostCallbacks().resolve_shader_alias;
+            if (resolve == nullptr || !resolve(std::string_view(hash_text).substr(1), "vs", hash)) {
                 std::printf("Mod shader inject: %s: the game profile has no render.%s_vs or "
                             "render.%s hash\n",
                             entry.path().c_str(), hash_text.c_str() + 1, hash_text.c_str() + 1);
