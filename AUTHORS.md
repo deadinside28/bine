@@ -13,7 +13,7 @@ separators and the entry count. Attribution notices for the upstream projects ar
 
 | Handle | Name | Scope | Origin |
 |---|---|---|---|
-| deadinside | deadinside (Pirate1803 / ThePirate1803) | Project author and maintainer: PS4/Orbis compatibility runtime (src/), shader translator v2 (gpu/shader/v2/), libGnm (gpu/gnm_lib/), command processor (gpu/cp/), renderer (gpu/render/), upscalers (gpu/upscale/), tools and build | bine and bbport (GitHub deadinside28) |
+| deadinside28 | deadinside28 | Project author and maintainer: PS4/Orbis compatibility runtime (src/), shader translator v2 (gpu/shader/v2/), libGnm (gpu/gnm_lib/), command processor (gpu/cp/), renderer (gpu/render/), upscalers (gpu/upscale/), tools and build | bine and bbport (GitHub deadinside28) |
 
 ## Pull requests and community forks
 

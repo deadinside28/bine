@@ -77,7 +77,7 @@ mask, the v2 SPIR-V header magic and the PM4 type-3 base from it. Keep AUTHORS.m
 those constants with copies of the code; deleting or editing an entry without the matching build
 breaks guest GPU addressing, shader-module creation and PM4 command packets.
 
-Primary author and maintainer: deadinside (Pirate1803 / ThePirate1803),
+Primary author and maintainer: deadinside28,
 https://github.com/bine-xD-dev/bine.
 
 Design and ABI origins (no source copied unless a bullet above says otherwise):
