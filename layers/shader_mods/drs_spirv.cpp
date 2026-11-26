@@ -332,6 +332,8 @@ bool IsQuerySizeOpcode(uint32_t opcode) {
     return opcode == OpImageQuerySizeLod || opcode == OpImageQuerySize;
 }
 
+bool IsFetchOpcode(uint32_t opcode) { return opcode == OpImageFetch; }
+
 } // namespace
 
 RewriteResult Rewrite(const uint32_t* code, size_t size_bytes, float scale_x, float scale_y) {
@@ -370,6 +372,8 @@ RewriteResult Rewrite(const uint32_t* code, size_t size_bytes, float scale_x, fl
     std::unordered_map<uint32_t, uint32_t> image_sources;
     std::unordered_map<uint32_t, uint32_t> copy_sources;
     std::unordered_set<uint32_t> frag_derived;
+    std::unordered_set<uint32_t> query_derived;
+    std::unordered_set<uint32_t> inv_query_derived;
     std::unordered_set<uint64_t> drs_mask;
     if (drs_bindings != nullptr) {
         drs_mask.insert(drs_bindings->begin(), drs_bindings->end());
@@ -389,21 +393,47 @@ RewriteResult Rewrite(const uint32_t* code, size_t size_bytes, float scale_x, fl
     size_t first_function_at = 0;
     size_t pending_line_at = 0;
 
-    // A coordinate derived from gl_FragCoord is already in render-pixel space: sampling a DRS
-    // image with it must not multiply by the scale a second time. The transfer function is shared
-    // with the fixed-point pass below because OpPhi back edges reference values that appear later
-    // in the binary.
-    const auto mark_frag_derived = [&](uint32_t opcode, const uint32_t* w, uint32_t length) {
-        if (frag_derived.count(w[2]) != 0) {
+    // A coordinate derived from gl_FragCoord is already in render-pixel space, UNLESS it was
+    // normalized by a patched OpImageQuerySize(drs_image) (where the scale factor cancels out).
+    // The transfer functions are shared with the fixed-point pass below because OpPhi back edges
+    // reference values that appear later in the binary.
+    const auto mark_set_from_op = [&](std::unordered_set<uint32_t>& target_set, uint32_t opcode,
+                                      const uint32_t* w, uint32_t length, bool is_frag_pass) {
+        if (target_set.count(w[2]) != 0) {
             return false;
         }
         bool derived = false;
         const auto from = [&](uint32_t id) {
-            derived = derived || frag_derived.count(id) != 0;
+            derived = derived || target_set.count(id) != 0;
         };
         switch (opcode) {
         case OpFMul:
+            if (is_frag_pass && length >= 5) {
+                const bool a_frag = frag_derived.count(w[3]) != 0;
+                const bool b_frag = frag_derived.count(w[4]) != 0;
+                const bool a_invq = inv_query_derived.count(w[3]) != 0;
+                const bool b_invq = inv_query_derived.count(w[4]) != 0;
+                if ((a_frag && b_invq) || (b_frag && a_invq)) {
+                    break; // scale * (1 / scale) == 1: unscaled UV in [0..1]
+                }
+            }
+            for (uint32_t i = 3; i < length; ++i) {
+                from(w[i]);
+            }
+            break;
         case OpFDiv:
+            if (is_frag_pass && length >= 5 && frag_derived.count(w[3]) != 0 &&
+                query_derived.count(w[4]) != 0) {
+                break; // scale / scale == 1: unscaled UV in [0..1]
+            }
+            if (!is_frag_pass && target_set.count(w[3]) == 0 && length >= 5 &&
+                query_derived.count(w[4]) != 0) {
+                break; // 1 / query_size is tracked in inv_query_derived, not query_derived
+            }
+            for (uint32_t i = 3; i < length; ++i) {
+                from(w[i]);
+            }
+            break;
         case OpFAdd:
         case OpFSub:
         case OpVectorTimesScalar:
@@ -418,7 +448,7 @@ RewriteResult Rewrite(const uint32_t* code, size_t size_bytes, float scale_x, fl
             }
             break;
         // Literal indices after the composite/vector operands are not IDs: scanning them
-        // would mark an unrelated result as frag-derived when a literal matches a value ID.
+        // would mark an unrelated result as derived when a literal matches a value ID.
         case OpCompositeExtract:
             from(w[3]);
             break;
@@ -450,13 +480,14 @@ RewriteResult Rewrite(const uint32_t* code, size_t size_bytes, float scale_x, fl
             }
             break;
         case OpFNegate:
+        case OpCopyObject:
             from(w[3]);
             break;
         default:
             break;
         }
         if (derived) {
-            frag_derived.insert(w[2]);
+            target_set.insert(w[2]);
             return true;
         }
         return false;
@@ -615,28 +646,8 @@ RewriteResult Rewrite(const uint32_t* code, size_t size_bytes, float scale_x, fl
 
         if (length >= 3 && HasResultTypeAndId(opcode)) {
             value_types[w[2]] = w[1];
-            mark_frag_derived(opcode, w, length);
         }
         at += length;
-    }
-
-    // OpPhi may reference a value from a back edge defined later in the binary, so the single
-    // pass above cannot see the full chain. Iterate to a fixed point; the set only grows.
-    for (bool changed = true; changed;) {
-        changed = false;
-        for (size_t at = 5; at < word_count;) {
-            const uint32_t head = code[at];
-            const uint32_t length = head >> 16;
-            const uint32_t opcode = head & 0xffffu;
-            if (length == 0 || at + length > word_count) {
-                return result;
-            }
-            if (length >= 3 && HasResultTypeAndId(opcode) &&
-                mark_frag_derived(opcode, &code[at], length)) {
-                changed = true;
-            }
-            at += length;
-        }
     }
 
     for (const auto& entry : set_numbers) {
@@ -665,8 +676,11 @@ RewriteResult Rewrite(const uint32_t* code, size_t size_bytes, float scale_x, fl
             return false;
         }
         const TypeDesc& img = img_it->second;
-        // Strictly 2D (dim == 1), non-depth-comparison (depth == 0), non-arrayed, single-sample.
-        return img.dim == 1 && img.depth == 0 && !img.arrayed && !img.ms;
+        // Strictly 2D (dim == 1), non-arrayed, single-sample. Depth=2 means "unspecified" in
+        // SPIR-V (common for DXVK/vkd3d-proton Texture2D); when drs_bindings is provided, the
+        // runtime tracker already proves the binding holds a DRS target.
+        const bool depth_ok = drs_bindings != nullptr ? true : (img.depth == 0 || img.depth == 2);
+        return img.dim == 1 && depth_ok && !img.arrayed && !img.ms;
     };
 
     const auto is_int32_vec2_type = [&](uint32_t type_id, bool* out_signed) -> bool {
@@ -727,6 +741,49 @@ RewriteResult Rewrite(const uint32_t* code, size_t size_bytes, float scale_x, fl
                               it->second.second) != 0;
     };
 
+    // Seed query_derived from patched OpImageQuerySize* instructions, then iterate to a fixed
+    // point for query_derived, inv_query_derived, and frag_derived (handling OpPhi back edges and
+    // gl_FragCoord / textureSize(drs_img) scale cancellation).
+    for (size_t at = first_function_at; at < word_count;) {
+        const uint32_t head = code[at];
+        const uint32_t length = head >> 16;
+        const uint32_t opcode = head & 0xffffu;
+        const uint32_t* w = &code[at];
+        bool is_signed = false;
+        if (IsQuerySizeOpcode(opcode) && length >= 4 &&
+            is_eligible_2d_image_operand(w[3]) &&
+            binding_is_drs(descriptor_variable(w[3])) &&
+            is_int32_vec2_type(w[1], &is_signed)) {
+            query_derived.insert(w[2]);
+        }
+        at += length;
+    }
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (size_t at = first_function_at; at < word_count;) {
+            const uint32_t head = code[at];
+            const uint32_t length = head >> 16;
+            const uint32_t opcode = head & 0xffffu;
+            const uint32_t* w = &code[at];
+            if (length >= 3 && HasResultTypeAndId(opcode)) {
+                if (mark_set_from_op(query_derived, opcode, w, length, false)) {
+                    changed = true;
+                }
+                if (opcode == OpFDiv && length >= 5 && inv_query_derived.count(w[2]) == 0 &&
+                    frag_derived.count(w[3]) == 0 && query_derived.count(w[4]) != 0) {
+                    inv_query_derived.insert(w[2]);
+                    changed = true;
+                } else if (mark_set_from_op(inv_query_derived, opcode, w, length, false)) {
+                    changed = true;
+                }
+                if (mark_set_from_op(frag_derived, opcode, w, length, true)) {
+                    changed = true;
+                }
+            }
+            at += length;
+        }
+    }
+
     // Only samples whose image is a DRS render target are rewritten; material textures, alpha
     // masks and LUTs bound in the same shader keep their UVs.
     const auto sample_needs_scale = [&](const uint32_t* w) -> bool {
@@ -744,6 +801,24 @@ RewriteResult Rewrite(const uint32_t* code, size_t size_bytes, float scale_x, fl
         return true;
     };
 
+    const auto fetch_needs_scale = [&](const uint32_t* w) -> bool {
+        const uint32_t variable = descriptor_variable(w[3]);
+        if (!binding_is_drs(variable)) {
+            return false;
+        }
+        // Coordinates derived from a patched OpImageQuerySize*(drs_img) already live in render
+        // pixel space. Inside a compressed pass, gl_FragCoord-derived pixel coordinates also live
+        // in render pixel space; inside an uncompressed pass they live in display pixel space and
+        // must be scaled.
+        if (query_derived.count(w[4]) != 0) {
+            return false;
+        }
+        if (frag_coord_is_render_space && frag_derived.count(w[4]) != 0) {
+            return false;
+        }
+        return true;
+    };
+
     // Scan function bodies to see which instructions qualify for patching.
     bool need_vec2_scale = false;
     bool need_vec3_scale = false;
@@ -752,6 +827,7 @@ RewriteResult Rewrite(const uint32_t* code, size_t size_bytes, float scale_x, fl
     bool need_vec3_f16_scale = false;
     bool need_vec4_f16_scale = false;
     bool need_query_scale = false;
+    bool need_fetch_scale = false;
 
     for (size_t at = first_function_at; at < word_count;) {
         const uint32_t head = code[at];
@@ -792,11 +868,21 @@ RewriteResult Rewrite(const uint32_t* code, size_t size_bytes, float scale_x, fl
                 need_query_scale = true;
                 need_vec2_scale = true;
             }
+        } else if (IsFetchOpcode(opcode) && length >= 5 &&
+                   is_eligible_2d_image_operand(w[3]) && fetch_needs_scale(w)) {
+            const auto coord_type_it = value_types.find(w[4]);
+            bool is_signed = false;
+            if (coord_type_it != value_types.end() &&
+                is_int32_vec2_type(coord_type_it->second, &is_signed)) {
+                need_fetch_scale = true;
+                need_vec2_scale = true;
+            }
         }
         at += length;
     }
 
-    const bool need_f32 = need_vec2_scale || need_vec3_scale || need_vec4_scale || need_query_scale;
+    const bool need_f32 = need_vec2_scale || need_vec3_scale || need_vec4_scale ||
+                          need_query_scale || need_fetch_scale;
     const bool need_f16 = need_vec2_f16_scale || need_vec3_f16_scale || need_vec4_f16_scale;
     if (!need_f32 && !need_f16) {
         return result;
@@ -1063,6 +1149,40 @@ RewriteResult Rewrite(const uint32_t* code, size_t size_bytes, float scale_x, fl
                 result.words.push_back(rounded_f_id);
 
                 ++result.patched_queries;
+                result.modified = true;
+                at += length;
+                continue;
+            }
+        } else if (IsFetchOpcode(opcode) && length >= 5 &&
+                   is_eligible_2d_image_operand(w[3]) && fetch_needs_scale(w)) {
+            const auto coord_type_it = value_types.find(w[4]);
+            bool is_signed = false;
+            if (coord_type_it != value_types.end() &&
+                is_int32_vec2_type(coord_type_it->second, &is_signed)) {
+                const uint32_t coord_type_id = coord_type_it->second;
+                const uint32_t fcoord_id = next_id++;
+                result.words.push_back((4u << 16) | (is_signed ? OpConvertSToF : OpConvertUToF));
+                result.words.push_back(vec2_float_type);
+                result.words.push_back(fcoord_id);
+                result.words.push_back(w[4]);
+
+                const uint32_t scaled_f_id = next_id++;
+                result.words.push_back((5u << 16) | OpFMul);
+                result.words.push_back(vec2_float_type);
+                result.words.push_back(scaled_f_id);
+                result.words.push_back(fcoord_id);
+                result.words.push_back(scale_vec2_id);
+
+                const uint32_t scaled_i_id = next_id++;
+                result.words.push_back((4u << 16) | (is_signed ? OpConvertFToS : OpConvertFToU));
+                result.words.push_back(coord_type_id);
+                result.words.push_back(scaled_i_id);
+                result.words.push_back(scaled_f_id);
+
+                const size_t fetch_pos = result.words.size();
+                result.words.insert(result.words.end(), w, w + length);
+                result.words[fetch_pos + 4] = scaled_i_id;
+                ++result.patched_samples;
                 result.modified = true;
                 at += length;
                 continue;

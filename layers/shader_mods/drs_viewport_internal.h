@@ -415,7 +415,8 @@ void DestroyDevicePoolResources(DeviceInternalPool& pool);
 
 // Pipeline & shader variant cache (defined in drs_pipeline_cache.cpp).
 VkPipeline GetOrCreateMaskedGraphicsVariant(VkPipeline original, const DrsBindingMask& mask,
-                                            bool scaled_viewport);
+                                            bool scaled_viewport, float pass_scale_x = 0.0f,
+                                            float pass_scale_y = 0.0f);
 VkPipeline GetOrCreateMaskedComputeVariant(VkPipeline original, const DrsBindingMask& mask);
 bool IsDrsImage(const CommandState& cs, const DeviceFrameState* ds, VkImage image);
 bool BuildDrsBindingMask(const CommandState& cs, const DeviceFrameState* ds,
