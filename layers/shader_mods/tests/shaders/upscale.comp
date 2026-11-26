@@ -1,0 +1,22 @@
+#version 450
+// Upscaler-like compute pass: several inputs, one storage output, push constants.
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) uniform sampler2D in_color;
+layout(set = 0, binding = 1) uniform sampler2D in_depth;
+layout(set = 0, binding = 2) uniform sampler2D in_motion;
+layout(set = 0, binding = 3) uniform sampler2D in_history;
+layout(set = 0, binding = 4, rgba16f) uniform image2D out_color;
+
+layout(push_constant) uniform Params {
+    vec4 jitter;
+    vec4 params;
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    vec2 uv = vec2(p) / 1024.0;
+    vec4 color = texture(in_color, uv) + texture(in_depth, uv) +
+                 texture(in_motion, uv) + texture(in_history, uv) + pc.jitter;
+    imageStore(out_color, p, color);
+}

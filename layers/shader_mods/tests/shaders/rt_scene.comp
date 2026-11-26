@@ -1,0 +1,44 @@
+#version 450
+// SPDX-License-Identifier: MIT
+// Synthetic RT scene for test_rt_denoiser: two flat surfaces on different depths with opposite
+// normals and a sharp vertical edge, plus strong per-frame Monte Carlo noise on the colour.
+// The scene pass is deliberately not a denoiser/upscaler shape: it only writes storage images.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, rgba16f) writeonly uniform image2D out_color;
+layout(set = 0, binding = 1, rgba16f) writeonly uniform image2D out_normals;
+layout(set = 0, binding = 2, rg16f) writeonly uniform image2D out_motion;
+
+layout(push_constant) uniform Params {
+    vec4 p0; // x: width, y: height, z: seed, w: unused
+} pc;
+
+uint Hash(uint x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+float Noise(ivec2 p, uint seed) {
+    const uint value = Hash(uint(p.x) * 1973u + uint(p.y) * 9277u + seed * 26699u + 1u);
+    return float(value & 0xffffu) / 65535.0;
+}
+
+void main() {
+    const ivec2 size = imageSize(out_color);
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) {
+        return;
+    }
+    const bool left = p.x < size.x / 2;
+    const float base = left ? 0.80 : 0.15;
+    const float noise = (Noise(p, uint(pc.p0.z)) * 2.0 - 1.0) * 0.35;
+    imageStore(out_color, p, vec4(base + noise, base + noise * 0.5, base - noise * 0.25, 1.0));
+    // Encoded normals: (0.5, 0.5, 1.0) is +Z, (0.5, 0.5, 0.0) is -Z; alpha is roughness.
+    imageStore(out_normals, p,
+               left ? vec4(0.5, 0.5, 1.0, 0.15) : vec4(0.5, 0.5, 0.0, 0.85));
+    imageStore(out_motion, p, vec4(0.0, 0.0, 0.0, 0.0));
+}

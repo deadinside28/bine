@@ -1,0 +1,26 @@
+#version 450
+// SPDX-License-Identifier: MIT
+// Fallback probe: an upscaler-shaped dispatch with no depth channel. The plugin must decline with
+// FALLBACK_NATIVE before recording anything, and the game's own marker (7.0) must survive.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D in_color;
+layout(set = 0, binding = 1) uniform sampler2D in_history;
+layout(set = 0, binding = 2) uniform sampler2D in_motion;
+layout(set = 0, binding = 4, rgba16f) writeonly uniform image2D out_color;
+
+layout(push_constant) uniform Params {
+    vec4 p0;
+} pc;
+
+void main() {
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 size = imageSize(out_color);
+    if (p.x >= size.x || p.y >= size.y) {
+        return;
+    }
+    // A value no plugin stage produces: the native pass is proven by the readback. The push
+    // constant is read so the block is part of the module (has_params for the role table).
+    const float marker = 7.0 + pc.p0.x * 0.0;
+    imageStore(out_color, p, vec4(marker, marker, marker, 1.0));
+}

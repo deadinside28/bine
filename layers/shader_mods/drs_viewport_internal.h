@@ -1,0 +1,415 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: MIT
+//
+// bine shader mods: internal state and module interfaces for `scale_mode=drs_viewport`.
+
+#pragma once
+
+#include "drs_viewport.h"
+
+#include "drs_frame_verdict.h"
+#include "drs_scene_target.h"
+#include "drs_spirv.h"
+#include "frame_intercept.h"
+#include "frame_plugin_host.h"
+#include "implicit_profile.h"
+#include "layer_state.h"
+#include "shader_catalog.h"
+#include "shader_roles.h"
+#include "synthesized_upscale.h"
+
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include <vulkan/utility/vk_safe_struct.hpp>
+
+namespace BineShaderMods::DrsViewport {
+
+constexpr uint32_t kInternalSlots = 8;
+
+/// Cache key for "every eligible binding" (an unattributed DRS image was sampled). A real key is
+/// (set << 32 | binding), so UINT64_MAX cannot collide.
+constexpr uint64_t kAllBindingsMaskKey = UINT64_MAX;
+
+struct ImageExtent {
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+    VkImageUsageFlags usage = 0;
+    VkDevice device = VK_NULL_HANDLE;
+};
+
+struct InternalImage {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    uint32_t width = 0;
+    uint32_t height = 0;
+};
+
+struct InternalPair {
+    InternalImage color;
+    InternalImage depth;
+};
+
+struct RetiredImage {
+    InternalImage image;
+    uint64_t retire_generation = 0;
+};
+
+struct DeviceCleanupFns {
+    VkDevice device = VK_NULL_HANDLE;
+    VkPhysicalDevice physical = VK_NULL_HANDLE;
+    VkInstance instance = VK_NULL_HANDLE;
+    PFN_vkGetInstanceProcAddr next_gipa = nullptr;
+    PFN_vkCreateImage create_image = nullptr;
+    PFN_vkDestroyImage destroy_image = nullptr;
+    PFN_vkGetImageMemoryRequirements get_image_memory_requirements = nullptr;
+    PFN_vkAllocateMemory allocate_memory = nullptr;
+    PFN_vkFreeMemory free_memory = nullptr;
+    PFN_vkBindImageMemory bind_image_memory = nullptr;
+    PFN_vkCreateImageView create_image_view = nullptr;
+    PFN_vkDestroyImageView destroy_image_view = nullptr;
+    PFN_vkDestroyShaderModule destroy_shader_module = nullptr;
+    PFN_vkDestroyPipeline destroy_pipeline = nullptr;
+};
+
+struct DeviceInternalPool {
+    DeviceCleanupFns fns;
+    InternalPair slots[kInternalSlots]{};
+    std::vector<RetiredImage> retired;
+    uint32_t slot_cursor = 0;
+    uint64_t generation = 0;
+};
+
+/// The descriptor bindings a draw samples from DRS render targets, as sorted
+/// `(uint64_t(set) << 32) | binding` keys. Pipeline variants are cached by this mask, so a shader
+/// that also binds material textures only gets the DRS UV rewrite for the bindings that need it.
+struct DrsBindingMask {
+    std::vector<uint64_t> keys;
+
+    bool operator==(const DrsBindingMask& other) const { return keys == other.keys; }
+    bool empty() const { return keys.empty(); }
+};
+
+struct DrsBindingMaskHash {
+    size_t operator()(const DrsBindingMask& mask) const noexcept {
+        // FNV-1a truncated to the native size_t: a 32-bit build only needs a hash, not a checksum.
+        size_t h = static_cast<size_t>(0xcbf29ce484222325ull);
+        for (const uint64_t key : mask.keys) {
+            h ^= static_cast<size_t>(std::hash<uint64_t>{}(key));
+            h *= static_cast<size_t>(0x100000001b3ull);
+        }
+        return h;
+    }
+};
+
+struct GraphicsPipelineRecord {
+    VkDevice device = VK_NULL_HANDLE;
+    VkPipeline original = VK_NULL_HANDLE;
+    VkPipeline drs_viewport_only = VK_NULL_HANDLE;
+    /// Layer-private pipeline states for lazy per-mask shader variants. `create_info` keeps the
+    /// game's state; `scaled_create_info` the same state with the DRS viewport/scissor applied.
+    std::unique_ptr<vku::safe_VkGraphicsPipelineCreateInfo> create_info;
+    std::unique_ptr<vku::safe_VkGraphicsPipelineCreateInfo> scaled_create_info;
+    /// SPIR-V of each stage, shared with the module cache so a module the game destroys after
+    /// pipeline creation can still be patched when a new descriptor mask first appears.
+    std::vector<std::shared_ptr<const std::vector<uint32_t>>> stage_code;
+    std::vector<bool> stage_has_code;
+    std::unordered_map<DrsBindingMask, VkPipeline, DrsBindingMaskHash> scaled_variants;
+    std::unordered_map<DrsBindingMask, VkPipeline, DrsBindingMaskHash> unscaled_variants;
+    std::vector<VkShaderModule> drs_modules;
+    std::vector<VkPipeline> libraries;
+    std::vector<VkPipeline> owned_libraries;
+    std::vector<VkViewport> static_viewports;
+    std::vector<VkRect2D> static_scissors;
+    float scale_x = 1.0f;
+    float scale_y = 1.0f;
+    uint32_t render_w = 0;
+    uint32_t render_h = 0;
+    uint32_t display_w = 0;
+    uint32_t display_h = 0;
+    uint32_t fragment_stage_index = UINT32_MAX;
+    bool is_library = false;
+    bool has_fragment_stage = false;
+    bool has_dynamic_viewport = false;
+    bool has_dynamic_scissor = false;
+    bool has_dynamic_viewport_with_count = false;
+    bool has_dynamic_scissor_with_count = false;
+    /// At least one stage declares a sampled image; with an empty tracked binding list this means
+    /// the descriptor tracker could not attribute the pass, not that it samples nothing.
+    bool has_sampled_image_bindings = false;
+    bool is_ui = false;
+    bool is_depth_only = false;
+    bool is_shadow = false;
+    bool has_viewport_state = false;
+};
+
+struct ComputePipelineRecord {
+    VkDevice device = VK_NULL_HANDLE;
+    VkPipeline original = VK_NULL_HANDLE;
+    std::unique_ptr<vku::safe_VkComputePipelineCreateInfo> create_info;
+    std::shared_ptr<const std::vector<uint32_t>> stage_code;
+    bool has_stage_code = false;
+    float scale_x = 1.0f;
+    float scale_y = 1.0f;
+    std::unordered_map<DrsBindingMask, VkPipeline, DrsBindingMaskHash> variants;
+    std::vector<VkShaderModule> drs_modules;
+    uint32_t local_size[3] = {0, 0, 0};
+    /// Mirrors GraphicsPipelineRecord::has_sampled_image_bindings for the compute fallback.
+    bool has_sampled_image_bindings = false;
+    bool is_ui = false;
+};
+
+struct RenderPassRecord {
+    std::vector<VkImageLayout> initial_layouts;
+    std::vector<VkImageLayout> final_layouts;
+    std::vector<VkAttachmentLoadOp> load_ops;
+    std::vector<VkFormat> formats;
+    std::vector<uint32_t> color_indices;
+    uint32_t depth_index = VK_ATTACHMENT_UNUSED;
+    bool has_ui_pipeline = false;
+    bool has_scene_pipeline = false;
+    bool has_shadow_pipeline = false;
+    bool has_depth_prepass_pipeline = false;
+};
+
+struct CommandState {
+    VkDevice device = VK_NULL_HANDLE;
+    bool in_pass = false;
+    bool in_drs_pass = false;
+    bool pass_is_3d_scene = false;
+    bool captured_pass_uniforms = false;
+    bool had_pass_or_dispatch = false;
+    bool upscaled_in_cmd = false;
+    bool had_drs_scene = false;
+    bool had_hdr = false;
+    /// This command buffer recorded a pass that renders into a swapchain image: submitting it is
+    /// end-of-frame evidence for the early multi-frame-in-flight reset (see BeginRendering).
+    bool saw_swapchain_pass = false;
+    /// The most recent pass that established last_drs_color/last_drs_any_color wrote several colour
+    /// attachments (a G-buffer MRT). Such a target must not be upscaled in place: the other
+    /// attachments and the depth stay at render size.
+    bool last_scene_pass_mrt = false;
+    uint32_t drs_passes = 0;
+    /// Descriptor-binding generation and the per-(pass, pipeline) DRS binding mask cache. A mask
+    /// query walks descriptor state, so it happens once per bind state, not once per draw.
+    uint32_t descriptor_generation = 0;
+    bool mask_cache_valid = false;
+    VkPipeline mask_cache_pipeline = VK_NULL_HANDLE;
+    uint32_t mask_cache_generation = 0;
+    DrsBindingMask mask_cache;
+    std::unordered_set<VkImage> drs_scaled_images;
+    Frames::FrameImage last_drs_color;
+    Frames::FrameImage last_drs_any_color;
+    Frames::FrameImage last_drs_depth;
+    std::vector<Frames::FrameUniform> last_scene_uniforms;
+    uint32_t scene_display_w = 0;
+    uint32_t scene_display_h = 0;
+    VkRenderPass current_render_pass = VK_NULL_HANDLE;
+    VkFramebuffer current_framebuffer = VK_NULL_HANDLE;
+    VkPipeline bound_graphics = VK_NULL_HANDLE;
+    VkPipeline active_hw_graphics = VK_NULL_HANDLE;
+    bool graphics_bound_outside_pass = false;
+    VkPipeline bound_compute = VK_NULL_HANDLE;
+    std::vector<VkViewport> app_viewports;
+    std::vector<bool> app_viewport_set;
+    std::vector<VkViewport> app_viewports_with_count;
+    bool viewport_with_count_ext = false;
+    std::vector<VkRect2D> app_scissors;
+    std::vector<bool> app_scissor_set;
+    std::vector<VkRect2D> app_scissors_with_count;
+    bool scissor_with_count_ext = false;
+    bool vp_sc_dirty = true;
+    uint32_t pass_display_w = 0;
+    uint32_t pass_display_h = 0;
+    uint32_t pass_render_w = 0;
+    uint32_t pass_render_h = 0;
+};
+
+struct DrsModuleCacheKey {
+    VkDevice device = VK_NULL_HANDLE;
+    VkShaderModule orig_module = VK_NULL_HANDLE;
+    /// Content hash of the original SPIR-V. `orig_module` handles are recycled by drivers, so the
+    /// handle alone would let a new module hit the patched words of an older one.
+    uint64_t code_hash = 0;
+    uint32_t scale_x_bits = 0;
+    uint32_t scale_y_bits = 0;
+    VkShaderStageFlagBits stage = VK_SHADER_STAGE_FLAG_BITS_MAX_ENUM;
+    /// Empty = every eligible 2D image is scaled (bindings unknown); otherwise only these keys.
+    std::vector<uint64_t> bindings;
+    /// Whether the pass renders through the compressed viewport (see DrsSpirv::Rewrite).
+    bool frag_coord_is_render_space = true;
+
+    bool operator==(const DrsModuleCacheKey& o) const {
+        return device == o.device && orig_module == o.orig_module && code_hash == o.code_hash &&
+               scale_x_bits == o.scale_x_bits && scale_y_bits == o.scale_y_bits &&
+               stage == o.stage && bindings == o.bindings &&
+               frag_coord_is_render_space == o.frag_coord_is_render_space;
+    }
+};
+
+struct DrsModuleCacheKeyHash {
+    size_t operator()(const DrsModuleCacheKey& k) const noexcept {
+        size_t h = std::hash<VkDevice>{}(k.device);
+        h ^= std::hash<VkShaderModule>{}(k.orig_module) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= std::hash<uint64_t>{}(k.code_hash) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= std::hash<uint32_t>{}(k.scale_x_bits) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= std::hash<uint32_t>{}(k.scale_y_bits) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= std::hash<uint32_t>{}(static_cast<uint32_t>(k.stage)) + 0x9e3779b9u + (h << 6) +
+             (h >> 2);
+        h ^= std::hash<uint32_t>{}(k.frag_coord_is_render_space ? 1u : 0u) + 0x9e3779b9u +
+             (h << 6) + (h >> 2);
+        for (const uint64_t key : k.bindings) {
+            h ^= std::hash<uint64_t>{}(key) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        }
+        return h;
+    }
+};
+
+/// Patched SPIR-V words, not a VkShaderModule: the words are reference-counted, so an in-flight
+/// variant creation keeps them alive after the game destroys the original module. Modules are
+/// created per variant and owned by the pipeline record (`drs_modules`).
+struct DrsModuleCacheEntry {
+    bool modified = false;
+    std::shared_ptr<const std::vector<uint32_t>> words;
+};
+
+struct DeviceFrameState {
+    uint64_t current_frame = 0;
+    uint64_t upscaled_frame = UINT64_MAX;
+    bool upscaled_in_current_frame = false;
+    bool upscaled_submitted_in_frame = false;
+    bool early_next_frame_active = false;
+    bool had_drs_scene_in_frame = false;
+    bool had_hdr_in_frame = false;
+    /// A command buffer with a swapchain pass was submitted in this frame: a fresh command buffer
+    /// that starts a 3D pass after that is the next frame, even before vkQueuePresentKHR.
+    bool swapchain_submitted_in_frame = false;
+    bool last_scene_pass_mrt_in_frame = false;
+    uint32_t drs_passes_in_frame = 0;
+    uint32_t scene_display_w_in_frame = 0;
+    uint32_t scene_display_h_in_frame = 0;
+    std::unordered_set<VkImage> drs_scaled_images;
+    // Pre-UI log deduplication: the boundary fires on every frame, so log the first run and later
+    // only when the result or one of its parameters changes.
+    bool pre_ui_logged = false;
+    bool pre_ui_log_executed = false;
+    uint32_t pre_ui_log_render_w = 0;
+    uint32_t pre_ui_log_render_h = 0;
+    uint32_t pre_ui_log_display_w = 0;
+    uint32_t pre_ui_log_display_h = 0;
+    Frames::FrameImage last_drs_color;
+    Frames::FrameImage last_drs_any_color;
+    Frames::FrameImage last_drs_depth;
+    std::vector<Frames::FrameUniform> last_scene_uniforms;
+};
+
+struct GlobalState {
+    std::mutex mutex;
+    std::unordered_map<VkDevice, DeviceInternalPool> devices;
+    std::unordered_map<VkDevice, DeviceFrameState> device_frames;
+    std::unordered_map<VkImage, ImageExtent> images;
+    std::unordered_map<VkRenderPass, RenderPassRecord> render_passes;
+    std::unordered_map<VkShaderModule, std::shared_ptr<const std::vector<uint32_t>>> shader_modules;
+    std::unordered_map<DrsModuleCacheKey, DrsModuleCacheEntry, DrsModuleCacheKeyHash>
+        drs_module_cache;
+    std::unordered_map<VkPipeline, GraphicsPipelineRecord> graphics_pipelines;
+    std::unordered_map<VkPipeline, ComputePipelineRecord> compute_pipelines;
+    std::unordered_map<VkCommandBuffer, CommandState> commands;
+    std::unordered_map<VkCommandPool, std::unordered_set<VkCommandBuffer>> command_pool_buffers;
+    std::unordered_map<VkImage, VkImageLayout> image_layouts;
+
+    uint32_t largest_color_w = 0;
+    uint32_t largest_color_h = 0;
+    mutable uint32_t last_swapchain_w = 0;
+    mutable uint32_t last_swapchain_h = 0;
+};
+
+struct PassEntryInputs {
+    std::vector<Frames::FrameImage> color_targets;
+    Frames::FrameImage depth_target;
+    std::vector<Frames::FrameUniform> bound_uniforms;
+    VkRenderPass render_pass = VK_NULL_HANDLE;
+    VkFramebuffer framebuffer = VK_NULL_HANDLE;
+    bool has_depth = false;
+    bool pre_has_depth = false;
+    bool swapchain_hit = false;
+    bool color_load_preserve = false;
+    bool color_is_sdr = false;
+    bool color_is_hdr = false;
+    bool rp_is_ui = false;
+    bool rp_is_shadow_only = false;
+    bool update_image_layouts = false;
+};
+
+// Shared state accessors (defined in drs_viewport.cpp).
+GlobalState& State();
+DeviceFrameState& FrameStateForLocked(GlobalState& state, VkDevice device);
+extern std::atomic<uint32_t> patched_shaders;
+extern thread_local bool in_pre_ui_insertion;
+
+// Format, extent, and geometry helpers (defined in drs_pass_common.cpp).
+bool IsSdrDisplayFormat(VkFormat format);
+bool SupportsStorageAugment(VkFormat format);
+bool IsSupportedUpscalerColorFormat(VkFormat format);
+bool IsSupportedUpscalerDepthFormat(VkFormat format);
+bool IsPowerOfTwoExtent(uint32_t value);
+bool IsImageEligibleForDrsLocked(const GlobalState& state, VkImage image, bool is_depth);
+bool IsImageEligibleForBlitDrsLocked(const GlobalState& state, VkImage image);
+bool HasMatchingEligibleSceneColorImageLocked(const GlobalState& state, VkDevice device,
+                                              uint32_t target_w, uint32_t target_h);
+VkImageAspectFlags AspectMaskForBarrier(VkFormat format);
+void ResolveExtentsLocked(const GlobalState& state, uint32_t hint_w, uint32_t hint_h,
+                          uint32_t* out_render_w, uint32_t* out_render_h, uint32_t* out_display_w,
+                          uint32_t* out_display_h, float* out_scale_x, float* out_scale_y,
+                          float* out_raw_scale_x = nullptr, float* out_raw_scale_y = nullptr);
+bool MatchFullSceneTarget(uint32_t target_w, uint32_t target_h, uint32_t base_display_w,
+                          uint32_t base_display_h, uint32_t base_render_w, uint32_t base_render_h,
+                          float raw_scale_x, float raw_scale_y, uint32_t scene_display_w,
+                          uint32_t scene_display_h, bool has_depth_or_hdr, bool allow_scene_size,
+                          uint32_t* out_pass_display_w, uint32_t* out_pass_display_h,
+                          uint32_t* out_pass_render_w, uint32_t* out_pass_render_h);
+VkRect2D ScaleRect(const VkRect2D& rect, float scale_x, float scale_y, uint32_t render_w,
+                   uint32_t render_h, uint32_t display_w, uint32_t display_h);
+VkViewport ScaleViewport(const VkViewport& vp, float scale_x, float scale_y, float jitter_x,
+                         float jitter_y);
+
+// Internal target pool (defined in drs_target_pool.cpp).
+DeviceCleanupFns CaptureDeviceFns(VkDevice device);
+void EnsureDevicePoolLocked(GlobalState& state, VkDevice device);
+void DestroyInternalImage(const DeviceCleanupFns& fns, InternalImage* img);
+bool AcquireCroppedPair(VkDevice device, uint32_t render_w, uint32_t render_h,
+                        VkFormat color_format, VkFormat depth_format, InternalPair* out_pair);
+void DestroyDevicePoolResources(DeviceInternalPool& pool);
+
+// Pipeline & shader variant cache (defined in drs_pipeline_cache.cpp).
+VkPipeline GetOrCreateMaskedGraphicsVariant(VkPipeline original, const DrsBindingMask& mask,
+                                            bool scaled_viewport);
+VkPipeline GetOrCreateMaskedComputeVariant(VkPipeline original, const DrsBindingMask& mask);
+bool IsDrsImage(const CommandState& cs, const DeviceFrameState* ds, VkImage image);
+bool BuildDrsBindingMask(const CommandState& cs, const DeviceFrameState* ds,
+                         const std::vector<Frames::FrameImage>& sampled, DrsBindingMask* mask);
+
+// Common pass / frame / viewport helpers (defined in drs_pass_common.cpp).
+void ApplyActiveViewportScissor(VkCommandBuffer cmd);
+void ResetDeviceFrameStateLocked(DeviceFrameState& ds, VkDevice device);
+void ResetAllFrameStatesLocked(GlobalState& state);
+void SyncFrameNumberLocked(DeviceFrameState& ds, VkDevice device, uint64_t cur_frame);
+void LogPreUiMrtSkipOnce();
+void LogAllBindingsFallbackOnce(VkCommandBuffer cmd, size_t sampled_count, size_t drs_images_count,
+                                size_t mask_count, uint32_t stage_count, size_t lib_count,
+                                bool has_frag_stage, bool is_dispatch = false);
+void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd);
+void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
+                          const PassEntryInputs& inputs);
+void EndPassCommonLocked(CommandState& cs);
+
+} // namespace BineShaderMods::DrsViewport

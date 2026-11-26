@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# build.sh [OUT]: builds libbine_shader_mods.so, its implicit layer manifest and the offline
+# bine-shader-catalog tool into OUT (default out/layers), for x86_64 and, as
+# libbine_shader_mods.x86.so with its own manifest, for 32-bit x86 (Source 1 games on Linux are
+# 32-bit; the loader skips the library of the other width). The tool is the layer's own parser and
+# role table, so a dump reads the same offline as in the catalog.
+#
+# The frame pipeline SDK header (include/bine/frame_pipeline_sdk.h) is checked as pure C11 and as
+# C++20 on every build (BINE_FRAME_SDK_CHECK=0 skips it).
+# Use: VK_ADD_IMPLICIT_LAYER_PATH=OUT/implicit <game> (zero launch options), or
+# VK_ADD_LAYER_PATH=OUT VK_INSTANCE_LAYERS=VK_LAYER_BINE_shader_mods <game> (classic env mode).
+# The explicit manifests stay in OUT and the implicit ones in OUT/implicit: one loader search path
+# never sees both manifests, so the layer is not inserted twice.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+out=${1:-$here/../../out/layers}
+mkdir -p "$out" "$out/implicit"
+# Pre-fix builds dropped the implicit manifests into OUT; a stale copy there would be picked up by
+# VK_ADD_IMPLICIT_LAYER_PATH=OUT and inserted twice. Remove them when upgrading in place.
+rm -f "$out/VkLayer_bine_implicit.json" "$out/VkLayer_bine_implicit.x86.json"
+include="-I'$here/../../include'"
+common="'$here/spirv_info.cpp' '$here/shader_roles.cpp' '$here/shader_json.cpp'"
+pipeline="'$here/frame_contract.cpp' '$here/frame_plugin_host.cpp' '$here/frame_intercept.cpp'"
+sources="$common $pipeline '$here/bine_shader_mods.cpp' '$here/shader_catalog.cpp' '$here/shader_frames.cpp' '$here/descriptor_buffer_tracker.cpp' '$here/synthesized_upscale.cpp' '$here/drs_spirv.cpp' '$here/drs_frame_verdict.cpp' '$here/drs_target_pool.cpp' '$here/drs_pipeline_cache.cpp' '$here/drs_pass_common.cpp' '$here/drs_viewport.cpp' '$here/swapchain_upscale.cpp' '$here/hot_reload.cpp' '$here/shader_names.cpp' '$here/hidden_extensions.cpp' '$here/implicit_profile.cpp' '$here/log.cpp'"
+tool_sources="$common '$here/catalog_main.cpp'"
+flags="-std=c++20 -O2 -fPIC -shared -fvisibility=hidden -Wall -Wextra $include"
+if [[ ${BINE_LAYER_PORTABLE:-0} = 1 ]]; then
+    # SteamOS/pressure-vessel: link the C++ runtime into the layer so the host's container does not
+    # have to provide the exact libstdc++ of the build machine. Explicitly not the default.
+    flags+=" -static-libstdc++ -static-libgcc"
+fi
+if [[ ${BINE_FRAME_SDK_CHECK:-1} = 1 ]]; then
+    nix-shell -p gcc vulkan-headers --run \
+        "gcc -std=c11 -Wall -Wextra -Werror $include -fsyntax-only -x c \
+             '$here/../../include/bine/frame_pipeline_sdk.h' && \
+         g++ -std=c++20 -Wall -Wextra -Werror $include -fsyntax-only -x c++ \
+             '$here/../../include/bine/frame_pipeline_sdk.h' && \
+         gcc -std=c11 -Wall -Wextra -Werror $include -fsyntax-only -x c \
+             '$here/../../include/bine/upscaler_backend_abi.h' && \
+         g++ -std=c++20 -Wall -Wextra -Werror $include -fsyntax-only -x c++ \
+             '$here/../../include/bine/upscaler_backend_abi.h'"
+    echo "checked include/bine/frame_pipeline_sdk.h and include/bine/upscaler_backend_abi.h as C11 and C++20"
+fi
+nix-shell -p gcc xxhash vulkan-headers vulkan-utility-libraries --run \
+    "g++ $flags $sources -lxxhash -lVulkanSafeStruct -ldl -o '$out/libbine_shader_mods.so' && \
+     g++ -std=c++20 -O2 -Wall -Wextra $include $tool_sources -lxxhash -o '$out/bine-shader-catalog'"
+sed "s|@LIBRARY@|$out/libbine_shader_mods.so|; s|@ARCH@|64|" "$here/VkLayer_bine_shader_mods.json.in" \
+    > "$out/VkLayer_bine_shader_mods.json"
+sed "s|@LIBRARY@|$out/libbine_shader_mods.so|; s|@ARCH@|64|" "$here/VkLayer_bine_implicit.json.in" \
+    > "$out/implicit/VkLayer_bine_implicit.json"
+echo "built $out/libbine_shader_mods.so and $out/bine-shader-catalog"
+# The RT denoiser is an independent frame plugin: its SPIR-V is embedded into the .so so the
+# layer only ever loads one file, and its only exported symbol is bine_frame_plugin_get_v1.
+plugin_dir="$here/plugins/rt_denoiser"
+spv_dir="$out/rt_denoiser"
+nix-shell -p gcc glslang python3 vulkan-headers --run "
+    mkdir -p '$spv_dir' &&
+    glslangValidator -V '$plugin_dir/shaders/rt_denoise_temporal.comp' \
+        -o '$spv_dir/rt_denoise_temporal.spv' >/dev/null &&
+    glslangValidator -V -DOUT_FORMAT=rgba16f '$plugin_dir/shaders/rt_denoise_atrous.comp' \
+        -o '$spv_dir/rt_denoise_atrous16.spv' >/dev/null &&
+    glslangValidator -V -DOUT_FORMAT=rgba32f '$plugin_dir/shaders/rt_denoise_atrous.comp' \
+        -o '$spv_dir/rt_denoise_atrous32.spv' >/dev/null &&
+    glslangValidator -V -DOUT_FORMAT=rgba8 '$plugin_dir/shaders/rt_denoise_atrous.comp' \
+        -o '$spv_dir/rt_denoise_atrous8.spv' >/dev/null &&
+    python3 '$plugin_dir/embed_spirv.py' '$spv_dir/rt_denoiser_spirv.h' \
+        '$spv_dir/rt_denoise_temporal.spv' '$spv_dir/rt_denoise_atrous16.spv' \
+        '$spv_dir/rt_denoise_atrous32.spv' '$spv_dir/rt_denoise_atrous8.spv' &&
+    g++ $flags $include -I'$spv_dir' '$plugin_dir/rt_denoiser_plugin.cpp' \
+        -o '$out/libbine_rt_denoiser.so'"
+echo "built $out/libbine_rt_denoiser.so"
+# The Scenario 4 upscaler is also an independent MIT frame plugin. It carries an open temporal
+# upscaler plus the bridge to an external backend (include/bine/upscaler_backend_abi.h); all SPIR-V
+# is embedded so the layer only loads one file per plugin.
+scaler_dir="$here/plugins/upscaler"
+scaler_spv="$out/upscaler"
+nix-shell -p gcc glslang python3 vulkan-headers --run "
+    mkdir -p '$scaler_spv' &&
+    glslangValidator -V '$scaler_dir/shaders/camera_mv.comp' \
+        -o '$scaler_spv/camera_mv.spv' >/dev/null &&
+    glslangValidator -V '$scaler_dir/shaders/reactive_mask.comp' \
+        -o '$scaler_spv/reactive_mask.spv' >/dev/null &&
+    glslangValidator -V -DOUT_FORMAT=rgba16f '$scaler_dir/shaders/temporal_upscale.comp' \
+        -o '$scaler_spv/temporal_upscale16.spv' >/dev/null &&
+    glslangValidator -V -DOUT_FORMAT=rgba8 '$scaler_dir/shaders/temporal_upscale.comp' \
+        -o '$scaler_spv/temporal_upscale8.spv' >/dev/null &&
+    python3 '$scaler_dir/embed_spirv.py' '$scaler_spv/upscaler_spirv.h' \
+        CameraMv '$scaler_spv/camera_mv.spv' \
+        ReactiveMask '$scaler_spv/reactive_mask.spv' \
+        Temporal16 '$scaler_spv/temporal_upscale16.spv' \
+        Temporal8 '$scaler_spv/temporal_upscale8.spv' &&
+    g++ $flags $include -I'$scaler_spv' '$scaler_dir/upscaler_plugin.cpp' \
+        -o '$out/libbine_upscaler.so' -ldl"
+echo "built $out/libbine_upscaler.so"
+if [[ ${BINE_LAYER_32:-1} = 1 ]]; then
+    nix-shell -E 'with import <nixpkgs> {}; pkgsi686Linux.mkShell { buildInputs = with pkgsi686Linux;
+        [ xxhash vulkan-headers vulkan-utility-libraries ]; }' --run \
+        "if [[ ${BINE_FRAME_SDK_CHECK:-1} = 1 ]]; then
+             gcc -m32 -std=c11 -Wall -Wextra -Werror $include -fsyntax-only -x c \
+                 '$here/../../include/bine/frame_pipeline_sdk.h' &&
+             g++ -m32 -std=c++20 -Wall -Wextra -Werror $include -fsyntax-only -x c++ \
+                 '$here/../../include/bine/frame_pipeline_sdk.h' &&
+             gcc -m32 -std=c11 -Wall -Wextra -Werror $include -fsyntax-only -x c \
+                 '$here/../../include/bine/upscaler_backend_abi.h' &&
+             g++ -m32 -std=c++20 -Wall -Wextra -Werror $include -fsyntax-only -x c++ \
+                 '$here/../../include/bine/upscaler_backend_abi.h' &&
+             echo 'checked the SDK headers as 32-bit C11 and C++20';
+         fi &&
+         g++ $flags $sources -lxxhash -lVulkanSafeStruct -ldl -o '$out/libbine_shader_mods.x86.so'"
+    sed "s|@LIBRARY@|$out/libbine_shader_mods.x86.so|; s|@ARCH@|32|" "$here/VkLayer_bine_shader_mods.json.in" \
+        > "$out/VkLayer_bine_shader_mods.x86.json"
+    sed "s|@LIBRARY@|$out/libbine_shader_mods.x86.so|; s|@ARCH@|32|" "$here/VkLayer_bine_implicit.json.in" \
+        > "$out/implicit/VkLayer_bine_implicit.x86.json"
+    echo "built $out/libbine_shader_mods.x86.so"
+fi

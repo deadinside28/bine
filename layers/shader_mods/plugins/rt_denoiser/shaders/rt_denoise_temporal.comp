@@ -1,0 +1,115 @@
+#version 450
+// SPDX-License-Identifier: MIT
+// bine RT denoiser, pass 1: temporal reprojection and moments.
+//
+// Reads the noisy RT colour, depth, normals/roughness and optional motion vectors, reprojects the
+// previous denoised buffer and the luminance moments, rejects disocclusions (depth/normal) and
+// writes the temporal result, the new moments (mean, mean^2, history length) and the local 3x3
+// variance the a-trous pass uses as its luminance edge-stopping scale.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D in_color;
+layout(set = 0, binding = 1) uniform sampler2D in_depth;
+layout(set = 0, binding = 2) uniform sampler2D in_normals;
+layout(set = 0, binding = 3) uniform sampler2D in_motion;
+layout(set = 0, binding = 4) uniform sampler2D in_history_color;
+layout(set = 0, binding = 5) uniform sampler2D in_history_moments;
+layout(set = 0, binding = 6) uniform sampler2D in_history_depth;
+layout(set = 0, binding = 7) uniform sampler2D in_history_normals;
+
+layout(set = 0, binding = 8, rgba16f) writeonly uniform image2D out_color;
+layout(set = 0, binding = 9, rgba16f) writeonly uniform image2D out_moments;
+layout(set = 0, binding = 10, rgba16f) writeonly uniform image2D out_variance;
+
+layout(push_constant) uniform Params {
+    // x: width, y: height, z: motion vectors present, w: reset history
+    vec4 p0;
+    // x: temporal blend, y: depth tolerance, z: normal power, w: unused
+    vec4 p1;
+    // x: history length limit, yz: motion vector scale, w: motion vectors are pixel offsets
+    vec4 p2;
+} pc;
+
+vec3 DecodeNormal(vec4 encoded) {
+    const vec3 decoded = encoded.xyz * 2.0 - 1.0;
+    const float length2 = dot(decoded, decoded);
+    // A zeroed G-buffer/sky pixel decodes to (0,0,0); normalize() would produce NaN.
+    return length2 > 1e-8 ? decoded * inversesqrt(length2) : vec3(0.0, 0.0, 1.0);
+}
+
+float Luminance(vec3 color) {
+    return dot(color, vec3(0.2126, 0.7152, 0.0722));
+}
+
+void main() {
+    const ivec2 size = imageSize(out_color);
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) {
+        return;
+    }
+
+    const vec3 color = texelFetch(in_color, p, 0).rgb;
+    const float depth = texelFetch(in_depth, p, 0).r;
+    const vec4 encoded_normal = texelFetch(in_normals, p, 0);
+    const vec3 normal = DecodeNormal(encoded_normal);
+    const bool has_motion = pc.p0.z > 0.5;
+    const bool reset = pc.p0.w > 0.5;
+
+    vec3 history = color;
+    float history_len = 0.0;
+    float history_depth = depth;
+    vec3 history_normal = normal;
+    ivec2 previous = p;
+    if (has_motion && !reset) {
+        const vec2 resolution = vec2(size);
+        vec2 motion = texelFetch(in_motion, p, 0).rg * pc.p2.yz;
+        // BINE_FRAME_FLAG_MV_IS_PIXEL_SPACE: already pixel offsets; otherwise the vectors are in
+        // UV space and need the resolution to become texels.
+        if (pc.p2.w < 0.5) {
+            motion *= resolution;
+        }
+        const vec2 uv = (vec2(p) + 0.5 - motion) / resolution;
+        previous = clamp(ivec2(uv * resolution), ivec2(0), size - ivec2(1));
+        const vec4 moments = texelFetch(in_history_moments, previous, 0);
+        history_len = moments.b;
+        history = texelFetch(in_history_color, previous, 0).rgb;
+        history_depth = texelFetch(in_history_depth, previous, 0).r;
+        history_normal = DecodeNormal(texelFetch(in_history_normals, previous, 0));
+    }
+
+    // Disocclusion: relative depth change and the cosine of the normal angle. A moving surface
+    // seen from a new angle or a background pixel revealed by the camera must not keep history.
+    const float depth_delta = abs(depth - history_depth) / max(abs(depth), 1e-4);
+    const float normal_weight =
+        pow(max(dot(normal, history_normal), 1e-4), max(pc.p1.z, 1.0));
+    const bool history_valid = has_motion && !reset && history_len > 0.0 &&
+                               depth_delta < max(pc.p1.y, 1e-4) && normal_weight > 0.4;
+
+    // A per-pixel running average: the first frames still contain Monte Carlo noise, so the
+    // blend is capped and grows with the frame count (a 1/(n+1) estimate of the history weight).
+    const float blend =
+        history_valid ? clamp(pc.p1.x / (1.0 + history_len), 0.02, pc.p1.x) : 1.0;
+    const vec3 denoised = mix(history, color, blend);
+    const float next_len = history_valid ? min(history_len + 1.0, max(pc.p2.x, 1.0)) : 1.0;
+
+    // 3x3 spatial variance of the input: the a-trous pass uses it to stop at edges without
+    // assuming a fixed noise amplitude.
+    vec3 sum = vec3(0.0);
+    vec3 sum2 = vec3(0.0);
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            const vec3 sample_color =
+                texelFetch(in_color, clamp(p + ivec2(x, y), ivec2(0), size - ivec2(1)), 0).rgb;
+            sum += sample_color;
+            sum2 += sample_color * sample_color;
+        }
+    }
+    const vec3 mean = sum / 9.0;
+    const float variance =
+        max(dot(sum2 / 9.0 - mean * mean, vec3(1.0 / 3.0)), 0.0);
+
+    const float luma = Luminance(denoised);
+    imageStore(out_color, p, vec4(denoised, 1.0));
+    imageStore(out_moments, p, vec4(luma, luma * luma, next_len, variance));
+    imageStore(out_variance, p, vec4(variance, 0.0, 0.0, 1.0));
+}

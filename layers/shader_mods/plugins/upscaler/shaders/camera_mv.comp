@@ -1,0 +1,52 @@
+#version 450
+// SPDX-License-Identifier: MIT
+// bine open upscaler: synthesize pixel-space motion vectors from depth and the camera matrices.
+//
+// The game gives the layer a depth buffer and (through a UBO the layer recovered) the inverse
+// current view-projection and the previous view-projection. For every render pixel this shader
+// reconstructs the world position, projects it with the previous matrix and writes the difference
+// in render pixels (RG16F). A zero/one depth (sky) and an invalid projection keep the pixel still.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D in_depth;
+layout(set = 0, binding = 1, std140) uniform Camera {
+    mat4 inv_view_proj;
+    mat4 prev_view_proj;
+    // x: render width, y: render height, z: 1 when the depth is reversed, w: unused
+    vec4 params;
+} camera;
+layout(set = 0, binding = 2, rg16f) writeonly uniform image2D out_motion;
+
+void main() {
+    const ivec2 size = imageSize(out_motion);
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) {
+        return;
+    }
+    const vec2 uv = (vec2(p) + vec2(0.5)) / vec2(size);
+    // Vulkan clip space: x right, y down, z in [0, 1] (reversed-Z keeps the same [0, 1] range).
+    const vec2 ndc = uv * 2.0 - 1.0;
+    const float depth = texelFetch(in_depth, p, 0).r;
+    const bool sky = depth <= 0.0 || depth >= 1.0;
+    if (sky || camera.params.x <= 0.0 || camera.params.y <= 0.0) {
+        imageStore(out_motion, p, vec4(0.0, 0.0, 0.0, 0.0));
+        return;
+    }
+    const vec4 world = camera.inv_view_proj * vec4(ndc, depth, 1.0);
+    if (abs(world.w) < 1e-6) {
+        imageStore(out_motion, p, vec4(0.0, 0.0, 0.0, 0.0));
+        return;
+    }
+    const vec4 previous = camera.prev_view_proj * vec4(world.xyz / world.w, 1.0);
+    if (abs(previous.w) < 1e-6) {
+        imageStore(out_motion, p, vec4(0.0, 0.0, 0.0, 0.0));
+        return;
+    }
+    const vec2 previous_ndc = previous.xy / previous.w;
+    const vec2 previous_uv = previous_ndc * 0.5 + vec2(0.5);
+    const vec2 previous_px = previous_uv * vec2(size);
+    const vec2 current_px = vec2(p) + vec2(0.5);
+    // Render-pixel motion = current - previous (the temporal shader samples history at
+    // uv - motion / extent), the same sign as rt_denoise_temporal.comp.
+    imageStore(out_motion, p, vec4(current_px - previous_px, 0.0, 1.0));
+}

@@ -1,0 +1,98 @@
+#version 450
+// SPDX-License-Identifier: MIT
+// The game's own native denoiser for test_rt_denoiser. The layer must classify this pass as
+// "denoiser" (six sampled inputs, a neighbourhood loop with edge-stopping branches) and hand its
+// contract to the plugin. When the plugin replaces it the dispatch is suppressed; on
+// FALLBACK_NATIVE this shader runs and writes the 7.0 marker the test reads back.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D in_depth;
+layout(set = 0, binding = 1) uniform sampler2D in_normals_roughness;
+layout(set = 0, binding = 2) uniform sampler2D in_noisy_diffuse;
+layout(set = 0, binding = 3) uniform sampler2D in_motion;
+layout(set = 0, binding = 4) uniform sampler2D in_history;
+layout(set = 0, binding = 5) uniform sampler2D in_hit_distance;
+
+layout(set = 0, binding = 6, rgba16f) writeonly uniform image2D out_denoised;
+
+layout(push_constant) uniform Params {
+    vec4 p0; // x: step, y: depth tolerance, z: normal power, w: history blend
+} pc;
+
+vec3 DecodeNormal(vec4 encoded) {
+    return normalize(encoded.xyz * 2.0 - 1.0);
+}
+
+void main() {
+    const ivec2 size = imageSize(out_denoised);
+    const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= size.x || p.y >= size.y) {
+        return;
+    }
+    const float center_depth = texelFetch(in_depth, p, 0).r;
+    const vec4 center_nr = texelFetch(in_normals_roughness, p, 0);
+    const vec3 center_normal = DecodeNormal(center_nr);
+    const float center_hit = texelFetch(in_hit_distance, p, 0).r;
+    const vec3 center_color = texelFetch(in_noisy_diffuse, p, 0).rgb;
+    const vec2 center_motion = texelFetch(in_motion, p, 0).rg;
+    const vec3 history = texelFetch(in_history, p, 0).rgb;
+
+    vec3 sum = vec3(0.0);
+    float weight_sum = 0.0;
+    float variance = 0.0;
+    // Three a-trous iterations with a 5x5 bilateral neighbourhood: the loop/branch/clamp shape the
+    // role detector needs, and a genuine filter for the native fallback path.
+    for (int iteration = 0; iteration < 3; ++iteration) {
+        const int step = max(int(pc.p0.x) << iteration, 1);
+        for (int y = -2; y <= 2; ++y) {
+            for (int x = -2; x <= 2; ++x) {
+                const ivec2 q = clamp(p + ivec2(x, y) * step, ivec2(0), size - ivec2(1));
+                const float depth = texelFetch(in_depth, q, 0).r;
+                const vec4 nr = texelFetch(in_normals_roughness, q, 0);
+                const vec3 normal = DecodeNormal(nr);
+                const float hit = texelFetch(in_hit_distance, q, 0).r;
+                const vec3 color = texelFetch(in_noisy_diffuse, q, 0).rgb;
+                const float depth_delta = abs(center_depth - depth) / max(center_depth, 1e-4);
+                if (depth_delta > max(pc.p0.y, 1e-4)) {
+                    continue;
+                }
+                const float normal_weight = pow(max(dot(center_normal, normal), 0.0),
+                                                max(pc.p0.z, 1.0));
+                if (normal_weight < 0.01) {
+                    continue;
+                }
+                const float hit_weight = exp(-abs(center_hit - hit));
+                if (hit_weight < 1e-4) {
+                    continue;
+                }
+                const float rough_weight = clamp(1.0 - nr.a * 0.5, 0.0, 1.0);
+                if (rough_weight < 1e-4) {
+                    continue;
+                }
+                const vec3 difference = color - center_color;
+                const float weight = depth_delta < 0.01 ? normal_weight * hit_weight *
+                                           rough_weight : 0.0;
+                if (weight < 0.0) {
+                    return;
+                }
+                sum += color * weight;
+                variance += weight * dot(difference, difference);
+                weight_sum += weight;
+            }
+        }
+    }
+    if (weight_sum < 0.0) {
+        return;
+    }
+    const vec3 filtered = weight_sum > 1e-5 ? sum / weight_sum : center_color;
+    if (variance < 0.0) {
+        return;
+    }
+    if (center_motion.x != center_motion.x) {
+        return;
+    }
+    const vec3 temporal = mix(history, filtered, clamp(pc.p0.w, 0.0, 1.0));
+    // Native marker: the plugin replaces this dispatch entirely; the layer's FALLBACK_NATIVE path
+    // leaves 7.0 (the value the test expects from the game's own pass).
+    imageStore(out_denoised, p, vec4(temporal * 0.0 + 7.0, 1.0));
+}
