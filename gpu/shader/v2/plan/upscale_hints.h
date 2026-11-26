@@ -1,27 +1,21 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 // bbport translator v2: what a program says about its role in a frame, read from the SSA IR for
-// the temporal upscaler. The result depends on the program (and the stage prologue layout the
-// module is keyed by) only, never on a draw's register state, so it is part of the cached module.
+// the temporal upscaler.
 #pragma once
 
 #include <array>
+#include <span>
 
 #include "common/types.h"
+#include "shader/core/resource_binding_desc.h"
+#include "shader/core/stage_interface_desc.h"
 
-// Forward declarations only: this header rides along in the pipeline cache headers.
 namespace GcnV2::Ir {
 struct Program;
 }
-namespace GcnV2::Spirv {
-enum class Stage : u8;
-struct VertexStageInfo;
-struct FragmentStageInfo;
-} // namespace GcnV2::Spirv
 
 namespace GcnV2::Plan {
-
-struct Plan;
 
 enum class VsRole : u8 {
     Unknown,        ///< no POS0 export with a w component
@@ -47,11 +41,9 @@ struct UpscaleHints {
     u8 screen_sampling = 0;
     std::array<u8, 5> reserved{}; ///< explicit padding: the struct is written to the cache raw
     /// Bit i, indexed by the plan slot of an Image: every sample of it takes coordinates from the
-    /// interpolated varyings (SurfaceVaryingUv). Zero: FragCoord, constants or uniforms
-    /// (ScreenOrLutUv), a shadow comparison, a gather or a texel load.
+    /// interpolated varyings (SurfaceVaryingUv).
     std::array<u64, 2> surface_uv_mask{};
-    /// The same, indexed by the plan slot of the Sampler a sample uses. A sampler shared with a
-    /// non-surface use is not set: the LOD bias belongs to the S#, not to the image.
+    /// The same, indexed by the plan slot of the Sampler a sample uses.
     std::array<u64, 2> sampler_surface_mask{};
 
     [[nodiscard]] bool SurfaceImage(u32 slot) const noexcept {
@@ -68,12 +60,11 @@ struct UpscaleHints {
 [[nodiscard]] const char* VsRoleName(VsRole role) noexcept;
 [[nodiscard]] const char* PsMaterialClassName(PsMaterialClass cls) noexcept;
 
-/// Analyzes one translated program. `vertex`/`fragment` give the prologue layout the module is
-/// built for (which VGPRs are fetch attributes, which is FragCoord); without them the vertex
-/// attributes are taken to start at v4 and FragCoord is not recognised.
-[[nodiscard]] UpscaleHints AnalyzeUpscale(const Ir::Program& program, const Plan& plan,
-                                          Spirv::Stage stage,
-                                          const Spirv::VertexStageInfo* vertex = nullptr,
-                                          const Spirv::FragmentStageInfo* fragment = nullptr);
+/// Platform-neutral upscale hint analysis over SSA IR and Core::StageInterfaceDesc.
+[[nodiscard]] UpscaleHints AnalyzeUpscale(const Ir::Program& program,
+                                          std::span<const Core::ResourceBindingDesc> resources,
+                                          std::span<const u32> node_slots,
+                                          std::span<const u32> node_sampler_slots,
+                                          const Core::StageInterfaceDesc& stage_interface);
 
 } // namespace GcnV2::Plan

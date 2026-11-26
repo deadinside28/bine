@@ -82,6 +82,21 @@ enum MemFlags : u32 {
     MemDa = 1u << 22, ///< MIMG DA: the coordinates address an array slice
 };
 
+enum ImageMod : u32 {
+    ImageModLod = 1u << 0,
+    ImageModLodBias = 1u << 1,
+    ImageModLodClamp = 1u << 2,
+    ImageModDerivative = 1u << 3,
+    ImageModCoarseDerivative = 1u << 4,
+    ImageModLevel0 = 1u << 5,
+    ImageModPcf = 1u << 6,
+    ImageModOffset = 1u << 7,
+};
+
+[[nodiscard]] constexpr u32 ImageModBit(ImageMod mod) noexcept {
+    return u32(mod);
+}
+
 /// An absent group index in MemInfo.
 inline constexpr u8 NoArg = 0xFF;
 
@@ -100,7 +115,7 @@ struct MemInfo {
     u8 exec_arg = NoArg;  ///< wave EXEC mask (u64); read only in a divergent block
     u8 index_arg = NoArg; ///< the index VGPR of a buffer address (VADDR when idxen is set)
     u8 offset_arg = NoArg; ///< runtime SMRD offset in bytes (absent when immediate)
-    u8 soffset_arg = NoArg; ///< MUBUF scalar offset (bytes)
+    u8 soffset_arg = NoArg; ///< buffer scalar offset (bytes)
     u8 resource_arg = NoArg;
     u8 resource_dwords = 0;
     u8 sampler_arg = NoArg;
@@ -119,37 +134,11 @@ struct MemInfo {
     u16 nfmt = 0;
     u32 flags = 0;       ///< MemFlags
     u32 offset = 0;      ///< static byte offset (buffer) or dword offset (scalar)
-    u32 image_mods = 0;  ///< GcnV2::MimgModifier bit set
+    u32 image_mods = 0;  ///< Ir::ImageMod bit set
+    u32 platform_flags = 0; ///< Optional frontend-specific payload
     u8 dmask = 0;
     u16 name = 0; ///< index into Program::mem_names
 };
-
-/// DS element size in bytes. The decoder leaves `size` at zero for the PS4 B96/B128 forms, so
-/// the mnemonic is the remaining source of truth.
-[[nodiscard]] constexpr u32 DsElementBytes(std::string_view name, u8 size) noexcept {
-    if (size != 0) {
-        return size;
-    }
-    if (name.find("B128") != std::string_view::npos) {
-        return 16;
-    }
-    if (name.find("B96") != std::string_view::npos) {
-        return 12;
-    }
-    if (name.find("B64") != std::string_view::npos) {
-        return 8;
-    }
-    if (name.find("B32") != std::string_view::npos) {
-        return 4;
-    }
-    if (name.find("B16") != std::string_view::npos) {
-        return 2;
-    }
-    if (name.find("B8") != std::string_view::npos) {
-        return 1;
-    }
-    return 0;
-}
 
 /// How many 32-bit words `bytes` occupies (at least one).
 [[nodiscard]] constexpr u32 WordsOfBytes(u32 bytes) noexcept {
