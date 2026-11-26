@@ -5,7 +5,8 @@
 namespace GcnV2::Spirv {
 
 void Builder::InitWaveSync() {
-    const u32 threads = compute_->num_thread[0] * compute_->num_thread[1] * compute_->num_thread[2];
+    const u32 threads = stage_interface_.local_size[0] * stage_interface_.local_size[1] *
+                        stage_interface_.local_size[2];
     if (threads <= 32) return;
     const auto array = module_.TypeArray(T(Basic::U32), ConstU32((threads + 63) / 64));
     wave_counters_ = module_.AddGlobalVariable(Ptr(spv::StorageClass::Workgroup, array),
@@ -33,7 +34,8 @@ void Builder::InitWaveSync() {
 }
 
 void Builder::WaveRendezvous() {
-    const u32 threads = compute_->num_thread[0] * compute_->num_thread[1] * compute_->num_thread[2];
+    const u32 threads = stage_interface_.local_size[0] * stage_interface_.local_size[1] *
+                        stage_interface_.local_size[2];
     const auto scope = ConstU32(u32(spv::Scope::Workgroup));
     const auto acq_rel = ConstU32(u32(spv::MemorySemanticsMask::AcquireRelease) |
                                    u32(spv::MemorySemanticsMask::WorkgroupMemory));

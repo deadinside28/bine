@@ -8,6 +8,9 @@
 #include <string_view>
 #include <vector>
 
+#include "shader/core/resource_binding_desc.h"
+#include "shader/core/shader_interfaces.h"
+#include "shader/core/stage_interface_desc.h"
 #include "shader/v2/cfg/cfg.h"
 #include "shader/v2/cfg/dominators.h"
 #include "shader/v2/cfg/exec.h"
@@ -24,6 +27,14 @@
 #include "shader/v2/ir/program.h"
 #include "shader/v2/ir/register_model.h"
 #include "shader/v2/ir/rename.h"
+#include "shader/v2/plan/motion_plan.h"
+#include "shader/v2/plan/upscale_hints.h"
+#include "shader/v2/spirv/spirv_aux.h"
+#include "shader/v2/spirv/spirv_backend.h"
+
+#if BB_HAVE_SPIRV_TOOLS
+#include <spirv-tools/libspirv.hpp>
+#endif
 
 namespace {
 
@@ -425,11 +436,208 @@ void TestNeutralCfgAndSsaPipeline() {
            "Interpreter evaluates converted Select to true branch value");
 }
 
+void ValidateSpirv(std::span<const u32> words, std::string_view label) {
+    Expect(!words.empty() && words[0] == 0x07230203u,
+           std::string(label) + ": valid SPIR-V header magic");
+#if BB_HAVE_SPIRV_TOOLS
+    spvtools::SpirvTools tools{SPV_ENV_VULKAN_1_3};
+    std::string msg;
+    tools.SetMessageConsumer(
+        [&msg](spv_message_level_t, const char*, const spv_position_t&, const char* text) {
+            if (!msg.empty()) {
+                msg += "; ";
+            }
+            msg += text;
+        });
+    Expect(tools.Validate(words.data(), words.size()),
+           std::string(label) + ": spirv-val failed: " + msg);
+#endif
+}
+
+void TestNeutralSpirvEmissionAndValidation() {
+    // 1. Neutral Compute shader: reads buffer[0] word, adds 1, stores back.
+    {
+        const std::vector<Cfg::FlowInst> flow{MakeNormal(0), MakeEnd()};
+        Cfg::Program cfg;
+        Cfg::BuildError cfg_err;
+        Expect(Cfg::Build(flow, cfg, &cfg_err), "Compute CFG: " + cfg_err.message);
+        Cfg::Dominators dom;
+        Cfg::DomError dom_err;
+        Expect(Cfg::ComputeDominators(cfg, dom, &dom_err), "Compute Dom");
+        Cfg::LoopInfo loops;
+        Cfg::LoopError loop_err;
+        Expect(Cfg::FindLoops(cfg, dom, loops, &loop_err), "Compute Loops");
+        Cfg::Tree tree;
+        Cfg::StructureError struct_err;
+        Expect(Cfg::Structure(cfg, dom, loops, tree, &struct_err), "Compute Structure");
+
+        Ir::Program ir{&kWave32Model};
+        ir.block_of_cfg.assign(cfg.blocks.size(), 0);
+        Ir::Block blk;
+        blk.cfg_block = 0;
+        blk.order = 0;
+        blk.begin_pc = 0;
+        blk.end_pc = 8;
+
+        const u32 tid = ir.AddValue(Ir::Type::B32, false, Ir::ValueKind::Entry, VectorVar(0));
+        const u32 two = ir.AddInst(blk, Ir::Op::Const, Ir::Type::B32, true, {}, 2, 0, 0);
+        const u32 byte_off =
+            ir.AddInst(blk, Ir::Op::Shl, Ir::Type::B32, false, {tid, two}, 0, 0, 0);
+        const u32 one = ir.AddInst(blk, Ir::Op::Const, Ir::Type::B32, true, {}, 1, 0, 0);
+
+        Ir::MemInfo load_mem{};
+        load_mem.kind = Ir::MemKind::BufferLoad;
+        load_mem.size = 4;
+        load_mem.words = 1;
+        load_mem.flags = Ir::MemOffen;
+        load_mem.address_arg = 0;
+        load_mem.group = 0;
+        const u32 load_mem_idx = u32(ir.mem.size());
+        ir.mem.push_back(load_mem);
+        const u32 loaded =
+            ir.AddInst(blk, Ir::Op::BufferLoad, Ir::Type::B32, false, {byte_off}, load_mem_idx);
+
+        const u32 sum =
+            ir.AddInst(blk, Ir::Op::IAdd, Ir::Type::B32, false, {loaded, one}, 0, 0, 4);
+
+        Ir::MemInfo store_mem{};
+        store_mem.kind = Ir::MemKind::BufferStore;
+        store_mem.size = 4;
+        store_mem.data_words = 1;
+        store_mem.flags = Ir::MemOffen;
+        store_mem.address_arg = 0;
+        store_mem.data_arg = 1;
+        store_mem.group = 1;
+        const u32 store_mem_idx = u32(ir.mem.size());
+        ir.mem.push_back(store_mem);
+        ir.AddVoid(blk, Ir::Op::BufferStore, {byte_off, sum}, store_mem_idx);
+
+        ir.blocks.push_back(std::move(blk));
+
+        Core::ResourceBindingDesc buf{};
+        buf.slot = 0;
+        buf.kind = Core::ResourceKind::Buffer;
+        buf.usage_mask = Core::UsageRead | Core::UsageWrite;
+        buf.buffer_stride = 4;
+        buf.descriptor_set = 0;
+        buf.binding = 0;
+
+        Core::StageInterfaceDesc stage{};
+        stage.stage = Core::ShaderStage::Compute;
+        stage.subgroup_size = 64;
+        stage.local_size = {64, 1, 1};
+        stage.system_inputs.push_back(Core::SystemValueBinding{
+            .kind = Core::SystemValueKind::LocalInvocationId,
+            .entry_var = VectorVar(0),
+            .component = 0,
+        });
+
+        std::vector<Core::ResourceBindingDesc> resources{buf};
+        std::vector<u32> node_slots{0, 0};
+        std::vector<u32> node_samplers{Core::NoResourceSlot, Core::NoResourceSlot};
+
+        Core::BackendOptions opts{};
+        opts.subgroup_size = 64;
+        Spirv::SpirvBackend backend;
+        const Core::BackendResult res =
+            backend.Emit(ir, cfg, dom, tree, resources, node_slots, node_samplers, stage, opts);
+        Expect(res.ok, "Neutral Compute SpirvBackend::Emit: " + res.reason + " " + res.detail);
+        if (res.ok) {
+            ValidateSpirv(res.binary, "NeutralCompute64");
+        }
+
+        // Neutral UpscaleHints & MotionPlan over zero PS4 dependencies
+        const auto upscale = Plan::AnalyzeUpscale(ir, resources, node_slots, node_samplers, stage);
+        Expect(upscale.vs_role == Plan::VsRole::Unknown, "Neutral AnalyzeUpscale runs on compute");
+        const auto motion = Plan::AnalyzeMotionPlan(ir, resources, node_slots);
+        Expect(!motion.Valid(), "Neutral AnalyzeMotionPlan runs on compute");
+    }
+
+    // 2. Neutral Vertex shader: copies vec4 attribute[0] -> POS0 (export target 12).
+    {
+        const std::vector<Cfg::FlowInst> flow{MakeNormal(0), MakeEnd()};
+        Cfg::Program cfg;
+        Cfg::BuildError cfg_err;
+        Expect(Cfg::Build(flow, cfg, &cfg_err), "VS CFG");
+        Cfg::Dominators dom;
+        Cfg::DomError dom_err;
+        Expect(Cfg::ComputeDominators(cfg, dom, &dom_err), "VS Dom");
+        Cfg::LoopInfo loops;
+        Cfg::LoopError loop_err;
+        Expect(Cfg::FindLoops(cfg, dom, loops, &loop_err), "VS Loops");
+        Cfg::Tree tree;
+        Cfg::StructureError struct_err;
+        Expect(Cfg::Structure(cfg, dom, loops, tree, &struct_err), "VS Structure");
+
+        Ir::Program ir{&kWave32Model};
+        ir.block_of_cfg.assign(cfg.blocks.size(), 0);
+        Ir::Block blk;
+        blk.cfg_block = 0;
+        blk.order = 0;
+        blk.begin_pc = 0;
+        blk.end_pc = 8;
+
+        const u32 vx = ir.AddValue(Ir::Type::B32, false, Ir::ValueKind::Entry, VectorVar(0));
+        const u32 vy = ir.AddValue(Ir::Type::B32, false, Ir::ValueKind::Entry, VectorVar(1));
+        const u32 vz = ir.AddValue(Ir::Type::B32, false, Ir::ValueKind::Entry, VectorVar(2));
+        const u32 vw = ir.AddValue(Ir::Type::B32, false, Ir::ValueKind::Entry, VectorVar(3));
+
+        Ir::MemInfo exp_mem{};
+        exp_mem.kind = Ir::MemKind::Export;
+        exp_mem.exp_target = 12;
+        exp_mem.exp_en = 0xFu;
+        exp_mem.data_arg = 0;
+        exp_mem.data_words = 4;
+        exp_mem.flags = Ir::MemDone;
+        const u32 exp_idx = u32(ir.mem.size());
+        ir.mem.push_back(exp_mem);
+        ir.AddVoid(blk, Ir::Op::Export, {vx, vy, vz, vw}, exp_idx);
+        ir.blocks.push_back(std::move(blk));
+
+        Core::StageInputAttr pos_attr{};
+        pos_attr.location = 0;
+        pos_attr.component_entry_vars = {VectorVar(0), VectorVar(1), VectorVar(2), VectorVar(3)};
+
+        Core::StageInterfaceDesc stage{};
+        stage.stage = Core::ShaderStage::Vertex;
+        stage.subgroup_size = 32;
+        stage.inputs.push_back(pos_attr);
+
+        std::vector<u32> node_slots{Core::NoResourceSlot};
+        std::vector<u32> node_samplers{Core::NoResourceSlot};
+        Core::BackendOptions opts{};
+        opts.subgroup_size = 32;
+        Spirv::SpirvBackend backend;
+        const Core::BackendResult res =
+            backend.Emit(ir, cfg, dom, tree, {}, node_slots, node_samplers, stage, opts);
+        Expect(res.ok, "Neutral Vertex SpirvBackend::Emit: " + res.reason + " " + res.detail);
+        if (res.ok) {
+            ValidateSpirv(res.binary, "NeutralVertex32");
+        }
+        const auto upscale = Plan::AnalyzeUpscale(ir, {}, node_slots, node_samplers, stage);
+        Expect(upscale.vs_role == Plan::VsRole::Scene3D,
+               "Neutral AnalyzeUpscale detects Scene3D from POS0");
+    }
+
+    // 3. Neutral auxiliary SPIR-V shaders validate standalone.
+    {
+        const std::array<u32, 1> locs{0};
+        const auto tcs = Spirv::EmitAuxTessShader(Spirv::AuxTessKind::QuadListTCS, locs);
+        ValidateSpirv(tcs, "NeutralAuxQuadTcs");
+        const auto tes = Spirv::EmitAuxTessShader(Spirv::AuxTessKind::PassthroughTES, locs);
+        ValidateSpirv(tes, "NeutralAuxPassthroughTes");
+        const std::array<std::pair<u8, u8>, 1> clips{std::pair<u8, u8>{0, 0}};
+        const auto disc = Spirv::EmitDiscardFragmentShader(clips);
+        ValidateSpirv(disc, "NeutralAuxDiscardFs");
+    }
+}
+
 } // namespace
 
 int main() {
     TestRegisterModelContract();
     TestNeutralCfgAndSsaPipeline();
+    TestNeutralSpirvEmissionAndValidation();
     if (failures != 0) {
         std::printf("shader-core-neutral-test: %d failure(s)\n", failures);
         return 1;

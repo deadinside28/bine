@@ -8,10 +8,7 @@
 #include <bit>
 #include <cstring>
 
-#include "shader/resource.h"
-#include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/spirv/spirv_builder.h"
-#include "shader/abi_v2/ready_gpu_prep.h"
 
 namespace GcnV2::Spirv {
 
@@ -203,32 +200,21 @@ Sirit::Id Builder::MulU32(Sirit::Id left, Sirit::Id right) {
 }
 
 bool Builder::UserDataSlot(u32 index, u32& slot) const {
-    if (index >= ::Shader::NUM_USER_DATA_REGS || (user_data_mask_ & (1u << index)) == 0) {
+    const u32 count = stage_interface_.user_data_reg_count;
+    if (index >= count || (user_data_mask_ & (1u << index)) == 0) {
         return false;
     }
     const u32 rank = std::popcount(user_data_mask_ & ((1u << index) - 1u));
-    slot = user_data_vertex_ ? ::Shader::NUM_USER_DATA_REGS - 1u - rank : rank;
+    slot = user_data_vertex_ ? count - 1u - rank : rank;
     return true;
 }
 
 Sirit::Id Builder::UserDataWord(u32 index) {
-    if (ready_ != nullptr) {
-        if (index >= 16) {
-            Fail("ready_ud", "user-data register outside the Ready push block");
-            return ConstU32(0);
+    if (custom_emitter_ != nullptr) {
+        Sirit::Id custom{};
+        if (custom_emitter_->TryEmitUserDataWord(*this, index, custom)) {
+            return custom;
         }
-        if (IsAuxReadyStage()) {
-            return module_.OpLoad(T(Basic::U32), ready_aux_ud_vars_[index]);
-        }
-        if (ready_->gpu_flat_prep) {
-            const u32 base = IsVertexClass(stage_)
-                                 ? Shader::AbiV2::ReadyGpuRowVsUdOffset(ready_->multistage)
-                                 : Shader::AbiV2::ReadyGpuRowPsUdOffset(ready_->multistage);
-            return ReadyRowWord(base + index * 4u);
-        }
-        return module_.OpLoad(T(Basic::U32), module_.OpAccessChain(
-            Ptr(spv::StorageClass::PushConstant, T(Basic::U32)), PushData(),
-            ConstU32(IsVertexClass(stage_) ? 0u : 1u), ConstU32(index)));
     }
     u32 slot = 0;
     if (UserDataSlot(index, slot)) {
@@ -241,7 +227,6 @@ Sirit::Id Builder::UserDataWord(u32 index) {
         return module_.OpLoad(T(Basic::U32), pointer);
     }
     if (table_) {
-        // Outside the packed mask: the row's flat entry, not a set-0 user-data descriptor.
         return FlatWord(index);
     }
     const Sirit::Id pointer = module_.OpAccessChain(
@@ -447,11 +432,7 @@ Sirit::Id Builder::Value(u32 id) {
             return values_[id];
         }
     }
-    if (id < lazy_sharp_state_.size() && lazy_sharp_state_[id] == 1) {
-        // BB_V2_READY_LAZY_SHARP: the descriptor S_LOAD was left out of its guest position
-        // because its only use is one image's T#/S# operand. Emit it here, where the use is
-        // (the image's hash-fallback arm), so a draw with a CPU index never reads it.
-        EmitLazySharpValue(id);
+    if (custom_emitter_ != nullptr && custom_emitter_->TryEmitLazyValue(*this, id)) {
         if (value_ready_[id] != 0) {
             return values_[id];
         }
@@ -476,7 +457,7 @@ void Builder::SetValue(u32 id, Sirit::Id spv, Sirit::Id type) {
     if (id == Ir::NoValue || id >= values_.size()) {
         return;
     }
-    if (stage_ != Stage::Compute && subgroup_size_ == 32 && live_mask_.value != 0 &&
+    if (stage_ != Core::ShaderStage::Compute && subgroup_size_ == 32 && live_mask_.value != 0 &&
         type.value == T(Basic::U64).value && program_.Value(id).kind != Ir::ValueKind::Phi &&
         id < wave_masks_.size() && wave_masks_[id]) {
         // Fragment helpers need EXEC bits for derivative calculations; ballot participation
@@ -485,9 +466,9 @@ void Builder::SetValue(u32 id, Sirit::Id spv, Sirit::Id type) {
         // Phi incoming masks are already clipped; emitting ALU between OpPhi is invalid and
         // would also replace the ID that deferred phi patching must retain.
         spv = module_.OpBitwiseAnd(type, spv,
-            stage_ == Stage::Fragment ? ConstU64(0xffffffffu) : live_mask_);
+            stage_ == Core::ShaderStage::Fragment ? ConstU64(0xffffffffu) : live_mask_);
     }
-    if (stage_ != Stage::Compute && subgroup_size_ == 32 &&
+    if (stage_ != Core::ShaderStage::Compute && subgroup_size_ == 32 &&
         type.value == T(Basic::U32).value && program_.Value(id).kind != Ir::ValueKind::Phi &&
         id < wave_masks_.size() && wave_masks_[id] == 4) {
         // A logical wave32 has no high mask word, including a complemented saved high word.
@@ -525,16 +506,19 @@ Sirit::Id Builder::EntryValueOfVar(u32 var, Ir::Type type) {
     return Undef(TypeOf(type));
 }
 
+bool Builder::IsLoweredStageInst(const Ir::Inst& inst, const Ir::MemInfo& mem) const {
+    return custom_emitter_ != nullptr && custom_emitter_->IsLoweredStageInst(*this, inst, mem);
+}
+
 bool Builder::EntryReachesLiveInst(u32 entry_id) const {
     if (entry_id >= program_.values.size()) {
         return true;
     }
-    const auto is_control_var = [](u32 var_id) noexcept {
-        if (var_id == Ir::NoVar) {
+    const auto is_control_var = [this](u32 var_id) noexcept {
+        if (var_id == Ir::NoVar || program_.reg_model == nullptr) {
             return false;
         }
-        const u16 v = u16(var_id);
-        return Ir::GcnReg::IsScc(v) || Ir::GcnReg::IsVcc(v) || Ir::GcnReg::IsExec(v);
+        return program_.reg_model->IsControlVar(u16(var_id));
     };
     std::vector<u8> visited(program_.values.size(), 0);
     visited[entry_id] = 1;
@@ -580,14 +564,15 @@ bool Builder::EntryReachesLiveInst(u32 entry_id) const {
                                 break;
                             }
                         }
-                        if (!hits && stage_ == Stage::Hull && mem.address_arg != Ir::NoArg &&
-                            mem.address_arg < args.size()) {
+                        if (!hits && stage_ == Core::ShaderStage::TessControl &&
+                            mem.address_arg != Ir::NoArg && mem.address_arg < args.size()) {
                             const u32 arg = args[mem.address_arg];
                             if (arg < visited.size() && visited[arg] != 0) {
                                 hits = true;
                             }
                         }
-                    } else if (mem.kind == Ir::MemKind::BufferLoad && stage_ == Stage::Geometry) {
+                    } else if (mem.kind == Ir::MemKind::BufferLoad &&
+                               stage_ == Core::ShaderStage::Geometry) {
                         const u32 vertex_arg = (mem.flags & Ir::MemIdxen) != 0 ? mem.index_arg
                                              : (mem.flags & Ir::MemOffen) != 0 ? mem.address_arg
                                                                                : Ir::NoArg;
@@ -633,263 +618,226 @@ void Builder::MaterializeEntry(u32 id) {
         return;
     }
     const u16 var_id = u16(value.var);
-    if (Ir::GcnReg::IsExec(var_id)) {
-        // A wave starts with EXEC = the lanes it was launched with, not all 64: a vertex wave
-        // holds as many vertices as the hardware packed, a compute wave as many threads as the
-        // group has. An all-ones entry keeps the bits of absent lanes, which no ballot ever
-        // clears, so a loop that ends when EXEC is empty runs to its counted bound instead
-        // (inFAMOUS skinning: 5824 iterations per vertex instead of a few). The fragment stage
-        // keeps all ones: GCN counts its helper lanes in EXEC, and whether a helper invocation
-        // takes part in a Vulkan ballot is not guaranteed. Emitted in the entry block, where
-        // every invocation is active.
-        if (stage_ != Stage::Fragment && value.type == Ir::Type::B64) {
+    if (program_.reg_model != nullptr && program_.reg_model->IsExecVar(var_id)) {
+        if (stage_ != Core::ShaderStage::Fragment && value.type == Ir::Type::B64) {
             SetValue(id, BallotMask(ConstBool(true)), type);
             return;
         }
         SetValue(id, ConstInt(type, value.entry_bits), type);
         return;
     }
-    if (Ir::GcnReg::IsVcc(var_id) || Ir::GcnReg::IsScc(var_id) || Ir::GcnReg::IsM0(var_id)) {
+    if (program_.reg_model != nullptr &&
+        (program_.reg_model->IsCondVar(var_id) || program_.reg_model->IsCarryVar(var_id) ||
+         program_.reg_model->IsAuxVar(var_id))) {
         SetValue(id, ConstInt(type, value.entry_bits), type);
         return;
     }
-    if (Ir::GcnReg::IsSgpr(var_id)) {
-        const u16 sgpr_idx = Ir::GcnReg::SgprIndex(var_id);
-        if (value.type != Ir::Type::B32) {
-            SetValue(id, Undef(type), type);
+    if (custom_emitter_ != nullptr) {
+        Sirit::Id custom{};
+        if (custom_emitter_->TryMaterializeEntryVar(*this, id, value.var, value.type, custom)) {
+            SetValue(id, custom, type);
             return;
         }
-        if (IsVertexClass(stage_) && vertex_ != nullptr) {
-            // The old prologue overwrites the base vertex/instance user-data registers with the
-            // Vulkan draw parameters before the program runs (translate.cpp EmitPrologue): the
-            // draw's user-data copy is not the value the shader reads.
-            if (sgpr_idx == vertex_->base_vertex_sgpr) {
-                SetValue(id, VertexBuiltin(spv::BuiltIn::BaseVertex), type);
-                return;
-            }
-            if (sgpr_idx == vertex_->base_instance_sgpr) {
-                SetValue(id, VertexBuiltin(spv::BuiltIn::BaseInstance), type);
-                return;
-            }
-        }
-        if (stage_ == Stage::Compute && compute_ != nullptr &&
-            sgpr_idx >= compute_->user_data_dwords) {
-            // The system SGPRs after the user data start with the workgroup ids, one per
-            // enabled TGID dimension in X, Y, Z order (old frontend, translate.cpp:325-333).
-            // Anything after them (GDS base, scratch) is not modelled by this slice and stays
-            // undefined rather than reading a user-data word that is not there.
-            u32 ordinal = u32(sgpr_idx) - compute_->user_data_dwords;
-            for (u32 dim = 0; dim < 3; ++dim) {
-                if (!compute_->tgid_enable[dim]) {
-                    continue;
-                }
-                if (ordinal == 0) {
-                    SetValue(id, ComputeBuiltin(spv::BuiltIn::WorkgroupId, dim), type);
-                    return;
-                }
-                --ordinal;
-            }
-            SetValue(id, Undef(type), type);
-            return;
-        }
-        if (ready_ != nullptr && sgpr_idx >= ::Shader::NUM_USER_DATA_REGS &&
-            !EntryReachesLiveInst(id)) {
-            SetValue(id, ConstU32(0), type);
-            return;
-        }
-        SetValue(id, UserDataWord(sgpr_idx), type);
-        return;
     }
-    if (Ir::GcnReg::IsVgpr(var_id)) {
-        const u16 vgpr_idx = Ir::GcnReg::VgprIndex(var_id);
+    for (const Core::SystemValueBinding& sys : stage_interface_.system_inputs) {
+        if (sys.entry_var != value.var) {
+            continue;
+        }
         if (value.type != Ir::Type::B32) {
             SetValue(id, Undef(type), type);
             return;
         }
-        if (stage_ == Stage::Compute) {
-            // V0..V2 are the local invocation id, as the old frontend's compute prologue.
-            SetValue(id, vgpr_idx < 3
-                              ? ComputeBuiltin(spv::BuiltIn::LocalInvocationId, vgpr_idx)
-                              : Undef(type),
+        if (!sys.enabled) {
+            SetValue(id, ConstU32(0u), type);
+            return;
+        }
+        switch (sys.kind) {
+        case Core::SystemValueKind::BaseVertex:
+            SetValue(id, VertexBuiltin(spv::BuiltIn::BaseVertex), type);
+            return;
+        case Core::SystemValueKind::BaseInstance:
+            SetValue(id, VertexBuiltin(spv::BuiltIn::BaseInstance), type);
+            return;
+        case Core::SystemValueKind::VertexId: {
+            const Sirit::Id vertex_id = VertexBuiltin(spv::BuiltIn::VertexIndex);
+            if (!stage_interface_.subtract_base_vertex) {
+                SetValue(id, vertex_id, type);
+            } else {
+                SetValue(id,
+                         module_.OpISub(type, vertex_id, VertexBuiltin(spv::BuiltIn::BaseVertex)),
+                         type);
+            }
+            return;
+        }
+        case Core::SystemValueKind::InstanceId: {
+            const Sirit::Id instance_id = VertexBuiltin(spv::BuiltIn::InstanceIndex);
+            if (!stage_interface_.subtract_base_instance) {
+                SetValue(id, instance_id, type);
+            } else {
+                SetValue(id,
+                         module_.OpISub(type, instance_id,
+                                        VertexBuiltin(spv::BuiltIn::BaseInstance)),
+                         type);
+            }
+            return;
+        }
+        case Core::SystemValueKind::WorkgroupId:
+            SetValue(id, ComputeBuiltin(spv::BuiltIn::WorkgroupId, sys.component), type);
+            return;
+        case Core::SystemValueKind::LocalInvocationId:
+            SetValue(id, ComputeBuiltin(spv::BuiltIn::LocalInvocationId, sys.component), type);
+            return;
+        case Core::SystemValueKind::FragCoord:
+            if (sys.component == 3) {
+                SetValue(id,
+                         AsU32(NoteType(module_.OpFDiv(T(Basic::F32), ConstF32(1.0f),
+                                                       FragCoordComponent(3)),
+                                        T(Basic::F32))),
+                         type);
+            } else {
+                SetValue(id, AsU32(FragCoordComponent(sys.component)), type);
+            }
+            return;
+        case Core::SystemValueKind::FrontFacing: {
+            const Sirit::Id front = module_.OpLoad(
+                T(Basic::Bool), FragmentBuiltin(spv::BuiltIn::FrontFacing, T(Basic::Bool)));
+            if (stage_interface_.front_face_all_bits) {
+                SetValue(id, module_.OpSelect(T(Basic::U32), front, ConstU32(1u), ConstU32(0u)),
+                         type);
+            } else {
+                SetValue(id,
+                         AsU32(NoteType(module_.OpSelect(T(Basic::F32), front, ConstF32(1.0f),
+                                                         ConstF32(-1.0f)),
+                                        T(Basic::F32))),
+                         type);
+            }
+            return;
+        }
+        case Core::SystemValueKind::Ancillary: {
+            const Sirit::Id sample = module_.OpLoad(
+                T(Basic::U32), FragmentBuiltin(spv::BuiltIn::SampleId, T(Basic::U32)));
+            const Sirit::Id layer = module_.OpLoad(
+                T(Basic::U32), FragmentBuiltin(spv::BuiltIn::Layer, T(Basic::U32)));
+            const Sirit::Id sample_bits = module_.OpShiftLeftLogical(
+                T(Basic::U32), module_.OpBitwiseAnd(T(Basic::U32), sample, ConstU32(0xFu)),
+                ConstU32(8u));
+            const Sirit::Id layer_bits = module_.OpShiftLeftLogical(
+                T(Basic::U32), module_.OpBitwiseAnd(T(Basic::U32), layer, ConstU32(0x7FFu)),
+                ConstU32(16u));
+            SetValue(id, module_.OpBitwiseOr(T(Basic::U32), sample_bits, layer_bits), type);
+            return;
+        }
+        case Core::SystemValueKind::SampleMask: {
+            const u32 samples = std::clamp<u32>(stage_interface_.num_samples, 1u, 16u);
+            Sirit::Id coverage = ConstU32(1u);
+            if (samples > 1) {
+                const Sirit::Id mask_type = module_.TypeArray(T(Basic::U32), ConstU32(1u));
+                const Sirit::Id var = FragmentBuiltin(spv::BuiltIn::SampleMask, mask_type);
+                const Sirit::Id pointer = module_.OpAccessChain(
+                    Ptr(spv::StorageClass::Input, T(Basic::U32)), var, ConstU32(0u));
+                coverage = module_.OpBitwiseAnd(
+                    T(Basic::U32), module_.OpLoad(T(Basic::U32), pointer),
+                    ConstU32((1u << samples) - 1u));
+            }
+            const Sirit::Id helper = module_.OpLoad(
+                T(Basic::Bool), FragmentBuiltin(spv::BuiltIn::HelperInvocation, T(Basic::Bool)));
+            SetValue(id, module_.OpSelect(T(Basic::U32), helper, ConstU32(0u), coverage), type);
+            return;
+        }
+        case Core::SystemValueKind::PrimitiveId:
+            SetValue(id, module_.OpLoad(T(Basic::U32), TessPrimitiveIdVar()), type);
+            return;
+        case Core::SystemValueKind::InvocationId:
+            SetValue(id,
+                     module_.OpShiftLeftLogical(
+                         T(Basic::U32), module_.OpLoad(T(Basic::U32), TessInvocationIdVar()),
+                         ConstU32(8u)),
+                     type);
+            return;
+        case Core::SystemValueKind::TessCoord: {
+            const Sirit::Id pointer = module_.OpAccessChain(
+                Ptr(spv::StorageClass::Input, T(Basic::F32)), TessCoordVar(),
+                ConstU32(sys.component));
+            SetValue(id,
+                     module_.OpBitcast(T(Basic::U32), module_.OpLoad(T(Basic::F32), pointer)),
                      type);
             return;
         }
-        if (stage_ == Stage::Geometry) {
-            // The old frontend's geometry prologue (translate.cpp, Geometry): V0..V6 carry the
-            // ES vertex offsets of the input primitive, at most one per vertex with adjacency;
-            // V2 is the primitive id instead. The offset is the vertex's index within the
-            // primitive (v2 skips 2), which the ES-ring loads add to the ring address.
-            u32 max_vgpr = 0;
-            switch (geometry_->in_primitive) {
-            case GeometryInputPrimitive::Points:
-                max_vgpr = 0;
-                break;
-            case GeometryInputPrimitive::Lines:
-                max_vgpr = 1;
-                break;
-            case GeometryInputPrimitive::LinesAdjacency:
-                max_vgpr = 4;
-                break;
-            case GeometryInputPrimitive::Triangles:
-                max_vgpr = 3;
-                break;
-            case GeometryInputPrimitive::TrianglesAdjacency:
-                max_vgpr = 6;
-                break;
-            }
-            Sirit::Id value = Undef(type);
-            if (vgpr_idx == 2) {
-                value = module_.OpLoad(T(Basic::U32), TessPrimitiveIdVar());
-            } else if (vgpr_idx <= max_vgpr) {
-                value = ConstU32(vgpr_idx < 2 ? vgpr_idx : vgpr_idx - 1);
-            }
-            SetValue(id, value, type);
-            return;
+        default:
+            break;
         }
-        if (stage_ == Stage::Hull) {
-            // The old frontend's hull prologue (translate.cpp, TessellationControl): V0 is the
-            // primitive id; V1 packs the patch id within the group (0, one patch per Vulkan
-            // invocation) in bits 0-7 and the output control point id in bits 8-12. The
-            // passthrough shader runs as a single invocation, which the old frontend pins to 0.
-            Sirit::Id value{};
-            switch (vgpr_idx) {
-            case 0:
-                value = module_.OpLoad(T(Basic::U32), TessPrimitiveIdVar());
-                break;
-            case 1:
-                value = TessPassthrough()
-                            ? ConstU32(0)
-                            : module_.OpShiftLeftLogical(
-                                  T(Basic::U32),
-                                  module_.OpLoad(T(Basic::U32), TessInvocationIdVar()),
-                                  ConstU32(8));
-                break;
-            default:
-                value = Undef(type);
-                break;
-            }
-            SetValue(id, value, type);
-            return;
-        }
-        if (stage_ == Stage::Domain) {
-            // The old frontend's tessellation-evaluation prologue: V0/V1 are the tessellation
-            // coordinates, V2 the patch id within the group (0 here, one patch per Vulkan
-            // invocation) and V3 the primitive id (translate.cpp, TessellationEval).
-            Sirit::Id value{};
-            switch (vgpr_idx) {
-            case 0:
-            case 1: {
-                const Sirit::Id pointer = module_.OpAccessChain(
-                    Ptr(spv::StorageClass::Input, T(Basic::F32)), TessCoordVar(),
-                    ConstU32(vgpr_idx));
-                value = module_.OpBitcast(T(Basic::U32),
-                                          module_.OpLoad(T(Basic::F32), pointer));
-                break;
-            }
-            case 2:
-                value = ConstU32(0);
-                break;
-            case 3:
-                value = module_.OpLoad(T(Basic::U32), TessPrimitiveIdVar());
-                break;
-            default:
-                value = Undef(type);
-                break;
-            }
-            SetValue(id, value, type);
-            return;
-        }
-        if (stage_ == Stage::Fragment) {
-            // The old frontend's fragment prologue writes the SPI_PS_INPUT_ADDR allocations into
-            // the first VGPRs (translate.cpp, EmitPrologue); VGPRs it leaves alone stay undef.
-            SetValue(id, FragmentInputValue(vgpr_idx), type);
-            return;
-        }
-        if (!IsVertexClass(stage_)) {
+    }
+    u16 uniform_idx = 0;
+    if (program_.reg_model != nullptr && program_.reg_model->IsUniformReg(var_id, uniform_idx)) {
+        if (value.type != Ir::Type::B32) {
             SetValue(id, Undef(type), type);
             return;
         }
-        SetValue(id, VertexInputValue(vgpr_idx), type);
+        if (stage_ == Core::ShaderStage::Compute &&
+            uniform_idx >= stage_interface_.user_data_reg_count) {
+            SetValue(id, Undef(type), type);
+            return;
+        }
+        SetValue(id, UserDataWord(uniform_idx), type);
+        return;
+    }
+    u16 lane_idx = 0;
+    if (program_.reg_model != nullptr && program_.reg_model->IsLaneReg(var_id, lane_idx)) {
+        if (value.type != Ir::Type::B32) {
+            SetValue(id, Undef(type), type);
+            return;
+        }
+        if (stage_ == Core::ShaderStage::Compute) {
+            SetValue(id,
+                     lane_idx < 3 ? ComputeBuiltin(spv::BuiltIn::LocalInvocationId, lane_idx)
+                                  : Undef(type),
+                     type);
+            return;
+        }
+        if (stage_ == Core::ShaderStage::Vertex) {
+            SetValue(id, VertexInputValue(lane_idx), type);
+            return;
+        }
+        SetValue(id, Undef(type), type);
         return;
     }
     SetValue(id, Undef(type), type);
 }
 
-Sirit::Id Builder::VertexInputValue(u32 vgpr) {
-    if (vertex_ != nullptr && !vertex_->pulled.empty() && vertex_pull_fn_.value != 0) {
-        // BB_V2_READY_VERTEX_PULL: the same precedence over the loads the module makes itself.
-        for (u32 i = u32(vertex_->pulled.size()); i-- > 0;) {
-            const auto& a = vertex_->pulled[i];
-            if (vgpr >= a.dest_vgpr && vgpr - a.dest_vgpr < 4) {
-                return PulledVertexComponent(i, vgpr - a.dest_vgpr);
+Sirit::Id Builder::VertexInputValue(u32 lane_idx) {
+    // Attributes declared in StageInterfaceDesc match via their component_entry_vars (in reverse
+    // order so later fetch declarations override earlier prologue registers).
+    if (!stage_interface_.inputs.empty()) {
+        for (auto it = stage_interface_.inputs.rbegin(); it != stage_interface_.inputs.rend();
+             ++it) {
+            for (u32 comp = 0; comp < 4; ++comp) {
+                const u32 evar = it->component_entry_vars[comp];
+                u16 ev_lane = 0;
+                if (evar == Ir::NoVar || program_.reg_model == nullptr ||
+                    !program_.reg_model->IsLaneReg(u16(evar), ev_lane) || ev_lane != lane_idx) {
+                    continue;
+                }
+                const Core::ComponentSwizzle sel = it->swizzle[comp];
+                if (sel == Core::ComponentSwizzle::Zero) {
+                    return ConstU32(0u);
+                }
+                if (sel == Core::ComponentSwizzle::One) {
+                    return ConstU32(0x3F800000u);
+                }
+                const u32 u_sel = u32(sel);
+                if (u_sel < u32(Core::ComponentSwizzle::Red)) {
+                    return ConstU32(0u);
+                }
+                return AsU32(
+                    VertexAttributeComponent(*it, u_sel - u32(Core::ComponentSwizzle::Red)));
             }
         }
+        return Undef(T(Basic::U32));
     }
-    if (vertex_ != nullptr) {
-        // The fetch shader's stores win over the prologue: a program's first reads see the
-        // attribute the V# load wrote, and an attribute that overlaps v0..v3 hides the id the
-        // prologue wrote there (EmitFetch runs after EmitPrologue in translate.cpp).
-        for (auto it = vertex_->attributes.rbegin(); it != vertex_->attributes.rend(); ++it) {
-            if (vgpr < it->dest_vgpr || vgpr - it->dest_vgpr >= 4) {
-                continue;
-            }
-            const u32 selector = u32(it->swizzle.array[vgpr - it->dest_vgpr]);
-            if (selector == u32(Gcn::CompSwizzle::Zero)) {
-                return ConstU32(0);
-            }
-            if (selector == u32(Gcn::CompSwizzle::One)) {
-                return ConstU32(0x3F800000u); // 1.0f
-            }
-            if (selector < u32(Gcn::CompSwizzle::Red)) {
-                // The V#'s reserved selects 2 and 3 read zero: the old ApplySwizzle shuffles
-                // them out of the constant vector, whose third and fourth lanes are zero.
-                return ConstU32(0);
-            }
-            return AsU32(VertexAttributeComponent(*it, selector - u32(Gcn::CompSwizzle::Red)));
-        }
-        const Sirit::Id u32_type = T(Basic::U32);
-        switch (vgpr) {
-        case 0: {
-            const Sirit::Id vertex_id = VertexBuiltin(spv::BuiltIn::VertexIndex);
-            if (!vertex_->subtract_base_vertex) {
-                return vertex_id;
-            }
-            return module_.OpISub(u32_type, vertex_id, VertexBuiltin(spv::BuiltIn::BaseVertex));
-        }
-        case 1:
-        case 2: {
-            const u32 ordinal = vgpr - 1;
-            if (vertex_->num_input_vgprs <= ordinal) {
-                return Undef(u32_type);
-            }
-            const u32 step_rate = vgpr == 1 ? vertex_->step_rate_0 : vertex_->step_rate_1;
-            if (step_rate == 0) {
-                return ConstU32(0);
-            }
-            return module_.OpUDiv(u32_type, VertexBuiltin(spv::BuiltIn::InstanceIndex),
-                                  ConstU32(step_rate));
-        }
-        case 3: {
-            if (vertex_->num_input_vgprs <= 2) {
-                return Undef(u32_type);
-            }
-            const Sirit::Id instance_id = VertexBuiltin(spv::BuiltIn::InstanceIndex);
-            if (!vertex_->subtract_base_instance) {
-                return instance_id;
-            }
-            return module_.OpISub(u32_type, instance_id,
-                                  VertexBuiltin(spv::BuiltIn::BaseInstance));
-        }
-        default:
-            // Neither the fetch shader nor the prologue writes this register.
-            return Undef(u32_type);
-        }
-    }
-    // No draw state (a synthetic module, the shadow translator): the old generic attribute
-    // form, location = vgpr / 4.
-    const Sirit::Id input = VertexInputVar(vgpr);
+    // Synthetic vertex module without explicit StageInterfaceDesc::inputs: generic vec4 attributes.
+    const Sirit::Id input = VertexInputVar(lane_idx);
     const Sirit::Id pointer = module_.OpAccessChain(Ptr(spv::StorageClass::Input, T(Basic::F32)),
-                                                    input, ConstU32(vgpr & 3));
+                                                    input, ConstU32(lane_idx & 3));
     const Sirit::Id component = module_.OpLoad(T(Basic::F32), pointer);
     return NoteType(module_.OpBitcast(T(Basic::U32), component), T(Basic::U32));
 }

@@ -17,6 +17,11 @@ struct ShaderHostCallbacks {
     bool (*lane_regions)() = nullptr;
     bool (*access_words)() = nullptr;
     bool (*export_f16_direct)() = nullptr;
+    bool (*allow_image_mods)() = nullptr;
+    bool (*defer_stats)() = nullptr;
+    bool (*inject_active)() = nullptr;
+    const char* (*mods_dir)() = nullptr;
+    u32 (*spirv_header_magic)() = nullptr;
     bool (*enumerate_mod_folders)(std::vector<std::string>& folders) = nullptr;
     bool (*resolve_shader_alias)(std::string_view alias, std::string_view stage, u64& hash) = nullptr;
 };

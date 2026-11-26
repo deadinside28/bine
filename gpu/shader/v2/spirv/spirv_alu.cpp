@@ -741,7 +741,7 @@ bool Builder::EmitAluCompare(const Ir::Inst& inst, std::span<const u32> args, Si
         Sirit::Id a = as_component(0);
         Sirit::Id b = as_component(1);
         const auto cond = static_cast<Ir::IntCond>(inst.imm);
-        if (stage_ != Stage::Compute && subgroup_size_ == 32 &&
+        if (stage_ != Core::ShaderStage::Compute && subgroup_size_ == 32 &&
             (cond == Ir::IntCond::Eq || cond == Ir::IntCond::Ne)) {
             const auto clip = [&](u32 id, Sirit::Id value) {
                 Sirit::Id live = live_mask_;

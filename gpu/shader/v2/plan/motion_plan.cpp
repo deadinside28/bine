@@ -1,6 +1,5 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
-#include "shader/v2/decode/gcn_register_model.h"
 #include "shader/v2/plan/motion_plan.h"
 
 #include <algorithm>
@@ -12,7 +11,9 @@ namespace GcnV2::Plan {
 
 namespace {
 
-using Ir::GcnReg;
+using Core::NoResourceSlot;
+using Core::ResourceBindingDesc;
+using Core::ResourceKind;
 using Ir::MemKind;
 using Ir::Op;
 using Ir::ValueKind;
@@ -122,7 +123,7 @@ const Ir::Phi* PhiOf(const Ir::Program& program, u32 value) {
 /// The backward distance of every value from the POS0 export data. A memory result's distance
 /// is the BFS edge count; a matrix block's distance is the closest of its words, so the matrix
 /// applied last (closest to POS0) wins over the model/bone matrices applied before it.
-std::vector<u32> PositionDistances(const Ir::Program& program) {
+std::vector<u32> PositionDistances(const Ir::Program& program, u32 pos0_export_target) {
     std::vector<u32> distance(program.values.size(), NoDistance);
     std::vector<u32> queue;
     for (const Ir::Block& block : program.blocks) {
@@ -131,7 +132,8 @@ std::vector<u32> PositionDistances(const Ir::Program& program) {
                 continue;
             }
             const Ir::MemInfo& mem = program.mem[inst.imm];
-            if (mem.kind != MemKind::Export || mem.exp_target != 12 || mem.exp_en == 0) {
+            if (mem.kind != MemKind::Export || mem.exp_target != pos0_export_target ||
+                mem.exp_en == 0) {
                 continue;
             }
             const auto args = program.Args(inst);
@@ -185,22 +187,23 @@ IndexTrace TraceIndexImpl(const Ir::Program& program, u32 value, u32 depth) {
         if (info.var == Ir::NoVar) {
             return {};
         }
-        if (GcnReg::IsSgpr(u16(info.var))) {
+        if (program.VarUniform(info.var)) {
             return {IndexOrigin::Uniform, 0};
         }
-        if (!GcnReg::IsVgpr(u16(info.var))) {
+        const Ir::RegBankDesc* bank =
+            program.reg_model != nullptr ? program.reg_model->FindBank(u16(info.var)) : nullptr;
+        if (bank == nullptr || bank->is_uniform) {
             return {};
         }
-        const u16 vindex = GcnReg::VgprIndex(u16(info.var));
+        const u16 vindex = u16(info.var - bank->base_var);
         if (vindex == 1 || vindex == 2 || vindex == 3) {
             return {IndexOrigin::Instance, 0};
         }
         if (vindex == 0) {
             return {IndexOrigin::Vertex, 0};
         }
-        // The fetch shader writes the attributes over the prologue's v0..v3 (v2 SPIR-V
-        // VertexInputValue), so an entry VGPR above 3 names a vertex attribute; a bone index is
-        // an attribute the program scales by the palette stride.
+        // An entry vector register above 3 names a vertex attribute; a bone index is an attribute
+        // the program scales by the palette stride.
         return {IndexOrigin::Attribute, 0};
     }
     if (info.kind == ValueKind::Phi) {
@@ -310,7 +313,7 @@ IndexTrace TraceIndex(const Ir::Program& program, u32 value) {
 }
 
 struct WordSite {
-    u32 slot = NoSlot;
+    u32 slot = NoResourceSlot;
     u32 offset = 0; ///< byte offset in the buffer/table
     u32 distance = NoDistance;
     bool constant = false; ///< a table read (S_LOAD through a user-data pointer)
@@ -318,7 +321,7 @@ struct WordSite {
 };
 
 struct MatrixBlock {
-    u32 slot = NoSlot;
+    u32 slot = NoResourceSlot;
     u32 offset = 0;
     u32 rows = 0; ///< 3 (3x4) or 4 (4x4)
     u32 distance = NoDistance;
@@ -334,19 +337,11 @@ bool Overlaps(const MatrixBlock& block, u32 slot, u32 offset, u32 bytes) {
            block.offset < offset + bytes;
 }
 
-u32 StrideOf(const Plan& plan, u32 slot) {
-    if (slot == NoSlot || slot >= plan.resources.size()) {
+u32 StrideOf(std::span<const ResourceBindingDesc> resources, u32 slot) {
+    if (slot == NoResourceSlot || slot >= resources.size()) {
         return 0;
     }
-    const Resource& resource = plan.resources[slot];
-    if (resource.source_count < 2) {
-        return 0;
-    }
-    const DwordSource& source = resource.sources[1];
-    if (source.kind != RefKind::Immediate) {
-        return 0;
-    }
-    return (u32(source.value) >> 16) & 0x3FFFu;
+    return resources[slot].buffer_stride;
 }
 
 } // namespace
@@ -363,11 +358,13 @@ const char* CameraLayoutName(CameraLayout layout) noexcept {
     return "?";
 }
 
-MotionPlan AnalyzeMotionPlan(const Ir::Program& program, const Plan& plan) {
+MotionPlan AnalyzeMotionPlan(const Ir::Program& program,
+                             std::span<const Core::ResourceBindingDesc> resources,
+                             std::span<const u32> node_slots, u32 pos0_export_target) {
     // Every member has a default member initializer; the struct's padding bytes (after
     // camera_layout and has_instance_matrix) are zeroed when the module is serialized.
     MotionPlan motion;
-    const std::vector<u32> distance = PositionDistances(program);
+    const std::vector<u32> distance = PositionDistances(program, pos0_export_target);
     if (std::ranges::find_if(distance, [](u32 d) { return d != NoDistance; }) == distance.end()) {
         return motion; // no POS0 export: nothing to analyse
     }
@@ -376,7 +373,7 @@ MotionPlan AnalyzeMotionPlan(const Ir::Program& program, const Plan& plan) {
     struct IndexedSite {
         const Ir::Inst* inst = nullptr;
         const Ir::MemInfo* mem = nullptr;
-        u32 slot = NoSlot;
+        u32 slot = NoResourceSlot;
         IndexTrace index;
         u32 distance = NoDistance;
     };
@@ -403,13 +400,12 @@ MotionPlan AnalyzeMotionPlan(const Ir::Program& program, const Plan& plan) {
             if ((mem.access & Ir::MemRead) == 0) {
                 continue;
             }
-            const u32 slot = inst.imm < plan.node_slots.size() ? plan.node_slots[inst.imm]
-                                                               : NoSlot;
-            if (slot == NoSlot || slot >= plan.resources.size()) {
+            const u32 slot = inst.imm < node_slots.size() ? node_slots[inst.imm] : NoResourceSlot;
+            if (slot == NoResourceSlot || slot >= resources.size()) {
                 continue;
             }
             const bool constant = mem.kind == MemKind::ScalarLoad && mem.resource_arg == Ir::NoArg;
-            const Resource& resource = plan.resources[slot];
+            const ResourceBindingDesc& resource = resources[slot];
             if (!constant && resource.kind != ResourceKind::Buffer) {
                 continue;
             }
@@ -459,7 +455,7 @@ MotionPlan AnalyzeMotionPlan(const Ir::Program& program, const Plan& plan) {
     // 3x4 needs 12. The window start must be 16-byte aligned so a matrix is not invented from
     // an unaligned run of constants.
     struct SlotWords {
-        u32 slot = NoSlot;
+        u32 slot = NoResourceSlot;
         bool constant = false;
         std::vector<u32> offsets;
         std::vector<u32> distances;
@@ -607,7 +603,7 @@ MotionPlan AnalyzeMotionPlan(const Ir::Program& program, const Plan& plan) {
         motion.camera_layout = CameraLayout::ViewProjection4x4;
         motion.camera_slot = best4->slot;
         motion.camera_offset = best4->offset;
-        motion.projection_slot = NoSlot;
+        motion.projection_slot = NoResourceSlot;
         motion.projection_offset = 0;
     } else if (best3 != nullptr) {
         // A view without a recognizable projection cannot build a clip transform: leave the
@@ -618,7 +614,7 @@ MotionPlan AnalyzeMotionPlan(const Ir::Program& program, const Plan& plan) {
     // Bone palette and instance matrix: the indexed reads whose index comes from a vertex
     // attribute (bones) or from the instance id (the world matrix of one instance).
     for (const IndexedSite& site : indexed) {
-        const u32 stride = StrideOf(plan, site.slot);
+        const u32 stride = StrideOf(resources, site.slot);
         const u32 index_stride = site.index.stride;
         if (site.index.origin == IndexOrigin::Instance) {
             if (motion.has_instance_matrix && motion.instance_slot == site.slot) {

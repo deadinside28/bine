@@ -18,6 +18,10 @@
 #include "shader/v2/ir/register_model.h"
 #include "shader/v2/ir/type.h"
 
+namespace GcnV2::Cfg {
+struct Tree;
+} // namespace GcnV2::Cfg
+
 namespace GcnV2::Ir {
 
 inline constexpr u32 NoValue = 0xFFFFFFFFu;
@@ -215,6 +219,9 @@ struct Program {
     u32 AddOpaque(Block& block, std::string name, Type type, bool uniform,
                   ArgList args, u32 pc);
 };
+
+void CollectBlockOrder(const Cfg::Program& cfg, const Cfg::Tree& tree, std::vector<u32>& order,
+                       bool* fallback = nullptr);
 
 } // namespace GcnV2::Ir
 
