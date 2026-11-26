@@ -50,12 +50,15 @@ void main() {
     float reactive = pc.p1.x * clamp(luma_gradient * 4.0, 0.0, 1.0) +
                      pc.p1.y * clamp(relative_depth * 8.0, 0.0, 1.0);
     // Hints: a skinned character or a cel/outline pass changes shading without a trustworthy
-    // motion vector; a moderate floor stops the history from smearing it.
+    // motion vector; for cel_shading only boost contour lines with high luma/depth gradients so
+    // flat fills and textures retain full temporal accumulation.
     if ((int(pc.p1.z) & 1) != 0) {
         reactive = max(reactive, 0.35);
     }
     if ((int(pc.p1.z) & 2) != 0) {
-        reactive = max(reactive, 0.55);
+        const float edge_strength =
+            max(smoothstep(0.10, 0.28, luma_gradient), smoothstep(0.015, 0.06, relative_depth));
+        reactive = max(reactive, 0.75 * edge_strength);
     }
     reactive = max(reactive, pc.p0.z);
     imageStore(out_mask, p, vec4(clamp(reactive, 0.0, 1.0), 0.0, 0.0, 1.0));
