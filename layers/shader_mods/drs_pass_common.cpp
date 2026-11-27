@@ -1821,6 +1821,8 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
         size_t diag_entry_idx = kMaxDiagPassesPerFrame;
         if (DiagnosticsInterval() > 0) {
             ++ds.diag_pass_total;
+            cs.debug_skip = DrsProfile::SkipPass() > 0 &&
+                            ds.diag_pass_total == static_cast<uint32_t>(DrsProfile::SkipPass());
             if (ds.diag_pass_count < kMaxDiagPassesPerFrame) {
                 diag_entry_idx = ds.diag_pass_count++;
                 DiagPassEntry& entry = ds.diag_passes[diag_entry_idx];
@@ -2178,6 +2180,7 @@ void ResetPassDiagCounters(CommandState& cs) {
 }
 
 void EndPassCommonLocked(VkCommandBuffer cmd, CommandState& cs) {
+    cs.debug_skip = false;
     if (TraceEnabled() && cs.in_pass) {
         TracePassEnd(cmd, cs);
     }

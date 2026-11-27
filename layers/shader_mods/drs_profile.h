@@ -72,6 +72,8 @@ std::string TakeSummary();
 /// Runtime kill switch: while `$XDG_RUNTIME_DIR/bine/drs_force_off` exists, DRS is vetoed
 /// (full-resolution frames, hooks keep tracking). Polled on present, at most every 250 ms.
 bool ForceOff();
+/// Debug: 1-based pass index within the frame whose draws are dropped (file skip_pass), -1 = none.
+int32_t SkipPass();
 void PollForceOff();
 std::string RuntimeFilePath(const char* filename);
 

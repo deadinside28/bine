@@ -101,6 +101,8 @@ void CmdSetScissorWithCount(VkCommandBuffer cmd, uint32_t count, const VkRect2D*
                             bool ext);
 
 void BeforeDraw(VkCommandBuffer cmd);
+/// Debug (skip_pass): true when the current pass of cmd must not draw.
+bool SkipDraw(VkCommandBuffer cmd);
 bool AdjustDispatch(VkCommandBuffer cmd, uint32_t* group_x, uint32_t* group_y, uint32_t* group_z);
 void AfterDispatch(VkCommandBuffer cmd, bool was_drs);
 

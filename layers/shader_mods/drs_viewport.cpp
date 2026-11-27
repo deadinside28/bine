@@ -2613,3 +2613,17 @@ void RestoreAppPipelinesAndViewport(VkCommandBuffer cmd) {
 }
 
 } // namespace BineShaderMods::DrsViewport
+
+namespace BineShaderMods::DrsViewport {
+
+bool SkipDraw(VkCommandBuffer cmd) {
+    if (DrsProfile::SkipPass() <= 0) {
+        return false;
+    }
+    GlobalState& state = State();
+    std::unique_lock<std::mutex> cmd_guard;
+    const CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false);
+    return cs != nullptr && cs->debug_skip;
+}
+
+} // namespace BineShaderMods::DrsViewport

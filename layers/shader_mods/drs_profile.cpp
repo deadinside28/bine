@@ -102,6 +102,9 @@ std::string TakeSummary() {
     return buf;
 }
 
+std::atomic<int32_t> g_skip_pass{-1};
+int32_t SkipPass() { return g_skip_pass.load(std::memory_order_relaxed); }
+
 bool ForceOff() { return g_force_off.load(std::memory_order_relaxed); }
 
 void PollForceOff() {
@@ -117,6 +120,18 @@ void PollForceOff() {
     if (g_force_off.exchange(off, std::memory_order_relaxed) != off) {
         Log("bine-shader-mods: drs_viewport: runtime DRS %s (%s)\n", off ? "forced off" : "restored",
             path.c_str());
+    }
+    // Debug: skip_pass holds a 1-based pass index within the frame whose draws are dropped.
+    static const std::string skip_path = RuntimeFilePath("skip_pass");
+    int32_t skip = -1;
+    if (FILE* f = std::fopen(skip_path.c_str(), "r"); f != nullptr) {
+        if (std::fscanf(f, "%d", &skip) != 1) {
+            skip = -1;
+        }
+        std::fclose(f);
+    }
+    if (g_skip_pass.exchange(skip, std::memory_order_relaxed) != skip) {
+        Log("bine-shader-mods: drs_viewport: debug skip_pass=%d\n", skip);
     }
 }
 
