@@ -529,6 +529,10 @@ int main(int argc, char** argv) {
     const std::string layer_name =
         layer_setting != nullptr ? std::string{layer_setting}
                                  : std::string{"VK_LAYER_BINE_shader_mods"};
+    const char* check_present_sharpness_env = std::getenv("BINE_TEST_CHECK_PRESENT_SHARPNESS");
+    const bool check_present_sharpness =
+        check_present_sharpness_env != nullptr && std::strcmp(check_present_sharpness_env, "1") == 0;
+    const char* inst_exts[] = {VK_KHR_SURFACE_EXTENSION_NAME, "VK_EXT_headless_surface"};
     VkInstanceCreateInfo instance_info{};
     instance_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     instance_info.pApplicationInfo = &app_info;
@@ -536,10 +540,23 @@ int main(int argc, char** argv) {
         instance_info.enabledLayerCount = 1;
         instance_info.ppEnabledLayerNames = layers;
     }
+    if (check_present_sharpness) {
+        instance_info.enabledExtensionCount = 2;
+        instance_info.ppEnabledExtensionNames = inst_exts;
+    }
     VkInstance instance = VK_NULL_HANDLE;
     VkResult result = vkCreateInstance(&instance_info, nullptr, &instance);
     if (result != VK_SUCCESS) {
         return Fail("vkCreateInstance", result);
+    }
+    if (const char* check_inst_proc = std::getenv("BINE_TEST_CHECK_INSTANCE_PROC");
+        check_inst_proc != nullptr && check_inst_proc[0] != '\0') {
+        const PFN_vkVoidFunction fn = vkGetInstanceProcAddr(instance, check_inst_proc);
+        std::printf("instance_proc=%s present=%d\n", check_inst_proc, fn != nullptr ? 1 : 0);
+        if (fn == nullptr) {
+            vkDestroyInstance(instance, nullptr);
+            return 1;
+        }
     }
     uint32_t phys_count = 0;
     vkEnumeratePhysicalDevices(instance, &phys_count, nullptr);
@@ -578,10 +595,15 @@ int main(int argc, char** argv) {
     queue_info.queueFamilyIndex = qf;
     queue_info.queueCount = 1;
     queue_info.pQueuePriorities = &priority;
+    const char* dev_exts[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
     VkDeviceCreateInfo device_info{};
     device_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     device_info.queueCreateInfoCount = 1;
     device_info.pQueueCreateInfos = &queue_info;
+    if (check_present_sharpness) {
+        device_info.enabledExtensionCount = 1;
+        device_info.ppEnabledExtensionNames = dev_exts;
+    }
     VkDevice device = VK_NULL_HANDLE;
     result = vkCreateDevice(physical, &device_info, nullptr, &device);
     if (result != VK_SUCCESS) {
@@ -1301,6 +1323,188 @@ int main(int argc, char** argv) {
         std::printf("mode=taa taa_dispatched=1\n");
     } else {
         std::printf("mode=legacy passes=2\n");
+    }
+
+    if (check_present_sharpness) {
+        auto create_headless = reinterpret_cast<PFN_vkCreateHeadlessSurfaceEXT>(
+            vkGetInstanceProcAddr(instance, "vkCreateHeadlessSurfaceEXT"));
+        if (create_headless == nullptr) {
+            return Fail("vkCreateHeadlessSurfaceEXT", VK_ERROR_EXTENSION_NOT_PRESENT);
+        }
+        VkHeadlessSurfaceCreateInfoEXT surface_info{};
+        surface_info.sType = VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT;
+        VkSurfaceKHR surface = VK_NULL_HANDLE;
+        result = create_headless(instance, &surface_info, nullptr, &surface);
+        if (result != VK_SUCCESS) {
+            return Fail("vkCreateHeadlessSurfaceEXT", result);
+        }
+        VkBool32 supported = VK_FALSE;
+        vkGetPhysicalDeviceSurfaceSupportKHR(physical, qf, surface, &supported);
+        if (supported != VK_TRUE) {
+            return Fail("surface not supported", VK_ERROR_INITIALIZATION_FAILED);
+        }
+        constexpr uint32_t kSwWidth = 64;
+        constexpr uint32_t kSwHeight = 64;
+        VkSwapchainCreateInfoKHR sw_info{};
+        sw_info.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
+        sw_info.surface = surface;
+        sw_info.minImageCount = 2;
+        sw_info.imageFormat = VK_FORMAT_B8G8R8A8_UNORM;
+        sw_info.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+        sw_info.imageExtent = {kSwWidth, kSwHeight};
+        sw_info.imageArrayLayers = 1;
+        sw_info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                             VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        sw_info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        sw_info.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+        sw_info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+        sw_info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+        sw_info.clipped = VK_TRUE;
+        VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+        result = vkCreateSwapchainKHR(device, &sw_info, nullptr, &swapchain);
+        if (result != VK_SUCCESS) {
+            return Fail("vkCreateSwapchainKHR", result);
+        }
+        uint32_t sw_count = 0;
+        vkGetSwapchainImagesKHR(device, swapchain, &sw_count, nullptr);
+        std::vector<VkImage> sw_images(sw_count);
+        vkGetSwapchainImagesKHR(device, swapchain, &sw_count, sw_images.data());
+
+        VkSemaphoreCreateInfo sem_info{};
+        sem_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+        VkSemaphore acq_sem = VK_NULL_HANDLE;
+        VkSemaphore ren_sem = VK_NULL_HANDLE;
+        vkCreateSemaphore(device, &sem_info, nullptr, &acq_sem);
+        vkCreateSemaphore(device, &sem_info, nullptr, &ren_sem);
+
+        uint32_t img_idx = 0;
+        result = vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, acq_sem, VK_NULL_HANDLE,
+                                       &img_idx);
+        if (result != VK_SUCCESS) {
+            return Fail("vkAcquireNextImageKHR", result);
+        }
+
+        const size_t bytes = static_cast<size_t>(kSwWidth) * kSwHeight * 4;
+        std::vector<uint8_t> pattern(bytes);
+        const auto clamp_byte = [](double v) {
+            return static_cast<uint8_t>(v < 0.0 ? 0.0 : (v > 255.0 ? 255.0 : v));
+        };
+        for (uint32_t y = 0; y < kSwHeight; ++y) {
+            for (uint32_t x = 0; x < kSwWidth; ++x) {
+                const bool white = ((x / 8) ^ (y / 8)) & 1;
+                uint8_t* px = &pattern[(static_cast<size_t>(y) * kSwWidth + x) * 4];
+                const double sx = std::sin(static_cast<double>(x) * 0.11) * 90.0;
+                const double sy = std::sin(static_cast<double>(y) * 0.13) * 90.0;
+                px[0] = clamp_byte(128.0 + sx);
+                px[1] = clamp_byte(128.0 + sy);
+                px[2] = clamp_byte(white ? 128.0 + (sx + sy) * 0.5 : 0.0);
+                px[3] = 255;
+            }
+        }
+        TestBuffer upload_buf =
+            CreateBuffer(device, physical, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, pattern.data());
+        TestBuffer readback_buf =
+            CreateBuffer(device, physical, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, nullptr);
+
+        VkCommandBufferBeginInfo cbegin{};
+        cbegin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        cbegin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkResetCommandBuffer(command_buffer, 0);
+        vkBeginCommandBuffer(command_buffer, &cbegin);
+        VkImageMemoryBarrier to_dst{};
+        to_dst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        to_dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        to_dst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        to_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        to_dst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_dst.image = sw_images[img_idx];
+        to_dst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_dst);
+        VkBufferImageCopy region{};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageExtent = {kSwWidth, kSwHeight, 1};
+        vkCmdCopyBufferToImage(command_buffer, upload_buf.buffer, sw_images[img_idx],
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        VkImageMemoryBarrier to_present{};
+        to_present.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        to_present.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        to_present.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        to_present.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        to_present.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_present.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_present.image = sw_images[img_idx];
+        to_present.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                             &to_present);
+        vkEndCommandBuffer(command_buffer);
+
+        const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        VkSubmitInfo psub{};
+        psub.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        psub.waitSemaphoreCount = 1;
+        psub.pWaitSemaphores = &acq_sem;
+        psub.pWaitDstStageMask = &wait_stage;
+        psub.commandBufferCount = 1;
+        psub.pCommandBuffers = &command_buffer;
+        psub.signalSemaphoreCount = 1;
+        psub.pSignalSemaphores = &ren_sem;
+        result = vkQueueSubmit(queue, 1, &psub, VK_NULL_HANDLE);
+        if (result != VK_SUCCESS) {
+            return Fail("vkQueueSubmit(present)", result);
+        }
+        VkPresentInfoKHR present{};
+        present.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+        present.waitSemaphoreCount = 1;
+        present.pWaitSemaphores = &ren_sem;
+        present.swapchainCount = 1;
+        present.pSwapchains = &swapchain;
+        present.pImageIndices = &img_idx;
+        result = vkQueuePresentKHR(queue, &present);
+        if (result != VK_SUCCESS) {
+            return Fail("vkQueuePresentKHR", result);
+        }
+        vkQueueWaitIdle(queue);
+
+        vkResetCommandBuffer(command_buffer, 0);
+        vkBeginCommandBuffer(command_buffer, &cbegin);
+        VkImageMemoryBarrier to_src{};
+        to_src.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        to_src.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+        to_src.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        to_src.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        to_src.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        to_src.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_src.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_src.image = sw_images[img_idx];
+        to_src.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_src);
+        vkCmdCopyImageToBuffer(command_buffer, sw_images[img_idx],
+                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback_buf.buffer, 1,
+                               &region);
+        vkEndCommandBuffer(command_buffer);
+        VkSubmitInfo rsub{};
+        rsub.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        rsub.commandBufferCount = 1;
+        rsub.pCommandBuffers = &command_buffer;
+        vkQueueSubmit(queue, 1, &rsub, VK_NULL_HANDLE);
+        vkQueueWaitIdle(queue);
+
+        void* mapped = nullptr;
+        vkMapMemory(device, readback_buf.memory, 0, bytes, 0, &mapped);
+        const bool changed = std::memcmp(mapped, pattern.data(), bytes) != 0;
+        vkUnmapMemory(device, readback_buf.memory);
+        std::printf("present_rcas_applied=%d\n", changed ? 1 : 0);
+
+        DestroyBuffer(device, &readback_buf);
+        DestroyBuffer(device, &upload_buf);
+        vkDestroySemaphore(device, ren_sem, nullptr);
+        vkDestroySemaphore(device, acq_sem, nullptr);
+        vkDestroySwapchainKHR(device, swapchain, nullptr);
+        vkDestroySurfaceKHR(instance, surface, nullptr);
     }
 
     vkDestroyCommandPool(device, command_pool, nullptr);
