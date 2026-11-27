@@ -30,7 +30,7 @@ int main() {
     s.upscaler = UpscalerFsr3;
     assert(RenderPreset() == Performance);
     for (bool fsr4 : {false, true}) {
-        for (bool fsr411 : {false, true}) {
+        for (bool fsr4_ext : {false, true}) {
             for (int requested = 0; requested < UpscalerCount; ++requested) {
                 FILE* config = std::fopen(path, "w");
                 assert(config);
@@ -40,17 +40,17 @@ int main() {
                 s.fsr4_problem = nullptr;
                 Load();
                 assert(s.upscaler == requested);
-                ConfigureUpscalerSupport(fsr4, fsr411);
+                ConfigureUpscalerSupport(fsr4, fsr4_ext);
                 const bool unsupported = (requested == UpscalerFsr4 && !fsr4) ||
-                    (requested == UpscalerFsr411 && !(fsr4 && fsr411));
+                    (requested == UpscalerFsr4Ext && !(fsr4 && fsr4_ext));
                 assert(s.upscaler == (unsupported ? UpscalerFsr3 : requested));
                 assert(s.fsr4_supported == fsr4);
-                assert(s.fsr411_supported == (fsr4 && fsr411));
+                assert(s.fsr4_ext_supported == (fsr4 && fsr4_ext));
                 assert(bool(s.fsr4_problem.load()) == unsupported);
                 assert(s.preset == Performance && CurrentOutput() == (OutputSize{2560, 1440}));
                 // Startup patch settings still describe the already applied guest patches.
                 assert(s.startup_upscaler == requested);
-                ConfigureUpscalerSupport(fsr4, fsr411);
+                ConfigureUpscalerSupport(fsr4, fsr4_ext);
                 assert(s.upscaler == (unsupported ? UpscalerFsr3 : requested));
             }
         }

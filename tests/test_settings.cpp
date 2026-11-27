@@ -34,7 +34,7 @@ int main() {
     auto& s = BbSettings::Get();
     assert(s.upscaler == BbSettings::UpscalerFsr3 && !s.show_fps && s.menu_x < 0.0f);
     s.show_fps = true;
-    s.upscaler = BbSettings::UpscalerFsr411;
+    s.upscaler = BbSettings::UpscalerFsr4Ext;
     s.menu_x = 0.625f;
     s.menu_y = 0.125f;
     BbSettings::Save();
@@ -50,7 +50,7 @@ int main() {
     s.menu_x = -1.0f;
     s.menu_y = -1.0f;
     BbSettings::Load();
-    assert(s.menu_x == 0.625f && s.menu_y == 0.125f && s.upscaler == BbSettings::UpscalerFsr411);
+    assert(s.menu_x == 0.625f && s.menu_y == 0.125f && s.upscaler == BbSettings::UpscalerFsr4Ext);
     assert(saved.find("menu_language=") == std::string::npos); // only started with it (#134)
 
     // A language chosen in the menu is saved and wins over the launcher's from then on.
