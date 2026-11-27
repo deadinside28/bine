@@ -4,6 +4,7 @@
 // bine shader mods: `scale_mode=drs_viewport` public Vulkan hook facade (drs_viewport.h).
 
 #include "drs_viewport_internal.h"
+#include "drs_heap.h"
 #include "drs_profile.h"
 #include "drs_frame_verdict.h"
 #include "overlay_render.h"
@@ -224,6 +225,7 @@ void ForgetImage(VkDevice /*device*/, VkImage image) {
     state.image_layouts.erase(image);
     for (auto& [dev, ds] : state.device_frames) {
         ds.drs_scaled_images.erase(image);
+        SyncHeapTableLocked(state, dev, ds);
         ds.fullres_images.erase(image);
         ds.persistent_images.erase(image);
         if (ds.last_drs_color.image == image) {
@@ -1221,14 +1223,16 @@ void BeforeDraw(VkCommandBuffer cmd) {
         if (cs == nullptr) {
             return;
         }
+        const bool heap_mode = DrsHeap::HeapMode(cs->device);
         if (Verdict::Vetoed(cs->device)) {
             // A MixedResolution veto lasts while frames still composite a persistent
             // full-resolution scene image. Resolving bound images can be expensive (with
             // VK_EXT_descriptor_buffer it reads descriptor bytes from mapped VRAM), so only the
             // first few draws of a scene-sized pass are checked.
             bool passive = false;
-            if (cs->bound_graphics != VK_NULL_HANDLE && cs->bound_pipe_has_sampled_images &&
-                cs->pass_scene_sized && cs->passive_checks_in_pass < kMaxPassiveChecksPerPass &&
+            if (!heap_mode && cs->bound_graphics != VK_NULL_HANDLE &&
+                cs->bound_pipe_has_sampled_images && cs->pass_scene_sized &&
+                cs->passive_checks_in_pass < kMaxPassiveChecksPerPass &&
                 (cs->fullres_check_pipeline != cs->bound_graphics ||
                  cs->fullres_check_generation != cs->descriptor_generation) &&
                 Verdict::VetoedForMixed(cs->device)) {
@@ -1247,7 +1251,7 @@ void BeforeDraw(VkCommandBuffer cmd) {
         if (cs->in_drs_pass && cs->pass_is_3d_scene) {
             ++cs->current_pass_draws;
         }
-        if (cs->bound_graphics != VK_NULL_HANDLE) {
+        if (!heap_mode && cs->bound_graphics != VK_NULL_HANDLE) {
             if (cs->in_drs_pass) {
                 if (cs->pass_is_3d_scene && !cs->captured_pass_uniforms) {
                     need_uniforms = true;
@@ -1279,7 +1283,7 @@ void BeforeDraw(VkCommandBuffer cmd) {
         // A DRS pass sampling a full-resolution input of this frame reads its top-left corner
         // (pixel-coordinate fetches are scaled to the render viewport). Checked once per bind
         // state and only while such inputs exist, so normal frames pay nothing.
-        if (cs->in_drs_pass && cs->fullres_known && !cs->mixed_res &&
+        if (!heap_mode && cs->in_drs_pass && cs->fullres_known && !cs->mixed_res &&
             cs->passive_checks_in_pass < kMaxPassiveChecksPerPass &&
             cs->bound_graphics != VK_NULL_HANDLE && cs->bound_pipe_has_sampled_images &&
             (cs->fullres_check_pipeline != cs->bound_graphics ||
@@ -1560,21 +1564,27 @@ bool AdjustDispatch(VkCommandBuffer cmd, uint32_t* group_x, uint32_t* group_y,
     if (!Active() || group_x == nullptr || group_y == nullptr) {
         return false;
     }
+    bool heap_mode = false;
     {
         GlobalState& state = State();
         std::unique_lock<std::mutex> cmd_guard;
-        if (CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false);
-            cs != nullptr && (cs->in_pass || cs->upscaled_in_cmd || Verdict::Vetoed(cs->device))) {
+        CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false);
+        if (cs != nullptr && (cs->in_pass || cs->upscaled_in_cmd || Verdict::Vetoed(cs->device))) {
             return false;
         }
+        const VkDevice dev =
+            (cs != nullptr && cs->device != VK_NULL_HANDLE) ? cs->device : Device(cmd).device;
+        heap_mode = DrsHeap::HeapMode(dev);
     }
     std::vector<Frames::FrameImage> sampled;
     std::vector<Frames::FrameImage> storage;
     std::vector<Frames::FrameUniform> uniforms;
     uint32_t pass_count = 0;
     bool frame_had_hdr = false;
-    Frames::QueryBoundResources(cmd, true, &sampled, &storage, &uniforms, &pass_count,
-                                &frame_had_hdr);
+    if (!heap_mode) {
+        Frames::QueryBoundResources(cmd, true, &sampled, &storage, &uniforms, &pass_count,
+                                    &frame_had_hdr);
+    }
 
     VkPipeline drs_pipe = VK_NULL_HANDLE;
     VkPipeline compute_mask_pipeline = VK_NULL_HANDLE;
@@ -1775,6 +1785,7 @@ bool AdjustDispatch(VkCommandBuffer cmd, uint32_t* group_x, uint32_t* group_y,
                 }
             }
         }
+        SyncHeapTableLocked(state, device, ds);
         if (TraceEnabled()) {
             const Frames::FrameImage* out_img = !storage.empty() ? &storage.front() : nullptr;
             uint32_t flags = should_scale ? kTfDrs : 0u;
@@ -1889,6 +1900,7 @@ void MergeSubmittedCommandStateLocked(GlobalState& state, VkCommandBuffer cmd, b
             ds.scene_display_h_in_frame = cs.scene_display_h;
         }
         ds.drs_scaled_images.clear();
+        SyncHeapTableLocked(state, cs.device, ds);
     } else if (cs.had_drs_scene) {
         // Multi-command-buffer frame: publish pending scene state for the next command buffer of
         // the same frame.
@@ -1899,6 +1911,7 @@ void MergeSubmittedCommandStateLocked(GlobalState& state, VkCommandBuffer cmd, b
         ds.scene_display_h_in_frame = cs.scene_display_h;
         ds.last_scene_pass_mrt_in_frame = cs.last_scene_pass_mrt;
         ds.drs_scaled_images.insert(cs.drs_scaled_images.begin(), cs.drs_scaled_images.end());
+        SyncHeapTableLocked(state, cs.device, ds);
         if (cs.last_drs_color.image != VK_NULL_HANDLE) {
             ds.last_drs_color = cs.last_drs_color;
         } else if (cs.last_scene_pass_mrt) {
@@ -2023,6 +2036,7 @@ void OnPresent(VkDevice device) {
                 OnPresentDiagLocked(ds, pv.upscaled, pv.drs_passes, pv.mixed, true);
                 Verdict::OnPresent(dev, pv.upscaled, pv.had_drs_scene, pv.last_w, pv.last_h,
                                    pv.last_fmt, pv.passive_3d_returned);
+                SyncHeapTableLocked(state, dev, ds);
                 if (dev == device) {
                     called_for_device = true;
                 }
@@ -2172,6 +2186,7 @@ void ForgetDevice(VkDevice device) {
         for (auto it = state.drs_module_cache.begin(); it != state.drs_module_cache.end();) {
             if (it->first.device == device) {
                 state.shader_modules.erase(it->first.orig_module);
+                state.shader_module_mappings.erase(it->first.orig_module);
                 it = state.drs_module_cache.erase(it);
             } else {
                 ++it;

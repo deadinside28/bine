@@ -337,18 +337,58 @@ void ApplyScaledViewportState(const VkGraphicsPipelineCreateInfo& src_info, bool
     }
 }
 
+void ExtractDescriptorMappingsFromChain(const void* pnext, StageDescriptorMappings* out) {
+#ifdef VK_EXT_descriptor_heap
+    for (const auto* node = static_cast<const VkBaseInStructure*>(pnext); node != nullptr;
+         node = node->pNext) {
+        if (node->sType == VK_STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT) {
+            const auto* info =
+                reinterpret_cast<const VkShaderDescriptorSetAndBindingMappingInfoEXT*>(node);
+            if (info->pMappings != nullptr && info->mappingCount > 0) {
+                out->mappings.reserve(out->mappings.size() + info->mappingCount);
+                for (uint32_t i = 0; i < info->mappingCount; ++i) {
+                    VkDescriptorSetAndBindingMappingEXT copy = info->pMappings[i];
+                    copy.pNext = nullptr;
+                    if (copy.source == VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_CONSTANT_OFFSET_EXT &&
+                        copy.sourceData.constantOffset.pEmbeddedSampler != nullptr) {
+                        auto sampler = std::make_shared<VkSamplerCreateInfo>(
+                            *copy.sourceData.constantOffset.pEmbeddedSampler);
+                        sampler->pNext = nullptr;
+                        copy.sourceData.constantOffset.pEmbeddedSampler = sampler.get();
+                        out->embedded_samplers.push_back(std::move(sampler));
+                    }
+                    out->mappings.push_back(copy);
+                }
+            }
+        } else if (node->sType == VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO) {
+            const auto* sm = reinterpret_cast<const VkShaderModuleCreateInfo*>(node);
+            ExtractDescriptorMappingsFromChain(sm->pNext, out);
+        }
+    }
+#else
+    (void)pnext;
+    (void)out;
+#endif
+}
+
 } // namespace
 
-void NoteShaderModule(VkDevice device, VkShaderModule module, const uint32_t* code, size_t bytes) {
+void NoteShaderModule(VkDevice device, VkShaderModule module, const uint32_t* code, size_t bytes,
+                      const void* pnext) {
     if (!Active() || module == VK_NULL_HANDLE || code == nullptr || bytes < 20 ||
         (bytes % 4) != 0) {
         return;
     }
+    StageDescriptorMappings mappings;
+    ExtractDescriptorMappingsFromChain(pnext, &mappings);
     GlobalState& state = State();
     std::scoped_lock guard{state.mutex};
     EnsureDevicePoolLocked(state, device);
     auto code_copy = std::make_shared<std::vector<uint32_t>>(code, code + bytes / 4);
     state.shader_modules[module] = std::move(code_copy);
+    if (!mappings.mappings.empty()) {
+        state.shader_module_mappings[module] = std::move(mappings);
+    }
 }
 
 void ForgetShaderModule(VkDevice device, VkShaderModule module) {
@@ -358,6 +398,7 @@ void ForgetShaderModule(VkDevice device, VkShaderModule module) {
     GlobalState& state = State();
     std::scoped_lock guard{state.mutex};
     state.shader_modules.erase(module);
+    state.shader_module_mappings.erase(module);
     // The cache only holds rewritten SPIR-V words (reference-counted). A variant creation that
     // is still in flight keeps its own reference, so dropping the entry here cannot pull words
     // out from under it; Vulkan shader modules are created per variant and owned by the pipeline.
@@ -877,6 +918,7 @@ void NoteGraphicsPipelines(VkDevice device, uint32_t count,
         std::vector<std::vector<uint32_t>> stage_codes(infos[i].stageCount);
         std::vector<std::shared_ptr<const std::vector<uint32_t>>> stage_shared(infos[i].stageCount);
         std::vector<bool> has_stage_code(infos[i].stageCount, false);
+        std::vector<StageDescriptorMappings> stage_mappings(infos[i].stageCount);
         {
             GlobalState& state = State();
             std::scoped_lock guard{state.mutex};
@@ -917,6 +959,16 @@ void NoteGraphicsPipelines(VkDevice device, uint32_t count,
                     // to vkCreateGraphicsPipelines (allowed by the spec and common in DXVK).
                     has_stage_code[s] = ExtractStageSpirvLocked(
                         state, infos[i].pStages[s], &stage_codes[s], &stage_shared[s]);
+                    ExtractDescriptorMappingsFromChain(infos[i].pStages[s].pNext,
+                                                       &stage_mappings[s]);
+                    if (stage_mappings[s].mappings.empty() &&
+                        infos[i].pStages[s].module != VK_NULL_HANDLE) {
+                        const auto mit =
+                            state.shader_module_mappings.find(infos[i].pStages[s].module);
+                        if (mit != state.shader_module_mappings.end()) {
+                            stage_mappings[s] = mit->second;
+                        }
+                    }
                     if (infos[i].pStages[s].stage == VK_SHADER_STAGE_FRAGMENT_BIT) {
                         rec.has_fragment_stage = true;
                         rec.fragment_stage_index = s;
@@ -1055,6 +1107,7 @@ void NoteGraphicsPipelines(VkDevice device, uint32_t count,
             }
         }
 
+        rec.stage_mappings = std::move(stage_mappings);
         GlobalState& state = State();
         std::scoped_lock guard{state.mutex};
         state.graphics_pipelines[pipelines[i]] = std::move(rec);
@@ -1085,6 +1138,7 @@ void NoteComputePipelines(VkDevice device, uint32_t count,
         float scale_x = 1.0f, scale_y = 1.0f;
         std::shared_ptr<const std::vector<uint32_t>> code;
         bool has_code = false;
+        StageDescriptorMappings stage_mappings;
         {
             GlobalState& state = State();
             std::scoped_lock guard{state.mutex};
@@ -1093,7 +1147,15 @@ void NoteComputePipelines(VkDevice device, uint32_t count,
                                  &scale_x, &scale_y);
             std::vector<uint32_t> code_copy;
             has_code = ExtractStageSpirvLocked(state, infos[i].stage, &code_copy, &code);
+            ExtractDescriptorMappingsFromChain(infos[i].stage.pNext, &stage_mappings);
+            if (stage_mappings.mappings.empty() && infos[i].stage.module != VK_NULL_HANDLE) {
+                const auto mit = state.shader_module_mappings.find(infos[i].stage.module);
+                if (mit != state.shader_module_mappings.end()) {
+                    stage_mappings = mit->second;
+                }
+            }
         }
+        rec.stage_mappings = std::move(stage_mappings);
 
         if (has_code && d.create_compute_pipelines != nullptr &&
             d.create_shader_module != nullptr) {

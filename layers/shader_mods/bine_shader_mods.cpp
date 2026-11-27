@@ -32,6 +32,7 @@
 #include "hidden_extensions.h"
 #include "frame_plugin_host.h"
 #include "drs_profile.h"
+#include "drs_heap.h"
 #include "drs_viewport.h"
 #include "descriptor_buffer_tracker.h"
 #include "overlay_model.h"
@@ -306,7 +307,8 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateShaderModule(VkDevice device,
             HotReload::NoteModule(*module, info->pCode, info->codeSize); // by the original code
         }
         if (DrsViewport::Active()) {
-            DrsViewport::NoteShaderModule(device, *module, replaced.pCode, replaced.codeSize);
+            DrsViewport::NoteShaderModule(device, *module, replaced.pCode, replaced.codeSize,
+                                          replaced.pNext);
         }
     }
     return result;
@@ -1547,6 +1549,7 @@ VKAPI_ATTR void VKAPI_CALL DestroyImage(VkDevice device, VkImage image,
     }
     if (DrsViewport::Active()) {
         DrsViewport::ForgetImage(device, image);
+        DrsHeap::ForgetImage(device, image);
     }
     Device(device).destroy_image(device, image, allocator);
 }
@@ -1979,6 +1982,56 @@ VKAPI_ATTR void VKAPI_CALL GetDescriptorEXT(VkDevice device,
     }
     Descriptors::NoteDescriptor(info->type, descriptor, data_size, view, layout);
 }
+
+#ifdef VK_EXT_descriptor_heap
+VKAPI_ATTR VkResult VKAPI_CALL WriteResourceDescriptorsEXT(
+    VkDevice device, uint32_t resource_count, const VkResourceDescriptorInfoEXT* resources,
+    const VkHostAddressRangeEXT* descriptors) {
+    const auto write = Device(device).write_resource_descriptors_ext;
+    if (write == nullptr) {
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+    const VkResult result = write(device, resource_count, resources, descriptors);
+    if (result == VK_SUCCESS && DrsViewport::Active() && DrsHeap::HeapMode(device)) {
+        DrsHeap::NoteWrittenResourceDescriptors(device, resource_count, resources, descriptors);
+    }
+    return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL WriteSamplerDescriptorsEXT(
+    VkDevice device, uint32_t sampler_count, const VkSamplerCreateInfo* samplers,
+    const VkHostAddressRangeEXT* descriptors) {
+    const auto write = Device(device).write_sampler_descriptors_ext;
+    if (write == nullptr) {
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+    return write(device, sampler_count, samplers, descriptors);
+}
+
+VKAPI_ATTR void VKAPI_CALL CmdBindResourceHeapEXT(VkCommandBuffer command_buffer,
+                                                  const VkBindHeapInfoEXT* bind_info) {
+    const auto bind = Device(command_buffer).cmd_bind_resource_heap_ext;
+    if (bind != nullptr) {
+        bind(command_buffer, bind_info);
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL CmdBindSamplerHeapEXT(VkCommandBuffer command_buffer,
+                                                 const VkBindHeapInfoEXT* bind_info) {
+    const auto bind = Device(command_buffer).cmd_bind_sampler_heap_ext;
+    if (bind != nullptr) {
+        bind(command_buffer, bind_info);
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL CmdPushDataEXT(VkCommandBuffer command_buffer,
+                                          const VkPushDataInfoEXT* push_data_info) {
+    const auto push = Device(command_buffer).cmd_push_data_ext;
+    if (push != nullptr) {
+        push(command_buffer, push_data_info);
+    }
+}
+#endif
 
 VKAPI_ATTR void VKAPI_CALL CmdBindDescriptorBuffersEXT(
     VkCommandBuffer command_buffer, uint32_t count,
@@ -3076,6 +3129,19 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical,
         reinterpret_cast<PFN_vkCmdSetDescriptorBufferOffsets2EXT>(
             get("vkCmdSetDescriptorBufferOffsets2EXT"));
 #endif
+    data.get_buffer_memory_requirements =
+        reinterpret_cast<PFN_vkGetBufferMemoryRequirements>(get("vkGetBufferMemoryRequirements"));
+#ifdef VK_EXT_descriptor_heap
+    data.write_resource_descriptors_ext =
+        reinterpret_cast<PFN_vkWriteResourceDescriptorsEXT>(get("vkWriteResourceDescriptorsEXT"));
+    data.write_sampler_descriptors_ext =
+        reinterpret_cast<PFN_vkWriteSamplerDescriptorsEXT>(get("vkWriteSamplerDescriptorsEXT"));
+    data.cmd_bind_resource_heap_ext =
+        reinterpret_cast<PFN_vkCmdBindResourceHeapEXT>(get("vkCmdBindResourceHeapEXT"));
+    data.cmd_bind_sampler_heap_ext =
+        reinterpret_cast<PFN_vkCmdBindSamplerHeapEXT>(get("vkCmdBindSamplerHeapEXT"));
+    data.cmd_push_data_ext = reinterpret_cast<PFN_vkCmdPushDataEXT>(get("vkCmdPushDataEXT"));
+#endif
     Descriptors::Dispatch descriptor_dispatch;
     descriptor_dispatch.get_layout_size = data.get_descriptor_set_layout_size_ext;
     descriptor_dispatch.get_binding_offset = data.get_descriptor_set_layout_binding_offset_ext;
@@ -3345,6 +3411,42 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical,
         data.queue_submit2_khr =
             reinterpret_cast<PFN_vkQueueSubmit2KHR>(data.queue_submit2);
     }
+#ifdef VK_EXT_descriptor_heap
+    if (outer && active_before && DrsViewport::Active() && info != nullptr) {
+        bool has_heap_ext = false;
+        for (const char* ext : extensions) {
+            if (ext != nullptr && std::strcmp(ext, VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME) == 0) {
+                has_heap_ext = true;
+                break;
+            }
+        }
+        bool has_heap_feat = false;
+        for (const auto* node = static_cast<const VkBaseInStructure*>(info->pNext); node != nullptr;
+             node = node->pNext) {
+            if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_HEAP_FEATURES_EXT) {
+                has_heap_feat =
+                    reinterpret_cast<const VkPhysicalDeviceDescriptorHeapFeaturesEXT*>(node)
+                        ->descriptorHeap == VK_TRUE;
+                break;
+            }
+        }
+        if (has_heap_ext && has_heap_feat) {
+            auto get_bda = data.get_buffer_device_address;
+            if (get_bda == nullptr) {
+                get_bda = reinterpret_cast<PFN_vkGetBufferDeviceAddress>(
+                    data.get_buffer_device_address_khr);
+            }
+            if (get_bda == nullptr) {
+                get_bda = reinterpret_cast<PFN_vkGetBufferDeviceAddress>(
+                    data.get_buffer_device_address_ext);
+            }
+            DrsHeap::NoteDevice(*device, physical, instance, next_gipa, data.create_buffer,
+                                data.destroy_buffer, data.get_buffer_memory_requirements,
+                                data.allocate_memory, data.free_memory, data.bind_buffer_memory,
+                                data.map_memory, data.unmap_memory, get_bda);
+        }
+    }
+#endif
     std::unique_lock guard{lock};
     devices[Slot][Key(*device)] = std::make_unique<DeviceData>(std::move(data));
     device_map_epoch.fetch_add(1, std::memory_order_acq_rel);
@@ -3379,6 +3481,7 @@ VKAPI_ATTR void VKAPI_CALL DestroyDevice(VkDevice device, const VkAllocationCall
         // Vulkan resources are destroyed.
         Descriptors::PrintStats();
         Overlay::ForgetDevice(device);
+        DrsHeap::ForgetDevice(device);
         DrsViewport::ForgetDevice(device);
         Frames::ForgetDevice(device);
         Descriptors::ForgetDevice(device);
@@ -3646,6 +3749,17 @@ PFN_vkVoidFunction Own(const char* name) {
         {"vkCmdSetDescriptorBufferOffsets2EXT",
          reinterpret_cast<PFN_vkVoidFunction>(&CmdSetDescriptorBufferOffsets2EXT)},
 #endif
+#ifdef VK_EXT_descriptor_heap
+        {"vkWriteResourceDescriptorsEXT",
+         reinterpret_cast<PFN_vkVoidFunction>(&WriteResourceDescriptorsEXT)},
+        {"vkWriteSamplerDescriptorsEXT",
+         reinterpret_cast<PFN_vkVoidFunction>(&WriteSamplerDescriptorsEXT)},
+        {"vkCmdBindResourceHeapEXT",
+         reinterpret_cast<PFN_vkVoidFunction>(&CmdBindResourceHeapEXT)},
+        {"vkCmdBindSamplerHeapEXT",
+         reinterpret_cast<PFN_vkVoidFunction>(&CmdBindSamplerHeapEXT)},
+        {"vkCmdPushDataEXT", reinterpret_cast<PFN_vkVoidFunction>(&CmdPushDataEXT)},
+#endif
         {"vkCmdBindDescriptorSets",
          reinterpret_cast<PFN_vkVoidFunction>(&CmdBindDescriptorSets)},
 #ifdef VK_VERSION_1_4
@@ -3703,6 +3817,26 @@ PFN_vkVoidFunction Own(const char* name) {
     return nullptr;
 }
 
+bool IsDescriptorHeapHook(const char* name) {
+#ifdef VK_EXT_descriptor_heap
+    static const char* const names[] = {
+        "vkWriteResourceDescriptorsEXT",
+        "vkWriteSamplerDescriptorsEXT",
+        "vkCmdBindResourceHeapEXT",
+        "vkCmdBindSamplerHeapEXT",
+        "vkCmdPushDataEXT",
+    };
+    for (const char* candidate : names) {
+        if (std::strcmp(name, candidate) == 0) {
+            return true;
+        }
+    }
+#else
+    (void)name;
+#endif
+    return false;
+}
+
 template <size_t Slot>
 PFN_vkVoidFunction GetDeviceProcAddrImpl(VkDevice device, const char* name) {
     if (name == nullptr) {
@@ -3728,6 +3862,11 @@ PFN_vkVoidFunction GetDeviceProcAddrImpl(VkDevice device, const char* name) {
             const PFN_vkVoidFunction next = ResolveGdpa<Slot>(device, name);
             const bool overlay_needs = IsOverlayHook(name) && Overlay::Enabled();
             if (next == nullptr || (!Frames::Enabled() && !overlay_needs)) {
+                return next;
+            }
+        } else if (IsDescriptorHeapHook(name)) {
+            const PFN_vkVoidFunction next = ResolveGdpa<Slot>(device, name);
+            if (next == nullptr || !DrsViewport::Active() || !DrsHeap::HeapMode(device)) {
                 return next;
             }
         } else if (std::strcmp(name, "vkCreateRayTracingPipelinesKHR") == 0) {
@@ -3792,6 +3931,14 @@ PFN_vkVoidFunction GetInstanceProcAddrImpl(VkInstance instance, const char* name
             const PFN_vkVoidFunction next_fn = ResolveGipa<Slot>(instance, name);
             const bool overlay_needs = IsOverlayHook(name) && Overlay::Enabled();
             if (next_fn == nullptr || (!Frames::Enabled() && !overlay_needs)) {
+                return next_fn;
+            }
+        } else if (IsDescriptorHeapHook(name)) {
+            if (instance == VK_NULL_HANDLE) {
+                return nullptr;
+            }
+            const PFN_vkVoidFunction next_fn = ResolveGipa<Slot>(instance, name);
+            if (next_fn == nullptr || !DrsViewport::Active()) {
                 return next_fn;
             }
         } else if (std::strcmp(name, "vkCreateRayTracingPipelinesKHR") == 0) {
