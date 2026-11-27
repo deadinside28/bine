@@ -105,6 +105,7 @@ void FormatFlags(uint32_t flags, char* out, size_t size) {
         {kTfTouchesDrs, "drs_img"}, {kTfOtherFrame, "other_frame"},
         {kTfPipeUi, "pipe_ui"}, {kTfRpUi, "rp_ui"},
         {kTfOffscreenSdr, "off_sdr"}, {kTfMaySampleLastDrs, "may_drs"},
+        {kTfUiNative, "ui_native"},
     };
     size_t pos = 0;
     out[0] = '\0';

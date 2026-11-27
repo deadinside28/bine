@@ -282,12 +282,15 @@ int main(int argc, char** argv) {
     VkImage scene_color = VK_NULL_HANDLE, scene_b = VK_NULL_HANDLE, scene_depth = VK_NULL_HANDLE;
     VkImage consumer_out = VK_NULL_HANDLE, post_ui_out = VK_NULL_HANDLE, non_drs_tex = VK_NULL_HANDLE;
     VkImage narrow_scene = VK_NULL_HANDLE, narrow_depth = VK_NULL_HANDLE, comp_img = VK_NULL_HANDLE;
+    VkImage hdr_scene = VK_NULL_HANDLE, ui_layer_img = VK_NULL_HANDLE;
     VkDeviceMemory color_mem = VK_NULL_HANDLE, b_mem = VK_NULL_HANDLE, depth_mem = VK_NULL_HANDLE;
     VkDeviceMemory consumer_mem = VK_NULL_HANDLE, post_ui_mem = VK_NULL_HANDLE, non_drs_mem = VK_NULL_HANDLE;
     VkDeviceMemory narrow_mem = VK_NULL_HANDLE, narrow_depth_mem = VK_NULL_HANDLE, comp_mem = VK_NULL_HANDLE;
+    VkDeviceMemory hdr_mem = VK_NULL_HANDLE, ui_layer_mem = VK_NULL_HANDLE;
     VkImageView color_view = VK_NULL_HANDLE, b_view = VK_NULL_HANDLE, depth_view = VK_NULL_HANDLE;
     VkImageView consumer_view = VK_NULL_HANDLE, post_ui_view = VK_NULL_HANDLE, non_drs_view = VK_NULL_HANDLE;
     VkImageView narrow_view = VK_NULL_HANDLE, narrow_depth_view = VK_NULL_HANDLE, comp_view = VK_NULL_HANDLE;
+    VkImageView hdr_view = VK_NULL_HANDLE, ui_layer_view = VK_NULL_HANDLE;
     if (make_image(1280, 720, VK_FORMAT_R8G8B8A8_UNORM,
                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
@@ -317,7 +320,16 @@ int main(int argc, char** argv) {
         make_image(1280, 720, VK_FORMAT_R8G8B8A8_UNORM,
                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                        VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-                   VK_IMAGE_ASPECT_COLOR_BIT, &comp_img, &comp_mem, &comp_view) != 0) {
+                   VK_IMAGE_ASPECT_COLOR_BIT, &comp_img, &comp_mem, &comp_view) != 0 ||
+        make_image(1280, 720, VK_FORMAT_R16G16B16A16_SFLOAT,
+                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                       VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                       VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                   VK_IMAGE_ASPECT_COLOR_BIT, &hdr_scene, &hdr_mem, &hdr_view) != 0 ||
+        make_image(1280, 720, VK_FORMAT_R8G8B8A8_UNORM,
+                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                       VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                   VK_IMAGE_ASPECT_COLOR_BIT, &ui_layer_img, &ui_layer_mem, &ui_layer_view) != 0) {
         return 1;
     }
 
@@ -373,7 +385,7 @@ int main(int argc, char** argv) {
     VkDeviceMemory res_heap_mem = VK_NULL_HANDLE, samp_heap_mem = VK_NULL_HANDLE;
     VkDeviceAddress res_heap_bda = 0, samp_heap_bda = 0;
     const VkDeviceSize res_heap_size =
-        std::max<VkDeviceSize>(4096, res_base_off + sampled_img_size * 4);
+        std::max<VkDeviceSize>(4096, res_base_off + sampled_img_size * 6);
     const VkDeviceSize samp_heap_size =
         std::max<VkDeviceSize>(4096, samp_base_off + sampler_size * 4);
     if (make_heap_buf(res_heap_size, &res_heap, &res_heap_mem, &res_heap_bda) != 0 ||
@@ -434,6 +446,39 @@ int main(int argc, char** argv) {
         static_cast<uint8_t*>(res_heap_ptr) + res_base_off + sampled_img_size * 3,
         sampled_img_size};
     VK_CHECK(pfn_write_res(dev, 1, &b_res_info, &b_range));
+
+    // Slot 4 & 5 (for Frame 3 UI-layer test): binding 0 = hdr_scene, binding 1 = ui_layer_img.
+    VkImageViewCreateInfo hdr_view_info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    hdr_view_info.image = hdr_scene;
+    hdr_view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    hdr_view_info.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+    hdr_view_info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkImageDescriptorInfoEXT hdr_img_info{VK_STRUCTURE_TYPE_IMAGE_DESCRIPTOR_INFO_EXT};
+    hdr_img_info.pView = &hdr_view_info;
+    hdr_img_info.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkResourceDescriptorInfoEXT hdr_res_info{VK_STRUCTURE_TYPE_RESOURCE_DESCRIPTOR_INFO_EXT};
+    hdr_res_info.type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    hdr_res_info.data.pImage = &hdr_img_info;
+    VkHostAddressRangeEXT hdr_range{
+        static_cast<uint8_t*>(res_heap_ptr) + res_base_off + sampled_img_size * 4,
+        sampled_img_size};
+    VK_CHECK(pfn_write_res(dev, 1, &hdr_res_info, &hdr_range));
+
+    VkImageViewCreateInfo ui_layer_view_info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    ui_layer_view_info.image = ui_layer_img;
+    ui_layer_view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    ui_layer_view_info.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ui_layer_view_info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkImageDescriptorInfoEXT ui_layer_img_info{VK_STRUCTURE_TYPE_IMAGE_DESCRIPTOR_INFO_EXT};
+    ui_layer_img_info.pView = &ui_layer_view_info;
+    ui_layer_img_info.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkResourceDescriptorInfoEXT ui_layer_res_info{VK_STRUCTURE_TYPE_RESOURCE_DESCRIPTOR_INFO_EXT};
+    ui_layer_res_info.type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    ui_layer_res_info.data.pImage = &ui_layer_img_info;
+    VkHostAddressRangeEXT ui_layer_range{
+        static_cast<uint8_t*>(res_heap_ptr) + res_base_off + sampled_img_size * 5,
+        sampled_img_size};
+    VK_CHECK(pfn_write_res(dev, 1, &ui_layer_res_info, &ui_layer_range));
 
     // Create upload buffer (64x64 non_drs_tex: left half B=50, right half B=200) and readback buffer.
     auto make_host_buf = [&](VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer* out_buf,
@@ -614,6 +659,11 @@ int main(int argc, char** argv) {
     stages[1].pNext = nullptr;
     stages[1].module = grad_mod;
     VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &grad_pipe));
+
+    VkPipeline grad_hdr_pipe = VK_NULL_HANDLE;
+    color_fmt = VK_FORMAT_R16G16B16A16_SFLOAT;
+    VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &grad_hdr_pipe));
+    color_fmt = VK_FORMAT_R8G8B8A8_UNORM;
 
     VkPipeline consumer_pipe = VK_NULL_HANDLE;
     rend_ci.depthAttachmentFormat = VK_FORMAT_UNDEFINED;
@@ -1213,7 +1263,183 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // Frame 3: Learn a scene extent (960x720) that differs from display extent (1280x720).
+    // Frame 3: 8-bit no-depth scene-sized pass (ui_layer_img, LOAD_OP_LOAD) stays full-res
+    // (1280x720) while HDR scene pass (hdr_scene + depth) is compressed (640x360) and upscaled.
+    // Consumer samples hdr_scene (slot 4) and ui_layer_img (slot 5) unscaled after UI boundary.
+    VK_CHECK(vkAcquireNextImageKHR(dev, swapchain, UINT64_MAX, acq_sem, VK_NULL_HANDLE, &img_idx));
+    VK_CHECK(vkResetCommandPool(dev, pool, 0));
+    VK_CHECK(vkBeginCommandBuffer(cmd, &cbbi));
+
+    VkImageMemoryBarrier2 f3_ui_clr[3]{};
+    f3_ui_clr[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+    f3_ui_clr[0].srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+    f3_ui_clr[0].dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    f3_ui_clr[0].dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    f3_ui_clr[0].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    f3_ui_clr[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    f3_ui_clr[0].image = ui_layer_img;
+    f3_ui_clr[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+    f3_ui_clr[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+    f3_ui_clr[1].srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+    f3_ui_clr[1].dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    f3_ui_clr[1].dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+    f3_ui_clr[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    f3_ui_clr[1].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    f3_ui_clr[1].image = hdr_scene;
+    f3_ui_clr[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+    f3_ui_clr[2].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+    f3_ui_clr[2].srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+    f3_ui_clr[2].dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    f3_ui_clr[2].dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+    f3_ui_clr[2].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    f3_ui_clr[2].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    f3_ui_clr[2].image = consumer_out;
+    f3_ui_clr[2].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    dep.imageMemoryBarrierCount = 3;
+    dep.pImageMemoryBarriers = f3_ui_clr;
+    vkCmdPipelineBarrier2(cmd, &dep);
+
+    VkClearColorValue zero_clear{{0.0f, 0.0f, 0.0f, 1.0f}};
+    VkImageSubresourceRange ui_clr_range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdClearColorImage(cmd, ui_layer_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero_clear, 1,
+                         &ui_clr_range);
+
+    VkImageMemoryBarrier2 f3_ui_att{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+    f3_ui_att.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+    f3_ui_att.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    f3_ui_att.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    f3_ui_att.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    f3_ui_att.dstAccessMask =
+        VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+    f3_ui_att.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    f3_ui_att.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    f3_ui_att.image = ui_layer_img;
+    f3_ui_att.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    dep.imageMemoryBarrierCount = 1;
+    dep.pImageMemoryBarriers = &f3_ui_att;
+    vkCmdPipelineBarrier2(cmd, &dep);
+
+    // Pass 1: 8-bit SDR no-depth scene-sized pass (LOAD_OP_LOAD) -> NOT compressed.
+    VkRenderingAttachmentInfo ui_layer_att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    ui_layer_att.imageView = ui_layer_view;
+    ui_layer_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    ui_layer_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    ui_layer_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+
+    VkRenderingInfo ui_layer_ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    ui_layer_ri.renderArea = {{0, 0}, {1280, 720}};
+    ui_layer_ri.layerCount = 1;
+    ui_layer_ri.colorAttachmentCount = 1;
+    ui_layer_ri.pColorAttachments = &ui_layer_att;
+    vkCmdBeginRendering(cmd, &ui_layer_ri);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, grad_color_only_pipe);
+    vkCmdSetViewport(cmd, 0, 1, &viewport);
+    vkCmdSetScissor(cmd, 0, 1, &scissor);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    vkCmdEndRendering(cmd);
+
+    // Pass 2: HDR scene pass (R16G16B16A16_SFLOAT + depth) -> compressed to 640x360.
+    VkRenderingAttachmentInfo hdr_att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    hdr_att.imageView = hdr_view;
+    hdr_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    hdr_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    hdr_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+
+    VkRenderingInfo hdr_ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    hdr_ri.renderArea = {{0, 0}, {1280, 720}};
+    hdr_ri.layerCount = 1;
+    hdr_ri.colorAttachmentCount = 1;
+    hdr_ri.pColorAttachments = &hdr_att;
+    hdr_ri.pDepthAttachment = &dep_att;
+    vkCmdBeginRendering(cmd, &hdr_ri);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, grad_hdr_pipe);
+    vkCmdSetViewport(cmd, 0, 1, &viewport);
+    vkCmdSetScissor(cmd, 0, 1, &scissor);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    vkCmdEndRendering(cmd);
+
+    VkImageMemoryBarrier2 f3_read[2]{};
+    for (int i = 0; i < 2; ++i) {
+        f3_read[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        f3_read[i].srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+        f3_read[i].srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+        f3_read[i].dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+        f3_read[i].dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+        f3_read[i].oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        f3_read[i].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        f3_read[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    }
+    f3_read[0].image = hdr_scene;
+    f3_read[1].image = ui_layer_img;
+    dep.imageMemoryBarrierCount = 2;
+    dep.pImageMemoryBarriers = f3_read;
+    vkCmdPipelineBarrier2(cmd, &dep);
+
+    // Pass 3: Swapchain UI boundary -> upscales hdr_scene (640x360 -> 1280x720).
+    sw_att.imageView = sw_views[img_idx];
+    sw_pre.image = sw_imgs[img_idx];
+    dep.imageMemoryBarrierCount = 1;
+    dep.pImageMemoryBarriers = &sw_pre;
+    vkCmdPipelineBarrier2(cmd, &dep);
+    vkCmdBeginRendering(cmd, &sw_ri);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ui_pipe);
+    vkCmdSetViewport(cmd, 0, 1, &viewport);
+    vkCmdSetScissor(cmd, 0, 1, &scissor);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    vkCmdEndRendering(cmd);
+
+    // Pass 4: Consumer pass samples hdr_scene (slot 4, upscaled) + ui_layer_img (slot 5, native).
+    pfn_bind_res_heap(cmd, &res_bind);
+    pfn_bind_samp_heap(cmd, &samp_bind);
+    const uint32_t ui_layer_push = 4 * static_cast<uint32_t>(sampled_img_size);
+    pdi.data = {&ui_layer_push, sizeof(ui_layer_push)};
+    pfn_push_data(cmd, &pdi);
+
+    vkCmdBeginRendering(cmd, &cons_ri);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, consumer_pipe);
+    vkCmdSetViewport(cmd, 0, 1, &cons_vp);
+    vkCmdSetScissor(cmd, 0, 1, &cons_sc);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    vkCmdEndRendering(cmd);
+
+    dep.imageMemoryBarrierCount = 1;
+    dep.pImageMemoryBarriers = &cons_copy;
+    vkCmdPipelineBarrier2(cmd, &dep);
+    vkCmdCopyImageToBuffer(cmd, consumer_out, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback_buf, 1,
+                           &rb_region);
+
+    sw_post.image = sw_imgs[img_idx];
+    dep.imageMemoryBarrierCount = 1;
+    dep.pImageMemoryBarriers = &sw_post;
+    vkCmdPipelineBarrier2(cmd, &dep);
+    VK_CHECK(vkEndCommandBuffer(cmd));
+    VK_CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+    VK_CHECK(vkQueuePresentKHR(queue, &pi));
+    VK_CHECK(vkDeviceWaitIdle(dev));
+
+    auto check_f3_px = [&](uint32_t x, uint32_t y, uint8_t exp_r, uint8_t exp_g, uint8_t exp_b) {
+        const size_t idx = (static_cast<size_t>(y) * 1024 + x) * 4;
+        const uint8_t r = rb[idx + 0];
+        const uint8_t g = rb[idx + 1];
+        const uint8_t b = rb[idx + 2];
+        std::printf("frame3_ui_layer(%u,%u) = (%u,%u,%u) expected ~(%u,%u,%u)\n", x, y, r, g, b,
+                    exp_r, exp_g, exp_b);
+        if (std::abs(static_cast<int>(r) - static_cast<int>(exp_r)) > 6 ||
+            std::abs(static_cast<int>(g) - static_cast<int>(exp_g)) > 6 ||
+            std::abs(static_cast<int>(b) - static_cast<int>(exp_b)) > 6) {
+            std::fprintf(stderr, "Frame 3 UI layer readback mismatch at (%u,%u)!\n", x, y);
+            return false;
+        }
+        return true;
+    };
+    if (!check_f3_px(256, 128, 64, 64, 128) || !check_f3_px(512, 256, 128, 128, 255) ||
+        !check_f3_px(768, 384, 191, 191, 255)) {
+        return 1;
+    }
+
+    // Frame 4: Learn a scene extent (960x720) that differs from display extent (1280x720).
     VK_CHECK(vkAcquireNextImageKHR(dev, swapchain, UINT64_MAX, acq_sem, VK_NULL_HANDLE, &img_idx));
     VK_CHECK(vkResetCommandPool(dev, pool, 0));
     VK_CHECK(vkBeginCommandBuffer(cmd, &cbbi));
@@ -1387,6 +1613,7 @@ int main(int argc, char** argv) {
     vkDestroyPipeline(dev, ui_pipe, nullptr);
     vkDestroyPipeline(dev, grad_color_only_pipe, nullptr);
     vkDestroyPipeline(dev, consumer_pipe, nullptr);
+    vkDestroyPipeline(dev, grad_hdr_pipe, nullptr);
     vkDestroyPipeline(dev, grad_pipe, nullptr);
     vkDestroyShaderModule(dev, consumer_mod, nullptr);
     vkDestroyShaderModule(dev, grad_mod, nullptr);
@@ -1409,6 +1636,12 @@ int main(int argc, char** argv) {
     vkDestroyImageView(dev, comp_view, nullptr);
     vkDestroyImage(dev, comp_img, nullptr);
     vkFreeMemory(dev, comp_mem, nullptr);
+    vkDestroyImageView(dev, ui_layer_view, nullptr);
+    vkDestroyImage(dev, ui_layer_img, nullptr);
+    vkFreeMemory(dev, ui_layer_mem, nullptr);
+    vkDestroyImageView(dev, hdr_view, nullptr);
+    vkDestroyImage(dev, hdr_scene, nullptr);
+    vkFreeMemory(dev, hdr_mem, nullptr);
     vkDestroyImageView(dev, narrow_depth_view, nullptr);
     vkDestroyImage(dev, narrow_depth, nullptr);
     vkFreeMemory(dev, narrow_depth_mem, nullptr);

@@ -645,6 +645,7 @@ enum TraceFlags : uint32_t {
     kTfRpUi = 1u << 18,
     kTfOffscreenSdr = 1u << 19,
     kTfMaySampleLastDrs = 1u << 20,
+    kTfUiNative = 1u << 21,
 };
 bool TraceEnabled();
 void TraceEvent(uint16_t kind, VkCommandBuffer cmd, uint64_t rec_frame, uint64_t cur_frame,
