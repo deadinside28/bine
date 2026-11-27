@@ -74,6 +74,12 @@ std::string TakeSummary();
 bool ForceOff();
 /// Debug: 1-based pass index within the frame whose draws are dropped (file skip_pass), -1 = none.
 int32_t SkipPass();
+/// Debug: true when `$XDG_RUNTIME_DIR/bine/skip_fs` contains at least one fragment-shader hash.
+bool HasSkipFs();
+/// Debug: true when `fs_hash` is listed in `skip_fs`.
+bool MatchesSkipFs(uint64_t fs_hash);
+/// True when `fs_hash` is listed in profile key `ui_fragment_shaders` / `BINE_DRS_UI_FRAGMENT_SHADERS`.
+bool IsUiFragmentShader(uint64_t fs_hash);
 void PollForceOff();
 std::string RuntimeFilePath(const char* filename);
 

@@ -5,6 +5,7 @@
 
 #include "drs_viewport_internal.h"
 #include "drs_heap.h"
+#include "drs_profile.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1423,6 +1424,8 @@ void NoteGraphicsPipelines(VkDevice device, uint32_t count,
             rec.catalog_id = snapshot.id;
             rec.depth_test_off = snapshot.facts.depth_known && !snapshot.facts.depth_test;
             rec.depth_write_off = snapshot.facts.depth_known && !snapshot.facts.depth_write;
+            rec.depth_compare_known = snapshot.facts.depth_compare_known;
+            rec.depth_compare = static_cast<VkCompareOp>(snapshot.facts.depth_compare);
             rec.blend0_on = snapshot.facts.blend_known && !snapshot.facts.blend_enabled.empty() &&
                             snapshot.facts.blend_enabled[0];
             for (const Catalog::StageRef& sr : snapshot.all_stages) {
@@ -1432,6 +1435,9 @@ void NoteGraphicsPipelines(VkDevice device, uint32_t count,
                     rec.fs_hash = sr.hash;
                 }
             }
+        }
+        if (rec.fs_hash != 0 && DrsProfile::IsUiFragmentShader(rec.fs_hash)) {
+            rec.is_ui = true;
         }
         // Only the primary role decides UI: a tonemap/composite shader that samples a texture and
         // writes a full-screen quad often carries a weak secondary ui_2d guess, and marking such a

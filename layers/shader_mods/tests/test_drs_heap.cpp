@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <unistd.h>
 #include <vector>
 
 #define VK_CHECK(x)                                                                                \
@@ -299,7 +300,8 @@ int main(int argc, char** argv) {
                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                    VK_IMAGE_ASPECT_COLOR_BIT, &scene_b, &b_mem, &b_view) != 0 ||
         make_image(1280, 720, VK_FORMAT_D32_SFLOAT,
-                   VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                   VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                       VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                    VK_IMAGE_ASPECT_DEPTH_BIT, &scene_depth, &depth_mem, &depth_view) != 0 ||
         make_image(1024, 512, VK_FORMAT_R8G8B8A8_UNORM,
                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
@@ -542,6 +544,8 @@ int main(int argc, char** argv) {
     const auto plain_spv = ReadSpv(argv[2]);
     const auto grad_spv = ReadSpv(argv[3]);
     const auto consumer_spv = ReadSpv(argv[4]);
+    const bool has_ui_pattern = argc >= 6;
+    const std::vector<uint32_t> ui_pattern_spv = has_ui_pattern ? ReadSpv(argv[5]) : std::vector<uint32_t>{};
     auto make_mod = [&](const std::vector<uint32_t>& spv, VkShaderModule* out_mod) {
         VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         smci.codeSize = spv.size() * 4;
@@ -550,10 +554,14 @@ int main(int argc, char** argv) {
     };
     VkShaderModule vert_mod = VK_NULL_HANDLE, plain_mod = VK_NULL_HANDLE;
     VkShaderModule grad_mod = VK_NULL_HANDLE, consumer_mod = VK_NULL_HANDLE;
+    VkShaderModule ui_pattern_mod = VK_NULL_HANDLE;
     VK_CHECK(make_mod(vert_spv, &vert_mod));
     VK_CHECK(make_mod(plain_spv, &plain_mod));
     VK_CHECK(make_mod(grad_spv, &grad_mod));
     VK_CHECK(make_mod(consumer_spv, &consumer_mod));
+    if (has_ui_pattern) {
+        VK_CHECK(make_mod(ui_pattern_spv, &ui_pattern_mod));
+    }
 
     VkDescriptorSetAndBindingMappingEXT consumer_mappings[3]{};
     consumer_mappings[0].sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_AND_BINDING_MAPPING_EXT;
@@ -684,6 +692,19 @@ int main(int argc, char** argv) {
     stages[1].pNext = nullptr;
     stages[1].module = grad_mod;
     VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &ui_pipe));
+
+    VkPipeline ui_pattern_pipe = VK_NULL_HANDLE;
+    if (has_ui_pattern) {
+        stages[1].module = ui_pattern_mod;
+        stages[1].pNext = nullptr;
+        color_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+        rend_ci.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
+        ds.depthTestEnable = VK_TRUE;
+        ds.depthWriteEnable = VK_FALSE;
+        ds.depthCompareOp = VK_COMPARE_OP_EQUAL;
+        VK_CHECK(
+            vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &ui_pattern_pipe));
+    }
 
     uint32_t sw_img_count = 0;
     VK_CHECK(vkGetSwapchainImagesKHR(dev, swapchain, &sw_img_count, nullptr));
@@ -1263,6 +1284,166 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // Frame 2b (when ui_pattern.frag.spv is provided): DRS scene pass (1280x720) with 3D draws
+    // (grad_pipe) followed by a UI draw (ui_pattern_pipe) in the same dynamic rendering pass.
+    if (has_ui_pattern) {
+        VK_CHECK(
+            vkAcquireNextImageKHR(dev, swapchain, UINT64_MAX, acq_sem, VK_NULL_HANDLE, &img_idx));
+        VK_CHECK(vkResetCommandPool(dev, pool, 0));
+        VK_CHECK(vkBeginCommandBuffer(cmd, &cbbi));
+
+        VkImageMemoryBarrier2 f5_pre[2]{};
+        for (int i = 0; i < 2; ++i) {
+            f5_pre[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+            f5_pre[i].srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            f5_pre[i].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        }
+        f5_pre[0].dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+        f5_pre[0].dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+        f5_pre[0].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        f5_pre[0].image = scene_color;
+        f5_pre[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+        f5_pre[1].dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT;
+        f5_pre[1].dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        f5_pre[1].newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        f5_pre[1].image = scene_depth;
+        f5_pre[1].subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+        dep.imageMemoryBarrierCount = 2;
+        dep.pImageMemoryBarriers = f5_pre;
+        vkCmdPipelineBarrier2(cmd, &dep);
+
+        VkRenderingAttachmentInfo f5_col{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        f5_col.imageView = color_view;
+        f5_col.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        f5_col.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        f5_col.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+
+        VkRenderingAttachmentInfo f5_dep{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        f5_dep.imageView = depth_view;
+        f5_dep.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        f5_dep.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        f5_dep.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        f5_dep.clearValue.depthStencil = {1.0f, 0};
+
+        VkRenderingInfo f5_ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        f5_ri.renderArea = {{0, 0}, {1280, 720}};
+        f5_ri.layerCount = 1;
+        f5_ri.colorAttachmentCount = 1;
+        f5_ri.pColorAttachments = &f5_col;
+        f5_ri.pDepthAttachment = &f5_dep;
+        vkCmdBeginRendering(cmd, &f5_ri);
+        pfn_bind_res_heap(cmd, &res_bind);
+        pfn_bind_samp_heap(cmd, &samp_bind);
+        pfn_push_data(cmd, &pdi);
+
+        // 3D draw at z=0.0 across the compressed render region (2 draws so fs histogram is 2 vs 1).
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, grad_pipe);
+        vkCmdSetViewport(cmd, 0, 1, &viewport);
+        vkCmdSetScissor(cmd, 0, 1, &scissor);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+
+        // UI draw in the top-right quadrant [640..1280, 0..360) with depthCompareOp=EQUAL.
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ui_pattern_pipe);
+        VkRect2D ui_scissor{{640, 0}, {640, 360}};
+        vkCmdSetScissor(cmd, 0, 1, &ui_scissor);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+        vkCmdEndRendering(cmd);
+
+        VkImageMemoryBarrier2 f5_copy{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        f5_copy.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+        f5_copy.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+        f5_copy.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        f5_copy.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+        f5_copy.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        f5_copy.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        f5_copy.image = scene_color;
+        f5_copy.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        dep.imageMemoryBarrierCount = 1;
+        dep.pImageMemoryBarriers = &f5_copy;
+        vkCmdPipelineBarrier2(cmd, &dep);
+
+        VkBufferImageCopy f5_rb_region{};
+        f5_rb_region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        f5_rb_region.imageExtent = {1280, 720, 1};
+        vkCmdCopyImageToBuffer(cmd, scene_color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               comp_readback_buf, 1, &f5_rb_region);
+
+        sw_att.imageView = sw_views[img_idx];
+        sw_pre.image = sw_imgs[img_idx];
+        dep.imageMemoryBarrierCount = 1;
+        dep.pImageMemoryBarriers = &sw_pre;
+        vkCmdPipelineBarrier2(cmd, &dep);
+        vkCmdBeginRendering(cmd, &sw_ri);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ui_pipe);
+        vkCmdSetViewport(cmd, 0, 1, &viewport);
+        vkCmdSetScissor(cmd, 0, 1, &scissor);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+        vkCmdEndRendering(cmd);
+
+        sw_post.image = sw_imgs[img_idx];
+        dep.imageMemoryBarrierCount = 1;
+        dep.pImageMemoryBarriers = &sw_post;
+        vkCmdPipelineBarrier2(cmd, &dep);
+        VK_CHECK(vkEndCommandBuffer(cmd));
+        if (const char* td = std::getenv("BINE_TEST_TRACE_DUMP_PATH"); td != nullptr && td[0] != '\0') {
+            if (FILE* f = std::fopen(td, "w"); f != nullptr) {
+                std::fclose(f);
+            }
+            ::usleep(260000);
+        }
+        VK_CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+        VK_CHECK(vkQueuePresentKHR(queue, &pi));
+        VK_CHECK(vkDeviceWaitIdle(dev));
+
+        const auto* ui_rb = static_cast<const uint8_t*>(comp_readback_ptr);
+        const size_t idx_3d = (static_cast<size_t>(540) * 1280 + 320) * 4;
+        const size_t idx_ui0 = (static_cast<size_t>(180) * 1280 + 960) * 4;
+        const size_t idx_ui1 = (static_cast<size_t>(180) * 1280 + 961) * 4;
+        const size_t idx_ren = (static_cast<size_t>(90) * 1280 + 480) * 4;
+        std::printf(
+            "ui_split 3d(320,540)=(%u,%u,%u) ui(960,180)=(%u,%u,%u) ui(961,180)=(%u,%u,%u) "
+            "ren(480,90)=(%u,%u,%u)\n",
+            ui_rb[idx_3d + 0], ui_rb[idx_3d + 1], ui_rb[idx_3d + 2],
+            ui_rb[idx_ui0 + 0], ui_rb[idx_ui0 + 1], ui_rb[idx_ui0 + 2],
+            ui_rb[idx_ui1 + 0], ui_rb[idx_ui1 + 1], ui_rb[idx_ui1 + 2],
+            ui_rb[idx_ren + 0], ui_rb[idx_ren + 1], ui_rb[idx_ren + 2]);
+
+        const char* ui_fs_env = std::getenv("BINE_DRS_UI_FRAGMENT_SHADERS");
+        const bool expect_split = ui_fs_env != nullptr && ui_fs_env[0] != '\0';
+        const char* expect_skip_fs = std::getenv("BINE_TEST_EXPECT_SKIP_FS");
+        if (expect_split) {
+            if (ui_rb[idx_3d + 0] < 40 || ui_rb[idx_3d + 1] < 150) {
+                std::fprintf(stderr, "3D region (320,540) was not upscaled during UI pass split!\n");
+                return 1;
+            }
+            if (ui_rb[idx_ui0 + 0] > 5 || ui_rb[idx_ui0 + 1] < 250 ||
+                ui_rb[idx_ui0 + 2] > 5 || ui_rb[idx_ui1 + 0] > 5 ||
+                ui_rb[idx_ui1 + 1] > 5 || ui_rb[idx_ui1 + 2] < 250) {
+                std::fprintf(stderr,
+                             "UI 1px pattern at (960,180)/(961,180) was not drawn at full "
+                             "resolution!\n");
+                return 1;
+            }
+        } else {
+            if (ui_rb[idx_3d + 0] != 0 || ui_rb[idx_3d + 1] != 0 ||
+                ui_rb[idx_ui0 + 0] != 0 || ui_rb[idx_ui0 + 1] != 0) {
+                std::fprintf(stderr,
+                             "Without ui_fragment_shaders, scene_color outside render area "
+                             "unexpectedly changed!\n");
+                return 1;
+            }
+            if (expect_skip_fs != nullptr && expect_skip_fs[0] == '1') {
+                if (ui_rb[idx_ren + 0] < 150 || ui_rb[idx_ren + 2] < 150) {
+                    std::fprintf(stderr,
+                                 "skip_fs did not drop the UI draw at (480,90)!\n");
+                    return 1;
+                }
+            }
+        }
+    }
+
     // Frame 3: 8-bit no-depth scene-sized pass (ui_layer_img, LOAD_OP_LOAD) stays full-res
     // (1280x720) while HDR scene pass (hdr_scene + depth) is compressed (640x360) and upscaled.
     // Consumer samples hdr_scene (slot 4) and ui_layer_img (slot 5) unscaled after UI boundary.
@@ -1611,10 +1792,16 @@ int main(int argc, char** argv) {
     }
     vkDestroyCommandPool(dev, pool, nullptr);
     vkDestroyPipeline(dev, ui_pipe, nullptr);
+    if (ui_pattern_pipe != VK_NULL_HANDLE) {
+        vkDestroyPipeline(dev, ui_pattern_pipe, nullptr);
+    }
     vkDestroyPipeline(dev, grad_color_only_pipe, nullptr);
     vkDestroyPipeline(dev, consumer_pipe, nullptr);
     vkDestroyPipeline(dev, grad_hdr_pipe, nullptr);
     vkDestroyPipeline(dev, grad_pipe, nullptr);
+    if (ui_pattern_mod != VK_NULL_HANDLE) {
+        vkDestroyShaderModule(dev, ui_pattern_mod, nullptr);
+    }
     vkDestroyShaderModule(dev, consumer_mod, nullptr);
     vkDestroyShaderModule(dev, grad_mod, nullptr);
     vkDestroyShaderModule(dev, plain_mod, nullptr);
