@@ -77,6 +77,7 @@ HeapRewriteResult RewriteHeapTable(const uint32_t* code, size_t size_bytes, uint
                                    uint32_t synth_binding_base = 0,
                                    const std::vector<uint64_t>* eligible_bindings = nullptr,
                                    bool frag_coord_is_render_space = true,
-                                   bool scalarize_subgroup = false);
+                                   bool scalarize_subgroup = false,
+                                   bool use_hash64 = true);
 
 } // namespace BineShaderMods::DrsSpirv

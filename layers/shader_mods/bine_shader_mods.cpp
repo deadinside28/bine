@@ -3493,10 +3493,24 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical,
                 get_bda = reinterpret_cast<PFN_vkGetBufferDeviceAddress>(
                     data.get_buffer_device_address_ext);
             }
+            bool has_shader_int64 =
+                (info->pEnabledFeatures != nullptr &&
+                 info->pEnabledFeatures->shaderInt64 == VK_TRUE);
+            if (!has_shader_int64) {
+                for (const auto* node = static_cast<const VkBaseInStructure*>(info->pNext);
+                     node != nullptr; node = node->pNext) {
+                    if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) {
+                        has_shader_int64 =
+                            reinterpret_cast<const VkPhysicalDeviceFeatures2*>(node)
+                                ->features.shaderInt64 == VK_TRUE;
+                        break;
+                    }
+                }
+            }
             DrsHeap::NoteDevice(*device, physical, instance, next_gipa, data.create_buffer,
                                 data.destroy_buffer, data.get_buffer_memory_requirements,
                                 data.allocate_memory, data.free_memory, data.bind_buffer_memory,
-                                data.map_memory, data.unmap_memory, get_bda);
+                                data.map_memory, data.unmap_memory, get_bda, has_shader_int64);
         }
     }
 #endif

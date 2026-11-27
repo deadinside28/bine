@@ -94,6 +94,7 @@ enum : uint32_t {
     OpConvertFToS = 110,
     OpConvertSToF = 111,
     OpConvertUToF = 112,
+    OpUConvert = 113,
     OpFConvert = 115,
     OpConvertUToPtr = 120,
     OpBitcast = 124,
@@ -1261,7 +1262,8 @@ HeapRewriteResult RewriteHeapTable(const uint32_t* code, size_t size_bytes, uint
                                    uint32_t descriptor_words, uint32_t synth_set,
                                    uint32_t synth_binding_base,
                                    const std::vector<uint64_t>* eligible_bindings,
-                                   bool frag_coord_is_render_space, bool scalarize_subgroup) {
+                                   bool frag_coord_is_render_space, bool scalarize_subgroup,
+                                   bool use_hash64) {
     HeapRewriteResult result;
     if (code == nullptr || size_bytes < 20 || (size_bytes % 4) != 0) {
         return result;
@@ -1296,6 +1298,7 @@ HeapRewriteResult RewriteHeapTable(const uint32_t* code, size_t size_bytes, uint
     uint32_t bool_type = 0;
     uint32_t uint32_type = 0;
     uint32_t uint64_type = 0;
+    uint32_t uvec2_type = 0;
     uint32_t uvec4_type = 0;
     uint32_t float32_type = 0;
     uint32_t vec2_float_type = 0;
@@ -1597,8 +1600,12 @@ HeapRewriteResult RewriteHeapTable(const uint32_t* code, size_t size_bytes, uint
                 t.kind = TypeDesc::kVector;
                 t.elem = w[2];
                 t.count = w[3];
-                if (uint32_type != 0 && w[2] == uint32_type && w[3] == 4 && uvec4_type == 0) {
-                    uvec4_type = w[1];
+                if (uint32_type != 0 && w[2] == uint32_type) {
+                    if (w[3] == 2 && uvec2_type == 0) {
+                        uvec2_type = w[1];
+                    } else if (w[3] == 4 && uvec4_type == 0) {
+                        uvec4_type = w[1];
+                    }
                 } else if (float32_type != 0 && w[2] == float32_type) {
                     if (w[3] == 2 && vec2_float_type == 0) {
                         vec2_float_type = w[1];
@@ -1921,6 +1928,10 @@ HeapRewriteResult RewriteHeapTable(const uint32_t* code, size_t size_bytes, uint
     if (emit_u64) {
         uint64_type = next_id++;
     }
+    const bool emit_uvec2 = (use_hash64 && uvec2_type == 0);
+    if (emit_uvec2) {
+        uvec2_type = next_id++;
+    }
     const bool emit_uvec4 = (uvec4_type == 0);
     if (emit_uvec4) {
         uvec4_type = next_id++;
@@ -2132,6 +2143,12 @@ HeapRewriteResult RewriteHeapTable(const uint32_t* code, size_t size_bytes, uint
         result.words.push_back(64u);
         result.words.push_back(0u);
     }
+    if (emit_uvec2) {
+        result.words.push_back((4u << 16) | OpTypeVector);
+        result.words.push_back(uvec2_type);
+        result.words.push_back(uint32_type);
+        result.words.push_back(2u);
+    }
     if (emit_uvec4) {
         result.words.push_back((4u << 16) | OpTypeVector);
         result.words.push_back(uvec4_type);
@@ -2175,8 +2192,20 @@ HeapRewriteResult RewriteHeapTable(const uint32_t* code, size_t size_bytes, uint
     }
     emit_const_u32(const_u32_64, 64u);
     emit_const_u32(const_u32_uvec4_count, num_uvec4);
-    emit_const_u32(const_fnv_init, 2166136261u);
-    emit_const_u32(const_fnv_prime, 16777619u);
+    if (use_hash64) {
+        const auto emit_const_u64 = [&](uint32_t id, uint64_t val) {
+            result.words.push_back((5u << 16) | OpConstant);
+            result.words.push_back(uint64_type);
+            result.words.push_back(id);
+            result.words.push_back(static_cast<uint32_t>(val & 0xffffffffull));
+            result.words.push_back(static_cast<uint32_t>(val >> 32));
+        };
+        emit_const_u64(const_fnv_init, 0xcbf29ce484222325ull);
+        emit_const_u64(const_fnv_prime, 0x100000001b3ull);
+    } else {
+        emit_const_u32(const_fnv_init, 2166136261u);
+        emit_const_u32(const_fnv_prime, 16777619u);
+    }
     for (uint32_t k = 2; k < num_uvec4; ++k) {
         emit_const_u32(const_u32_indices[k], k);
     }
@@ -2345,37 +2374,90 @@ HeapRewriteResult RewriteHeapTable(const uint32_t* code, size_t size_bytes, uint
             }
 
             uint32_t h_id = const_fnv_init;
-            for (uint32_t widx = 0; widx < descriptor_words; ++widx) {
-                const uint32_t word_id = next_id++;
-                result.words.push_back((5u << 16) | OpCompositeExtract);
-                result.words.push_back(uint32_type);
-                result.words.push_back(word_id);
-                result.words.push_back(loaded_uvec4[widx >> 2]);
-                result.words.push_back(widx & 3u);
+            if (use_hash64) {
+                for (uint32_t widx = 0; widx < descriptor_words; ++widx) {
+                    const uint32_t word_id = next_id++;
+                    result.words.push_back((5u << 16) | OpCompositeExtract);
+                    result.words.push_back(uint32_type);
+                    result.words.push_back(word_id);
+                    result.words.push_back(loaded_uvec4[widx >> 2]);
+                    result.words.push_back(widx & 3u);
 
-                const uint32_t xor_id = next_id++;
-                result.words.push_back((5u << 16) | OpBitwiseXor);
-                result.words.push_back(uint32_type);
-                result.words.push_back(xor_id);
-                result.words.push_back(h_id);
-                result.words.push_back(word_id);
+                    const uint32_t w64_id = next_id++;
+                    result.words.push_back((4u << 16) | OpUConvert);
+                    result.words.push_back(uint64_type);
+                    result.words.push_back(w64_id);
+                    result.words.push_back(word_id);
 
-                const uint32_t mul_id = next_id++;
-                result.words.push_back((5u << 16) | OpIMul);
-                result.words.push_back(uint32_type);
-                result.words.push_back(mul_id);
-                result.words.push_back(xor_id);
-                result.words.push_back(const_fnv_prime);
-                h_id = mul_id;
-            }
-            if (scalarize_subgroup) {
-                const uint32_t sc_h_id = next_id++;
-                result.words.push_back((5u << 16) | OpGroupNonUniformBroadcastFirst);
-                result.words.push_back(uint32_type);
-                result.words.push_back(sc_h_id);
-                result.words.push_back(const_u32_3);
-                result.words.push_back(h_id);
-                h_id = sc_h_id;
+                    const uint32_t xor_id = next_id++;
+                    result.words.push_back((5u << 16) | OpBitwiseXor);
+                    result.words.push_back(uint64_type);
+                    result.words.push_back(xor_id);
+                    result.words.push_back(h_id);
+                    result.words.push_back(w64_id);
+
+                    const uint32_t mul_id = next_id++;
+                    result.words.push_back((5u << 16) | OpIMul);
+                    result.words.push_back(uint64_type);
+                    result.words.push_back(mul_id);
+                    result.words.push_back(xor_id);
+                    result.words.push_back(const_fnv_prime);
+                    h_id = mul_id;
+                }
+                if (scalarize_subgroup) {
+                    const uint32_t h_vec_id = next_id++;
+                    result.words.push_back((4u << 16) | OpBitcast);
+                    result.words.push_back(uvec2_type);
+                    result.words.push_back(h_vec_id);
+                    result.words.push_back(h_id);
+
+                    const uint32_t sc_vec_id = next_id++;
+                    result.words.push_back((5u << 16) | OpGroupNonUniformBroadcastFirst);
+                    result.words.push_back(uvec2_type);
+                    result.words.push_back(sc_vec_id);
+                    result.words.push_back(const_u32_3);
+                    result.words.push_back(h_vec_id);
+
+                    const uint32_t sc_h_id = next_id++;
+                    result.words.push_back((4u << 16) | OpBitcast);
+                    result.words.push_back(uint64_type);
+                    result.words.push_back(sc_h_id);
+                    result.words.push_back(sc_vec_id);
+                    h_id = sc_h_id;
+                }
+            } else {
+                for (uint32_t widx = 0; widx < descriptor_words; ++widx) {
+                    const uint32_t word_id = next_id++;
+                    result.words.push_back((5u << 16) | OpCompositeExtract);
+                    result.words.push_back(uint32_type);
+                    result.words.push_back(word_id);
+                    result.words.push_back(loaded_uvec4[widx >> 2]);
+                    result.words.push_back(widx & 3u);
+
+                    const uint32_t xor_id = next_id++;
+                    result.words.push_back((5u << 16) | OpBitwiseXor);
+                    result.words.push_back(uint32_type);
+                    result.words.push_back(xor_id);
+                    result.words.push_back(h_id);
+                    result.words.push_back(word_id);
+
+                    const uint32_t mul_id = next_id++;
+                    result.words.push_back((5u << 16) | OpIMul);
+                    result.words.push_back(uint32_type);
+                    result.words.push_back(mul_id);
+                    result.words.push_back(xor_id);
+                    result.words.push_back(const_fnv_prime);
+                    h_id = mul_id;
+                }
+                if (scalarize_subgroup) {
+                    const uint32_t sc_h_id = next_id++;
+                    result.words.push_back((5u << 16) | OpGroupNonUniformBroadcastFirst);
+                    result.words.push_back(uint32_type);
+                    result.words.push_back(sc_h_id);
+                    result.words.push_back(const_u32_3);
+                    result.words.push_back(h_id);
+                    h_id = sc_h_id;
+                }
             }
 
             // Structured lookup loop over entries[0..cnt_id).
@@ -2446,11 +2528,27 @@ HeapRewriteResult RewriteHeapTable(const uint32_t* code, size_t size_bytes, uint
             result.words.push_back(MemoryAccessAligned);
             result.words.push_back(16u);
 
-            result.words.push_back((5u << 16) | OpCompositeExtract);
-            result.words.push_back(uint32_type);
-            result.words.push_back(entry_hash);
-            result.words.push_back(entry_val);
-            result.words.push_back(0u);
+            if (use_hash64) {
+                const uint32_t entry_hash_vec = next_id++;
+                result.words.push_back((7u << 16) | OpVectorShuffle);
+                result.words.push_back(uvec2_type);
+                result.words.push_back(entry_hash_vec);
+                result.words.push_back(entry_val);
+                result.words.push_back(entry_val);
+                result.words.push_back(0u);
+                result.words.push_back(1u);
+
+                result.words.push_back((4u << 16) | OpBitcast);
+                result.words.push_back(uint64_type);
+                result.words.push_back(entry_hash);
+                result.words.push_back(entry_hash_vec);
+            } else {
+                result.words.push_back((5u << 16) | OpCompositeExtract);
+                result.words.push_back(uint32_type);
+                result.words.push_back(entry_hash);
+                result.words.push_back(entry_val);
+                result.words.push_back(0u);
+            }
 
             result.words.push_back((5u << 16) | OpIEqual);
             result.words.push_back(bool_type);
@@ -2474,13 +2572,13 @@ HeapRewriteResult RewriteHeapTable(const uint32_t* code, size_t size_bytes, uint
             result.words.push_back(uint32_type);
             result.words.push_back(sx_u);
             result.words.push_back(entry_val);
-            result.words.push_back(1u);
+            result.words.push_back(use_hash64 ? 2u : 1u);
 
             result.words.push_back((5u << 16) | OpCompositeExtract);
             result.words.push_back(uint32_type);
             result.words.push_back(sy_u);
             result.words.push_back(entry_val);
-            result.words.push_back(2u);
+            result.words.push_back(use_hash64 ? 3u : 2u);
 
             result.words.push_back((4u << 16) | OpBitcast);
             result.words.push_back(float32_type);

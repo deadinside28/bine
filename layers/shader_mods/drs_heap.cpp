@@ -67,14 +67,15 @@ struct DeviceHeapState {
     uint32_t input_attachment_words = 0;
     uint32_t uniform_buffer_words = 0;
     uint32_t max_push_data_size = 0;
+    bool use_hash64 = true;
 
     PFN_vkDestroyBuffer destroy_buffer = nullptr;
     PFN_vkFreeMemory free_memory = nullptr;
     PFN_vkUnmapMemory unmap_memory = nullptr;
 
     // Bounded descriptor hash -> VkImage map, plus reverse map for vkDestroyImage cleanup.
-    std::unordered_map<uint32_t, VkImage> hash_to_image;
-    std::unordered_map<VkImage, std::vector<uint32_t>> image_to_hashes;
+    std::unordered_map<uint64_t, VkImage> hash_to_image;
+    std::unordered_map<VkImage, std::vector<uint64_t>> image_to_hashes;
 
     // Bounded UBO descriptor hash -> (device address, size) map for HEAP_WITH_PUSH_INDEX CBVs.
     struct UboDescriptorRange {
@@ -82,7 +83,7 @@ struct DeviceHeapState {
         VkDeviceSize size = 0;
     };
     std::shared_mutex ubo_mutex;
-    std::unordered_map<uint32_t, UboDescriptorRange> hash_to_ubo_range;
+    std::unordered_map<uint64_t, UboDescriptorRange> hash_to_ubo_range;
 
     // Stable device-level sets of DRS render targets and pre-UI upscale sources; entries are
     // removed only on ForgetImage or when the pass scale changes.
@@ -196,13 +197,21 @@ void WriteSingleTableLocked(DeviceHeapState& dev, TableBuffer* dst,
             if (it == dev.image_to_hashes.end()) {
                 continue;
             }
-            for (const uint32_t h : it->second) {
+            for (const uint64_t h : it->second) {
                 if (count >= kMaxTableEntries) {
                     break;
                 }
                 bool duplicate = false;
                 for (uint32_t j = 0; j < count; ++j) {
-                    if (dst->entries[j].hash == h) {
+                    uint64_t existing = 0;
+                    if (dev.use_hash64) {
+                        existing = dst->entries[j].hash;
+                    } else {
+                        TableEntry32 e32{};
+                        std::memcpy(&e32, &dst->entries[j], sizeof(e32));
+                        existing = static_cast<uint64_t>(e32.hash);
+                    }
+                    if (existing == h) {
                         duplicate = true;
                         break;
                     }
@@ -210,7 +219,12 @@ void WriteSingleTableLocked(DeviceHeapState& dev, TableBuffer* dst,
                 if (duplicate) {
                     continue;
                 }
-                dst->entries[count++] = TableEntry{h, scale_x, scale_y, 0u};
+                if (dev.use_hash64) {
+                    dst->entries[count++] = TableEntry{h, scale_x, scale_y};
+                } else {
+                    const TableEntry32 e32{static_cast<uint32_t>(h), scale_x, scale_y, 0u};
+                    std::memcpy(&dst->entries[count++], &e32, sizeof(e32));
+                }
             }
             if (count >= kMaxTableEntries) {
                 break;
@@ -228,8 +242,14 @@ void WriteSingleTableLocked(DeviceHeapState& dev, TableBuffer* dst,
             tag, static_cast<void*>(dev.device), count, gen, static_cast<double>(scale_x),
             static_cast<double>(scale_y));
         for (uint32_t i = 0; i < count; ++i) {
-            Log("bine-shader-mods: drs-heap %s table[%u] hash=0x%08x\n", tag, i,
-                dst->entries[i].hash);
+            if (dev.use_hash64) {
+                Log("bine-shader-mods: drs-heap %s table[%u] hash=0x%016llx\n", tag, i,
+                    static_cast<unsigned long long>(dst->entries[i].hash));
+            } else {
+                TableEntry32 e32{};
+                std::memcpy(&e32, &dst->entries[i], sizeof(e32));
+                Log("bine-shader-mods: drs-heap %s table[%u] hash=0x%08x\n", tag, i, e32.hash);
+            }
         }
     }
 }
@@ -245,6 +265,11 @@ void RebuildTablesLocked(DeviceHeapState& dev, float scale_x, float scale_y, boo
                            scale_y, active, gen, "post");
 }
 
+uint64_t HashDescriptorForDevice(bool use_hash64, const uint32_t* words, uint32_t word_count) {
+    return use_hash64 ? HashDescriptorWords64(words, word_count)
+                      : static_cast<uint64_t>(HashDescriptorWords(words, word_count));
+}
+
 } // namespace
 
 uint32_t HashDescriptorWords(const uint32_t* words, uint32_t word_count) {
@@ -252,6 +277,15 @@ uint32_t HashDescriptorWords(const uint32_t* words, uint32_t word_count) {
     for (uint32_t i = 0; i < word_count; ++i) {
         h ^= words[i];
         h *= 16777619u;
+    }
+    return h;
+}
+
+uint64_t HashDescriptorWords64(const uint32_t* words, uint32_t word_count) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (uint32_t i = 0; i < word_count; ++i) {
+        h ^= static_cast<uint64_t>(words[i]);
+        h *= 0x100000001b3ull;
     }
     return h;
 }
@@ -291,6 +325,16 @@ bool HeapMode(VkDevice device) {
     return gs.devices.find(device) != gs.devices.end();
 }
 
+bool UseHash64(VkDevice device) {
+    if (device == VK_NULL_HANDLE) {
+        return true;
+    }
+    GlobalHeapState& gs = State();
+    std::shared_lock guard{gs.mutex};
+    const auto it = gs.devices.find(device);
+    return it != gs.devices.end() ? it->second->use_hash64 : true;
+}
+
 void NoteDevice(VkDevice device, VkPhysicalDevice physical, VkInstance instance,
                 PFN_vkGetInstanceProcAddr next_gipa,
                 PFN_vkCreateBuffer create_buffer, PFN_vkDestroyBuffer destroy_buffer,
@@ -298,7 +342,8 @@ void NoteDevice(VkDevice device, VkPhysicalDevice physical, VkInstance instance,
                 PFN_vkAllocateMemory allocate_memory, PFN_vkFreeMemory free_memory,
                 PFN_vkBindBufferMemory bind_buffer_memory,
                 PFN_vkMapMemory map_memory, PFN_vkUnmapMemory unmap_memory,
-                PFN_vkGetBufferDeviceAddress get_buffer_device_address) {
+                PFN_vkGetBufferDeviceAddress get_buffer_device_address,
+                bool shader_int64) {
     if (device == VK_NULL_HANDLE || physical == VK_NULL_HANDLE || instance == VK_NULL_HANDLE ||
         next_gipa == nullptr || create_buffer == nullptr ||
         get_buffer_memory_requirements == nullptr || allocate_memory == nullptr ||
@@ -316,6 +361,7 @@ void NoteDevice(VkDevice device, VkPhysicalDevice physical, VkInstance instance,
 
     auto state = std::make_unique<DeviceHeapState>();
     state->device = device;
+    state->use_hash64 = shader_int64;
     state->destroy_buffer = destroy_buffer;
     state->free_memory = free_memory;
     state->unmap_memory = unmap_memory;
@@ -412,9 +458,9 @@ void NoteDevice(VkDevice device, VkPhysicalDevice physical, VkInstance instance,
 
     if (HeapLogEnabled()) {
         Log("bine-shader-mods: drs-heap: device=%p enabled (sampled_words=%u storage_words=%u "
-            "pre_bda=0x%llx post_bda=0x%llx)\n",
+            "hash64=%d pre_bda=0x%llx post_bda=0x%llx)\n",
             static_cast<void*>(device), state->sampled_image_words, state->storage_image_words,
-            static_cast<unsigned long long>(state->table_address),
+            state->use_hash64 ? 1 : 0, static_cast<unsigned long long>(state->table_address),
             static_cast<unsigned long long>(state->post_table_address));
     }
 
@@ -503,7 +549,7 @@ void NoteWrittenResourceDescriptors(VkDevice device, uint32_t resource_count,
             }
             uint32_t aligned_words[32]{};
             std::memcpy(aligned_words, descriptors[i].address, bytes);
-            const uint32_t hash = HashDescriptorWords(aligned_words, words);
+            const uint64_t hash = HashDescriptorForDevice(dev->use_hash64, aligned_words, words);
             if (dev->hash_to_ubo_range.size() >= kMaxDescriptorHashes &&
                 dev->hash_to_ubo_range.find(hash) == dev->hash_to_ubo_range.end()) {
                 dev->hash_to_ubo_range.clear();
@@ -511,9 +557,17 @@ void NoteWrittenResourceDescriptors(VkDevice device, uint32_t resource_count,
             dev->hash_to_ubo_range[hash] =
                 DeviceHeapState::UboDescriptorRange{addr_range->address, addr_range->size};
             if (HeapLogEnabled()) {
-                Log("bine-shader-mods: drs-heap write ubo hash=0x%08x addr=0x%llx size=%llu\n",
-                    hash, static_cast<unsigned long long>(addr_range->address),
-                    static_cast<unsigned long long>(addr_range->size));
+                if (dev->use_hash64) {
+                    Log("bine-shader-mods: drs-heap write ubo hash=0x%016llx addr=0x%llx size=%llu\n",
+                        static_cast<unsigned long long>(hash),
+                        static_cast<unsigned long long>(addr_range->address),
+                        static_cast<unsigned long long>(addr_range->size));
+                } else {
+                    Log("bine-shader-mods: drs-heap write ubo hash=0x%08x addr=0x%llx size=%llu\n",
+                        static_cast<uint32_t>(hash),
+                        static_cast<unsigned long long>(addr_range->address),
+                        static_cast<unsigned long long>(addr_range->size));
+                }
             }
         }
     }
@@ -547,7 +601,7 @@ void NoteWrittenResourceDescriptors(VkDevice device, uint32_t resource_count,
             continue;
         }
         std::memcpy(aligned_words, descriptors[i].address, static_cast<size_t>(words) * 4u);
-        const uint32_t hash = HashDescriptorWords(aligned_words, words);
+        const uint64_t hash = HashDescriptorForDevice(dev->use_hash64, aligned_words, words);
         const VkImage image = img_info->pView->image;
 
         if (dev->hash_to_image.size() >= kMaxDescriptorHashes &&
@@ -564,8 +618,15 @@ void NoteWrittenResourceDescriptors(VkDevice device, uint32_t resource_count,
             }
         }
         if (HeapLogEnabled()) {
-            Log("bine-shader-mods: drs-heap write hash=0x%08x image=0x%llx type=%d\n", hash,
-                (unsigned long long)(image), static_cast<int>(type));
+            if (dev->use_hash64) {
+                Log("bine-shader-mods: drs-heap write hash=0x%016llx image=0x%llx type=%d\n",
+                    static_cast<unsigned long long>(hash), (unsigned long long)(image),
+                    static_cast<int>(type));
+            } else {
+                Log("bine-shader-mods: drs-heap write hash=0x%08x image=0x%llx type=%d\n",
+                    static_cast<uint32_t>(hash), (unsigned long long)(image),
+                    static_cast<int>(type));
+            }
         }
     }
     if (table_dirty) {
@@ -590,7 +651,7 @@ void ForgetImage(VkDevice device, VkImage image) {
     std::scoped_lock dev_guard{dev->mutex};
     const auto it = dev->image_to_hashes.find(image);
     if (it != dev->image_to_hashes.end()) {
-        for (const uint32_t h : it->second) {
+        for (const uint64_t h : it->second) {
             const auto hit = dev->hash_to_image.find(h);
             if (hit != dev->hash_to_image.end() && hit->second == image) {
                 dev->hash_to_image.erase(hit);
@@ -1212,7 +1273,7 @@ void ResolveHeapUboDescriptors(VkDevice device, const HeapUboDescriptorQuery* qu
     const size_t desc_bytes = static_cast<size_t>(words) * 4u;
     constexpr size_t kMaxBatch = 32;
     const size_t n = std::min(count, kMaxBatch);
-    std::array<uint32_t, kMaxBatch> hashes{};
+    std::array<uint64_t, kMaxBatch> hashes{};
     std::array<bool, kMaxBatch> has_hash{};
 
     {
@@ -1266,13 +1327,18 @@ void ResolveHeapUboDescriptors(VkDevice device, const HeapUboDescriptorQuery* qu
             }
             uint32_t aligned_words[32]{};
             std::memcpy(aligned_words, cached_ptr + queries[i].heap_byte_offset, desc_bytes);
-            hashes[i] = HashDescriptorWords(aligned_words, words);
+            hashes[i] = HashDescriptorForDevice(dhs.use_hash64, aligned_words, words);
             has_hash[i] = true;
         }
     }
     if (HeapLogEnabled()) {
-        Log("bine-shader-mods: drs-heap resolve ubo count=%zu words=%u has0=%d hash0=0x%08x\n",
-            n, words, has_hash[0] ? 1 : 0, hashes[0]);
+        if (dhs.use_hash64) {
+            Log("bine-shader-mods: drs-heap resolve ubo count=%zu words=%u has0=%d hash0=0x%016llx\n",
+                n, words, has_hash[0] ? 1 : 0, static_cast<unsigned long long>(hashes[0]));
+        } else {
+            Log("bine-shader-mods: drs-heap resolve ubo count=%zu words=%u has0=%d hash0=0x%08x\n",
+                n, words, has_hash[0] ? 1 : 0, static_cast<uint32_t>(hashes[0]));
+        }
     }
 
     std::array<DeviceHeapState::UboDescriptorRange, kMaxBatch> ranges{};
