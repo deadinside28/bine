@@ -891,6 +891,26 @@ void TestShaderCAbiTypesFlagsAndMinimalExample() {
                                    BINE_IR_FLAG_ROUND_ZERO | BINE_IR_FLAG_REGION_MERGE),
                "supported flags preserved");
 
+        BineShaderMemInfo slot_mem{};
+        slot_mem.kind = BINE_IR_MEM_IMAGE_SAMPLE;
+        slot_mem.space = BINE_IR_MEM_SPACE_IMAGE;
+        slot_mem.access = BINE_IR_MEM_ACCESS_READ;
+        slot_mem.words = 1u;
+        slot_mem.resource_slot_plus1 = 3u;
+        slot_mem.sampler_slot_plus1 = 5u;
+        const uint32_t mem_idx = api->ir_add_mem(ir, &slot_mem, "clone_slot_test");
+        BineShaderIrHandle cloned = api->ir_clone(ir);
+        Expect(cloned != nullptr, "ir_clone");
+        if (cloned != nullptr) {
+            BineShaderMemInfo cloned_mem{};
+            Expect(api->ir_get_mem(cloned, mem_idx, &cloned_mem) != 0, "ir_get_mem on cloned IR");
+            Expect(cloned_mem.resource_slot_plus1 == 3u,
+                   "ir_clone preserves mem_resource_slots");
+            Expect(cloned_mem.sampler_slot_plus1 == 5u,
+                   "ir_clone preserves mem_sampler_slots");
+            api->ir_destroy(cloned);
+        }
+
         api->ir_destroy(ir);
         api->cfg_destroy(cfg);
     }
@@ -942,6 +962,158 @@ void TestShaderCAbiTypesFlagsAndMinimalExample() {
                               detail);
         if (ok != 0) {
             ValidateSpirv(words, "ShaderFrontendMinimal");
+        }
+    }
+#else
+    // 2. Built-in standalone equivalent of shader_frontend_minimal (FSIN + FCOS + ATOMIC_ADD).
+    {
+        auto get_reg_model = [](uint32_t, BineShaderRegisterModel* out_model) -> int {
+            bine_shader_register_model_init(out_model);
+            out_model->native_wave_size = 32u;
+            out_model->exec_var = BINE_SHADER_FRONTEND_INVALID_VAR;
+            out_model->cond_var = BINE_SHADER_FRONTEND_INVALID_VAR;
+            out_model->carry_var = BINE_SHADER_FRONTEND_INVALID_VAR;
+            out_model->aux_var = BINE_SHADER_FRONTEND_INVALID_VAR;
+            out_model->bank_count = 2u;
+            out_model->banks[0].id = 0u;
+            out_model->banks[0].is_uniform = 1u;
+            out_model->banks[0].count = 16u;
+            out_model->banks[0].base_var = 0u;
+            out_model->banks[0].value_type = BINE_SHADER_TYPE_B32;
+            out_model->banks[0].name_prefix = "u";
+            out_model->banks[1].id = 1u;
+            out_model->banks[1].is_uniform = 0u;
+            out_model->banks[1].count = 16u;
+            out_model->banks[1].base_var = 16u;
+            out_model->banks[1].value_type = BINE_SHADER_TYPE_F32;
+            out_model->banks[1].name_prefix = "x";
+            out_model->total_vars = 32u;
+            return 1;
+        };
+
+        auto describe_stage = [](const void*, uint64_t code_size, uint32_t stage_hint,
+                                 BineShaderStageDesc* out_desc) -> int {
+            if (out_desc == nullptr || code_size == 0u) {
+                return 0;
+            }
+            bine_shader_stage_desc_init(out_desc);
+            out_desc->stage = stage_hint;
+            out_desc->wave_size = 32u;
+            out_desc->workgroup_size[0] = 1u;
+            out_desc->workgroup_size[1] = 1u;
+            out_desc->workgroup_size[2] = 1u;
+            return 1;
+        };
+
+        auto translate_to_ir = [](const void*, uint64_t, uint32_t, void* builder_ctx,
+                                  BineShaderResourceDesc* out_resources, uint32_t max_resources,
+                                  uint32_t* out_resource_count) -> int {
+            auto* ctx = static_cast<BineShaderFrontendBuildContext*>(builder_ctx);
+            BineCfgFlowInst flow{};
+            flow.length = 16u;
+            flow.kind = BINE_CFG_FLOW_END_PROGRAM;
+            flow.branch_cond = BINE_CFG_BRANCH_END;
+            flow.exec_op = BINE_CFG_EXEC_NONE;
+            char err[128]{};
+            uint32_t err_pc = 0u;
+            if (ctx->api->cfg_build(ctx->cfg, &flow, 1u, err, sizeof(err), &err_pc) == 0 ||
+                ctx->api->cfg_compute_dominators(ctx->cfg, err, sizeof(err)) == 0 ||
+                ctx->api->cfg_find_loops(ctx->cfg, err, sizeof(err)) == 0 ||
+                ctx->api->cfg_structure(ctx->cfg, err, sizeof(err)) == 0) {
+                return 0;
+            }
+            uint32_t blocks[1]{};
+            if (ctx->api->ir_prepare_blocks(ctx->ir, ctx->cfg, blocks, 1u, err, sizeof(err)) == 0) {
+                return 0;
+            }
+
+            const uint32_t r0 = ctx->api->ir_add_value(ctx->ir, BINE_SHADER_TYPE_F32, 0u,
+                                                       BINE_IR_VALUE_ENTRY, 16u, 0u);
+            const uint32_t v_sin = ctx->api->ir_add_inst(ctx->ir, 0u, BINE_IR_OP_FSIN,
+                                                         BINE_SHADER_TYPE_F32, 0u, &r0, 1u, 0u, 0u, 0u);
+            const uint32_t v_cos = ctx->api->ir_add_inst(ctx->ir, 0u, BINE_IR_OP_FCOS,
+                                                         BINE_SHADER_TYPE_F32, 0u, &v_sin, 1u, 0u, 0u, 4u);
+            const uint32_t v_data = ctx->api->ir_add_inst(ctx->ir, 0u, BINE_IR_OP_F2U,
+                                                          BINE_SHADER_TYPE_B32, 0u, &v_cos, 1u, 0u, 0u, 6u);
+            const uint32_t v_addr = ctx->api->ir_add_value(ctx->ir, BINE_SHADER_TYPE_B32, 0u,
+                                                           BINE_IR_VALUE_CONST_U32, 0u, 0u);
+
+            BineShaderMemInfo mem{};
+            mem.kind = BINE_IR_MEM_BUFFER_ATOMIC;
+            mem.space = BINE_IR_MEM_SPACE_BUFFER;
+            mem.access = BINE_IR_MEM_ACCESS_ATOMIC;
+            mem.atomic_op = BINE_SHADER_ATOMIC_ADD;
+            mem.words = 1u;
+            mem.data_words = 1u;
+            mem.size = 4u;
+            mem.address_arg = 0u;
+            mem.address_words = 1u;
+            mem.data_arg = 1u;
+            mem.exec_arg = BINE_SHADER_NO_ARG;
+            mem.index_arg = BINE_SHADER_NO_ARG;
+            mem.offset_arg = BINE_SHADER_NO_ARG;
+            mem.soffset_arg = BINE_SHADER_NO_ARG;
+            mem.resource_arg = BINE_SHADER_NO_ARG;
+            mem.sampler_arg = BINE_SHADER_NO_ARG;
+            mem.group = BINE_SHADER_NO_BLOCK;
+            mem.flags = BINE_IR_MEM_OFFEN;
+            mem.resource_slot_plus1 = 1u;
+            const uint32_t mem_idx = ctx->api->ir_add_mem(ctx->ir, &mem, "atomic_add");
+            const uint32_t atomic_args[2]{v_addr, v_data};
+            ctx->api->ir_add_inst(ctx->ir, 0u, BINE_IR_OP_BUFFER_ATOMIC, BINE_SHADER_TYPE_B32, 0u,
+                                  atomic_args, 2u, mem_idx, 0u, 8u);
+
+            if (out_resources != nullptr && max_resources >= 1u && out_resource_count != nullptr) {
+                bine_shader_resource_desc_init(&out_resources[0]);
+                out_resources[0].slot = 0u;
+                out_resources[0].kind = BINE_SHADER_RESOURCE_STORAGE_BUF;
+                out_resources[0].usage_mask = BINE_SHADER_USAGE_ATOMIC;
+                bine_shader_resource_desc_set_binding(&out_resources[0], 0u, 0u);
+                *out_resource_count = 1u;
+            }
+            return 1;
+        };
+
+        BineShaderFrontendVtable vt{};
+        bine_shader_frontend_vtable_init(&vt);
+        vt.frontend_name = "builtin-minimal-synth";
+        vt.get_register_model = get_reg_model;
+        vt.describe_stage = describe_stage;
+        vt.translate_to_ir = translate_to_ir;
+
+        const uint8_t synth_code[16]{};
+        BineShaderStageDesc stage_desc{};
+        bine_shader_stage_desc_init(&stage_desc);
+        Expect(vt.describe_stage(synth_code, sizeof(synth_code), BINE_SHADER_STAGE_COMPUTE,
+                                 &stage_desc) != 0,
+               "builtin minimal describe_stage");
+
+        BineShaderStageInterface stage_iface{};
+        bine_shader_stage_interface_init(&stage_iface);
+        stage_iface.stage = stage_desc.stage;
+        stage_iface.subgroup_size = stage_desc.wave_size;
+        stage_iface.local_size[0] = stage_desc.workgroup_size[0];
+        stage_iface.local_size[1] = stage_desc.workgroup_size[1];
+        stage_iface.local_size[2] = stage_desc.workgroup_size[2];
+
+        BineSpirvEmitOptions emit_opts{};
+        emit_opts.struct_size = uint32_t(sizeof(emit_opts));
+        emit_opts.abi_version = BINE_SHADER_FRONTEND_ABI_VERSION;
+        emit_opts.subgroup_size = stage_desc.wave_size;
+
+        std::vector<u32> words;
+        auto sink = [](void* ctx, const uint32_t* w, uint32_t count) {
+            auto* out = static_cast<std::vector<u32>*>(ctx);
+            out->assign(w, w + count);
+        };
+        char reason[128]{};
+        char detail[256]{};
+        const int ok = bine_shader_core_compile_with_frontend(
+            api, &vt, synth_code, sizeof(synth_code), BINE_SHADER_STAGE_COMPUTE, &stage_iface,
+            &emit_opts, sink, &words, reason, sizeof(reason), detail, sizeof(detail));
+        Expect(ok != 0, std::string("builtin minimal compile failed: ") + reason + " " + detail);
+        if (ok != 0) {
+            ValidateSpirv(words, "BuiltinShaderFrontendMinimal");
         }
     }
 #endif
