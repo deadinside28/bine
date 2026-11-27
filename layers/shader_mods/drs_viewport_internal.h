@@ -123,6 +123,18 @@ struct StageDescriptorMappings {
 #endif
 };
 
+enum class PushAddressMappingKind : uint8_t {
+    kPushAddress = 0,
+    kIndirectAddress = 1,
+};
+
+struct PushAddressUboBinding {
+    uint32_t set = 0;
+    uint32_t binding = 0;
+    uint32_t push_offset = 0;
+    PushAddressMappingKind kind = PushAddressMappingKind::kPushAddress;
+};
+
 struct GraphicsPipelineRecord {
     VkDevice device = VK_NULL_HANDLE;
     VkPipeline original = VK_NULL_HANDLE;
@@ -137,6 +149,7 @@ struct GraphicsPipelineRecord {
     std::vector<std::shared_ptr<const std::vector<uint32_t>>> stage_code;
     std::vector<bool> stage_has_code;
     std::vector<StageDescriptorMappings> stage_mappings;
+    std::vector<PushAddressUboBinding> push_address_ubos;
     std::unordered_map<DrsBindingMask, VkPipeline, DrsBindingMaskHash> scaled_variants;
     std::unordered_map<DrsBindingMask, VkPipeline, DrsBindingMaskHash> unscaled_variants;
     VkPipeline heap_scaled_variant = VK_NULL_HANDLE;
@@ -190,6 +203,7 @@ struct ComputePipelineRecord {
     std::shared_ptr<const std::vector<uint32_t>> stage_code;
     bool has_stage_code = false;
     StageDescriptorMappings stage_mappings;
+    std::vector<PushAddressUboBinding> push_address_ubos;
     float scale_x = 1.0f;
     float scale_y = 1.0f;
     std::unordered_map<DrsBindingMask, VkPipeline, DrsBindingMaskHash> variants;
@@ -225,6 +239,7 @@ struct CommandState {
     bool in_drs_pass = false;
     bool pass_is_3d_scene = false;
     bool captured_pass_uniforms = false;
+    bool bound_pipe_has_push_ubos = false;
     bool had_pass_or_dispatch = false;
     bool upscaled_in_cmd = false;
     bool had_drs_scene = false;

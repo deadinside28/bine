@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -82,6 +83,19 @@ struct DeviceHeapState {
     float last_scale_y = 1.0f;
     bool last_active = false;
     uint32_t generation = 0;
+
+    // Buffer device address interval map for push-address UBO resolution.
+    struct BdaBufferInfo {
+        VkDeviceSize size = 0;
+        VkDeviceAddress address = 0;
+    };
+    struct BdaRangeEntry {
+        VkDeviceSize size = 0;
+        VkBuffer buffer = VK_NULL_HANDLE;
+    };
+    std::shared_mutex bda_mutex;
+    std::unordered_map<VkBuffer, BdaBufferInfo> bda_buffers;
+    std::map<VkDeviceAddress, BdaRangeEntry> bda_ranges;
 };
 
 struct CommandHeapState {
@@ -861,6 +875,146 @@ bool IsUpscaledSource(VkDevice device, VkImage image) {
     }
     std::scoped_lock dev_guard{dev->mutex};
     return dev->upscaled_sources.count(image) > 0 && dev->drs_targets.count(image) > 0;
+}
+
+void NoteBuffer(VkDevice device, VkBuffer buffer, VkDeviceSize size) {
+    GlobalHeapState& gs = State();
+    if (device == VK_NULL_HANDLE || buffer == VK_NULL_HANDLE || size == 0 ||
+        !gs.any_device.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::shared_lock gs_guard{gs.mutex};
+    const auto dit = gs.devices.find(device);
+    if (dit == gs.devices.end()) {
+        return;
+    }
+    DeviceHeapState& dhs = *dit->second;
+    std::unique_lock bda_guard{dhs.bda_mutex};
+    dhs.bda_buffers[buffer].size = size;
+}
+
+void ForgetBuffer(VkDevice device, VkBuffer buffer) {
+    GlobalHeapState& gs = State();
+    if (device == VK_NULL_HANDLE || buffer == VK_NULL_HANDLE ||
+        !gs.any_device.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::shared_lock gs_guard{gs.mutex};
+    const auto dit = gs.devices.find(device);
+    if (dit == gs.devices.end()) {
+        return;
+    }
+    DeviceHeapState& dhs = *dit->second;
+    std::unique_lock bda_guard{dhs.bda_mutex};
+    const auto it = dhs.bda_buffers.find(buffer);
+    if (it != dhs.bda_buffers.end()) {
+        if (it->second.address != 0) {
+            const auto rit = dhs.bda_ranges.find(it->second.address);
+            if (rit != dhs.bda_ranges.end() && rit->second.buffer == buffer) {
+                dhs.bda_ranges.erase(rit);
+            }
+        }
+        dhs.bda_buffers.erase(it);
+    }
+}
+
+void NoteBufferAddress(VkDevice device, VkBuffer buffer, VkDeviceAddress address) {
+    GlobalHeapState& gs = State();
+    if (device == VK_NULL_HANDLE || buffer == VK_NULL_HANDLE || address == 0 ||
+        !gs.any_device.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::shared_lock gs_guard{gs.mutex};
+    const auto dit = gs.devices.find(device);
+    if (dit == gs.devices.end()) {
+        return;
+    }
+    DeviceHeapState& dhs = *dit->second;
+    std::unique_lock bda_guard{dhs.bda_mutex};
+    const auto it = dhs.bda_buffers.find(buffer);
+    if (it == dhs.bda_buffers.end() || it->second.size == 0) {
+        return;
+    }
+    if (it->second.address == address) {
+        return;
+    }
+    if (it->second.address != 0) {
+        const auto rit = dhs.bda_ranges.find(it->second.address);
+        if (rit != dhs.bda_ranges.end() && rit->second.buffer == buffer) {
+            dhs.bda_ranges.erase(rit);
+        }
+    }
+    it->second.address = address;
+    dhs.bda_ranges[address] = DeviceHeapState::BdaRangeEntry{it->second.size, buffer};
+}
+
+void ResolveBufferAddresses(VkDevice device, const uint64_t* addresses, size_t count,
+                            ResolvedBufferAddress* out) {
+    if (out == nullptr || count == 0) {
+        return;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        out[i] = ResolvedBufferAddress{};
+    }
+    GlobalHeapState& gs = State();
+    if (device == VK_NULL_HANDLE || addresses == nullptr ||
+        !gs.any_device.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::shared_lock gs_guard{gs.mutex};
+    const auto dit = gs.devices.find(device);
+    if (dit == gs.devices.end()) {
+        return;
+    }
+    DeviceHeapState& dhs = *dit->second;
+    std::shared_lock bda_guard{dhs.bda_mutex};
+    if (dhs.bda_ranges.empty()) {
+        return;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        const uint64_t addr = addresses[i];
+        if (addr == 0) {
+            continue;
+        }
+        auto it = dhs.bda_ranges.upper_bound(addr);
+        if (it == dhs.bda_ranges.begin()) {
+            continue;
+        }
+        --it;
+        const VkDeviceSize offset = addr - it->first;
+        if (it->second.size == 0 || offset >= it->second.size) {
+            continue;
+        }
+        out[i] = ResolvedBufferAddress{it->second.buffer, offset, it->second.size};
+    }
+}
+
+void ReadPushAddresses(VkCommandBuffer cmd, const uint32_t* push_offsets, size_t count,
+                       uint64_t* out_addresses) {
+    if (out_addresses == nullptr || count == 0) {
+        return;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        out_addresses[i] = 0;
+    }
+    GlobalHeapState& gs = State();
+    if (cmd == VK_NULL_HANDLE || push_offsets == nullptr ||
+        !gs.any_device.load(std::memory_order_acquire)) {
+        return;
+    }
+    HeapCmdShard& shard = CmdShardFor(gs, cmd);
+    std::scoped_lock guard{shard.mutex};
+    const auto it = shard.commands.find(cmd);
+    if (it == shard.commands.end() || !it->second.has_push_data) {
+        return;
+    }
+    const std::vector<uint8_t>& data = it->second.push_data;
+    for (size_t i = 0; i < count; ++i) {
+        const uint32_t off = push_offsets[i];
+        if (off <= data.size() && data.size() - off >= sizeof(uint64_t)) {
+            std::memcpy(&out_addresses[i], data.data() + off, sizeof(uint64_t));
+        }
+    }
 }
 
 } // namespace BineShaderMods::DrsHeap

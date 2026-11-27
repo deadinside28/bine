@@ -10,6 +10,7 @@
 #include "overlay_render.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -834,6 +835,7 @@ void AfterBeginRenderPass(VkCommandBuffer cmd) {
                 cs->bound_pipe_skip_non_drs =
                     pit->second.is_depth_only || pit->second.is_shadow;
                 cs->bound_pipe_has_sampled_images = pit->second.has_sampled_image_bindings;
+                cs->bound_pipe_has_push_ubos = !pit->second.push_address_ubos.empty();
                 cs->bound_pipe_is_ui = pit->second.is_ui;
                 cs->bound_pipe_fs_hash = pit->second.fs_hash;
                 if (heap_mode && pit->second.is_descriptor_heap) {
@@ -868,6 +870,7 @@ void AfterBeginRenderPass(VkCommandBuffer cmd) {
                     SyncBoundPipelineDiag(*cs, nullptr);
                 }
                 cs->bound_pipe_is_ui = false;
+                cs->bound_pipe_has_push_ubos = false;
                 cs->bound_pipe_fs_hash = 0;
                 cs->vp_sc_dirty = true;
             }
@@ -1058,6 +1061,7 @@ VkPipeline OnBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipe
                 cs->bound_pipe_skip_non_drs =
                     pit->second.is_depth_only || pit->second.is_shadow;
                 cs->bound_pipe_has_sampled_images = pit->second.has_sampled_image_bindings;
+                cs->bound_pipe_has_push_ubos = !pit->second.push_address_ubos.empty();
                 cs->bound_pipe_is_ui = pit->second.is_ui;
                 cs->bound_pipe_fs_hash = pit->second.fs_hash;
                 if (cs->device == VK_NULL_HANDLE) {
@@ -1092,7 +1096,9 @@ VkPipeline OnBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipe
                 cs->vp_sc_dirty = true;
                 cs->bound_pipe_skip_non_drs = false;
                 cs->bound_pipe_has_sampled_images = true;
+                cs->bound_pipe_has_push_ubos = false;
                 cs->bound_pipe_is_ui = false;
+                cs->bound_pipe_has_push_ubos = false;
                 cs->bound_pipe_fs_hash = 0;
                 cs->active_hw_graphics = pipeline;
                 return pipeline;
@@ -1501,7 +1507,11 @@ void BeforeDraw(VkCommandBuffer cmd) {
         return;
     }
     DrsProfile::Scope prof_scope{DrsProfile::kDraw};
+    constexpr size_t kMaxPassUniforms = 32;
     bool need_uniforms = false;
+    bool need_heap_uniforms = false;
+    VkDevice heap_uniform_dev = VK_NULL_HANDLE;
+    VkPipeline heap_uniform_pipe = VK_NULL_HANDLE;
     bool need_sampled = false;
     bool apply_vp_sc = false;
     bool need_fullres_check = false;
@@ -1872,6 +1882,12 @@ void BeforeDraw(VkCommandBuffer cmd) {
                                cs->mask_cache_pipeline != cs->bound_graphics ||
                                cs->mask_cache_generation != cs->descriptor_generation;
             }
+        } else if (heap_mode && cs->bound_graphics != VK_NULL_HANDLE &&
+                   cs->in_drs_pass && cs->pass_is_3d_scene && !cs->captured_pass_uniforms &&
+                   cs->bound_pipe_has_push_ubos) {
+            need_heap_uniforms = true;
+            heap_uniform_dev = cs->device;
+            heap_uniform_pipe = cs->bound_graphics;
         }
         if (need_sampled) {
             sampled.swap(cs->scratch_sampled);
@@ -1881,7 +1897,7 @@ void BeforeDraw(VkCommandBuffer cmd) {
             mask.keys.swap(cs->scratch_mask.keys);
             mask.keys.clear();
         }
-        if (need_uniforms) {
+        if (need_uniforms || need_heap_uniforms) {
             bound_uniforms.swap(cs->scratch_uniforms);
             bound_uniforms.clear();
         }
@@ -1904,7 +1920,7 @@ void BeforeDraw(VkCommandBuffer cmd) {
         CheckDrsDrawSamplesFullres(cmd);
     }
 
-    if (!need_uniforms && !need_sampled) {
+    if (!need_uniforms && !need_sampled && !need_heap_uniforms) {
         if (apply_vp_sc) {
             ApplyActiveViewportScissor(cmd);
         }
@@ -1912,15 +1928,58 @@ void BeforeDraw(VkCommandBuffer cmd) {
     }
 
     DrsProfile::Scope prof_slow{DrsProfile::kDrawSlow};
-    Frames::QueryBoundResources(cmd, false, need_sampled ? &sampled : nullptr,
-                                need_sampled ? &dummy_storage : nullptr,
-                                need_uniforms ? &bound_uniforms : nullptr, nullptr, nullptr);
+    if (need_uniforms || need_sampled) {
+        Frames::QueryBoundResources(cmd, false, need_sampled ? &sampled : nullptr,
+                                    need_sampled ? &dummy_storage : nullptr,
+                                    need_uniforms ? &bound_uniforms : nullptr, nullptr, nullptr);
+    }
+    if (need_heap_uniforms) {
+        std::vector<PushAddressUboBinding> push_ubos;
+        {
+            GlobalState& state = State();
+            std::shared_lock read_guard{state.mutex};
+            const auto pit = state.graphics_pipelines.find(heap_uniform_pipe);
+            if (pit != state.graphics_pipelines.end()) {
+                for (const PushAddressUboBinding& u : pit->second.push_address_ubos) {
+                    if (u.kind == PushAddressMappingKind::kPushAddress) {
+                        push_ubos.push_back(u);
+                        if (push_ubos.size() >= kMaxPassUniforms) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (!push_ubos.empty()) {
+            std::array<uint32_t, kMaxPassUniforms> offsets{};
+            std::array<uint64_t, kMaxPassUniforms> addrs{};
+            std::array<DrsHeap::ResolvedBufferAddress, kMaxPassUniforms> resolved{};
+            const size_t n = push_ubos.size();
+            for (size_t i = 0; i < n; ++i) {
+                offsets[i] = push_ubos[i].push_offset;
+            }
+            DrsHeap::ReadPushAddresses(cmd, offsets.data(), n, addrs.data());
+            DrsHeap::ResolveBufferAddresses(heap_uniform_dev, addrs.data(), n, resolved.data());
+            for (size_t i = 0; i < n; ++i) {
+                if (resolved[i].buffer == VK_NULL_HANDLE ||
+                    resolved[i].offset >= resolved[i].buffer_size) {
+                    continue;
+                }
+                const VkDeviceSize remaining = resolved[i].buffer_size - resolved[i].offset;
+                const VkDeviceSize range = std::min<VkDeviceSize>(remaining, 65536ull);
+                bound_uniforms.push_back(Frames::FrameUniform{
+                    push_ubos[i].set, push_ubos[i].binding, resolved[i].buffer,
+                    resolved[i].offset, range, false});
+            }
+        }
+    }
     VkPipeline rebind = VK_NULL_HANDLE;
     VkPipeline mask_pipeline = VK_NULL_HANDLE;
     bool mask_scaled_viewport = false;
     float pass_scale_x = 0.0f;
     float pass_scale_y = 0.0f;
-    const bool need_write_device_uniforms = need_uniforms && !bound_uniforms.empty();
+    const bool need_write_device_uniforms =
+        (need_uniforms || need_heap_uniforms) && !bound_uniforms.empty();
     {
         GlobalState& state = State();
         std::unique_lock<std::shared_mutex> write_guard;
@@ -1934,10 +1993,15 @@ void BeforeDraw(VkCommandBuffer cmd) {
         CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false);
         if (cs != nullptr) {
             if (cs->in_drs_pass && cs->pass_is_3d_scene) {
-                cs->captured_pass_uniforms = true;
+                if (!need_heap_uniforms || !bound_uniforms.empty()) {
+                    cs->captured_pass_uniforms = true;
+                }
                 if (!bound_uniforms.empty()) {
                     if (cs->current_pass_uniforms.empty()) {
                         cs->current_pass_uniforms = bound_uniforms;
+                        if (cs->current_pass_uniforms.size() > kMaxPassUniforms) {
+                            cs->current_pass_uniforms.resize(kMaxPassUniforms);
+                        }
                     } else {
                         for (const Frames::FrameUniform& u : bound_uniforms) {
                             bool replaced = false;
@@ -1948,7 +2012,7 @@ void BeforeDraw(VkCommandBuffer cmd) {
                                     break;
                                 }
                             }
-                            if (!replaced) {
+                            if (!replaced && cs->current_pass_uniforms.size() < kMaxPassUniforms) {
                                 cs->current_pass_uniforms.push_back(u);
                             }
                         }
@@ -2074,7 +2138,7 @@ void BeforeDraw(VkCommandBuffer cmd) {
                 cs->scratch_sampled.swap(sampled);
                 cs->scratch_storage.swap(dummy_storage);
             }
-            if (need_uniforms) {
+            if (need_uniforms || need_heap_uniforms) {
                 bound_uniforms.clear();
                 cs->scratch_uniforms.swap(bound_uniforms);
             }
