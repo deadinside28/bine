@@ -93,6 +93,33 @@ enum ImageMod : u32 {
     ImageModOffset = 1u << 7,
 };
 
+enum class ImageQueryOp : u8 {
+    None = 0,
+    ResInfo,
+    Lod,
+    OrderedCount,
+};
+
+enum class AtomicOp : u8 {
+    None = 0,
+    Add,
+    Sub,
+    Swap,
+    CmpSwap,
+    SMin,
+    UMin,
+    SMax,
+    UMax,
+    And,
+    Or,
+    Xor,
+    Inc,
+    Dec,
+    FMin,
+    FMax,
+    FAdd,
+};
+
 [[nodiscard]] constexpr u32 ImageModBit(ImageMod mod) noexcept {
     return u32(mod);
 }
@@ -137,6 +164,9 @@ struct MemInfo {
     u32 image_mods = 0;  ///< Ir::ImageMod bit set
     u32 platform_flags = 0; ///< Optional frontend-specific payload
     u8 dmask = 0;
+    AtomicOp atomic_op = AtomicOp::None;
+    ImageQueryOp image_query_op = ImageQueryOp::None;
+    bool return_old = false;
     u16 name = 0; ///< index into Program::mem_names
 };
 

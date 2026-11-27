@@ -383,8 +383,8 @@ bool Builder::MemorySupported(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         if (subgroup_size_ == 32 && stage_ == Core::ShaderStage::Fragment) {
             return Fail("wave32_fragment_gds", "helper invocation cannot carry the counter update");
         }
-        if (name == "DS_ORDERED_COUNT") {
-            return Fail("gds_counter", "DS_ORDERED_COUNT");
+        if (mem.image_query_op == Ir::ImageQueryOp::OrderedCount) {
+            return Fail("gds_counter", std::string(name));
         }
         if (mem.address_arg == Ir::NoArg || mem.exec_arg == Ir::NoArg) {
             return Fail("gds_counter", std::string(name) + " missing address or EXEC");
@@ -403,8 +403,8 @@ bool Builder::MemorySupported(const Ir::Inst& inst, const Ir::MemInfo& mem) {
             mem.name < program_.mem_names.size()
                 ? std::string_view(program_.mem_names[mem.name])
                 : std::string_view("?");
-        const bool resinfo = name.starts_with("IMAGE_GET_RESINFO");
-        const bool get_lod = name.starts_with("IMAGE_GET_LOD");
+        const bool resinfo = mem.image_query_op == Ir::ImageQueryOp::ResInfo;
+        const bool get_lod = mem.image_query_op == Ir::ImageQueryOp::Lod;
         if (!resinfo && !get_lod) {
             return Fail("image_query", std::string(name));
         }
