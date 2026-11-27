@@ -1461,6 +1461,7 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
             cs.vp_sc_dirty = true;
             ++cs.descriptor_generation;
             cs.mask_cache_valid = false;
+            ResetPassDiagCounters(cs);
             return;
         }
         if (inputs.swapchain_hit) {
@@ -1603,6 +1604,7 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
         cs.current_pass_draws = 0;
         cs.trace_samples_in_pass = 0;
         cs.passive_checks_in_pass = 0;
+        ResetPassDiagCounters(cs);
         cs.current_pass_is_mrt = inputs.color_targets.size() > 1;
         cs.current_pass_uniforms.clear();
         cs.current_pass_attachments.clear();
@@ -2161,7 +2163,24 @@ void SyncHeapTableLocked(const GlobalState& state, VkDevice device, const Device
     DrsHeap::NoteDrsRenderTargets(device, ds.drs_scaled_images, sx, sy);
 }
 
-void EndPassCommonLocked(CommandState& cs) {
+void ResetPassDiagCounters(CommandState& cs) {
+    cs.pass_diag.draws = 0;
+    cs.pass_diag.depth_test_off = 0;
+    cs.pass_diag.depth_write_off = 0;
+    cs.pass_diag.blend0_on = 0;
+    cs.pass_diag.ui_draws = 0;
+    cs.pass_diag.first_ui_draw_idx = UINT32_MAX;
+    cs.pass_diag.first_ui_vs_hash = 0;
+    cs.pass_diag.first_ui_fs_hash = 0;
+    cs.pass_diag.first_ui_cat_id = 0;
+    cs.pass_diag.last_counted_pipeline = VK_NULL_HANDLE;
+    cs.pass_diag.seen_pipelines.clear();
+}
+
+void EndPassCommonLocked(VkCommandBuffer cmd, CommandState& cs) {
+    if (TraceEnabled() && cs.in_pass) {
+        TracePassEnd(cmd, cs);
+    }
     if (cs.in_drs_pass && cs.pass_is_3d_scene && !cs.current_pass_uniforms.empty()) {
         const bool better_pass =
             cs.last_scene_uniforms.empty() ||
@@ -2183,6 +2202,7 @@ void EndPassCommonLocked(CommandState& cs) {
     cs.current_pass_uniforms.clear();
     cs.current_pass_draws = 0;
     cs.current_pass_is_mrt = false;
+    ResetPassDiagCounters(cs);
     cs.has_samplable_drs_images = !cs.drs_scaled_images.empty() || cs.ds_had_drs_scene_cached;
     ++cs.descriptor_generation;
     cs.mask_cache_valid = false;

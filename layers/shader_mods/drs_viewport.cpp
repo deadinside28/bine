@@ -171,6 +171,58 @@ void UpdateSceneColorExtentCountLocked(GlobalState& state, const ImageExtent& ex
     }
 }
 
+void SyncBoundPipelineDiag(CommandState& cs, const GraphicsPipelineRecord* rec) {
+    auto& pd = cs.pass_diag;
+    if (rec != nullptr) {
+        pd.pipe_depth_test_off = rec->depth_test_off;
+        pd.pipe_depth_write_off = rec->depth_write_off;
+        pd.pipe_blend0_on = rec->blend0_on;
+        pd.pipe_is_ui = rec->is_ui;
+        pd.pipe_vs_hash = rec->vs_hash;
+        pd.pipe_fs_hash = rec->fs_hash;
+        pd.pipe_cat_id = rec->catalog_id;
+    } else {
+        pd.pipe_depth_test_off = false;
+        pd.pipe_depth_write_off = false;
+        pd.pipe_blend0_on = false;
+        pd.pipe_is_ui = false;
+        pd.pipe_vs_hash = 0;
+        pd.pipe_fs_hash = 0;
+        pd.pipe_cat_id = 0;
+    }
+}
+
+void RecordPassDrawDiag(CommandState& cs) {
+    auto& pd = cs.pass_diag;
+    const uint32_t draw_idx = pd.draws++;
+    if (pd.pipe_depth_test_off) {
+        ++pd.depth_test_off;
+    }
+    if (pd.pipe_depth_write_off) {
+        ++pd.depth_write_off;
+    }
+    if (pd.pipe_blend0_on) {
+        ++pd.blend0_on;
+    }
+    if (pd.pipe_is_ui) {
+        ++pd.ui_draws;
+    }
+    if (cs.bound_graphics != VK_NULL_HANDLE && cs.bound_graphics != pd.last_counted_pipeline) {
+        pd.last_counted_pipeline = cs.bound_graphics;
+        if (std::find(pd.seen_pipelines.begin(), pd.seen_pipelines.end(), cs.bound_graphics) ==
+            pd.seen_pipelines.end()) {
+            pd.seen_pipelines.push_back(cs.bound_graphics);
+        }
+    }
+    if (pd.first_ui_draw_idx == UINT32_MAX &&
+        (pd.pipe_is_ui || (pd.pipe_depth_test_off && pd.pipe_blend0_on))) {
+        pd.first_ui_draw_idx = draw_idx;
+        pd.first_ui_vs_hash = pd.pipe_vs_hash;
+        pd.first_ui_fs_hash = pd.pipe_fs_hash;
+        pd.first_ui_cat_id = pd.pipe_cat_id;
+    }
+}
+
 } // namespace
 
 void NoteImage(VkDevice device, VkImage image, const VkImageCreateInfo* info) {
@@ -745,6 +797,9 @@ void AfterBeginRenderPass(VkCommandBuffer cmd) {
             cs->graphics_bound_outside_pass = false;
             const auto pit = state.graphics_pipelines.find(cs->bound_graphics);
             if (pit != state.graphics_pipelines.end()) {
+                if (TraceEnabled()) {
+                    SyncBoundPipelineDiag(*cs, &pit->second);
+                }
                 const bool has_dyn_vp = pit->second.has_dynamic_viewport ||
                                         pit->second.has_dynamic_viewport_with_count;
                 const bool has_dyn_sc = pit->second.has_dynamic_scissor ||
@@ -783,6 +838,9 @@ void AfterBeginRenderPass(VkCommandBuffer cmd) {
                     }
                 }
             } else {
+                if (TraceEnabled()) {
+                    SyncBoundPipelineDiag(*cs, nullptr);
+                }
                 cs->vp_sc_dirty = true;
             }
         }
@@ -831,7 +889,7 @@ void EndRenderPass(VkCommandBuffer cmd) {
         if (cs != nullptr) {
             rp_handle = cs->current_render_pass;
             fb_handle = cs->current_framebuffer;
-            EndPassCommonLocked(*cs);
+            EndPassCommonLocked(cmd, *cs);
             cs->current_render_pass = VK_NULL_HANDLE;
             cs->current_framebuffer = VK_NULL_HANDLE;
         }
@@ -906,7 +964,7 @@ void EndRendering(VkCommandBuffer cmd) {
     std::unique_lock<std::mutex> cmd_guard;
     CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false);
     if (cs != nullptr) {
-        EndPassCommonLocked(*cs);
+        EndPassCommonLocked(cmd, *cs);
     }
 }
 
@@ -930,6 +988,9 @@ VkPipeline OnBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipe
             cs->graphics_bound_outside_pass = !cs->in_pass;
             const auto pit = state.graphics_pipelines.find(pipeline);
             if (pit != state.graphics_pipelines.end()) {
+                if (TraceEnabled()) {
+                    SyncBoundPipelineDiag(*cs, &pit->second);
+                }
                 const bool has_dyn_vp = pit->second.has_dynamic_viewport ||
                                         pit->second.has_dynamic_viewport_with_count;
                 const bool has_dyn_sc = pit->second.has_dynamic_scissor ||
@@ -966,6 +1027,9 @@ VkPipeline OnBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipe
                     return pipeline;
                 }
             } else {
+                if (TraceEnabled()) {
+                    SyncBoundPipelineDiag(*cs, nullptr);
+                }
                 cs->vp_sc_dirty = true;
                 cs->bound_pipe_skip_non_drs = false;
                 cs->bound_pipe_has_sampled_images = true;
@@ -1390,6 +1454,9 @@ void BeforeDraw(VkCommandBuffer cmd) {
         CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false);
         if (cs == nullptr) {
             return;
+        }
+        if (TraceEnabled() && cs->in_pass) {
+            RecordPassDrawDiag(*cs);
         }
         const bool heap_mode = DrsHeap::HeapMode(cs->device);
         if (Verdict::Vetoed(cs->device)) {
@@ -2312,6 +2379,7 @@ void OnPresent(VkDevice device) {
             }
         }
     }
+    PollTraceDump(presented_frame);
     bool vetoed = false;
     uint32_t veto_remaining = 0;
     const char* veto_reason = nullptr;
