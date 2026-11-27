@@ -60,6 +60,7 @@ struct FrameResources {
     Image motion;
     Image reactive;
     Image history[2];
+    Image prev_depth[2];
     bool first_use = true;
     bool history_valid = false;
     uint32_t render_width = 0;
@@ -69,6 +70,11 @@ struct FrameResources {
     VkFormat color_format = VK_FORMAT_UNDEFINED;
     VkFormat depth_format = VK_FORMAT_UNDEFINED;
     VkFormat output_format = VK_FORMAT_UNDEFINED;
+};
+
+struct RetiredFrame {
+    std::unique_ptr<FrameResources> resources;
+    uint64_t retire_frame = 0;
 };
 
 struct CameraBuffer {
@@ -109,7 +115,7 @@ struct State {
     VkDescriptorSet temporal_sets[kFramesInFlight]{};
     CameraBuffer cameras[kFramesInFlight]{};
     std::unique_ptr<FrameResources> frame;
-    std::vector<std::unique_ptr<FrameResources>> retired;
+    std::vector<RetiredFrame> retired;
     uint64_t frame_index = 0;
     bool initialized = false;
     bool failed = false;
@@ -321,6 +327,8 @@ void DestroyFrame(State* state, FrameResources* frame) {
     DestroyImage(state, &frame->reactive);
     DestroyImage(state, &frame->history[0]);
     DestroyImage(state, &frame->history[1]);
+    DestroyImage(state, &frame->prev_depth[0]);
+    DestroyImage(state, &frame->prev_depth[1]);
 }
 
 std::unique_ptr<FrameResources> CreateFrame(State* state, uint32_t render_width,
@@ -345,7 +353,11 @@ std::unique_ptr<FrameResources> CreateFrame(State* state, uint32_t render_width,
         !CreateImage(state, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT,
                      display_width, display_height, storage, &frame->history[0]) ||
         !CreateImage(state, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT,
-                     display_width, display_height, storage, &frame->history[1])) {
+                     display_width, display_height, storage, &frame->history[1]) ||
+        !CreateImage(state, VK_FORMAT_R32_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, render_width,
+                     render_height, storage, &frame->prev_depth[0]) ||
+        !CreateImage(state, VK_FORMAT_R32_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, render_width,
+                     render_height, storage, &frame->prev_depth[1])) {
         DestroyFrame(state, frame.get());
         return nullptr;
     }
@@ -558,15 +570,16 @@ bool CreateDescriptors(State* state) {
         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
     };
-    const VkDescriptorType temporal_types[7] = {
+    const VkDescriptorType temporal_types[9] = {
         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
     };
     if (!CreateDescriptorLayout(state, 3, camera_types, &state->camera_layout) ||
         !CreateDescriptorLayout(state, 3, reactive_types, &state->reactive_layout) ||
-        !CreateDescriptorLayout(state, 7, temporal_types, &state->temporal_layout) ||
+        !CreateDescriptorLayout(state, 9, temporal_types, &state->temporal_layout) ||
         !CreateDescriptorPool(state)) {
         return false;
     }
@@ -813,6 +826,7 @@ bool UpdateReactiveSet(State* state, uint32_t slot, const BineFrameImage& color,
 bool UpdateTemporalSet(State* state, uint32_t slot, const BineFrameImage& color,
                        const BineFrameImage& depth, VkImageView motion_view,
                        VkImageView reactive_view, Image* history_read, Image* history_write,
+                       Image* prev_depth_read, Image* prev_depth_write,
                        const BineFrameImage& output) {
     const VkDescriptorImageInfo color_info{state->sampler_linear, color.view,
                                            VK_IMAGE_LAYOUT_GENERAL};
@@ -828,21 +842,26 @@ bool UpdateTemporalSet(State* state, uint32_t slot, const BineFrameImage& color,
                                             VK_IMAGE_LAYOUT_GENERAL};
     const VkDescriptorImageInfo history_write_info{VK_NULL_HANDLE, history_write->view,
                                                    VK_IMAGE_LAYOUT_GENERAL};
-    VkWriteDescriptorSet writes[7]{};
-    const VkDescriptorImageInfo* infos[7] = {&color_info,     &depth_info,       &motion_info,
-                                             &reactive_info,  &history_info,     &output_info,
-                                             &history_write_info};
-    for (uint32_t i = 0; i < 7; ++i) {
+    const VkDescriptorImageInfo prev_depth_read_info{state->sampler_nearest, prev_depth_read->view,
+                                                     VK_IMAGE_LAYOUT_GENERAL};
+    const VkDescriptorImageInfo prev_depth_write_info{VK_NULL_HANDLE, prev_depth_write->view,
+                                                      VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet writes[9]{};
+    const VkDescriptorImageInfo* infos[9] = {
+        &color_info,   &depth_info,         &motion_info,
+        &reactive_info, &history_info,      &output_info,
+        &history_write_info, &prev_depth_read_info, &prev_depth_write_info};
+    for (uint32_t i = 0; i < 9; ++i) {
         writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[i].dstSet = state->temporal_sets[slot];
         writes[i].dstBinding = i;
         writes[i].descriptorCount = 1;
         writes[i].descriptorType =
-            i < 5 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
-                  : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            (i < 5 || i == 7) ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                              : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
         writes[i].pImageInfo = infos[i];
     }
-    state->update_descriptor_sets(state->device, 7, writes, 0, nullptr);
+    state->update_descriptor_sets(state->device, 9, writes, 0, nullptr);
     return true;
 }
 
@@ -851,12 +870,28 @@ struct Push {
     float p1[4];
     float p2[4];
     // x/y: motion-vector scale to texels (mv_scale, times the render extent for UV-space
-    // vectors); z/w: unused.
+    // vectors); z/w: previous frame jitter in render pixels.
     float p3[4];
     // x/y: output-region origin; z/w: output-region extent. The whole output when the contract
     // has no BINE_FRAME_FLAG_OUTPUT_REGION.
     float p4[4];
 };
+
+void CollectRetiredFrames(State* state) {
+    auto& retired = state->retired;
+    size_t write = 0;
+    for (size_t i = 0; i < retired.size(); ++i) {
+        if (state->frame_index >= retired[i].retire_frame + kFramesInFlight + 4) {
+            DestroyFrame(state, retired[i].resources.get());
+        } else {
+            if (write != i) {
+                retired[write] = std::move(retired[i]);
+            }
+            ++write;
+        }
+    }
+    retired.resize(write);
+}
 
 bool EnsureFrame(State* state, uint32_t render_width, uint32_t render_height,
                  uint32_t display_width, uint32_t display_height, VkFormat color_format,
@@ -877,7 +912,7 @@ bool EnsureFrame(State* state, uint32_t render_width, uint32_t render_height,
     }
     if (state->frame != nullptr) {
         // A submitted frame may still read the old images; the SDK has no retirement fence.
-        state->retired.push_back(std::move(state->frame));
+        state->retired.push_back(RetiredFrame{std::move(state->frame), state->frame_index});
     }
     state->frame = std::move(created);
     return true;
@@ -966,8 +1001,8 @@ void Shutdown(void* /*user_ctx*/) {
             DestroyFrame(&state, state.frame.get());
             state.frame.reset();
         }
-        for (auto& frame : state.retired) {
-            DestroyFrame(&state, frame.get());
+        for (auto& entry : state.retired) {
+            DestroyFrame(&state, entry.resources.get());
         }
         state.retired.clear();
         for (CameraBuffer& camera : state.cameras) {
@@ -1077,6 +1112,7 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
     if (!Initialize(&state)) {
         return Fallback(state, "initialization failed");
     }
+    CollectRetiredFrames(&state);
     if (state.camera_pipeline == VK_NULL_HANDLE || state.reactive_pipeline == VK_NULL_HANDLE) {
         return Fallback(state, "missing a pipeline");
     }
@@ -1138,12 +1174,17 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
                     sizeof(inputs.inv_view_proj));
         std::memcpy(static_cast<unsigned char*>(state.cameras[slot].mapped) + 64,
                     inputs.prev_view_proj, sizeof(inputs.prev_view_proj));
+        const bool jitter_in_ndc = (inputs.flags & BINE_FRAME_DISPATCH_JITTER_IN_NDC) != 0u;
         float* camera_params =
             reinterpret_cast<float*>(static_cast<unsigned char*>(state.cameras[slot].mapped) + 128);
         camera_params[0] = static_cast<float>(render_width);
         camera_params[1] = static_cast<float>(render_height);
         camera_params[2] = (inputs.flags & BINE_FRAME_DISPATCH_REVERSED_Z) != 0u ? 1.0f : 0.0f;
         camera_params[3] = 0.0f;
+        camera_params[4] = jitter_in_ndc ? 0.0f : inputs.jitter_x;
+        camera_params[5] = jitter_in_ndc ? 0.0f : inputs.jitter_y;
+        camera_params[6] = jitter_in_ndc ? 0.0f : inputs.prev_jitter_x;
+        camera_params[7] = jitter_in_ndc ? 0.0f : inputs.prev_jitter_y;
         if (!use_game_motion) {
             const VkDescriptorImageInfo depth_info{state.sampler_nearest, depth->view,
                                                    VK_IMAGE_LAYOUT_GENERAL};
@@ -1246,7 +1287,8 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
             reactive_before == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_SHADER_READ_BIT,
             VK_ACCESS_SHADER_READ_BIT);
     }
-    for (Image* internal : {&frame.motion, &frame.reactive, &frame.history[0], &frame.history[1]}) {
+    for (Image* internal : {&frame.motion, &frame.reactive, &frame.history[0], &frame.history[1],
+                            &frame.prev_depth[0], &frame.prev_depth[1]}) {
         add(internal->image, VK_IMAGE_ASPECT_COLOR_BIT,
             frame.first_use ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL,
             VK_IMAGE_LAYOUT_GENERAL, frame.first_use ? 0 : VK_ACCESS_SHADER_WRITE_BIT,
@@ -1392,7 +1434,9 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
     const uint32_t write_index = static_cast<uint32_t>(state.frame_index % 2u);
     const uint32_t read_index = 1u - write_index;
     if (!UpdateTemporalSet(&state, slot, *color, *depth, motion->view, reactive->view,
-                           &frame.history[read_index], &frame.history[write_index], *output)) {
+                           &frame.history[read_index], &frame.history[write_index],
+                           &frame.prev_depth[read_index], &frame.prev_depth[write_index],
+                           *output)) {
         restore_game_layouts();
         return Fallback(state, "temporal descriptor update failed");
     }
@@ -1412,7 +1456,7 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
     if ((inputs.flags & BINE_FRAME_DISPATCH_CEL_SHADING_HINT) != 0u) {
         push.p2[0] += 8.0f;
     }
-    push.p2[1] = spatial_only ? 0.0f : 0.9f;
+    push.p2[1] = spatial_only ? 0.0f : 0.88f;
     // Pre-UI RCAS strength: BINE_UPSCALER_RCAS overrides (0 disables); otherwise use inputs.sharpness
     // if positive, or default to 0.35 when upscaling so 3D scenes stay crisp without touching UI.
     float rcas_strength = (render_width < output_width) ? 0.35f : 0.0f;
@@ -1435,6 +1479,8 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
         push.p3[0] *= static_cast<float>(render_width);
         push.p3[1] *= static_cast<float>(render_height);
     }
+    push.p3[2] = inputs.prev_jitter_x;
+    push.p3[3] = inputs.prev_jitter_y;
     push.p4[0] = static_cast<float>(output_x);
     push.p4[1] = static_cast<float>(output_y);
     push.p4[2] = static_cast<float>(output_width);

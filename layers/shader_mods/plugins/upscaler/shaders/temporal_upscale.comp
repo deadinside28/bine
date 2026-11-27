@@ -20,6 +20,8 @@ layout(set = 0, binding = 3) uniform sampler2D in_reactive;  // render-sized R8 
 layout(set = 0, binding = 4) uniform sampler2D in_history;   // display-sized previous result
 layout(set = 0, binding = 5, OUT_FORMAT) writeonly uniform image2D out_color;
 layout(set = 0, binding = 6, rgba16f) writeonly uniform image2D out_history;
+layout(set = 0, binding = 7) uniform sampler2D in_prev_depth;  // render-sized previous depth
+layout(set = 0, binding = 8, r32f) writeonly uniform image2D out_prev_depth;
 
 layout(push_constant) uniform Params {
     // x: display width, y: display height, z: render width, w: render height
@@ -30,11 +32,16 @@ layout(push_constant) uniform Params {
     // w: jitter offsets are in NDC (not render pixels)
     vec4 p2;
     // x/y: motion scale to texels (mv_scale, times the render extent for UV-space vectors)
+    // z/w: previous frame jitter in render pixels
     vec4 p3;
     // x/y: top-left of the covered output region (pillarbox/letterbox), z/w: its size.
     // The dispatch only covers the region; pixels outside keep the game's clear colour.
     vec4 p4;
 } pc;
+
+float Luminance(vec3 color) {
+    return dot(color, vec3(0.2126, 0.7152, 0.0722));
+}
 
 vec3 RgbToYCoCg(vec3 color) {
     return vec3(0.25 * color.r + 0.5 * color.g + 0.25 * color.b,
@@ -88,12 +95,62 @@ vec3 Reconstruct(vec2 uv) {
     return clamp(result, max(low - margin, vec3(0.0)), high + margin);
 }
 
-/// History validity: a depth mismatch means the pixel was occluded or the camera cut.
+/// History validity: relative depth mismatch catches disocclusions in both standard-Z and
+/// Reversed-Z across near and far distances.
 float DepthWeight(float current, float previous) {
     if ((int(pc.p2.x) & 2) == 0) {
         return 1.0;
     }
-    return abs(current - previous) < 0.1 ? 1.0 : 0.0;
+    const float rel_diff = abs(current - previous) / max(max(current, previous), 1e-4);
+    return 1.0 - smoothstep(0.05, 0.15, rel_diff);
+}
+
+/// 5-tap Catmull-Rom filter (FSR2 / UE4 TSR standard) to sample display-sized history without
+/// recursive bilinear blurring.
+vec3 SampleHistoryCatmullRom(vec2 uv, ivec2 full) {
+    const vec2 tex_size = vec2(full);
+    const vec2 sample_pos = uv * tex_size;
+    const vec2 tex_pos1 = floor(sample_pos - 0.5) + 0.5;
+    const vec2 f = sample_pos - tex_pos1;
+    const vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    const vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    const vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    const vec2 w3 = f * f * (-0.5 + 0.5 * f);
+    const vec2 w12 = w1 + w2;
+    const vec2 offset12 = w2 / max(w12, vec2(1e-5));
+    const vec2 tex_pos0 = (tex_pos1 - 1.0) / tex_size;
+    const vec2 tex_pos3 = (tex_pos1 + 2.0) / tex_size;
+    const vec2 tex_pos12 = (tex_pos1 + offset12) / tex_size;
+
+    vec3 result = vec3(0.0);
+    float total_weight = 0.0;
+    const float w_c10 = w12.x * w0.y;
+    const float w_c01 = w0.x * w12.y;
+    const float w_c11 = w12.x * w12.y;
+    const float w_c21 = w3.x * w12.y;
+    const float w_c12 = w12.x * w3.y;
+
+    result += texture(in_history, vec2(tex_pos12.x, tex_pos0.y)).rgb * w_c10;
+    result += texture(in_history, vec2(tex_pos0.x, tex_pos12.y)).rgb * w_c01;
+    result += texture(in_history, vec2(tex_pos12.x, tex_pos12.y)).rgb * w_c11;
+    result += texture(in_history, vec2(tex_pos3.x, tex_pos12.y)).rgb * w_c21;
+    result += texture(in_history, vec2(tex_pos12.x, tex_pos3.y)).rgb * w_c12;
+    total_weight = w_c10 + w_c01 + w_c11 + w_c21 + w_c12;
+    return max(result / max(total_weight, 1e-5), vec3(0.0));
+}
+
+vec3 ClipAABB(vec3 aabb_min, vec3 aabb_max, vec3 center, vec3 hist) {
+    const vec3 r = hist - center;
+    const vec3 rmax = aabb_max - center;
+    const vec3 rmin = aabb_min - center;
+    float t = 1.0;
+    if (r.x > rmax.x + 1e-6) t = min(t, rmax.x / r.x);
+    if (r.y > rmax.y + 1e-6) t = min(t, rmax.y / r.y);
+    if (r.z > rmax.z + 1e-6) t = min(t, rmax.z / r.z);
+    if (r.x < rmin.x - 1e-6) t = min(t, rmin.x / r.x);
+    if (r.y < rmin.y - 1e-6) t = min(t, rmin.y / r.y);
+    if (r.z < rmin.z - 1e-6) t = min(t, rmin.z / r.z);
+    return center + r * max(t, 0.0);
 }
 
 shared vec3 s_tile[10][10];
@@ -124,38 +181,60 @@ vec3 ComputeUpscaled(ivec2 local_coord, ivec2 offset, ivec2 extent, ivec2 full) 
         const bool inside = all(greaterThanEqual(previous_uv, vec2(0.0))) &&
                             all(lessThanEqual(previous_uv, vec2(1.0)));
         if (inside) {
-            const float previous_depth = texture(in_depth, previous_uv).r;
+            const vec2 prev_jitter_uv = jitter_in_ndc ? vec2(0.0) : pc.p3.zw / render_size;
+            const float previous_depth =
+                texture(in_prev_depth, clamp(previous_uv + prev_jitter_uv, vec2(0.0), vec2(1.0))).r;
             const float depth_weight = DepthWeight(depth, previous_depth);
-            // Neighbourhood clamp in YCoCg: a stale history sample cannot introduce a colour the
-            // current frame does not already contain nearby.
-            vec3 low = RgbToYCoCg(current);
-            vec3 high = low;
-            const vec2 neighbour_texel = 1.0 / vec2(pc.p0.z, pc.p0.w);
+            // 3x3 neighbourhood in Karis tone-weighted YCoCg for Variance Clipping so static
+            // sharp edges retain subpixel history while bright pixels do not bloat the box.
+            const ivec2 render_size_i = ivec2(pc.p0.z, pc.p0.w);
+            const ivec2 center_tap =
+                clamp(ivec2(floor(sample_uv * vec2(render_size_i))), ivec2(0), render_size_i - 1);
+            vec3 m1 = vec3(0.0);
+            vec3 m2 = vec3(0.0);
+            vec3 n_min = vec3(1e9);
+            vec3 n_max = vec3(-1e9);
             for (int y = -1; y <= 1; ++y) {
                 for (int x = -1; x <= 1; ++x) {
-                    if (x == 0 && y == 0) {
-                        continue;
-                    }
-                    const vec3 neighbour =
-                        RgbToYCoCg(texture(in_color, sample_uv + vec2(x, y) * neighbour_texel).rgb);
-                    low = min(low, neighbour);
-                    high = max(high, neighbour);
+                    const ivec2 tap = clamp(center_tap + ivec2(x, y), ivec2(0), render_size_i - 1);
+                    const vec3 c_rgb = max(texelFetch(in_color, tap, 0).rgb, vec3(0.0));
+                    const vec3 c_tone = c_rgb / (1.0 + Luminance(c_rgb));
+                    const vec3 c_ycocg = RgbToYCoCg(c_tone);
+                    m1 += c_ycocg;
+                    m2 += c_ycocg * c_ycocg;
+                    n_min = min(n_min, c_ycocg);
+                    n_max = max(n_max, c_ycocg);
                 }
             }
+            const vec3 mu = m1 / 9.0;
+            const vec3 sigma = sqrt(max(m2 / 9.0 - mu * mu, vec3(0.0)));
+            const bool cel_shading = (int(pc.p2.x) & 8) != 0;
+            const float gamma = cel_shading ? 1.0 : 1.25;
+            const vec3 box_min = max(n_min, mu - gamma * sigma);
+            const vec3 box_max = min(n_max, mu + gamma * sigma);
+
             const vec2 previous_full =
                 (vec2(offset) + previous_uv * vec2(extent)) / vec2(full);
-            vec3 history = RgbToYCoCg(texture(in_history, previous_full).rgb);
-            history = clamp(history, low, high);
-            // A wide neighbourhood range means a band-limited silhouette: the clamp would let a
-            // stale colour through, so drop history there instead of trusting the mask alone.
-            const float range =
-                max(high.x - low.x, max(high.y - low.y, high.z - low.z));
-            const float edge = smoothstep(0.08, 0.25, range);
-            // History weight: full at a still pixel, zero at a reactive edge, occlusion or cut.
+            const vec3 history_rgb = SampleHistoryCatmullRom(previous_full, full);
+            const vec3 hist_tone = history_rgb / (1.0 + Luminance(history_rgb));
+            const vec3 hist_ycocg = RgbToYCoCg(hist_tone);
+            const vec3 clipped_hist =
+                ClipAABB(box_min, box_max, clamp(mu, box_min, box_max), hist_ycocg);
+
+            // Color-discrepancy anti-ghosting: suppress history only when the raw reprojected
+            // history disagrees with the current neighbourhood (e.g. moving objects without MVs).
+            const float clip_dist = distance(hist_ycocg, clipped_hist);
+            const float rel_clip = clip_dist / max(length(sigma), 0.02);
+            const float anti_ghost = 1.0 - smoothstep(0.5, 2.0, rel_clip);
+            const float ghost_factor = mix(0.08, 1.0, anti_ghost);
+
             const float history_weight =
-                pc.p2.y * (1.0 - reactive) * (1.0 - edge) * depth_weight;
-            result = YCoCgToRgb(
-                mix(RgbToYCoCg(current), history, clamp(history_weight, 0.0, 1.0)));
+                clamp(pc.p2.y * (1.0 - reactive) * depth_weight * ghost_factor, 0.0, 1.0);
+            const vec3 cur_tone = current / (1.0 + Luminance(current));
+            const vec3 cur_ycocg = RgbToYCoCg(cur_tone);
+            const vec3 blended_ycocg = mix(cur_ycocg, clipped_hist, history_weight);
+            const vec3 blended_tone = max(YCoCgToRgb(blended_ycocg), vec3(0.0));
+            result = blended_tone / max(1.0 - Luminance(blended_tone), 1e-4);
         }
     }
     return max(result, vec3(0.0));
@@ -189,6 +268,10 @@ void main() {
     // Keep temporal history unsharpened so RCAS never feedback-amplifies across frames.
     if (valid_pixel) {
         imageStore(out_history, offset + local, vec4(center, 1.0));
+    }
+    const ivec2 render_size_i = ivec2(pc.p0.z, pc.p0.w);
+    if (local.x < render_size_i.x && local.y < render_size_i.y) {
+        imageStore(out_prev_depth, local, vec4(texelFetch(in_depth, local, 0).r, 0.0, 0.0, 0.0));
     }
 
     const float rcas_strength = pc.p2.z;
