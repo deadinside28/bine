@@ -129,8 +129,14 @@ struct GraphicsPipelineRecord {
     /// pipeline creation can still be patched when a new descriptor mask first appears.
     std::vector<std::shared_ptr<const std::vector<uint32_t>>> stage_code;
     std::vector<bool> stage_has_code;
+    std::vector<std::vector<VkDescriptorSetAndBindingMappingEXT>> stage_mappings;
     std::unordered_map<DrsBindingMask, VkPipeline, DrsBindingMaskHash> scaled_variants;
     std::unordered_map<DrsBindingMask, VkPipeline, DrsBindingMaskHash> unscaled_variants;
+    VkPipeline heap_scaled_variant = VK_NULL_HANDLE;
+    VkPipeline heap_unscaled_variant = VK_NULL_HANDLE;
+    bool heap_scaled_attempted = false;
+    bool heap_unscaled_attempted = false;
+    bool is_descriptor_heap = false;
     std::vector<VkShaderModule> drs_modules;
     std::vector<VkPipeline> libraries;
     std::vector<VkPipeline> owned_libraries;
@@ -164,9 +170,13 @@ struct ComputePipelineRecord {
     std::unique_ptr<vku::safe_VkComputePipelineCreateInfo> create_info;
     std::shared_ptr<const std::vector<uint32_t>> stage_code;
     bool has_stage_code = false;
+    std::vector<VkDescriptorSetAndBindingMappingEXT> stage_mappings;
     float scale_x = 1.0f;
     float scale_y = 1.0f;
     std::unordered_map<DrsBindingMask, VkPipeline, DrsBindingMaskHash> variants;
+    VkPipeline heap_variant = VK_NULL_HANDLE;
+    bool heap_variant_attempted = false;
+    bool is_descriptor_heap = false;
     std::vector<VkShaderModule> drs_modules;
     uint32_t local_size[3] = {0, 0, 0};
     /// Mirrors GraphicsPipelineRecord::has_sampled_image_bindings for the compute fallback.
@@ -517,6 +527,20 @@ VkPipeline GetOrCreateMaskedGraphicsVariant(VkPipeline original, const DrsBindin
                                             bool scaled_viewport, float pass_scale_x = 0.0f,
                                             float pass_scale_y = 0.0f);
 VkPipeline GetOrCreateMaskedComputeVariant(VkPipeline original, const DrsBindingMask& mask);
+VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewport,
+                                          float pass_scale_x = 0.0f, float pass_scale_y = 0.0f);
+VkPipeline GetOrCreateHeapComputeVariant(VkPipeline original);
+std::vector<uint64_t> FindEligibleHeapImageBindings(
+    const std::vector<VkDescriptorSetAndBindingMappingEXT>& mappings);
+uint32_t ChooseUnusedHeapSynthSet(
+    const std::vector<VkDescriptorSetAndBindingMappingEXT>& mappings);
+void* BuildHeapExtendedStagePnext(
+    const void* orig_pnext,
+    const std::vector<VkDescriptorSetAndBindingMappingEXT>& base_mappings,
+    const std::vector<DrsSpirv::HeapPatchedBinding>& patched_bindings,
+    std::vector<VkDescriptorSetAndBindingMappingEXT>* out_mappings,
+    VkShaderDescriptorSetAndBindingMappingInfoEXT* out_map_info,
+    void** out_kept_pnext_to_free);
 bool IsDrsImage(const CommandState& cs, const DeviceFrameState* ds, VkImage image);
 bool BuildDrsBindingMask(const CommandState& cs, const DeviceFrameState* ds,
                          const std::vector<Frames::FrameImage>& sampled, DrsBindingMask* mask);
