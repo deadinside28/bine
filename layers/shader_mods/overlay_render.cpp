@@ -24,6 +24,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "frame_plugin_host.h"
 #include "implicit_profile.h"
 #include "layer_state.h"
 #include "overlay_font8x8.h"
@@ -1406,7 +1407,8 @@ bool SubmitOverlay(VkQueue queue, const VkPresentInfoKHR* info, DeviceState* sta
     const float sharpness = Sharpness();
     const bool transfer_ok = (usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0 &&
                              (usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) != 0;
-    const bool sharp_requested = sharpness > 0.0f;
+    const bool sharp_requested =
+        sharpness > 0.0f && !FramePipeline::ConsumeUpscalerSharpnessApplied(state->device);
     bool sharp = sharp_requested && transfer_ok && IsRgba8Format(format) &&
                  state->sharp_ready && EnsureSharpBuffer(state, width, height);
     if (sharp_requested && !sharp) {

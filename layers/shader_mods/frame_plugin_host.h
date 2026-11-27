@@ -53,9 +53,17 @@ const char* ModeName();
 bine_frame_role_bits_t InterceptRoles();
 bool RoleAllowed(bine_frame_role_bits_t role);
 
+/// Loads the configured plugin library (without init/query_caps) and returns any Vulkan instance
+/// extensions requested via query_required_vk_extensions, if the vtable provides it.
+void QueryRequiredInstanceExtensions(std::vector<const char*>* out_exts);
+
 /// Loads the configured plugin library (without init/query_caps) and returns any Vulkan device
 /// extensions requested via query_required_vk_extensions, if the vtable provides it.
 void QueryRequiredDeviceExtensions(VkPhysicalDevice physical, std::vector<const char*>* out_exts);
+
+/// Returns true once per frame if an UPSCALER or TAA plugin executed on `device` with
+/// desc.inputs.sharpness > 0.0f, so the Present-stage RCAS pass can skip double sharpening.
+bool ConsumeUpscalerSharpnessApplied(VkDevice device);
 
 /// Loads the plugin on first use, applies caps/required-channel checks, calls evaluate().
 HostResult Evaluate(const Frames::FrameDeviceInfo& device, VkCommandBuffer command_buffer,
