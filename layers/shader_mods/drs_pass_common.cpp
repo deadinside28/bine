@@ -708,6 +708,8 @@ void ResetDeviceFrameStateLocked(DeviceFrameState& ds, VkDevice device, bool pre
     ds.last_scene_uniforms.clear();
     ds.best_scene_uniforms_draws = 0;
     ds.best_scene_uniforms_mrt = false;
+    ds.best_heap_scene_uniforms_draws = 0;
+    ds.best_heap_scene_uniforms_mrt = false;
     ds.viewport_y_flipped_in_frame = false;
     FramePipeline::Synthesized::SetDrsUpscaledInFrame(false, UINT64_MAX, device);
     FramePipeline::Synthesized::SetDrsPassesInFrame(0, device);
@@ -790,8 +792,12 @@ void MaybeLogDiagStatus(uint64_t frame, uint32_t drs_passes, bool upscaled, uint
     }
     const uint32_t interval = std::max<uint32_t>(raw_interval, 120u);
     static std::atomic<uint64_t> presented_count{0};
+    static std::atomic<bool> logged_cam_found{false};
     const uint64_t n = presented_count.fetch_add(1, std::memory_order_relaxed);
-    if (n % interval != 0) {
+    const bool cam_found_first =
+        cam_quality != BINE_CHANNEL_MISSING &&
+        !logged_cam_found.exchange(true, std::memory_order_relaxed);
+    if (n % interval != 0 && !cam_found_first) {
         return;
     }
     const char* cam_str = "missing";
@@ -1008,6 +1014,9 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
         }
         scene_uniforms =
             !cs.last_scene_uniforms.empty() ? cs.last_scene_uniforms : ds.last_scene_uniforms;
+        if (scene_uniforms.empty() && !ds.prev_heap_scene_uniforms.empty()) {
+            scene_uniforms = ds.prev_heap_scene_uniforms;
+        }
         drs_passes = std::max(cs.drs_passes, ds.drs_passes_in_frame);
         had_hdr = cs.had_hdr || ds.had_hdr_in_frame;
     }
@@ -1651,6 +1660,9 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                 cs.last_drs_any_color = Frames::FrameImage{};
                 cs.last_drs_depth = Frames::FrameImage{};
                 cs.last_scene_uniforms.clear();
+                cs.pending_heap_ubos.clear();
+                cs.pending_heap_ubos_draws = 0;
+                cs.pending_heap_ubos_mrt = false;
                 cs.best_scene_uniforms_draws = 0;
                 cs.best_scene_uniforms_mrt = false;
                 cs.viewport_y_flipped = false;
@@ -1683,6 +1695,7 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
         ResetPassDiagCounters(cs);
         cs.current_pass_is_mrt = inputs.color_targets.size() > 1;
         cs.current_pass_uniforms.clear();
+        cs.current_pass_pending_heap_ubos.clear();
         cs.current_pass_attachments.clear();
         for (const Frames::FrameImage& col : inputs.color_targets) {
             if (col.image != VK_NULL_HANDLE) {
@@ -2293,6 +2306,19 @@ void EndPassCommonLocked(VkCommandBuffer cmd, CommandState& cs) {
             cs.best_scene_uniforms_mrt = cs.current_pass_is_mrt;
         }
     }
+    if (cs.in_drs_pass && cs.pass_is_3d_scene && !cs.current_pass_pending_heap_ubos.empty()) {
+        const bool better_heap_pass =
+            cs.pending_heap_ubos.empty() ||
+            (cs.current_pass_is_mrt && !cs.pending_heap_ubos_mrt &&
+             cs.current_pass_draws >= 4) ||
+            (cs.current_pass_is_mrt == cs.pending_heap_ubos_mrt &&
+             cs.current_pass_draws > cs.pending_heap_ubos_draws);
+        if (better_heap_pass) {
+            cs.pending_heap_ubos = cs.current_pass_pending_heap_ubos;
+            cs.pending_heap_ubos_draws = cs.current_pass_draws;
+            cs.pending_heap_ubos_mrt = cs.current_pass_is_mrt;
+        }
+    }
     cs.in_pass = false;
     cs.in_drs_pass = false;
     cs.pass_is_3d_scene = false;
@@ -2305,6 +2331,7 @@ void EndPassCommonLocked(VkCommandBuffer cmd, CommandState& cs) {
     cs.saved_has_depth_attachment = false;
     cs.saved_has_stencil_attachment = false;
     cs.current_pass_uniforms.clear();
+    cs.current_pass_pending_heap_ubos.clear();
     cs.current_pass_draws = 0;
     cs.current_pass_is_mrt = false;
     ResetPassDiagCounters(cs);

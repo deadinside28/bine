@@ -1572,6 +1572,19 @@ void BeforeDraw(VkCommandBuffer cmd) {
                         cs->best_scene_uniforms_mrt = cs->current_pass_is_mrt;
                     }
                 }
+                if (cs->pass_is_3d_scene && !cs->current_pass_pending_heap_ubos.empty()) {
+                    const bool better_heap_pass =
+                        cs->pending_heap_ubos.empty() ||
+                        (cs->current_pass_is_mrt && !cs->pending_heap_ubos_mrt &&
+                         cs->current_pass_draws >= 4) ||
+                        (cs->current_pass_is_mrt == cs->pending_heap_ubos_mrt &&
+                         cs->current_pass_draws > cs->pending_heap_ubos_draws);
+                    if (better_heap_pass) {
+                        cs->pending_heap_ubos = cs->current_pass_pending_heap_ubos;
+                        cs->pending_heap_ubos_draws = cs->current_pass_draws;
+                        cs->pending_heap_ubos_mrt = cs->current_pass_is_mrt;
+                    }
+                }
                 cmd_guard.unlock();
                 bool already_upscaled = false;
                 bool had_hdr = false;
@@ -1933,8 +1946,10 @@ void BeforeDraw(VkCommandBuffer cmd) {
                                     need_sampled ? &dummy_storage : nullptr,
                                     need_uniforms ? &bound_uniforms : nullptr, nullptr, nullptr);
     }
+    std::vector<PendingHeapUboCandidate> pending_heap_candidates;
     if (need_heap_uniforms) {
         std::vector<PushAddressUboBinding> push_ubos;
+        std::vector<PushAddressUboBinding> heap_push_ubos;
         {
             GlobalState& state = State();
             std::shared_lock read_guard{state.mutex};
@@ -1942,9 +1957,12 @@ void BeforeDraw(VkCommandBuffer cmd) {
             if (pit != state.graphics_pipelines.end()) {
                 for (const PushAddressUboBinding& u : pit->second.push_address_ubos) {
                     if (u.kind == PushAddressMappingKind::kPushAddress) {
-                        push_ubos.push_back(u);
-                        if (push_ubos.size() >= kMaxPassUniforms) {
-                            break;
+                        if (push_ubos.size() < kMaxPassUniforms) {
+                            push_ubos.push_back(u);
+                        }
+                    } else if (u.kind == PushAddressMappingKind::kHeapPushIndex) {
+                        if (heap_push_ubos.size() < kMaxPassUniforms) {
+                            heap_push_ubos.push_back(u);
                         }
                     }
                 }
@@ -1972,6 +1990,30 @@ void BeforeDraw(VkCommandBuffer cmd) {
                     resolved[i].offset, range, false});
             }
         }
+        if (!heap_push_ubos.empty()) {
+            std::array<uint32_t, kMaxPassUniforms> offsets{};
+            std::array<uint32_t, kMaxPassUniforms> push_indices{};
+            const size_t n = heap_push_ubos.size();
+            for (size_t i = 0; i < n; ++i) {
+                offsets[i] = heap_push_ubos[i].push_offset;
+            }
+            uint64_t heap_base = 0;
+            uint64_t heap_size = 0;
+            DrsHeap::ReadHeapPushOffsets(cmd, offsets.data(), n, &heap_base, &heap_size,
+                                         push_indices.data());
+            if (heap_base != 0) {
+                for (size_t i = 0; i < n; ++i) {
+                    const uint64_t byte_off =
+                        static_cast<uint64_t>(push_indices[i]) *
+                            heap_push_ubos[i].heap_index_stride +
+                        heap_push_ubos[i].heap_offset;
+                    if (heap_size == 0 || byte_off < heap_size) {
+                        pending_heap_candidates.push_back(PendingHeapUboCandidate{
+                            heap_push_ubos[i].set, heap_push_ubos[i].binding, heap_base, byte_off});
+                    }
+                }
+            }
+        }
     }
     VkPipeline rebind = VK_NULL_HANDLE;
     VkPipeline mask_pipeline = VK_NULL_HANDLE;
@@ -1993,8 +2035,19 @@ void BeforeDraw(VkCommandBuffer cmd) {
         CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false);
         if (cs != nullptr) {
             if (cs->in_drs_pass && cs->pass_is_3d_scene) {
-                if (!need_heap_uniforms || !bound_uniforms.empty()) {
+                if (!need_heap_uniforms || !bound_uniforms.empty() ||
+                    !pending_heap_candidates.empty()) {
                     cs->captured_pass_uniforms = true;
+                }
+                if (!pending_heap_candidates.empty()) {
+                    if (cs->current_pass_pending_heap_ubos.empty()) {
+                        cs->current_pass_pending_heap_ubos = pending_heap_candidates;
+                    }
+                    if (cs->pending_heap_ubos.empty()) {
+                        cs->pending_heap_ubos = cs->current_pass_pending_heap_ubos;
+                        cs->pending_heap_ubos_draws = cs->current_pass_draws;
+                        cs->pending_heap_ubos_mrt = cs->current_pass_is_mrt;
+                    }
                 }
                 if (!bound_uniforms.empty()) {
                     if (cs->current_pass_uniforms.empty()) {
@@ -2664,6 +2717,48 @@ void MergeSubmittedCommandStateLocked(GlobalState& state, VkCommandBuffer cmd, b
         }
         if (cs.viewport_y_flipped) {
             ds.viewport_y_flipped_in_frame = true;
+        }
+    }
+    const std::vector<PendingHeapUboCandidate>& heap_candidates =
+        !cs.pending_heap_ubos.empty() ? cs.pending_heap_ubos
+                                      : cs.current_pass_pending_heap_ubos;
+    if (!heap_candidates.empty() && cs.device != VK_NULL_HANDLE) {
+        const uint32_t cand_draws = !cs.pending_heap_ubos.empty() ? cs.pending_heap_ubos_draws
+                                                                  : cs.current_pass_draws;
+        const bool cand_mrt = !cs.pending_heap_ubos.empty() ? cs.pending_heap_ubos_mrt
+                                                            : cs.current_pass_is_mrt;
+        const bool better_heap =
+            ds.prev_heap_scene_uniforms.empty() ||
+            (cand_mrt && !ds.best_heap_scene_uniforms_mrt && cand_draws >= 4) ||
+            (cand_mrt == ds.best_heap_scene_uniforms_mrt &&
+             cand_draws >= ds.best_heap_scene_uniforms_draws);
+        if (better_heap) {
+            constexpr size_t kMaxHeapCands = 32;
+            const size_t n = std::min(heap_candidates.size(), kMaxHeapCands);
+            std::array<DrsHeap::HeapUboDescriptorQuery, kMaxHeapCands> queries{};
+            std::array<DrsHeap::ResolvedHeapUbo, kMaxHeapCands> resolved{};
+            for (size_t i = 0; i < n; ++i) {
+                queries[i].heap_base = heap_candidates[i].heap_base;
+                queries[i].heap_byte_offset = heap_candidates[i].heap_byte_offset;
+            }
+            DrsHeap::ResolveHeapUboDescriptors(cs.device, queries.data(), n, resolved.data());
+            std::vector<Frames::FrameUniform> heap_uniforms;
+            heap_uniforms.reserve(n);
+            for (size_t i = 0; i < n; ++i) {
+                if (resolved[i].buffer != VK_NULL_HANDLE && resolved[i].range > 0) {
+                    heap_uniforms.push_back(Frames::FrameUniform{
+                        heap_candidates[i].set, heap_candidates[i].binding,
+                        resolved[i].buffer, resolved[i].offset, resolved[i].range, false});
+                }
+            }
+            if (!heap_uniforms.empty()) {
+                ds.prev_heap_scene_uniforms = std::move(heap_uniforms);
+                ds.best_heap_scene_uniforms_draws = cand_draws;
+                ds.best_heap_scene_uniforms_mrt = cand_mrt;
+                if (ds.last_scene_uniforms.empty()) {
+                    ds.last_scene_uniforms = ds.prev_heap_scene_uniforms;
+                }
+            }
         }
     }
 }

@@ -66,6 +66,12 @@ int main(int argc, char** argv) {
             argv[0]);
         return 2;
     }
+    bool use_heap_cbv = false;
+    for (int a = 1; a < argc; ++a) {
+        if (std::strcmp(argv[a], "--heap-cbv") == 0) {
+            use_heap_cbv = true;
+        }
+    }
 
     VkApplicationInfo app_info{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app_info.pApplicationName = "test_drs_heap";
@@ -387,7 +393,7 @@ int main(int argc, char** argv) {
     VkDeviceMemory res_heap_mem = VK_NULL_HANDLE, samp_heap_mem = VK_NULL_HANDLE;
     VkDeviceAddress res_heap_bda = 0, samp_heap_bda = 0;
     const VkDeviceSize res_heap_size =
-        std::max<VkDeviceSize>(4096, res_base_off + sampled_img_size * 6);
+        std::max<VkDeviceSize>(4096, res_base_off + sampled_img_size * 8);
     const VkDeviceSize samp_heap_size =
         std::max<VkDeviceSize>(4096, samp_base_off + sampler_size * 4);
     if (make_heap_buf(res_heap_size, &res_heap, &res_heap_mem, &res_heap_bda) != 0 ||
@@ -730,9 +736,33 @@ int main(int argc, char** argv) {
         cam_mapping.descriptorSet = 15;
         cam_mapping.firstBinding = 0;
         cam_mapping.bindingCount = 1;
-        cam_mapping.resourceMask = VK_SPIRV_RESOURCE_TYPE_UNIFORM_BUFFER_BIT_EXT;
-        cam_mapping.source = VK_DESCRIPTOR_MAPPING_SOURCE_PUSH_ADDRESS_EXT;
-        cam_mapping.sourceData.pushAddressOffset = 16;
+        if (use_heap_cbv) {
+            const VkDeviceSize ubo_desc_size =
+                pfn_get_desc_size(phys, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+            std::vector<uint8_t> ubo_staging(ubo_desc_size, 0);
+            VkDeviceAddressRangeEXT addr_range{cam_ubo_bda + 128, 128};
+            VkResourceDescriptorInfoEXT ubo_res_info{
+                VK_STRUCTURE_TYPE_RESOURCE_DESCRIPTOR_INFO_EXT};
+            ubo_res_info.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            ubo_res_info.data.pAddressRange = &addr_range;
+            VkHostAddressRangeEXT ubo_host_range{ubo_staging.data(), ubo_staging.size()};
+            VK_CHECK(pfn_write_res(dev, 1, &ubo_res_info, &ubo_host_range));
+            // Mimic DXVK's async memcpy from scratchDescriptors into the resource heap.
+            std::memcpy(static_cast<uint8_t*>(res_heap_ptr) + res_base_off + sampled_img_size * 6,
+                        ubo_staging.data(), ubo_staging.size());
+
+            cam_mapping.resourceMask = VK_SPIRV_RESOURCE_TYPE_ALL_EXT;
+            cam_mapping.source = VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_PUSH_INDEX_EXT;
+            cam_mapping.sourceData.pushIndex.heapOffset = 64;
+            cam_mapping.sourceData.pushIndex.pushOffset = 20;
+            cam_mapping.sourceData.pushIndex.heapIndexStride = 1;
+            cam_mapping.sourceData.pushIndex.heapArrayStride =
+                static_cast<uint32_t>(ubo_desc_size);
+        } else {
+            cam_mapping.resourceMask = VK_SPIRV_RESOURCE_TYPE_UNIFORM_BUFFER_BIT_EXT;
+            cam_mapping.source = VK_DESCRIPTOR_MAPPING_SOURCE_PUSH_ADDRESS_EXT;
+            cam_mapping.sourceData.pushAddressOffset = 16;
+        }
 
         VkShaderDescriptorSetAndBindingMappingInfoEXT cam_map_info{
             VK_STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT};
@@ -951,11 +981,20 @@ int main(int argc, char** argv) {
     pfn_push_data(cmd, &pdi);
 
     if (grad_cam_pipe != VK_NULL_HANDLE) {
-        const uint64_t cam_addr = cam_ubo_bda + 128;
-        VkPushDataInfoEXT cam_pdi{VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT};
-        cam_pdi.offset = 16;
-        cam_pdi.data = {&cam_addr, sizeof(cam_addr)};
-        pfn_push_data(cmd, &cam_pdi);
+        if (use_heap_cbv) {
+            const uint32_t set_offset =
+                static_cast<uint32_t>(res_base_off + sampled_img_size * 6 - 64);
+            VkPushDataInfoEXT cam_pdi{VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT};
+            cam_pdi.offset = 20;
+            cam_pdi.data = {&set_offset, sizeof(set_offset)};
+            pfn_push_data(cmd, &cam_pdi);
+        } else {
+            const uint64_t cam_addr = cam_ubo_bda + 128;
+            VkPushDataInfoEXT cam_pdi{VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT};
+            cam_pdi.offset = 16;
+            cam_pdi.data = {&cam_addr, sizeof(cam_addr)};
+            pfn_push_data(cmd, &cam_pdi);
+        }
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, grad_cam_pipe);
     } else {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, grad_pipe);

@@ -65,6 +65,7 @@ struct DeviceHeapState {
     uint32_t sampled_image_words = 0;
     uint32_t storage_image_words = 0;
     uint32_t input_attachment_words = 0;
+    uint32_t uniform_buffer_words = 0;
     uint32_t max_push_data_size = 0;
 
     PFN_vkDestroyBuffer destroy_buffer = nullptr;
@@ -75,6 +76,14 @@ struct DeviceHeapState {
     std::unordered_map<uint32_t, VkImage> hash_to_image;
     std::unordered_map<VkImage, std::vector<uint32_t>> image_to_hashes;
 
+    // Bounded UBO descriptor hash -> (device address, size) map for HEAP_WITH_PUSH_INDEX CBVs.
+    struct UboDescriptorRange {
+        VkDeviceAddress address = 0;
+        VkDeviceSize size = 0;
+    };
+    std::shared_mutex ubo_mutex;
+    std::unordered_map<uint32_t, UboDescriptorRange> hash_to_ubo_range;
+
     // Stable device-level sets of DRS render targets and pre-UI upscale sources; entries are
     // removed only on ForgetImage or when the pass scale changes.
     std::unordered_set<VkImage> drs_targets;
@@ -84,18 +93,26 @@ struct DeviceHeapState {
     bool last_active = false;
     uint32_t generation = 0;
 
-    // Buffer device address interval map for push-address UBO resolution.
+    // Buffer device address interval map & buffer->memory->map tracking for heap UBO resolution.
     struct BdaBufferInfo {
         VkDeviceSize size = 0;
         VkDeviceAddress address = 0;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkDeviceSize memory_offset = 0;
     };
     struct BdaRangeEntry {
         VkDeviceSize size = 0;
         VkBuffer buffer = VK_NULL_HANDLE;
     };
+    struct MemoryMapInfo {
+        const uint8_t* pointer = nullptr;
+        VkDeviceSize offset = 0;
+        VkDeviceSize size = 0;
+    };
     std::shared_mutex bda_mutex;
     std::unordered_map<VkBuffer, BdaBufferInfo> bda_buffers;
     std::map<VkDeviceAddress, BdaRangeEntry> bda_ranges;
+    std::unordered_map<VkDeviceMemory, MemoryMapInfo> mapped_memories;
 };
 
 struct CommandHeapState {
@@ -155,6 +172,8 @@ uint32_t DescriptorWordsLocked(const DeviceHeapState& dev, VkDescriptorType type
         return dev.storage_image_words;
     case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
         return dev.input_attachment_words;
+    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+        return dev.uniform_buffer_words;
     default:
         return 0;
     }
@@ -306,6 +325,8 @@ void NoteDevice(VkDevice device, VkPhysicalDevice physical, VkInstance instance,
         static_cast<uint32_t>(get_desc_size(physical, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) / 4);
     state->input_attachment_words =
         static_cast<uint32_t>(get_desc_size(physical, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) / 4);
+    state->uniform_buffer_words =
+        static_cast<uint32_t>(get_desc_size(physical, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) / 4);
 
 #ifdef VK_EXT_descriptor_heap
     if (const auto get_props2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
@@ -450,6 +471,55 @@ void NoteWrittenResourceDescriptors(VkDevice device, uint32_t resource_count,
             return;
         }
         dev = it->second.get();
+    }
+
+    bool any_image = false;
+    bool any_ubo = false;
+    for (uint32_t i = 0; i < resource_count; ++i) {
+        const VkDescriptorType type = resources[i].type;
+        if (type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+            type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+            type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
+            any_image = true;
+        } else if (type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
+            any_ubo = true;
+        }
+    }
+
+    if (any_ubo && dev->uniform_buffer_words > 0 && dev->uniform_buffer_words <= 32) {
+        const uint32_t words = dev->uniform_buffer_words;
+        const size_t bytes = static_cast<size_t>(words) * 4u;
+        std::unique_lock ubo_guard{dev->ubo_mutex};
+        for (uint32_t i = 0; i < resource_count; ++i) {
+            if (resources[i].type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
+                continue;
+            }
+            const VkDeviceAddressRangeEXT* addr_range = resources[i].data.pAddressRange;
+            if (addr_range == nullptr || addr_range->address == 0 || addr_range->size == 0) {
+                continue;
+            }
+            if (descriptors[i].address == nullptr || descriptors[i].size < bytes) {
+                continue;
+            }
+            uint32_t aligned_words[32]{};
+            std::memcpy(aligned_words, descriptors[i].address, bytes);
+            const uint32_t hash = HashDescriptorWords(aligned_words, words);
+            if (dev->hash_to_ubo_range.size() >= kMaxDescriptorHashes &&
+                dev->hash_to_ubo_range.find(hash) == dev->hash_to_ubo_range.end()) {
+                dev->hash_to_ubo_range.clear();
+            }
+            dev->hash_to_ubo_range[hash] =
+                DeviceHeapState::UboDescriptorRange{addr_range->address, addr_range->size};
+            if (HeapLogEnabled()) {
+                Log("bine-shader-mods: drs-heap write ubo hash=0x%08x addr=0x%llx size=%llu\n",
+                    hash, static_cast<unsigned long long>(addr_range->address),
+                    static_cast<unsigned long long>(addr_range->size));
+            }
+        }
+    }
+
+    if (!any_image) {
+        return;
     }
 
     std::scoped_lock dev_guard{dev->mutex};
@@ -1013,6 +1083,232 @@ void ReadPushAddresses(VkCommandBuffer cmd, const uint32_t* push_offsets, size_t
         const uint32_t off = push_offsets[i];
         if (off <= data.size() && data.size() - off >= sizeof(uint64_t)) {
             std::memcpy(&out_addresses[i], data.data() + off, sizeof(uint64_t));
+        }
+    }
+}
+
+void NoteBufferMemory(VkDevice device, VkBuffer buffer, VkDeviceMemory memory,
+                      VkDeviceSize memory_offset) {
+    GlobalHeapState& gs = State();
+    if (device == VK_NULL_HANDLE || buffer == VK_NULL_HANDLE || memory == VK_NULL_HANDLE ||
+        !gs.any_device.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::shared_lock gs_guard{gs.mutex};
+    const auto dit = gs.devices.find(device);
+    if (dit == gs.devices.end()) {
+        return;
+    }
+    DeviceHeapState& dhs = *dit->second;
+    std::unique_lock bda_guard{dhs.bda_mutex};
+    auto& info = dhs.bda_buffers[buffer];
+    info.memory = memory;
+    info.memory_offset = memory_offset;
+}
+
+void NoteMemoryMap(VkDevice device, VkDeviceMemory memory, void* pointer, VkDeviceSize offset,
+                   VkDeviceSize size) {
+    GlobalHeapState& gs = State();
+    if (device == VK_NULL_HANDLE || memory == VK_NULL_HANDLE || pointer == nullptr ||
+        !gs.any_device.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::shared_lock gs_guard{gs.mutex};
+    const auto dit = gs.devices.find(device);
+    if (dit == gs.devices.end()) {
+        return;
+    }
+    DeviceHeapState& dhs = *dit->second;
+    std::unique_lock bda_guard{dhs.bda_mutex};
+    dhs.mapped_memories[memory] = DeviceHeapState::MemoryMapInfo{
+        static_cast<const uint8_t*>(pointer), offset, size};
+}
+
+void ForgetMemoryMap(VkDevice device, VkDeviceMemory memory) {
+    GlobalHeapState& gs = State();
+    if (device == VK_NULL_HANDLE || memory == VK_NULL_HANDLE ||
+        !gs.any_device.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::shared_lock gs_guard{gs.mutex};
+    const auto dit = gs.devices.find(device);
+    if (dit == gs.devices.end()) {
+        return;
+    }
+    DeviceHeapState& dhs = *dit->second;
+    std::unique_lock bda_guard{dhs.bda_mutex};
+    dhs.mapped_memories.erase(memory);
+}
+
+void ReadHeapPushOffsets(VkCommandBuffer cmd, const uint32_t* push_offsets, size_t count,
+                         uint64_t* out_heap_base, uint64_t* out_heap_size,
+                         uint32_t* out_push_indices) {
+    if (out_heap_base != nullptr) {
+        *out_heap_base = 0;
+    }
+    if (out_heap_size != nullptr) {
+        *out_heap_size = 0;
+    }
+    if (out_push_indices != nullptr) {
+        for (size_t i = 0; i < count; ++i) {
+            out_push_indices[i] = 0;
+        }
+    }
+    GlobalHeapState& gs = State();
+    if (cmd == VK_NULL_HANDLE || !gs.any_device.load(std::memory_order_acquire)) {
+        return;
+    }
+    HeapCmdShard& shard = CmdShardFor(gs, cmd);
+    std::scoped_lock guard{shard.mutex};
+    const auto it = shard.commands.find(cmd);
+    if (it == shard.commands.end()) {
+        return;
+    }
+    const CommandHeapState& chs = it->second;
+#ifdef VK_EXT_descriptor_heap
+    if (chs.has_resource_heap) {
+        if (out_heap_base != nullptr) {
+            *out_heap_base = chs.resource_heap.heapRange.address;
+        }
+        if (out_heap_size != nullptr) {
+            *out_heap_size = chs.resource_heap.heapRange.size;
+        }
+    }
+#endif
+    if (out_push_indices != nullptr && push_offsets != nullptr && chs.has_push_data) {
+        const std::vector<uint8_t>& data = chs.push_data;
+        for (size_t i = 0; i < count; ++i) {
+            const uint32_t off = push_offsets[i];
+            if (off <= data.size() && data.size() - off >= sizeof(uint32_t)) {
+                std::memcpy(&out_push_indices[i], data.data() + off, sizeof(uint32_t));
+            }
+        }
+    }
+}
+
+void ResolveHeapUboDescriptors(VkDevice device, const HeapUboDescriptorQuery* queries,
+                               size_t count, ResolvedHeapUbo* out) {
+    if (out == nullptr || count == 0) {
+        return;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        out[i] = ResolvedHeapUbo{};
+    }
+    GlobalHeapState& gs = State();
+    if (device == VK_NULL_HANDLE || queries == nullptr ||
+        !gs.any_device.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::shared_lock gs_guard{gs.mutex};
+    const auto dit = gs.devices.find(device);
+    if (dit == gs.devices.end()) {
+        return;
+    }
+    DeviceHeapState& dhs = *dit->second;
+    const uint32_t words = dhs.uniform_buffer_words;
+    if (words == 0 || words > 32) {
+        return;
+    }
+    const size_t desc_bytes = static_cast<size_t>(words) * 4u;
+    constexpr size_t kMaxBatch = 32;
+    const size_t n = std::min(count, kMaxBatch);
+    std::array<uint32_t, kMaxBatch> hashes{};
+    std::array<bool, kMaxBatch> has_hash{};
+
+    {
+        std::shared_lock bda_guard{dhs.bda_mutex};
+        if (dhs.bda_ranges.empty() || dhs.mapped_memories.empty()) {
+            return;
+        }
+        uint64_t cached_base = 0;
+        const uint8_t* cached_ptr = nullptr;
+        VkDeviceSize cached_avail = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const uint64_t base = queries[i].heap_base;
+            if (base == 0) {
+                continue;
+            }
+            if (base != cached_base) {
+                cached_base = base;
+                cached_ptr = nullptr;
+                cached_avail = 0;
+                auto rit = dhs.bda_ranges.upper_bound(base);
+                if (rit != dhs.bda_ranges.begin()) {
+                    --rit;
+                    const VkDeviceSize buf_off = base - rit->first;
+                    if (rit->second.size > buf_off) {
+                        const auto bit = dhs.bda_buffers.find(rit->second.buffer);
+                        if (bit != dhs.bda_buffers.end() && bit->second.memory != VK_NULL_HANDLE) {
+                            const auto mit = dhs.mapped_memories.find(bit->second.memory);
+                            if (mit != dhs.mapped_memories.end() &&
+                                mit->second.pointer != nullptr) {
+                                const VkDeviceSize mem_base =
+                                    bit->second.memory_offset + buf_off;
+                                if (mem_base >= mit->second.offset) {
+                                    const VkDeviceSize map_rel = mem_base - mit->second.offset;
+                                    const VkDeviceSize map_avail =
+                                        mit->second.size == VK_WHOLE_SIZE
+                                            ? (rit->second.size - buf_off)
+                                            : (mit->second.size > map_rel
+                                                   ? mit->second.size - map_rel
+                                                   : 0);
+                                    cached_ptr = mit->second.pointer + map_rel;
+                                    cached_avail = std::min(rit->second.size - buf_off, map_avail);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (cached_ptr == nullptr || queries[i].heap_byte_offset > cached_avail ||
+                cached_avail - queries[i].heap_byte_offset < desc_bytes) {
+                continue;
+            }
+            uint32_t aligned_words[32]{};
+            std::memcpy(aligned_words, cached_ptr + queries[i].heap_byte_offset, desc_bytes);
+            hashes[i] = HashDescriptorWords(aligned_words, words);
+            has_hash[i] = true;
+        }
+    }
+    if (HeapLogEnabled()) {
+        Log("bine-shader-mods: drs-heap resolve ubo count=%zu words=%u has0=%d hash0=0x%08x\n",
+            n, words, has_hash[0] ? 1 : 0, hashes[0]);
+    }
+
+    std::array<DeviceHeapState::UboDescriptorRange, kMaxBatch> ranges{};
+    {
+        std::shared_lock ubo_guard{dhs.ubo_mutex};
+        for (size_t i = 0; i < n; ++i) {
+            if (!has_hash[i]) {
+                continue;
+            }
+            const auto uit = dhs.hash_to_ubo_range.find(hashes[i]);
+            if (uit != dhs.hash_to_ubo_range.end()) {
+                ranges[i] = uit->second;
+            }
+        }
+    }
+
+    {
+        std::shared_lock bda_guard{dhs.bda_mutex};
+        for (size_t i = 0; i < n; ++i) {
+            const VkDeviceAddress addr = ranges[i].address;
+            if (addr == 0 || ranges[i].size == 0) {
+                continue;
+            }
+            auto rit = dhs.bda_ranges.upper_bound(addr);
+            if (rit == dhs.bda_ranges.begin()) {
+                continue;
+            }
+            --rit;
+            const VkDeviceSize offset = addr - rit->first;
+            if (rit->second.size == 0 || offset >= rit->second.size) {
+                continue;
+            }
+            const VkDeviceSize remaining = rit->second.size - offset;
+            const VkDeviceSize range =
+                std::min<VkDeviceSize>(std::min<VkDeviceSize>(ranges[i].size, remaining), 65536ull);
+            out[i] = ResolvedHeapUbo{rit->second.buffer, offset, range};
         }
     }
 }

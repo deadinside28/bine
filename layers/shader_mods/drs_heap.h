@@ -92,10 +92,15 @@ void NoteBindSamplerHeap(VkCommandBuffer cmd, const VkBindHeapInfoEXT* bind_info
 void NotePushData(VkCommandBuffer cmd, const VkPushDataInfoEXT* push_data_info);
 #endif
 
-// Buffer device address interval map for push-address UBO discovery in heap mode.
+// Buffer device address interval map and heap UBO descriptor resolution in heap mode.
 void NoteBuffer(VkDevice device, VkBuffer buffer, VkDeviceSize size);
 void ForgetBuffer(VkDevice device, VkBuffer buffer);
 void NoteBufferAddress(VkDevice device, VkBuffer buffer, VkDeviceAddress address);
+void NoteBufferMemory(VkDevice device, VkBuffer buffer, VkDeviceMemory memory,
+                      VkDeviceSize memory_offset);
+void NoteMemoryMap(VkDevice device, VkDeviceMemory memory, void* pointer, VkDeviceSize offset,
+                   VkDeviceSize size);
+void ForgetMemoryMap(VkDevice device, VkDeviceMemory memory);
 
 struct ResolvedBufferAddress {
     VkBuffer buffer = VK_NULL_HANDLE;
@@ -106,6 +111,21 @@ void ResolveBufferAddresses(VkDevice device, const uint64_t* addresses, size_t c
                             ResolvedBufferAddress* out);
 void ReadPushAddresses(VkCommandBuffer cmd, const uint32_t* push_offsets, size_t count,
                        uint64_t* out_addresses);
+
+struct HeapUboDescriptorQuery {
+    uint64_t heap_base = 0;
+    uint64_t heap_byte_offset = 0;
+};
+struct ResolvedHeapUbo {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceSize offset = 0;
+    VkDeviceSize range = 0;
+};
+void ReadHeapPushOffsets(VkCommandBuffer cmd, const uint32_t* push_offsets, size_t count,
+                         uint64_t* out_heap_base, uint64_t* out_heap_size,
+                         uint32_t* out_push_indices);
+void ResolveHeapUboDescriptors(VkDevice device, const HeapUboDescriptorQuery* queries,
+                               size_t count, ResolvedHeapUbo* out);
 
 void BeginCommandBuffer(VkCommandBuffer cmd);
 void ResetCommandBuffer(VkCommandBuffer cmd);
