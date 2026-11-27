@@ -912,4 +912,52 @@ grep -q "drs_viewport metaphor_early_next_frame: cross_cb=ok same_cb=ok two_in_f
 ! grep -q "reason=mrt_boundary" "$work/layer-metaphor-early-next-frame.log"
 ! grep -q "drs veto enabled" "$work/layer-metaphor-early-next-frame.log"
 
+# 13. Pre-swapchain GPL fragment library + VK_KHR_maintenance5 VkPipelineCreateFlags2CreateInfoKHR.
+: > "$work/gpl_maint5.jsonl"
+cat > "$work/conf/exe_test_drs_viewport.conf" <<CONF
+enabled=1
+plugin=$plugin
+plugin_mode=replace
+intercept_roles=upscaler
+scenario=synthesized
+upscaler_role=synthesized
+scale_mode=drs_viewport
+render_scale=0.5
+shader_frames=1:10
+shader_catalog=$work/gpl_maint5.jsonl
+CONF
+
+env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
+    -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATALOG \
+    -u BINE_SHADER_FRAMES -u BINE_SHADER_MODS -u SteamAppId -u SteamGameId \
+    -u XDG_CONFIG_HOME -u DISABLE_BINE_MODS -u BINE_SHADER_MODS_LAYER_DISABLE \
+    -u VK_INSTANCE_LAYERS -u VK_LOADER_DEBUG -u BINE_UPSCALER_BACKEND \
+    -u BINE_FSR4_ASSETS_DIR -u BINE_CAMERA_UBO -u BINE_UPSCALER_ROLE -u BINE_UPSCALER_JITTER_MODE \
+    -u BINE_UPSCALER_HINTS -u BINE_FRAME_SCENARIO_HINT -u BINE_SCALE_MODE -u BINE_RENDER_SCALE \
+    HOME="$work/home" XDG_DATA_HOME="$work/data" \
+    DISABLE_MANGOHUD=1 MANGOHUD=0 \
+    VK_ADD_IMPLICIT_LAYER_PATH="$work/implicit" VK_LAYER_PATH="$vvl_dir" \
+    BINE_ENABLE_VALIDATION=1 \
+    BINE_MODS_CONFIG_DIR="$work/conf" \
+    BINE_SHADER_MODS_LOG="$work/layer-gpl-maint5.log" \
+    "$client" gpl_maint5 "$work/spv/drs_scene.vert.spv" "$work/spv/drs_scene.frag.spv" \
+    "$work/spv/drs_tonemap.frag.spv" "$work/spv/drs_ui.frag.spv" \
+    > "$work/gpl-maint5.out" 2> "$work/gpl-maint5.err"
+
+check_no_vuid "$work/gpl-maint5.out" "gpl_maint5 stdout"
+check_no_vuid "$work/gpl-maint5.err" "gpl_maint5 stderr"
+grep -q "drs_viewport gpl_maint5: pre_swapchain_gpl=ok maint5_flags2=ok" "$work/gpl-maint5.out"
+
+python3 - "$work/gpl_maint5.jsonl" <<'PY'
+import json, sys
+contracts = [json.loads(line) for line in open(sys.argv[1]) if line.strip()]
+pre_ui = [c for c in contracts if c.get('type') == 'frame_contract' and c.get('drs_insertion') == 'before_ui_2d']
+assert len(pre_ui) == 1, contracts
+u = pre_ui[0]
+assert u.get('drs_active') is True, u
+assert u.get('plugin_status') == 'executed', u
+assert int(u.get('drs_patched_shaders', 0)) >= 3, u
+print(f"drs_viewport gpl_maint5: pre_swapchain_gpl=ok maint5_flags2=ok patched={u.get('drs_patched_shaders')} and 0 VUID OK")
+PY
+
 echo "test_drs_viewport: OK"
