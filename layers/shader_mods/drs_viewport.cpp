@@ -1622,6 +1622,7 @@ void MergeSubmittedCommandStateLocked(GlobalState& state, VkCommandBuffer cmd, b
     DeviceFrameState& ds = FrameStateForLocked(state, device);
     if (cs.saw_swapchain_pass) {
         ds.swapchain_submitted_in_frame = true;
+        ds.saw_swapchain_pass_in_frame = true;
     }
     if (cs.upscaled_in_cmd) {
         // The pre-UI upscaler already ran in this command buffer; clear pending un-upscaled scene
@@ -1738,13 +1739,21 @@ void OnPresent(VkDevice device) {
             }
             // A device that already started recording frame N+1 before this present keeps its early
             // state; resetting it here would mix full-res and scaled-res targets in that frame.
-            // Process frame N's verdict using the snapshot saved when frame N+1 started early.
-            if (ds.early_next_frame_active && ds.current_frame == presented_frame + 1) {
-                upscaled_this_frame |= ds.early_prev_upscaled;
-                Verdict::OnPresent(dev, ds.early_prev_upscaled, ds.early_prev_had_drs_scene,
-                                   ds.early_prev_last_w, ds.early_prev_last_h,
-                                   ds.early_prev_last_fmt, ds.early_prev_passive_3d_returned);
-                ds.early_next_frame_active = false;
+            // Process frame N's verdict using the FIFO snapshot saved when frame N+1 started early.
+            if (!ds.early_prev_queue.empty()) {
+                const PendingFrameVerdict pv = ds.early_prev_queue.front();
+                ds.early_prev_queue.pop_front();
+                ds.early_next_frame_active = !ds.early_prev_queue.empty();
+                upscaled_this_frame |= pv.upscaled;
+                drs_passes += pv.drs_passes;
+                cam_quality = pv.cam_quality;
+                spatial_only = pv.spatial_only;
+                if (scene_w == 0 && pv.scene_w != 0) {
+                    scene_w = pv.scene_w;
+                    scene_h = pv.scene_h;
+                }
+                Verdict::OnPresent(dev, pv.upscaled, pv.had_drs_scene, pv.last_w, pv.last_h,
+                                   pv.last_fmt, pv.passive_3d_returned);
                 if (dev == device) {
                     called_for_device = true;
                 }

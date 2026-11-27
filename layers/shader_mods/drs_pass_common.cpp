@@ -634,16 +634,14 @@ void ApplyActiveViewportScissor(VkCommandBuffer cmd) {
     }
 }
 
-void ResetDeviceFrameStateLocked(DeviceFrameState& ds, VkDevice device) {
+void ResetDeviceFrameStateLocked(DeviceFrameState& ds, VkDevice device, bool preserve_early_queue) {
     ds.upscaled_in_current_frame = false;
     ds.upscaled_submitted_in_frame = false;
-    ds.early_next_frame_active = false;
-    ds.early_prev_upscaled = false;
-    ds.early_prev_had_drs_scene = false;
-    ds.early_prev_last_w = 0;
-    ds.early_prev_last_h = 0;
-    ds.early_prev_last_fmt = VK_FORMAT_UNDEFINED;
-    ds.early_prev_passive_3d_returned = false;
+    if (!preserve_early_queue) {
+        ds.early_next_frame_active = false;
+        ds.early_prev_queue.clear();
+    }
+    ds.saw_swapchain_pass_in_frame = false;
     ds.swapchain_submitted_in_frame = false;
     ds.last_scene_pass_mrt_in_frame = false;
     ds.passive_saw_single_hdr_in_frame = false;
@@ -675,7 +673,8 @@ void ResetAllFrameStatesLocked(GlobalState& state) {
 }
 
 void SyncFrameNumberLocked(DeviceFrameState& ds, VkDevice device, uint64_t cur_frame) {
-    if (ds.early_next_frame_active && ds.current_frame == cur_frame + 1) {
+    if (ds.early_next_frame_active && !ds.early_prev_queue.empty() &&
+        ds.current_frame == cur_frame + ds.early_prev_queue.size()) {
         return;
     }
     if (ds.current_frame != cur_frame) {
@@ -754,10 +753,11 @@ void MaybeLogDiagStatus(uint64_t frame, uint32_t drs_passes, bool upscaled, uint
         cam_str = "estimated";
     }
     Log("bine-shader-mods: drs_viewport: diag frame=%llu drs_passes=%u upscaled=%d cam=%s "
-        "spatial=%d veto=%d(%s) display=%ux%u scene=%ux%u\n",
+        "spatial=%d veto=%d(%s) display=%ux%u scene=%ux%u patched=%u\n",
         static_cast<unsigned long long>(frame), drs_passes, upscaled ? 1 : 0, cam_str,
         spatial_only ? 1 : 0, vetoed ? 1 : 0, veto_reason != nullptr ? veto_reason : "none",
-        display_w, display_h, scene_w, scene_h);
+        display_w, display_h, scene_w, scene_h,
+        patched_shaders.load(std::memory_order_relaxed));
 }
 
 void LogPreUiMrtSkipOnce() {
@@ -1353,43 +1353,14 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
         // vkCmdBeginRendering, leaving the previous pass's UI pipeline attached here; trusting it
         // would open a false pre-UI boundary in the middle of the 3D scene.
         const bool pass_pipe_is_ui = bound_pipe_is_ui && cs.graphics_bound_outside_pass;
-        if (inputs.swapchain_hit) {
-            cs.saw_swapchain_pass = true;
-        }
-        // Multi-frame-in-flight: an application may submit the command buffer of frame N (whose
-        // pre-UI upscale ran) and start recording frame N+1's first 3D pass before frame N's
-        // vkQueuePresentKHR. Only the post-UI/swapchain passes of frame N may stay unscaled;
-        // a fresh command buffer that starts a new 3D scene pass is frame N+1 and must reset DRS.
-        // A second vkQueueSubmit of the same frame also starts a fresh command buffer with a 3D
-        // pass, so the reset additionally requires a swapchain pass in an earlier submit: that is
-        // the only end-of-frame evidence available before present.
-        if (ds.upscaled_submitted_in_frame && ds.swapchain_submitted_in_frame &&
-            !cs.had_pass_or_dispatch && !cs.upscaled_in_cmd && !cs.had_drs_scene) {
-            const bool pre_is_ui = inputs.swapchain_hit || pass_pipe_is_ui || inputs.rp_is_ui;
-            if (inputs.pre_has_depth && !pre_is_ui) {
-                const bool prev_upscaled = ds.upscaled_in_current_frame;
-                const bool prev_had_drs = ds.had_drs_scene_in_frame;
-                const Frames::FrameImage prev_buf =
-                    ds.last_drs_any_color.image != VK_NULL_HANDLE ? ds.last_drs_any_color
-                                                                  : ds.last_drs_depth;
-                const bool prev_passive_3d = ds.passive_saw_3d_scene_in_frame;
-                ResetDeviceFrameStateLocked(ds, device);
-                ds.current_frame = submit_frame + 1;
-                ds.early_next_frame_active = true;
-                ds.early_prev_upscaled = prev_upscaled;
-                ds.early_prev_had_drs_scene = prev_had_drs;
-                ds.early_prev_last_w = prev_buf.width;
-                ds.early_prev_last_h = prev_buf.height;
-                ds.early_prev_last_fmt = prev_buf.format;
-                ds.early_prev_passive_3d_returned = prev_passive_3d;
-            }
-        }
+        const bool pass_pipe_is_shadow = bound_pipe_is_shadow && cs.graphics_bound_outside_pass;
         // If frame N+1 already started early in another command buffer, a trailing swapchain
         // pass of frame N (in a fresh command buffer with no 3D scene of its own) must not
         // read frame N+1's in-progress scene state and raise a false mrt_boundary.
-        if (ds.early_next_frame_active && ds.current_frame == submit_frame + 1 &&
+        if (ds.early_next_frame_active && !ds.early_prev_queue.empty() &&
+            ds.current_frame == submit_frame + ds.early_prev_queue.size() &&
             inputs.swapchain_hit && !cs.had_pass_or_dispatch && !cs.had_drs_scene &&
-            !ds.upscaled_in_current_frame && ds.early_prev_upscaled) {
+            !ds.upscaled_in_current_frame && ds.early_prev_queue.back().upscaled) {
             cs.in_pass = true;
             cs.in_drs_pass = false;
             cs.pass_is_3d_scene = false;
@@ -1398,6 +1369,118 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
             ++cs.descriptor_generation;
             cs.mask_cache_valid = false;
             return;
+        }
+        if (inputs.swapchain_hit) {
+            cs.saw_swapchain_pass = true;
+        }
+
+        uint32_t target_w = render_area->extent.width;
+        uint32_t target_h = render_area->extent.height;
+        if (!inputs.color_targets.empty() && inputs.color_targets[0].width != 0 &&
+            inputs.color_targets[0].height != 0) {
+            target_w = inputs.color_targets[0].width;
+            target_h = inputs.color_targets[0].height;
+        } else if (inputs.color_targets.empty() && inputs.has_depth &&
+                   inputs.depth_target.image != VK_NULL_HANDLE && inputs.depth_target.width != 0 &&
+                   inputs.depth_target.height != 0) {
+            target_w = inputs.depth_target.width;
+            target_h = inputs.depth_target.height;
+        }
+        uint32_t base_render_w = 0, base_render_h = 0, base_display_w = 0, base_display_h = 0;
+        float scale_x = 1.0f, scale_y = 1.0f;
+        float raw_scale_x = 1.0f, raw_scale_y = 1.0f;
+        ResolveExtentsLocked(state, target_w, target_h, &base_render_w, &base_render_h,
+                             &base_display_w, &base_display_h, &scale_x, &scale_y, &raw_scale_x,
+                             &raw_scale_y);
+
+        const bool is_depth_only_prepass = inputs.color_targets.empty() && inputs.has_depth &&
+                                           inputs.depth_target.image != VK_NULL_HANDLE;
+        const bool targets_within_display =
+            base_display_w == 0 || base_display_h == 0 ||
+            ((inputs.color_targets.empty() ||
+              (inputs.color_targets[0].width <= base_display_w &&
+               inputs.color_targets[0].height <= base_display_h)) &&
+             (!inputs.has_depth || (inputs.depth_target.width <= base_display_w &&
+                                    inputs.depth_target.height <= base_display_h)));
+        const bool targets_eligible =
+            !inputs.color_targets.empty() && targets_within_display &&
+            IsCompressibleDrsColorFormat(inputs.color_targets[0].format) &&
+            IsImageEligibleForDrsLocked(state, inputs.color_targets[0].image, false) &&
+            (!inputs.has_depth ||
+             (IsSupportedUpscalerDepthFormat(inputs.depth_target.format) &&
+              IsImageEligibleForDrsLocked(state, inputs.depth_target.image, true)));
+        const bool depth_target_square_pot =
+            target_w == target_h && target_w != 0 && (target_w & (target_w - 1)) == 0;
+        const bool depth_matches_scene_color =
+            HasMatchingEligibleSceneColorImageLocked(state, device, target_w, target_h);
+
+        // Multi-frame-in-flight: once a swapchain pass has been seen in the current frame, any
+        // subsequent non-UI, non-swapchain 3D/DRS scene pass (including d=0 HDR passes or passes
+        // after shadow maps in the same or a new command buffer) cannot belong to the presented
+        // frame — it is the start of frame N+1. Snapshot frame N's verdict into the FIFO queue
+        // and roll ds/cs forward so OnPresent(N) will not wipe frame N+1 mid-recording.
+        const bool swapchain_seen_in_frame =
+            ds.saw_swapchain_pass_in_frame || ds.swapchain_submitted_in_frame;
+        if (swapchain_seen_in_frame && !inputs.swapchain_hit && !pass_pipe_is_ui &&
+            !inputs.rp_is_ui) {
+            uint32_t tmp_dw = 0, tmp_dh = 0, tmp_rw = 0, tmp_rh = 0;
+            const bool rollover_depth_prepass =
+                is_depth_only_prepass && !depth_target_square_pot && !pass_pipe_is_shadow &&
+                !inputs.rp_is_shadow_only && depth_matches_scene_color && targets_within_display &&
+                IsSupportedUpscalerDepthFormat(inputs.depth_target.format) &&
+                IsImageEligibleForDrsLocked(state, inputs.depth_target.image, true) &&
+                MatchFullSceneTarget(target_w, target_h, base_display_w, base_display_h,
+                                     base_render_w, base_render_h, raw_scale_x, raw_scale_y, 0, 0,
+                                     true, true, &tmp_dw, &tmp_dh, &tmp_rw, &tmp_rh);
+            const bool rollover_color_scene =
+                !inputs.color_targets.empty() && targets_eligible &&
+                (inputs.has_depth || inputs.color_is_hdr) &&
+                MatchFullSceneTarget(target_w, target_h, base_display_w, base_display_h,
+                                     base_render_w, base_render_h, raw_scale_x, raw_scale_y, 0, 0,
+                                     true, inputs.has_depth, &tmp_dw, &tmp_dh, &tmp_rw, &tmp_rh);
+            if (rollover_depth_prepass || rollover_color_scene) {
+                const Frames::FrameImage prev_buf =
+                    ds.last_drs_any_color.image != VK_NULL_HANDLE ? ds.last_drs_any_color
+                                                                  : ds.last_drs_depth;
+                PendingFrameVerdict pv{};
+                pv.frame = ds.current_frame;
+                pv.upscaled = ds.upscaled_in_current_frame;
+                pv.had_drs_scene = ds.had_drs_scene_in_frame;
+                pv.last_w = prev_buf.width;
+                pv.last_h = prev_buf.height;
+                pv.last_fmt = prev_buf.format;
+                pv.passive_3d_returned = ds.passive_saw_3d_scene_in_frame;
+                pv.drs_passes = ds.drs_passes_in_frame;
+                pv.scene_w = ds.scene_display_w_in_frame;
+                pv.scene_h = ds.scene_display_h_in_frame;
+                pv.cam_quality = ds.prev_frame_cam_quality;
+                pv.spatial_only = ds.prev_frame_spatial_only;
+                if (ds.early_prev_queue.size() >= 8) {
+                    ds.early_prev_queue.pop_front();
+                }
+                ds.early_prev_queue.push_back(pv);
+                ResetDeviceFrameStateLocked(ds, device, /*preserve_early_queue=*/true);
+                ds.current_frame = submit_frame + ds.early_prev_queue.size();
+                ds.early_next_frame_active = true;
+                cs.upscaled_in_cmd = false;
+                cs.had_drs_scene = false;
+                cs.had_hdr = false;
+                cs.saw_swapchain_pass = false;
+                cs.last_scene_pass_mrt = false;
+                cs.drs_passes = 0;
+                cs.drs_scaled_images.clear();
+                cs.last_drs_color = Frames::FrameImage{};
+                cs.last_drs_any_color = Frames::FrameImage{};
+                cs.last_drs_depth = Frames::FrameImage{};
+                cs.last_scene_uniforms.clear();
+                cs.scene_display_w = 0;
+                cs.scene_display_h = 0;
+                cs.ds_had_drs_scene_cached = false;
+                cs.jitter_suppressed = ds.prev_frame_spatial_only;
+            }
+        }
+        if (inputs.swapchain_hit) {
+            ds.saw_swapchain_pass_in_frame = true;
         }
 
         const uint64_t cur_frame = ds.current_frame;
@@ -1453,31 +1536,10 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
             }
         }
 
-        uint32_t target_w = render_area->extent.width;
-        uint32_t target_h = render_area->extent.height;
-        if (!inputs.color_targets.empty() && inputs.color_targets[0].width != 0 &&
-            inputs.color_targets[0].height != 0) {
-            target_w = inputs.color_targets[0].width;
-            target_h = inputs.color_targets[0].height;
-        } else if (inputs.color_targets.empty() && inputs.has_depth &&
-                   inputs.depth_target.image != VK_NULL_HANDLE && inputs.depth_target.width != 0 &&
-                   inputs.depth_target.height != 0) {
-            target_w = inputs.depth_target.width;
-            target_h = inputs.depth_target.height;
-        }
-        uint32_t base_render_w = 0, base_render_h = 0, base_display_w = 0, base_display_h = 0;
-        float scale_x = 1.0f, scale_y = 1.0f;
-        float raw_scale_x = 1.0f, raw_scale_y = 1.0f;
-        ResolveExtentsLocked(state, target_w, target_h, &base_render_w, &base_render_h,
-                             &base_display_w, &base_display_h, &scale_x, &scale_y, &raw_scale_x,
-                             &raw_scale_y);
-
         uint32_t pass_display_w = base_display_w;
         uint32_t pass_display_h = base_display_h;
         uint32_t pass_render_w = base_render_w;
         uint32_t pass_render_h = base_render_h;
-        const bool is_depth_only_prepass = inputs.color_targets.empty() && inputs.has_depth &&
-                                           inputs.depth_target.image != VK_NULL_HANDLE;
         const bool is_full_scene_color =
             !inputs.color_targets.empty() &&
             MatchFullSceneTarget(target_w, target_h, base_display_w, base_display_h, base_render_w,
@@ -1545,38 +1607,8 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
               (inputs.color_load_preserve ||
                (inputs.color_is_sdr && had_hdr && may_sample_last_drs_color))));
 
-        const bool targets_within_display =
-            base_display_w == 0 || base_display_h == 0 ||
-            ((inputs.color_targets.empty() ||
-              (inputs.color_targets[0].width <= base_display_w &&
-               inputs.color_targets[0].height <= base_display_h)) &&
-             (!inputs.has_depth || (inputs.depth_target.width <= base_display_w &&
-                                    inputs.depth_target.height <= base_display_h)));
-
-        const bool targets_eligible =
-            !inputs.color_targets.empty() && targets_within_display &&
-            IsCompressibleDrsColorFormat(inputs.color_targets[0].format) &&
-            IsImageEligibleForDrsLocked(state, inputs.color_targets[0].image, false) &&
-            (!inputs.has_depth ||
-             (IsSupportedUpscalerDepthFormat(inputs.depth_target.format) &&
-              IsImageEligibleForDrsLocked(state, inputs.depth_target.image, true)));
-
-        // A depth-only pass is only a 3D Z-prepass if it covers the main scene target. Shadow
-        // maps/cascaded atlases are depth-only too: square power-of-two targets, shadow pipelines,
-        // passes that re-enter after the scene colour is already recorded, or targets whose extents
-        // do not match an existing scene colour image must stay at native resolution. The colour
-        // image check also rejects scaling the prepass when the following colour format cannot run
-        // through the upscaler (otherwise depth and colour would end up at different resolutions).
-        const bool depth_target_square_pot =
-            target_w == target_h && target_w != 0 && (target_w & (target_w - 1)) == 0;
-        // Only a pipeline bound outside a pass proves what this pass renders. After an in-pass bind
-        // (DXVK style) the previous pass's pipeline is stale, and trusting it would reject a scene
-        // Z-prepass just because a shadow pass ran before it.
-        const bool pass_pipe_is_shadow = bound_pipe_is_shadow && cs.graphics_bound_outside_pass;
         const bool depth_reentry_matches = eff_last_color.image == VK_NULL_HANDLE ||
                                            inputs.depth_target.image == eff_last_depth.image;
-        const bool depth_matches_scene_color =
-            HasMatchingEligibleSceneColorImageLocked(state, device, target_w, target_h);
         const bool depth_prepass_eligible =
             is_depth_only_prepass && !depth_target_square_pot && !pass_pipe_is_shadow &&
             !inputs.rp_is_shadow_only && depth_reentry_matches && depth_matches_scene_color &&
@@ -1603,6 +1635,28 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                         (!inputs.has_depth && !inputs.color_is_hdr && is_full_scene_color &&
                          (inputs.color_load_preserve || inputs.color_is_sdr)))) {
                 ds.passive_saw_3d_scene_in_frame = true;
+            }
+        }
+
+        size_t diag_entry_idx = kMaxDiagPassesPerFrame;
+        if (DiagnosticsInterval() > 0) {
+            ++ds.diag_pass_total;
+            if (ds.diag_pass_count < kMaxDiagPassesPerFrame) {
+                diag_entry_idx = ds.diag_pass_count++;
+                DiagPassEntry& entry = ds.diag_passes[diag_entry_idx];
+                entry.w = target_w;
+                entry.h = target_h;
+                entry.n_col = static_cast<uint32_t>(inputs.color_targets.size());
+                entry.fmt = !inputs.color_targets.empty()
+                                ? inputs.color_targets[0].format
+                                : (inputs.has_depth ? inputs.depth_target.format
+                                                    : VK_FORMAT_UNDEFINED);
+                entry.depth = inputs.has_depth;
+                entry.swap = inputs.swapchain_hit;
+                entry.hdr = inputs.color_is_hdr;
+                entry.drs = false;
+                entry.ui_bnd = is_ui_boundary;
+                entry.mrt = inputs.color_targets.size() > 1;
             }
         }
 
@@ -1758,24 +1812,10 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
             Verdict::NoteUnresolved(device, Verdict::Reason::IneligibleChainBreak, fmt_w, fmt_h,
                                     fmt);
         }
-        if (DiagnosticsInterval() > 0) {
-            ++ds.diag_pass_total;
-            if (ds.diag_pass_count < kMaxDiagPassesPerFrame) {
-                DiagPassEntry& entry = ds.diag_passes[ds.diag_pass_count++];
-                entry.w = target_w;
-                entry.h = target_h;
-                entry.n_col = static_cast<uint32_t>(inputs.color_targets.size());
-                entry.fmt = !inputs.color_targets.empty()
-                                ? inputs.color_targets[0].format
-                                : (inputs.has_depth ? inputs.depth_target.format
-                                                    : VK_FORMAT_UNDEFINED);
-                entry.depth = inputs.has_depth;
-                entry.swap = inputs.swapchain_hit;
-                entry.hdr = inputs.color_is_hdr;
-                entry.drs = cs.in_drs_pass;
-                entry.ui_bnd = is_ui_boundary;
-                entry.mrt = recorded_mrt || inputs.color_targets.size() > 1;
-            }
+        if (diag_entry_idx < kMaxDiagPassesPerFrame) {
+            DiagPassEntry& entry = ds.diag_passes[diag_entry_idx];
+            entry.drs = cs.in_drs_pass;
+            entry.mrt = recorded_mrt || inputs.color_targets.size() > 1;
         }
     }
 

@@ -21,6 +21,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -314,18 +315,29 @@ struct DiagPassEntry {
     bool mrt = false;
 };
 
+struct PendingFrameVerdict {
+    uint64_t frame = 0;
+    bool upscaled = false;
+    bool had_drs_scene = false;
+    uint32_t last_w = 0;
+    uint32_t last_h = 0;
+    VkFormat last_fmt = VK_FORMAT_UNDEFINED;
+    bool passive_3d_returned = false;
+    uint32_t drs_passes = 0;
+    uint32_t scene_w = 0;
+    uint32_t scene_h = 0;
+    uint32_t cam_quality = BINE_CHANNEL_MISSING;
+    bool spatial_only = true;
+};
+
 struct DeviceFrameState {
     uint64_t current_frame = 0;
     uint64_t upscaled_frame = UINT64_MAX;
     bool upscaled_in_current_frame = false;
     bool upscaled_submitted_in_frame = false;
     bool early_next_frame_active = false;
-    bool early_prev_upscaled = false;
-    bool early_prev_had_drs_scene = false;
-    uint32_t early_prev_last_w = 0;
-    uint32_t early_prev_last_h = 0;
-    VkFormat early_prev_last_fmt = VK_FORMAT_UNDEFINED;
-    bool early_prev_passive_3d_returned = false;
+    std::deque<PendingFrameVerdict> early_prev_queue;
+    bool saw_swapchain_pass_in_frame = false;
     bool had_drs_scene_in_frame = false;
     bool had_hdr_in_frame = false;
     bool prev_frame_spatial_only = false;
@@ -466,7 +478,8 @@ bool BuildDrsBindingMask(const CommandState& cs, const DeviceFrameState* ds,
 
 // Common pass / frame / viewport helpers (defined in drs_pass_common.cpp).
 void ApplyActiveViewportScissor(VkCommandBuffer cmd);
-void ResetDeviceFrameStateLocked(DeviceFrameState& ds, VkDevice device);
+void ResetDeviceFrameStateLocked(DeviceFrameState& ds, VkDevice device,
+                                 bool preserve_early_queue = false);
 void ResetAllFrameStatesLocked(GlobalState& state);
 void SyncFrameNumberLocked(DeviceFrameState& ds, VkDevice device, uint64_t cur_frame);
 void LogPreUiMrtSkipOnce();
