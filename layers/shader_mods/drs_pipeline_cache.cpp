@@ -226,6 +226,117 @@ bool SpirvHasSampledImage(const std::vector<uint32_t>& code) {
     return false;
 }
 
+#ifdef VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR
+using PipelineCreateFlags2 = VkPipelineCreateFlags2KHR;
+#else
+using PipelineCreateFlags2 = uint64_t;
+#endif
+
+PipelineCreateFlags2 GetEffectivePipelineCreateFlags(VkPipelineCreateFlags flags,
+                                                     const void* pnext) {
+#ifdef VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR
+    for (auto* node = static_cast<const VkBaseInStructure*>(pnext); node != nullptr;
+         node = node->pNext) {
+        if (node->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR) {
+            return reinterpret_cast<const VkPipelineCreateFlags2CreateInfoKHR*>(node)->flags;
+        }
+    }
+#else
+    (void)pnext;
+#endif
+    return static_cast<PipelineCreateFlags2>(flags);
+}
+
+void StripFailOnCompileRequiredFlags(VkPipelineCreateFlags* flags, void* pnext_copy) {
+    if (flags != nullptr) {
+        *flags &= ~VkPipelineCreateFlags(VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT);
+#ifdef VK_PIPELINE_CREATE_EARLY_RETURN_ON_FAILURE_BIT
+        *flags &= ~VkPipelineCreateFlags(VK_PIPELINE_CREATE_EARLY_RETURN_ON_FAILURE_BIT);
+#endif
+    }
+#ifdef VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR
+    for (auto* node = static_cast<VkBaseOutStructure*>(pnext_copy); node != nullptr;
+         node = node->pNext) {
+        if (node->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR) {
+            auto* f2 = reinterpret_cast<VkPipelineCreateFlags2CreateInfoKHR*>(node);
+            f2->flags &= ~VkPipelineCreateFlags2KHR(
+                VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR);
+#ifdef VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT_KHR
+            f2->flags &= ~VkPipelineCreateFlags2KHR(
+                VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT_KHR);
+#endif
+        }
+    }
+#else
+    (void)pnext_copy;
+#endif
+}
+
+struct ScaledViewportStateStorage {
+    VkPipelineViewportStateCreateInfo vp_state{};
+    std::vector<VkViewport> scaled_vps;
+    std::vector<VkRect2D> scaled_scs;
+    VkPipelineDynamicStateCreateInfo dyn_info{};
+    std::vector<VkDynamicState> dyn_states;
+};
+
+void ApplyScaledViewportState(const VkGraphicsPipelineCreateInfo& src_info, bool has_dyn_vp,
+                              bool has_dyn_sc, bool has_dyn_vp_wc, bool has_dyn_sc_wc,
+                              float scale_x, float scale_y, uint32_t render_w, uint32_t render_h,
+                              uint32_t display_w, uint32_t display_h,
+                              ScaledViewportStateStorage* storage,
+                              VkGraphicsPipelineCreateInfo* dst_info) {
+    if (src_info.pViewportState != nullptr) {
+        storage->vp_state = *src_info.pViewportState;
+        if (src_info.pViewportState->pViewports != nullptr &&
+            src_info.pViewportState->viewportCount > 0) {
+            storage->scaled_vps.assign(
+                src_info.pViewportState->pViewports,
+                src_info.pViewportState->pViewports + src_info.pViewportState->viewportCount);
+            for (VkViewport& vp : storage->scaled_vps) {
+                vp = ScaleViewport(vp, scale_x, scale_y, 0.0f, 0.0f);
+            }
+            storage->vp_state.pViewports = storage->scaled_vps.data();
+        }
+        if (src_info.pViewportState->pScissors != nullptr &&
+            src_info.pViewportState->scissorCount > 0) {
+            storage->scaled_scs.assign(
+                src_info.pViewportState->pScissors,
+                src_info.pViewportState->pScissors + src_info.pViewportState->scissorCount);
+            for (VkRect2D& sc : storage->scaled_scs) {
+                sc = ScaleRect(sc, scale_x, scale_y, render_w, render_h, display_w, display_h);
+            }
+            storage->vp_state.pScissors = storage->scaled_scs.data();
+        }
+        dst_info->pViewportState = &storage->vp_state;
+    }
+
+    if (src_info.pDynamicState != nullptr) {
+        storage->dyn_info = *src_info.pDynamicState;
+        if (src_info.pDynamicState->pDynamicStates != nullptr &&
+            src_info.pDynamicState->dynamicStateCount > 0) {
+            storage->dyn_states.assign(
+                src_info.pDynamicState->pDynamicStates,
+                src_info.pDynamicState->pDynamicStates + src_info.pDynamicState->dynamicStateCount);
+        }
+    } else {
+        storage->dyn_info.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    }
+    if (src_info.pViewportState != nullptr) {
+        if (!has_dyn_vp && !has_dyn_vp_wc && src_info.pViewportState->viewportCount > 0) {
+            storage->dyn_states.push_back(VK_DYNAMIC_STATE_VIEWPORT);
+        }
+        if (!has_dyn_sc && !has_dyn_sc_wc && src_info.pViewportState->scissorCount > 0) {
+            storage->dyn_states.push_back(VK_DYNAMIC_STATE_SCISSOR);
+        }
+        if (!storage->dyn_states.empty()) {
+            storage->dyn_info.dynamicStateCount = static_cast<uint32_t>(storage->dyn_states.size());
+            storage->dyn_info.pDynamicStates = storage->dyn_states.data();
+            dst_info->pDynamicState = &storage->dyn_info;
+        }
+    }
+}
+
 } // namespace
 
 void NoteShaderModule(VkDevice device, VkShaderModule module, const uint32_t* code, size_t bytes) {
@@ -278,6 +389,15 @@ VkPipeline GetOrCreateMaskedGraphicsVariant(VkPipeline original, const DrsBindin
     uint32_t lib_frag_idx = UINT32_MAX;
     float scale_x = 1.0f;
     float scale_y = 1.0f;
+    uint32_t render_w = 0;
+    uint32_t render_h = 0;
+    uint32_t display_w = 0;
+    uint32_t display_h = 0;
+    bool need_dynamic_scaled_vp = false;
+    bool has_dyn_vp = false;
+    bool has_dyn_sc = false;
+    bool has_dyn_vp_wc = false;
+    bool has_dyn_sc_wc = false;
     VkDevice device = VK_NULL_HANDLE;
     {
         GlobalState& state = State();
@@ -312,18 +432,45 @@ VkPipeline GetOrCreateMaskedGraphicsVariant(VkPipeline original, const DrsBindin
         if (src == nullptr) {
             return VK_NULL_HANDLE;
         }
+        need_dynamic_scaled_vp = scaled_viewport && rec.scaled_create_info == nullptr;
+        has_dyn_vp = rec.has_dynamic_viewport;
+        has_dyn_sc = rec.has_dynamic_scissor;
+        has_dyn_vp_wc = rec.has_dynamic_viewport_with_count;
+        has_dyn_sc_wc = rec.has_dynamic_scissor_with_count;
         info_copy = std::make_unique<vku::safe_VkGraphicsPipelineCreateInfo>(*src);
         stage_code = rec.stage_code;
         stage_has_code = rec.stage_has_code;
         scale_x = rec.scale_x;
         scale_y = rec.scale_y;
+        render_w = rec.render_w;
+        render_h = rec.render_h;
+        display_w = rec.display_w;
+        display_h = rec.display_h;
         if (pass_scale_x > 0.0f && pass_scale_x < 1.0f && pass_scale_y > 0.0f &&
             pass_scale_y < 1.0f) {
             scale_x = pass_scale_x;
             scale_y = pass_scale_y;
+            if (display_w == 0 || display_h == 0) {
+                uint32_t dummy_rw = 0, dummy_rh = 0;
+                float dummy_sx = 1.0f, dummy_sy = 1.0f;
+                ResolveExtentsLocked(state, 0, 0, &dummy_rw, &dummy_rh, &display_w, &display_h,
+                                     &dummy_sx, &dummy_sy);
+            }
+            if (display_w != 0 && display_h != 0) {
+                render_w = FramePipeline::Synthesized::ScaledEven(display_w, scale_x);
+                render_h = FramePipeline::Synthesized::ScaledEven(display_h, scale_y);
+            }
         } else if (rec.display_w == 0 || rec.display_h == 0 || (scale_x >= 1.0f && scale_y >= 1.0f)) {
-            uint32_t rw = 0, rh = 0, dw = 0, dh = 0;
-            ResolveExtentsLocked(state, 0, 0, &rw, &rh, &dw, &dh, &scale_x, &scale_y);
+            uint32_t hint_w = 0;
+            uint32_t hint_h = 0;
+            if (!rec.static_viewports.empty()) {
+                hint_w = static_cast<uint32_t>(
+                    std::llround(std::fabs(static_cast<double>(rec.static_viewports[0].width))));
+                hint_h = static_cast<uint32_t>(
+                    std::llround(std::fabs(static_cast<double>(rec.static_viewports[0].height))));
+            }
+            ResolveExtentsLocked(state, hint_w, hint_h, &render_w, &render_h, &display_w,
+                                 &display_h, &scale_x, &scale_y);
         }
         device = rec.device;
         if (!rec.has_fragment_stage && !rec.libraries.empty()) {
@@ -333,6 +480,13 @@ VkPipeline GetOrCreateMaskedGraphicsVariant(VkPipeline original, const DrsBindin
     }
     const DeviceData& d = Device(device);
     VkGraphicsPipelineCreateInfo info = *info_copy->ptr();
+    ScaledViewportStateStorage scaled_vp_storage;
+    if (need_dynamic_scaled_vp &&
+        (std::fabs(scale_x - 1.0f) > 1e-4f || std::fabs(scale_y - 1.0f) > 1e-4f)) {
+        ApplyScaledViewportState(*info_copy->ptr(), has_dyn_vp, has_dyn_sc, has_dyn_vp_wc,
+                                 has_dyn_sc_wc, scale_x, scale_y, render_w, render_h, display_w,
+                                 display_h, &scaled_vp_storage, &info);
+    }
     std::vector<VkPipelineShaderStageCreateInfo> stages;
     std::vector<void*> pnext_copies;
     std::vector<VkShaderModule> owned_modules;
@@ -418,8 +572,8 @@ VkPipeline GetOrCreateMaskedGraphicsVariant(VkPipeline original, const DrsBindin
                     pnext_copies.push_back(kept);
                     lib_stages[lib_frag_idx].pNext = kept;
                     lib_info.pStages = lib_stages.data();
-                    lib_info.flags &= ~VkPipelineCreateFlags(
-                        VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT);
+                    StripFailOnCompileRequiredFlags(&lib_info.flags,
+                                                    const_cast<void*>(lib_info.pNext));
                     VkPipeline patched_lib = VK_NULL_HANDLE;
                     if (d.create_graphics_pipelines(device, VK_NULL_HANDLE, 1, &lib_info, nullptr,
                                                     &patched_lib) == VK_SUCCESS &&
@@ -451,8 +605,7 @@ VkPipeline GetOrCreateMaskedGraphicsVariant(VkPipeline original, const DrsBindin
     VkPipeline variant = VK_NULL_HANDLE;
     if (any_modified && d.create_graphics_pipelines != nullptr) {
         // Never store a layer-private pipeline in the game's cache (see NoteGraphicsPipelines).
-        info.flags &=
-            ~VkPipelineCreateFlags(VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT);
+        StripFailOnCompileRequiredFlags(&info.flags, const_cast<void*>(info.pNext));
         if (d.create_graphics_pipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &variant) !=
             VK_SUCCESS) {
             variant = VK_NULL_HANDLE;
@@ -596,8 +749,7 @@ VkPipeline GetOrCreateMaskedComputeVariant(VkPipeline original, const DrsBinding
     }
     VkPipeline variant = VK_NULL_HANDLE;
     if (modified && d.create_compute_pipelines != nullptr) {
-        info.flags &=
-            ~VkPipelineCreateFlags(VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT);
+        StripFailOnCompileRequiredFlags(&info.flags, const_cast<void*>(info.pNext));
         if (d.create_compute_pipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &variant) !=
             VK_SUCCESS) {
             variant = VK_NULL_HANDLE;
@@ -834,90 +986,27 @@ void NoteGraphicsPipelines(VkDevice device, uint32_t count,
         rec.display_w = display_w;
         rec.display_h = display_h;
 
-        const bool is_library = (infos[i].flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) != 0;
+        const PipelineCreateFlags2 effective_flags =
+            GetEffectivePipelineCreateFlags(infos[i].flags, infos[i].pNext);
+        bool is_library = (effective_flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) != 0;
+#ifdef VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR
+        is_library = is_library || (effective_flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) != 0;
+#endif
         rec.is_library = is_library;
         const bool has_scale =
             std::fabs(scale_x - 1.0f) > 1e-4f || std::fabs(scale_y - 1.0f) > 1e-4f;
-        if (!rec.is_ui && !rec.is_shadow && has_scale && d.create_graphics_pipelines != nullptr) {
-            VkGraphicsPipelineCreateInfo drs_info = infos[i];
-
-            VkPipelineViewportStateCreateInfo vp_state{};
-            std::vector<VkViewport> scaled_vps = rec.static_viewports;
-            std::vector<VkRect2D> scaled_scs = rec.static_scissors;
-            if (infos[i].pViewportState != nullptr) {
-                vp_state = *infos[i].pViewportState;
-                for (VkViewport& vp : scaled_vps) {
-                    vp = ScaleViewport(vp, scale_x, scale_y, 0.0f, 0.0f);
-                }
-                for (VkRect2D& sc : scaled_scs) {
-                    sc = ScaleRect(sc, scale_x, scale_y, render_w, render_h, display_w, display_h);
-                }
-                if (!scaled_vps.empty()) {
-                    vp_state.pViewports = scaled_vps.data();
-                }
-                if (!scaled_scs.empty()) {
-                    vp_state.pScissors = scaled_scs.data();
-                }
-                drs_info.pViewportState = &vp_state;
-            }
-
-            VkPipelineDynamicStateCreateInfo dyn_info{};
-            std::vector<VkDynamicState> dyn_states;
-            if (infos[i].pDynamicState != nullptr) {
-                dyn_info = *infos[i].pDynamicState;
-                if (infos[i].pDynamicState->pDynamicStates != nullptr &&
-                    infos[i].pDynamicState->dynamicStateCount > 0) {
-                    dyn_states.assign(infos[i].pDynamicState->pDynamicStates,
-                                      infos[i].pDynamicState->pDynamicStates +
-                                          infos[i].pDynamicState->dynamicStateCount);
-                }
-            } else {
-                dyn_info.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
-            }
-            if (infos[i].pViewportState != nullptr) {
-                if (!rec.has_dynamic_viewport && !rec.has_dynamic_viewport_with_count &&
-                    infos[i].pViewportState->viewportCount > 0) {
-                    dyn_states.push_back(VK_DYNAMIC_STATE_VIEWPORT);
-                }
-                if (!rec.has_dynamic_scissor && !rec.has_dynamic_scissor_with_count &&
-                    infos[i].pViewportState->scissorCount > 0) {
-                    dyn_states.push_back(VK_DYNAMIC_STATE_SCISSOR);
-                }
-                if (!dyn_states.empty()) {
-                    dyn_info.dynamicStateCount = static_cast<uint32_t>(dyn_states.size());
-                    dyn_info.pDynamicStates = dyn_states.data();
-                    drs_info.pDynamicState = &dyn_info;
-                }
-            }
-
-            const bool already_dynamic_vp_sc =
-                (rec.has_dynamic_viewport || rec.has_dynamic_viewport_with_count) &&
-                (rec.has_dynamic_scissor || rec.has_dynamic_scissor_with_count);
-            if (is_library || already_dynamic_vp_sc) {
-                rec.drs_viewport_only = rec.original;
-            } else {
-                // The clones are the layer's own pipelines (scaled viewport and/or patched
-                // fragment SPIR-V): keep them out of the game's pipeline cache instead of filling
-                // it with layer-private entries under the game's lookup key.
-                VkPipeline vp_only = VK_NULL_HANDLE;
-                if (d.create_graphics_pipelines(device, VK_NULL_HANDLE, 1, &drs_info, nullptr,
-                                                &vp_only) == VK_SUCCESS) {
-                    rec.drs_viewport_only = vp_only;
-                }
-            }
-
+        if (!rec.is_ui && !rec.is_shadow) {
             // Shader variants are created lazily: the exact (set, binding) bindings that hold DRS
             // render targets are only known at draw time, and patch every other sampled texture
             // would shift material UVs and alpha masks. The retained create infos and stage code
-            // let a new mask be compiled when it first appears.
+            // let a new mask be compiled when it first appears, even for GPL libraries/pipelines
+            // created before the first swapchain or while render_scale == 1.0.
             const bool color_attachment =
                 infos[i].renderPass != VK_NULL_HANDLE || HasColorAttachment(infos[i].pNext);
             const bool depth_attachment =
                 infos[i].renderPass != VK_NULL_HANDLE || HasDepthAttachment(infos[i].pNext);
             rec.create_info = std::make_unique<vku::safe_VkGraphicsPipelineCreateInfo>(
                 &infos[i], color_attachment, depth_attachment);
-            rec.scaled_create_info = std::make_unique<vku::safe_VkGraphicsPipelineCreateInfo>(
-                &drs_info, color_attachment, depth_attachment);
             for (const auto& code : stage_shared) {
                 if (code != nullptr && SpirvHasSampledImage(*code)) {
                     rec.has_sampled_image_bindings = true;
@@ -926,6 +1015,44 @@ void NoteGraphicsPipelines(VkDevice device, uint32_t count,
             }
             rec.stage_code = std::move(stage_shared);
             rec.stage_has_code = std::move(has_stage_code);
+
+            if (has_scale && d.create_graphics_pipelines != nullptr) {
+                VkGraphicsPipelineCreateInfo drs_info = infos[i];
+                ScaledViewportStateStorage scaled_vp_storage;
+                ApplyScaledViewportState(infos[i], rec.has_dynamic_viewport,
+                                         rec.has_dynamic_scissor,
+                                         rec.has_dynamic_viewport_with_count,
+                                         rec.has_dynamic_scissor_with_count, scale_x, scale_y,
+                                         render_w, render_h, display_w, display_h,
+                                         &scaled_vp_storage, &drs_info);
+                void* drs_pnext_copy =
+                    drs_info.pNext != nullptr ? vku::SafePnextCopy(drs_info.pNext) : nullptr;
+                if (drs_pnext_copy != nullptr) {
+                    drs_info.pNext = drs_pnext_copy;
+                }
+                StripFailOnCompileRequiredFlags(&drs_info.flags, drs_pnext_copy);
+
+                const bool already_dynamic_vp_sc =
+                    (rec.has_dynamic_viewport || rec.has_dynamic_viewport_with_count) &&
+                    (rec.has_dynamic_scissor || rec.has_dynamic_scissor_with_count);
+                if (is_library || already_dynamic_vp_sc) {
+                    rec.drs_viewport_only = rec.original;
+                } else {
+                    // The clones are the layer's own pipelines (scaled viewport and/or patched
+                    // fragment SPIR-V): keep them out of the game's pipeline cache instead of
+                    // filling it with layer-private entries under the game's lookup key.
+                    VkPipeline vp_only = VK_NULL_HANDLE;
+                    if (d.create_graphics_pipelines(device, VK_NULL_HANDLE, 1, &drs_info, nullptr,
+                                                    &vp_only) == VK_SUCCESS) {
+                        rec.drs_viewport_only = vp_only;
+                    }
+                }
+                rec.scaled_create_info = std::make_unique<vku::safe_VkGraphicsPipelineCreateInfo>(
+                    &drs_info, color_attachment, depth_attachment);
+                if (drs_pnext_copy != nullptr) {
+                    vku::FreePnextChain(drs_pnext_copy);
+                }
+            }
         }
 
         GlobalState& state = State();
@@ -968,9 +1095,7 @@ void NoteComputePipelines(VkDevice device, uint32_t count,
             has_code = ExtractStageSpirvLocked(state, infos[i].stage, &code_copy, &code);
         }
 
-        const bool has_scale =
-            std::fabs(scale_x - 1.0f) > 1e-4f || std::fabs(scale_y - 1.0f) > 1e-4f;
-        if (has_code && has_scale && d.create_compute_pipelines != nullptr &&
+        if (has_code && d.create_compute_pipelines != nullptr &&
             d.create_shader_module != nullptr) {
             // Bindings are attributed per dispatch; the variant itself is compiled lazily by
             // GetOrCreateMaskedComputeVariant.
