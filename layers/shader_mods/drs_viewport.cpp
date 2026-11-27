@@ -647,13 +647,14 @@ namespace {
 VkPipeline ChooseHeapGraphicsPipelineLocked(const GlobalState& state, const CommandState& cs,
                                             const GraphicsPipelineRecord& rec,
                                             bool* out_need_create, bool* out_scaled_viewport,
-                                            float* out_sx, float* out_sy) {
+                                            bool* out_post_upscale, float* out_sx, float* out_sy) {
     *out_need_create = false;
     *out_scaled_viewport = false;
+    *out_post_upscale = false;
     *out_sx = 0.0f;
     *out_sy = 0.0f;
     const VkDevice dev = cs.device != VK_NULL_HANDLE ? cs.device : rec.device;
-    const bool vetoed = Verdict::Vetoed(dev);
+    const bool vetoed = Verdict::Vetoed(dev) || DrsProfile::ForceOff();
     const auto ds_it =
         dev != VK_NULL_HANDLE ? state.device_frames.find(dev) : state.device_frames.end();
     const DeviceFrameState* ds = ds_it != state.device_frames.end() ? &ds_it->second : nullptr;
@@ -673,6 +674,7 @@ VkPipeline ChooseHeapGraphicsPipelineLocked(const GlobalState& state, const Comm
         }
         *out_need_create = true;
         *out_scaled_viewport = true;
+        *out_post_upscale = false;
         if (cs.pass_display_w != 0 && cs.pass_display_h != 0 && cs.pass_render_w != 0 &&
             cs.pass_render_h != 0) {
             *out_sx = static_cast<float>(cs.pass_render_w) / static_cast<float>(cs.pass_display_w);
@@ -699,6 +701,17 @@ VkPipeline ChooseHeapGraphicsPipelineLocked(const GlobalState& state, const Comm
         }
         *out_need_create = true;
         *out_scaled_viewport = false;
+        *out_post_upscale = false;
+        return VK_NULL_HANDLE;
+    }
+    if (!vetoed && already_upscaled && !cs.bound_pipe_skip_non_drs &&
+        rec.has_sampled_image_bindings) {
+        if (rec.heap_post_attempted) {
+            return rec.heap_post_variant != VK_NULL_HANDLE ? rec.heap_post_variant : rec.original;
+        }
+        *out_need_create = true;
+        *out_scaled_viewport = false;
+        *out_post_upscale = true;
         return VK_NULL_HANDLE;
     }
     return rec.original;
@@ -714,6 +727,7 @@ void AfterBeginRenderPass(VkCommandBuffer cmd) {
     VkPipeline create_app_pipe = VK_NULL_HANDLE;
     bool need_create = false;
     bool create_scaled_vp = false;
+    bool create_post_upscale = false;
     float create_sx = 0.0f;
     float create_sy = 0.0f;
     bool had_outside_bind = false;
@@ -743,8 +757,8 @@ void AfterBeginRenderPass(VkCommandBuffer cmd) {
                 cs->bound_pipe_has_sampled_images = pit->second.has_sampled_image_bindings;
                 if (heap_mode && pit->second.is_descriptor_heap) {
                     to_bind = ChooseHeapGraphicsPipelineLocked(
-                        state, *cs, pit->second, &need_create, &create_scaled_vp, &create_sx,
-                        &create_sy);
+                        state, *cs, pit->second, &need_create, &create_scaled_vp,
+                        &create_post_upscale, &create_sx, &create_sy);
                     if (need_create) {
                         create_app_pipe = cs->bound_graphics;
                     } else if (to_bind == cs->active_hw_graphics) {
@@ -775,7 +789,7 @@ void AfterBeginRenderPass(VkCommandBuffer cmd) {
     }
     if (need_create && create_app_pipe != VK_NULL_HANDLE) {
         const VkPipeline variant = GetOrCreateHeapGraphicsVariant(
-            create_app_pipe, create_scaled_vp, create_sx, create_sy);
+            create_app_pipe, create_scaled_vp, create_post_upscale, create_sx, create_sy);
         GlobalState& state = State();
         std::shared_lock guard{state.mutex};
         std::unique_lock<std::mutex> cmd_guard;
@@ -902,6 +916,7 @@ VkPipeline OnBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipe
     }
     bool need_create = false;
     bool create_scaled_vp = false;
+    bool create_post_upscale = false;
     float create_sx = 0.0f;
     float create_sy = 0.0f;
     {
@@ -930,8 +945,8 @@ VkPipeline OnBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipe
                 }
                 if (pit->second.is_descriptor_heap && DrsHeap::HeapMode(cs->device)) {
                     const VkPipeline chosen = ChooseHeapGraphicsPipelineLocked(
-                        state, *cs, pit->second, &need_create, &create_scaled_vp, &create_sx,
-                        &create_sy);
+                        state, *cs, pit->second, &need_create, &create_scaled_vp,
+                        &create_post_upscale, &create_sx, &create_sy);
                     if (!need_create) {
                         cs->active_hw_graphics = chosen;
                         return chosen;
@@ -965,8 +980,8 @@ VkPipeline OnBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipe
         }
     }
     if (need_create) {
-        const VkPipeline variant =
-            GetOrCreateHeapGraphicsVariant(pipeline, create_scaled_vp, create_sx, create_sy);
+        const VkPipeline variant = GetOrCreateHeapGraphicsVariant(
+            pipeline, create_scaled_vp, create_post_upscale, create_sx, create_sy);
         GlobalState& state = State();
         std::shared_lock guard{state.mutex};
         std::unique_lock<std::mutex> cmd_guard;
@@ -1742,6 +1757,7 @@ bool AdjustDispatch(VkCommandBuffer cmd, uint32_t* group_x, uint32_t* group_y,
     VkPipeline drs_pipe = VK_NULL_HANDLE;
     VkPipeline compute_mask_pipeline = VK_NULL_HANDLE;
     VkPipeline heap_compute_pipeline = VK_NULL_HANDLE;
+    bool heap_compute_post_upscale = false;
     DrsBindingMask compute_mask;
     bool should_scale = false;
     {
@@ -1773,7 +1789,7 @@ bool AdjustDispatch(VkCommandBuffer cmd, uint32_t* group_x, uint32_t* group_y,
             cs.scene_display_h != 0 ? cs.scene_display_h : ds.scene_display_h_in_frame;
         FramePipeline::Synthesized::SetDrsUpscaledInFrame(
             already_upscaled, already_upscaled ? cur_frame : UINT64_MAX, device);
-        if (already_upscaled || cs.in_pass) {
+        if (cs.in_pass || (!heap_mode && already_upscaled)) {
             return false;
         }
         uint32_t base_render_w = 0, base_render_h = 0, base_display_w = 0, base_display_h = 0;
@@ -1853,7 +1869,7 @@ bool AdjustDispatch(VkCommandBuffer cmd, uint32_t* group_x, uint32_t* group_y,
             (*group_y * local_y >= display_h) &&
             (base_display_w == 0 || *group_x * local_x <= base_display_w + local_x) &&
             (base_display_h == 0 || *group_y * local_y <= base_display_h + local_y);
-        if (!Verdict::Vetoed(device) && !untracked_sampling_dispatch &&
+        if (!already_upscaled && !Verdict::Vetoed(device) && !untracked_sampling_dispatch &&
             (touches_drs_image ||
              (had_drs_scene && (writes_display_storage || screen_sized_groups)))) {
             should_scale = true;
@@ -1939,22 +1955,32 @@ bool AdjustDispatch(VkCommandBuffer cmd, uint32_t* group_x, uint32_t* group_y,
                 }
             }
         }
-        if (should_scale) {
+        if (!already_upscaled && should_scale) {
             SyncHeapTableLocked(state, device, ds);
         }
-        if (heap_mode && !Verdict::Vetoed(device) && cs.bound_compute != VK_NULL_HANDLE) {
+        if (heap_mode && !Verdict::Vetoed(device) && !DrsProfile::ForceOff() &&
+            cs.bound_compute != VK_NULL_HANDLE) {
             const auto cit = state.compute_pipelines.find(cs.bound_compute);
             if (cit != state.compute_pipelines.end() && cit->second.is_descriptor_heap) {
                 // Limitation: storage outputs are not known at record time in heap mode, so
                 // group scaling relies on had_drs_scene && screen_sized_groups only; any
-                // sampled-image compute dispatch in the DRS window uses the heap variant so
-                // DRS inputs are UV-scaled and non-DRS inputs fall back to 1.0 in the table.
+                // sampled-image compute dispatch in the DRS window uses the PRE heap variant, and
+                // after pre-UI upscale uses the POST heap variant (upscaled source -> 1.0, other
+                // DRS images -> still scaled).
                 const bool in_drs_window = had_drs_scene && !already_upscaled;
-                if (should_scale || (in_drs_window && cit->second.has_sampled_image_bindings)) {
-                    if (cit->second.heap_variant_attempted) {
-                        drs_pipe = cit->second.heap_variant;
+                const bool post_upscale = already_upscaled;
+                if ((!already_upscaled && should_scale) ||
+                    ((in_drs_window || post_upscale) &&
+                     cit->second.has_sampled_image_bindings)) {
+                    const bool attempted = post_upscale ? cit->second.heap_post_attempted
+                                                        : cit->second.heap_variant_attempted;
+                    const VkPipeline cached = post_upscale ? cit->second.heap_post_variant
+                                                           : cit->second.heap_variant;
+                    if (attempted) {
+                        drs_pipe = cached;
                     } else {
                         heap_compute_pipeline = cs.bound_compute;
+                        heap_compute_post_upscale = post_upscale;
                     }
                 }
             }
@@ -1975,7 +2001,8 @@ bool AdjustDispatch(VkCommandBuffer cmd, uint32_t* group_x, uint32_t* group_y,
     }
 
     if (heap_compute_pipeline != VK_NULL_HANDLE) {
-        const VkPipeline variant = GetOrCreateHeapComputeVariant(heap_compute_pipeline);
+        const VkPipeline variant =
+            GetOrCreateHeapComputeVariant(heap_compute_pipeline, heap_compute_post_upscale);
         if (variant != VK_NULL_HANDLE) {
             drs_pipe = variant;
         }

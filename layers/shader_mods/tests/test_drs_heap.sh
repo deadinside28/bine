@@ -56,9 +56,10 @@ fi
 for pat in \
     "drs-heap: device=.* enabled" \
     "drs-heap write hash=${expected_hash}" \
-    "drs-heap table update .*count=1" \
-    "drs-heap table\[0\] hash=${expected_hash}" \
-    "drs-heap table update .*count=0" \
+    "drs-heap pre table update .*count=2" \
+    "drs-heap post table update .*count=1" \
+    "drs-heap pre table\[0\] hash=${expected_hash}" \
+    "drs-heap pre table update .*count=0" \
     "reason=heap_unsupported"; do
     if ! grep -q "$pat" "$work/layer.log"; then
         echo "ERROR: pattern not found in layer.log: $pat"

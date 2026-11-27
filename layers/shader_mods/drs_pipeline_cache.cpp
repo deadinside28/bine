@@ -979,7 +979,8 @@ void* BuildHeapExtendedStagePnext(
 }
 
 VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewport,
-                                          float pass_scale_x, float pass_scale_y) {
+                                          bool post_upscale, float pass_scale_x,
+                                          float pass_scale_y) {
     std::unique_ptr<vku::safe_VkGraphicsPipelineCreateInfo> info_copy;
     std::vector<std::shared_ptr<const std::vector<uint32_t>>> stage_code;
     std::vector<bool> stage_has_code;
@@ -1006,10 +1007,14 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
         if (!rec.is_descriptor_heap) {
             return VK_NULL_HANDLE;
         }
-        const bool attempted =
-            scaled_viewport ? rec.heap_scaled_attempted : rec.heap_unscaled_attempted;
+        const bool attempted = scaled_viewport
+                                   ? rec.heap_scaled_attempted
+                                   : (post_upscale ? rec.heap_post_attempted
+                                                   : rec.heap_unscaled_attempted);
         if (attempted) {
-            return scaled_viewport ? rec.heap_scaled_variant : rec.heap_unscaled_variant;
+            return scaled_viewport
+                       ? rec.heap_scaled_variant
+                       : (post_upscale ? rec.heap_post_variant : rec.heap_unscaled_variant);
         }
     }
     {
@@ -1023,10 +1028,14 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
         if (!rec.is_descriptor_heap) {
             return VK_NULL_HANDLE;
         }
-        const bool attempted =
-            scaled_viewport ? rec.heap_scaled_attempted : rec.heap_unscaled_attempted;
+        const bool attempted = scaled_viewport
+                                   ? rec.heap_scaled_attempted
+                                   : (post_upscale ? rec.heap_post_attempted
+                                                   : rec.heap_unscaled_attempted);
         if (attempted) {
-            return scaled_viewport ? rec.heap_scaled_variant : rec.heap_unscaled_variant;
+            return scaled_viewport
+                       ? rec.heap_scaled_variant
+                       : (post_upscale ? rec.heap_post_variant : rec.heap_unscaled_variant);
         }
         const vku::safe_VkGraphicsPipelineCreateInfo* src =
             scaled_viewport && rec.scaled_create_info != nullptr ? rec.scaled_create_info.get()
@@ -1068,7 +1077,7 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
         }
     }
 
-    const uint64_t table_bda = DrsHeap::TableAddress(device);
+    const uint64_t table_bda = DrsHeap::TableAddress(device, post_upscale);
     const uint32_t desc_words = DrsHeap::DescriptorWords(device, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE);
     const DeviceData& d = Device(device);
     VkGraphicsPipelineCreateInfo info = *info_copy->ptr();
@@ -1226,8 +1235,12 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
         return VK_NULL_HANDLE;
     }
     GraphicsPipelineRecord& rec = it->second;
-    bool& attempted = scaled_viewport ? rec.heap_scaled_attempted : rec.heap_unscaled_attempted;
-    VkPipeline& slot = scaled_viewport ? rec.heap_scaled_variant : rec.heap_unscaled_variant;
+    bool& attempted = scaled_viewport
+                          ? rec.heap_scaled_attempted
+                          : (post_upscale ? rec.heap_post_attempted : rec.heap_unscaled_attempted);
+    VkPipeline& slot = scaled_viewport
+                           ? rec.heap_scaled_variant
+                           : (post_upscale ? rec.heap_post_variant : rec.heap_unscaled_variant);
     if (attempted) {
         if (variant != VK_NULL_HANDLE && d.destroy_pipeline != nullptr) {
             d.destroy_pipeline(device, variant, nullptr);
@@ -1259,7 +1272,7 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
     return variant;
 }
 
-VkPipeline GetOrCreateHeapComputeVariant(VkPipeline original) {
+VkPipeline GetOrCreateHeapComputeVariant(VkPipeline original, bool post_upscale) {
     std::unique_ptr<vku::safe_VkComputePipelineCreateInfo> info_copy;
     std::shared_ptr<const std::vector<uint32_t>> code;
     std::vector<VkDescriptorSetAndBindingMappingEXT> base_maps;
@@ -1272,8 +1285,10 @@ VkPipeline GetOrCreateHeapComputeVariant(VkPipeline original) {
         if (it == state.compute_pipelines.end() || !it->second.is_descriptor_heap) {
             return VK_NULL_HANDLE;
         }
-        if (it->second.heap_variant_attempted) {
-            return it->second.heap_variant;
+        const bool attempted =
+            post_upscale ? it->second.heap_post_attempted : it->second.heap_variant_attempted;
+        if (attempted) {
+            return post_upscale ? it->second.heap_post_variant : it->second.heap_variant;
         }
     }
     {
@@ -1284,8 +1299,10 @@ VkPipeline GetOrCreateHeapComputeVariant(VkPipeline original) {
             return VK_NULL_HANDLE;
         }
         ComputePipelineRecord& rec = it->second;
-        if (rec.heap_variant_attempted) {
-            return rec.heap_variant;
+        const bool attempted =
+            post_upscale ? rec.heap_post_attempted : rec.heap_variant_attempted;
+        if (attempted) {
+            return post_upscale ? rec.heap_post_variant : rec.heap_variant;
         }
         if (rec.create_info == nullptr) {
             return VK_NULL_HANDLE;
@@ -1296,7 +1313,7 @@ VkPipeline GetOrCreateHeapComputeVariant(VkPipeline original) {
         base_maps = rec.stage_mappings.mappings;
         device = rec.device;
     }
-    const uint64_t table_bda = DrsHeap::TableAddress(device);
+    const uint64_t table_bda = DrsHeap::TableAddress(device, post_upscale);
     const uint32_t desc_words = DrsHeap::DescriptorWords(device, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE);
     const DeviceData& d = Device(device);
     VkComputePipelineCreateInfo info = *info_copy->ptr();
@@ -1359,17 +1376,19 @@ VkPipeline GetOrCreateHeapComputeVariant(VkPipeline original) {
         return VK_NULL_HANDLE;
     }
     ComputePipelineRecord& rec = it->second;
-    if (rec.heap_variant_attempted) {
+    bool& attempted = post_upscale ? rec.heap_post_attempted : rec.heap_variant_attempted;
+    VkPipeline& slot = post_upscale ? rec.heap_post_variant : rec.heap_variant;
+    if (attempted) {
         if (variant != VK_NULL_HANDLE && d.destroy_pipeline != nullptr) {
             d.destroy_pipeline(device, variant, nullptr);
         }
         if (module != VK_NULL_HANDLE && d.destroy_shader_module != nullptr) {
             d.destroy_shader_module(device, module, nullptr);
         }
-        return rec.heap_variant;
+        return slot;
     }
-    rec.heap_variant_attempted = true;
-    rec.heap_variant = variant;
+    attempted = true;
+    slot = variant;
     if (variant != VK_NULL_HANDLE) {
         const uint32_t total = patched_shaders.fetch_add(1, std::memory_order_relaxed) + 1;
         FramePipeline::Synthesized::SetDrsPatchedShaders(total);
@@ -1794,6 +1813,10 @@ void ForgetPipeline(VkDevice device, VkPipeline pipeline) {
                 git->second.heap_unscaled_variant != git->second.original) {
                 pipes_to_destroy_extra.push_back(git->second.heap_unscaled_variant);
             }
+            if (git->second.heap_post_variant != VK_NULL_HANDLE &&
+                git->second.heap_post_variant != git->second.original) {
+                pipes_to_destroy_extra.push_back(git->second.heap_post_variant);
+            }
             for (VkPipeline lib : git->second.owned_libraries) {
                 if (lib != VK_NULL_HANDLE) {
                     pipes_to_destroy_extra.push_back(lib);
@@ -1813,6 +1836,9 @@ void ForgetPipeline(VkDevice device, VkPipeline pipeline) {
                 }
                 if (cit->second.heap_variant != VK_NULL_HANDLE) {
                     pipes_to_destroy_extra.push_back(cit->second.heap_variant);
+                }
+                if (cit->second.heap_post_variant != VK_NULL_HANDLE) {
+                    pipes_to_destroy_extra.push_back(cit->second.heap_post_variant);
                 }
                 for (VkShaderModule mod : cit->second.drs_modules) {
                     if (mod != VK_NULL_HANDLE) {
