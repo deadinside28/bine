@@ -1464,10 +1464,14 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
             IsImageEligibleForDrsLocked(state, inputs.depth_target.image, true);
 
         if (Verdict::Vetoed(device)) {
-            if (inputs.color_targets.size() == 1 && inputs.color_is_hdr && is_full_scene_color &&
-                targets_eligible &&
-                IsSupportedUpscalerColorFormat(inputs.color_targets[0].format) &&
-                IsImageEligibleForStorageOutputLocked(state, inputs.color_targets[0].image)) {
+            if (inputs.color_targets.size() > 1 && is_full_scene_color) {
+                // An MRT pass invalidates any prior single-color HDR candidate (mirrors
+                // eff_last_pass_mrt), preventing menu frames with MRT from falsely clearing veto.
+                ds.passive_saw_single_hdr_in_frame = false;
+            } else if (inputs.color_targets.size() == 1 && inputs.color_is_hdr &&
+                       is_full_scene_color && targets_eligible &&
+                       IsSupportedUpscalerColorFormat(inputs.color_targets[0].format) &&
+                       IsImageEligibleForStorageOutputLocked(state, inputs.color_targets[0].image)) {
                 ds.passive_saw_single_hdr_in_frame = true;
             } else if (ds.passive_saw_single_hdr_in_frame && !pass_blocks_ui_boundary &&
                        !offscreen_clear_sdr_non_consumer &&
