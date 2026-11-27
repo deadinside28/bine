@@ -546,6 +546,8 @@ int main(int argc, char** argv) {
     const auto consumer_spv = ReadSpv(argv[4]);
     const bool has_ui_pattern = argc >= 6;
     const std::vector<uint32_t> ui_pattern_spv = has_ui_pattern ? ReadSpv(argv[5]) : std::vector<uint32_t>{};
+    const bool has_cam_vert = argc >= 7;
+    const std::vector<uint32_t> cam_vert_spv = has_cam_vert ? ReadSpv(argv[6]) : std::vector<uint32_t>{};
     auto make_mod = [&](const std::vector<uint32_t>& spv, VkShaderModule* out_mod) {
         VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         smci.codeSize = spv.size() * 4;
@@ -555,12 +557,16 @@ int main(int argc, char** argv) {
     VkShaderModule vert_mod = VK_NULL_HANDLE, plain_mod = VK_NULL_HANDLE;
     VkShaderModule grad_mod = VK_NULL_HANDLE, consumer_mod = VK_NULL_HANDLE;
     VkShaderModule ui_pattern_mod = VK_NULL_HANDLE;
+    VkShaderModule cam_vert_mod = VK_NULL_HANDLE;
     VK_CHECK(make_mod(vert_spv, &vert_mod));
     VK_CHECK(make_mod(plain_spv, &plain_mod));
     VK_CHECK(make_mod(grad_spv, &grad_mod));
     VK_CHECK(make_mod(consumer_spv, &consumer_mod));
     if (has_ui_pattern) {
         VK_CHECK(make_mod(ui_pattern_spv, &ui_pattern_mod));
+    }
+    if (has_cam_vert) {
+        VK_CHECK(make_mod(cam_vert_spv, &cam_vert_mod));
     }
 
     VkDescriptorSetAndBindingMappingEXT consumer_mappings[3]{};
@@ -667,6 +673,78 @@ int main(int argc, char** argv) {
     stages[1].pNext = nullptr;
     stages[1].module = grad_mod;
     VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &grad_pipe));
+
+    // Camera UBO buffer (512 bytes, matrices at offset 128) + push-address pipeline.
+    VkBuffer cam_ubo_buf = VK_NULL_HANDLE;
+    VkDeviceMemory cam_ubo_mem = VK_NULL_HANDLE;
+    VkDeviceAddress cam_ubo_bda = 0;
+    void* cam_ubo_ptr = nullptr;
+    VkPipeline grad_cam_pipe = VK_NULL_HANDLE;
+    if (has_cam_vert) {
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bci.size = 512;
+        bci.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VK_CHECK(vkCreateBuffer(dev, &bci, nullptr, &cam_ubo_buf));
+        VkMemoryRequirements mr{};
+        vkGetBufferMemoryRequirements(dev, cam_ubo_buf, &mr);
+        VkMemoryAllocateFlagsInfo mafi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+        mafi.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.pNext = &mafi;
+        mai.allocationSize = mr.size;
+        mai.memoryTypeIndex = FindMemType(
+            mp, mr.memoryTypeBits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        VK_CHECK(vkAllocateMemory(dev, &mai, nullptr, &cam_ubo_mem));
+        VK_CHECK(vkBindBufferMemory(dev, cam_ubo_buf, cam_ubo_mem, 0));
+        VK_CHECK(vkMapMemory(dev, cam_ubo_mem, 0, 512, 0, &cam_ubo_ptr));
+        std::memset(cam_ubo_ptr, 0, 512);
+        auto* floats = reinterpret_cast<float*>(static_cast<uint8_t*>(cam_ubo_ptr) + 128);
+        // Rigid view matrix (identity rotation + translation).
+        floats[0] = 1.0f;
+        floats[5] = 1.0f;
+        floats[10] = 1.0f;
+        floats[12] = 1.0f;
+        floats[13] = 2.0f;
+        floats[14] = 3.0f;
+        floats[15] = 1.0f;
+        // Perspective projection matrix (aspect 16:9, fov 60deg, near 0.1, far 100).
+        const float f = 1.7320508f;
+        const float aspect = 16.0f / 9.0f;
+        const float n = 0.1f;
+        const float far_p = 100.0f;
+        float* proj = floats + 16;
+        proj[0] = f / aspect;
+        proj[5] = -f;
+        proj[10] = far_p / (n - far_p);
+        proj[11] = -1.0f;
+        proj[14] = (n * far_p) / (n - far_p);
+
+        VkBufferDeviceAddressInfo bdai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+        bdai.buffer = cam_ubo_buf;
+        cam_ubo_bda = vkGetBufferDeviceAddress(dev, &bdai);
+
+        VkDescriptorSetAndBindingMappingEXT cam_mapping{};
+        cam_mapping.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_AND_BINDING_MAPPING_EXT;
+        cam_mapping.descriptorSet = 15;
+        cam_mapping.firstBinding = 0;
+        cam_mapping.bindingCount = 1;
+        cam_mapping.resourceMask = VK_SPIRV_RESOURCE_TYPE_UNIFORM_BUFFER_BIT_EXT;
+        cam_mapping.source = VK_DESCRIPTOR_MAPPING_SOURCE_PUSH_ADDRESS_EXT;
+        cam_mapping.sourceData.pushAddressOffset = 16;
+
+        VkShaderDescriptorSetAndBindingMappingInfoEXT cam_map_info{
+            VK_STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT};
+        cam_map_info.mappingCount = 1;
+        cam_map_info.pMappings = &cam_mapping;
+
+        stages[0].pNext = &cam_map_info;
+        stages[0].module = cam_vert_mod;
+        VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &grad_cam_pipe));
+        stages[0].pNext = nullptr;
+        stages[0].module = vert_mod;
+    }
 
     VkPipeline grad_hdr_pipe = VK_NULL_HANDLE;
     color_fmt = VK_FORMAT_R16G16B16A16_SFLOAT;
@@ -872,7 +950,16 @@ int main(int argc, char** argv) {
     pdi.data = {&zero_push, sizeof(zero_push)};
     pfn_push_data(cmd, &pdi);
 
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, grad_pipe);
+    if (grad_cam_pipe != VK_NULL_HANDLE) {
+        const uint64_t cam_addr = cam_ubo_bda + 128;
+        VkPushDataInfoEXT cam_pdi{VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT};
+        cam_pdi.offset = 16;
+        cam_pdi.data = {&cam_addr, sizeof(cam_addr)};
+        pfn_push_data(cmd, &cam_pdi);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, grad_cam_pipe);
+    } else {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, grad_pipe);
+    }
     VkViewport viewport{0.0f, 0.0f, 1280.0f, 720.0f, 0.0f, 1.0f};
     VkRect2D scissor{{0, 0}, {1280, 720}};
     vkCmdSetViewport(cmd, 0, 1, &viewport);
@@ -2254,6 +2341,19 @@ int main(int argc, char** argv) {
     vkDestroyImage(dev, scene_depth, nullptr);
     vkFreeMemory(dev, depth_mem, nullptr);
     vkDestroySwapchainKHR(dev, swapchain, nullptr);
+    if (grad_cam_pipe != VK_NULL_HANDLE) {
+        vkDestroyPipeline(dev, grad_cam_pipe, nullptr);
+    }
+    if (cam_vert_mod != VK_NULL_HANDLE) {
+        vkDestroyShaderModule(dev, cam_vert_mod, nullptr);
+    }
+    if (cam_ubo_buf != VK_NULL_HANDLE) {
+        vkDestroyBuffer(dev, cam_ubo_buf, nullptr);
+    }
+    if (cam_ubo_mem != VK_NULL_HANDLE) {
+        vkUnmapMemory(dev, cam_ubo_mem);
+        vkFreeMemory(dev, cam_ubo_mem, nullptr);
+    }
     vkDestroyDevice(dev, nullptr);
 
     // 3. Verify unsupported heap mapping (heapIndexStride != 1) disables DRS with heap_unsupported.

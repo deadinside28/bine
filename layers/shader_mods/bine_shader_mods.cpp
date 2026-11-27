@@ -1687,9 +1687,12 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateBuffer(VkDevice device, const VkBufferCreat
         return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
     const VkResult result = create(device, info, allocator, buffer);
-    if (result == VK_SUCCESS && buffer != nullptr && Frames::Enabled()) {
-        Descriptors::NoteBuffer(device, *buffer, info);
-        FramePipeline::Synthesized::NoteBuffer(device, *buffer, info != nullptr ? info->size : 0);
+    if (result == VK_SUCCESS && buffer != nullptr) {
+        DrsHeap::NoteBuffer(device, *buffer, info != nullptr ? info->size : 0);
+        if (Frames::Enabled()) {
+            Descriptors::NoteBuffer(device, *buffer, info);
+            FramePipeline::Synthesized::NoteBuffer(device, *buffer, info != nullptr ? info->size : 0);
+        }
     }
     return result;
 }
@@ -1700,6 +1703,7 @@ VKAPI_ATTR void VKAPI_CALL DestroyBuffer(VkDevice device, VkBuffer buffer,
     if (destroy == nullptr) {
         return;
     }
+    DrsHeap::ForgetBuffer(device, buffer);
     if (Frames::Enabled()) {
         Descriptors::ForgetBuffer(buffer);
         FramePipeline::Synthesized::ForgetBuffer(buffer);
@@ -1747,8 +1751,11 @@ VKAPI_ATTR VkDeviceAddress VKAPI_CALL GetBufferDeviceAddress(
         return 0;
     }
     const VkDeviceAddress address = get(device, info);
-    if (address != 0 && info != nullptr && Frames::Enabled()) {
-        Descriptors::NoteBufferAddress(info->buffer, address);
+    if (address != 0 && info != nullptr) {
+        DrsHeap::NoteBufferAddress(device, info->buffer, address);
+        if (Frames::Enabled()) {
+            Descriptors::NoteBufferAddress(info->buffer, address);
+        }
     }
     return address;
 }
@@ -1760,8 +1767,11 @@ VKAPI_ATTR VkDeviceAddress VKAPI_CALL GetBufferDeviceAddressKHR(
         return 0;
     }
     const VkDeviceAddress address = get(device, info);
-    if (address != 0 && info != nullptr && Frames::Enabled()) {
-        Descriptors::NoteBufferAddress(info->buffer, address);
+    if (address != 0 && info != nullptr) {
+        DrsHeap::NoteBufferAddress(device, info->buffer, address);
+        if (Frames::Enabled()) {
+            Descriptors::NoteBufferAddress(info->buffer, address);
+        }
     }
     return address;
 }
@@ -1773,8 +1783,11 @@ VKAPI_ATTR VkDeviceAddress VKAPI_CALL GetBufferDeviceAddressEXT(
         return 0;
     }
     const VkDeviceAddress address = get(device, info);
-    if (address != 0 && info != nullptr && Frames::Enabled()) {
-        Descriptors::NoteBufferAddress(info->buffer, address);
+    if (address != 0 && info != nullptr) {
+        DrsHeap::NoteBufferAddress(device, info->buffer, address);
+        if (Frames::Enabled()) {
+            Descriptors::NoteBufferAddress(info->buffer, address);
+        }
     }
     return address;
 }

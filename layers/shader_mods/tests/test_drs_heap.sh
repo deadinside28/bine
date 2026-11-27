@@ -16,6 +16,7 @@ nix-shell -p gcc glslang vulkan-loader vulkan-validation-layers --run "
     glslangValidator -V --target-env vulkan1.3 -o '$work/grad.frag.spv' '$here/shaders/drs_heap_grad.frag' &&
     glslangValidator -V --target-env vulkan1.3 -o '$work/consumer.frag.spv' '$here/shaders/drs_heap_consumer.frag' &&
     glslangValidator -V --target-env vulkan1.3 -o '$work/ui_pattern.frag.spv' '$here/shaders/drs_heap_ui_pattern.frag' &&
+    glslangValidator -V --target-env vulkan1.3 -o '$work/cam.vert.spv' '$here/shaders/drs_heap_cam.vert' &&
     g++ -std=c++20 -O2 -Wall -Wextra -Wno-missing-field-initializers \
         -I'$DXVK_VK_INC' '$here/test_drs_heap.cpp' -lvulkan -o '$work/test_drs_heap' &&
     vvl_dir=\$(echo \"\$buildInputs\" | tr ' ' '\n' | grep 'vulkan-validation-layers' | head -1) &&
@@ -38,7 +39,7 @@ nix-shell -p gcc glslang vulkan-loader vulkan-validation-layers --run "
         BINE_TEST_TRACE_DUMP_PATH='$work/runtime/bine/trace_dump' \
         BINE_SHADER_MODS_LOG='$work/layer.log' \
         BINE_MODS_CONFIG_DIR='$work/conf' \
-        '$work/test_drs_heap' '$work/tri.vert.spv' '$work/plain.frag.spv' '$work/grad.frag.spv' '$work/consumer.frag.spv' '$work/ui_pattern.frag.spv' > '$work/app.out' 2> '$work/vvl.err' || {
+        '$work/test_drs_heap' '$work/tri.vert.spv' '$work/plain.frag.spv' '$work/grad.frag.spv' '$work/consumer.frag.spv' '$work/ui_pattern.frag.spv' '$work/cam.vert.spv' > '$work/app.out' 2> '$work/vvl.err' || {
             cat '$work/app.out' '$work/vvl.err'
             cat '$work/layer.log' || true
             exit 1
@@ -65,8 +66,9 @@ for pat in \
     "drs-heap post table update .*count=1" \
     "drs-heap pre table\[0\] hash=${expected_hash}" \
     "drs-heap pre table update .*count=0" \
+    "diag .*cam=(estimated|exact) spatial=0" \
     "reason=heap_unsupported"; do
-    if ! grep -q "$pat" "$work/layer.log"; then
+    if ! grep -qE "$pat" "$work/layer.log"; then
         echo "ERROR: pattern not found in layer.log: $pat"
         cat "$work/layer.log"
         exit 1
