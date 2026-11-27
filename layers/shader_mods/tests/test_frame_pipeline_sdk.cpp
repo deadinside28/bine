@@ -587,6 +587,16 @@ int main(int argc, char** argv) {
     if (result != VK_SUCCESS) {
         return Fail("vkCreateDevice", result);
     }
+    if (const char* check_proc = std::getenv("BINE_TEST_CHECK_DEVICE_PROC");
+        check_proc != nullptr && check_proc[0] != '\0') {
+        const PFN_vkVoidFunction fn = vkGetDeviceProcAddr(device, check_proc);
+        std::printf("device_proc=%s present=%d\n", check_proc, fn != nullptr ? 1 : 0);
+        if (fn == nullptr) {
+            vkDestroyDevice(device, nullptr);
+            vkDestroyInstance(instance, nullptr);
+            return 1;
+        }
+    }
     VkQueue queue = VK_NULL_HANDLE;
     vkGetDeviceQueue(device, qf, 0, &queue);
 

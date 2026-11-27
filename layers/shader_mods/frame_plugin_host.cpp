@@ -5,12 +5,14 @@
 
 #include "frame_plugin_host.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include <dlfcn.h>
 
@@ -36,6 +38,8 @@ struct PluginState {
     void* user_ctx = nullptr;
     VkDevice device = VK_NULL_HANDLE;
     std::string name;
+    std::string library_path;
+    std::vector<std::string> required_device_ext_names;
 };
 
 PluginState& State() {
@@ -116,9 +120,9 @@ bool LoadLibrary(PluginState* state, const char* path) {
                 state->vtable->abi_version, BINE_FRAME_PLUGIN_ABI_VERSION);
             return false;
         }
-        if (state->vtable->struct_size < sizeof(BineFramePluginVtable)) {
-            Log("bine-shader-mods: frame plugin %s: struct_size %u, expected >= %zu\n", path,
-                state->vtable->struct_size, sizeof(BineFramePluginVtable));
+        if (state->vtable->struct_size < BINE_FRAME_PLUGIN_VTABLE_MIN_V1_SIZE) {
+            Log("bine-shader-mods: frame plugin %s: struct_size %u, expected >= %u\n", path,
+                state->vtable->struct_size, BINE_FRAME_PLUGIN_VTABLE_MIN_V1_SIZE);
             return false;
         }
         if (state->vtable->query_caps == nullptr || state->vtable->init == nullptr ||
@@ -130,6 +134,7 @@ bool LoadLibrary(PluginState* state, const char* path) {
             return false;
         }
         state->name = state->vtable->name != nullptr ? state->vtable->name : "unnamed";
+        state->library_path = path;
         return true;
     }
 
@@ -162,6 +167,7 @@ bool LoadLibrary(PluginState* state, const char* path) {
         return false;
     }
     state->name = state->legacy_plugin->name != nullptr ? state->legacy_plugin->name : "unnamed";
+    state->library_path = path;
     Log("bine-shader-mods: frame plugin %s uses deprecated %s; migrate to %s\n", path,
         BINE_FRAME_PLUGIN_V1_ENTRY_POINT, BINE_FRAME_PLUGIN_ENTRY_POINT);
     return true;
@@ -188,6 +194,8 @@ void UnloadLocked(PluginState* state) {
     state->host = BineFrameHostInfo{};
     state->legacy_host = bine_frame_host_v1_t{};
     state->name.clear();
+    state->library_path.clear();
+    state->required_device_ext_names.clear();
 }
 
 /// The plugin's images and buffers may still be in flight when the menu switches the upscaler or
@@ -213,16 +221,23 @@ bool LoadLocked(PluginState* state, const Frames::FrameDeviceInfo& device) {
     if (state->failed.load()) {
         return false; // one failed load is not retried for every pass; ResetPlugin retries
     }
-    WaitIdleLocked(state); // a different device: the old instance may still have GPU work
-    UnloadLocked(state);
     const char* path = PluginPath();
     if (path == nullptr) {
+        WaitIdleLocked(state);
+        UnloadLocked(state);
         return false;
     }
-    if (!LoadLibrary(state, path)) {
+    // Reuse the library if QueryRequiredDeviceExtensions already opened the same path before
+    // vkCreateDevice; otherwise tear down any previous device instance and load fresh.
+    if (state->library == nullptr || state->device != VK_NULL_HANDLE ||
+        state->library_path != path) {
+        WaitIdleLocked(state); // a different device: the old instance may still have GPU work
         UnloadLocked(state);
-        state->failed.store(true);
-        return false;
+        if (!LoadLibrary(state, path)) {
+            UnloadLocked(state);
+            state->failed.store(true);
+            return false;
+        }
     }
 
     BineFramePluginCaps caps;
@@ -330,6 +345,7 @@ BineFrameEvalStatus DispatchVtable(const PluginState& state, VkCommandBuffer com
         desc.inputs.render_height = contract.render_height;
         desc.inputs.display_width = contract.display_width;
         desc.inputs.display_height = contract.display_height;
+        desc.inputs.sharpness = Overlay::Sharpness();
         desc.inputs.reset = (contract.flags & BINE_FRAME_DISPATCH_CAMERA_CUT) != 0u ? 1u : 0u;
         desc.inputs.flags = contract.flags;
         desc.inputs.jitter_quality = contract.jitter_quality;
@@ -477,6 +493,79 @@ bine_frame_role_bits_t InterceptRoles() {
 
 bool RoleAllowed(bine_frame_role_bits_t role) {
     return role != BINE_FRAME_ROLE_NONE && (InterceptRoles() & role) != 0;
+}
+
+void QueryRequiredDeviceExtensions(VkPhysicalDevice /*physical*/,
+                                   std::vector<const char*>* out_exts) {
+    if (out_exts == nullptr) {
+        return;
+    }
+    out_exts->clear();
+    if (!Requested()) {
+        return;
+    }
+    PluginState& state = State();
+    std::scoped_lock guard{state.mutex};
+    if (!Requested()) {
+        return;
+    }
+    const char* path = PluginPath();
+    if (path == nullptr) {
+        return;
+    }
+    if (state.library == nullptr || (!state.loaded && state.library_path != path)) {
+        if (state.library != nullptr) {
+            UnloadLocked(&state);
+        }
+        if (!LoadLibrary(&state, path)) {
+            UnloadLocked(&state);
+            state.failed.store(true);
+            return;
+        }
+    }
+    const BineFramePluginVtable* vtable = state.vtable;
+    if (vtable == nullptr ||
+        vtable->struct_size < offsetof(BineFramePluginVtable, query_required_vk_extensions) +
+                                  sizeof(vtable->query_required_vk_extensions) ||
+        vtable->query_required_vk_extensions == nullptr) {
+        return;
+    }
+    BineFramePluginVkExtensions ext_query;
+    bine_frame_plugin_vk_extensions_init(&ext_query);
+    const int32_t count_res = vtable->query_required_vk_extensions(&ext_query);
+    if (count_res != static_cast<int32_t>(VK_SUCCESS) &&
+        count_res != static_cast<int32_t>(VK_INCOMPLETE)) {
+        Log("bine-shader-mods: frame plugin %s: query_required_vk_extensions -> %d\n",
+            state.name.c_str(), static_cast<int>(count_res));
+        return;
+    }
+    if (ext_query.device_extension_count == 0) {
+        return;
+    }
+    std::vector<const char*> inst_exts(ext_query.instance_extension_count, nullptr);
+    std::vector<const char*> dev_exts(ext_query.device_extension_count, nullptr);
+    ext_query.instance_extensions = inst_exts.empty() ? nullptr : inst_exts.data();
+    ext_query.device_extensions = dev_exts.data();
+    const int32_t fill_res = vtable->query_required_vk_extensions(&ext_query);
+    if (fill_res != static_cast<int32_t>(VK_SUCCESS) &&
+        fill_res != static_cast<int32_t>(VK_INCOMPLETE)) {
+        Log("bine-shader-mods: frame plugin %s: query_required_vk_extensions(fill) -> %d\n",
+            state.name.c_str(), static_cast<int>(fill_res));
+        return;
+    }
+    state.required_device_ext_names.clear();
+    const uint32_t count =
+        std::min<uint32_t>(ext_query.device_extension_count, static_cast<uint32_t>(dev_exts.size()));
+    state.required_device_ext_names.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (dev_exts[i] != nullptr && dev_exts[i][0] != '\0') {
+            state.required_device_ext_names.emplace_back(dev_exts[i]);
+        }
+    }
+    out_exts->reserve(state.required_device_ext_names.size());
+    for (const std::string& name : state.required_device_ext_names) {
+        out_exts->push_back(name.c_str());
+    }
 }
 
 HostResult Evaluate(const Frames::FrameDeviceInfo& device, VkCommandBuffer command_buffer,

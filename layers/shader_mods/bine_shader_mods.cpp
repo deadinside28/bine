@@ -2667,6 +2667,64 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical,
                 extensions.push_back(info->ppEnabledExtensionNames[i]);
             }
         }
+        if (outer) {
+            std::vector<const char*> plugin_exts;
+            FramePipeline::QueryRequiredDeviceExtensions(physical, &plugin_exts);
+            if (!plugin_exts.empty()) {
+                PFN_vkEnumerateDeviceExtensionProperties enum_exts = nullptr;
+                {
+                    std::scoped_lock guard{lock};
+                    const auto it = instances[Slot].find(Key(physical));
+                    if (it != instances[Slot].end()) {
+                        enum_exts = it->second.enumerate_device_extensions;
+                    }
+                }
+                std::vector<VkExtensionProperties> available;
+                if (enum_exts != nullptr) {
+                    uint32_t avail_count = 0;
+                    if (enum_exts(physical, nullptr, &avail_count, nullptr) == VK_SUCCESS &&
+                        avail_count > 0) {
+                        available.resize(avail_count);
+                        if (enum_exts(physical, nullptr, &avail_count, available.data()) >= 0) {
+                            available.resize(avail_count);
+                        } else {
+                            available.clear();
+                        }
+                    }
+                }
+                auto has_ext = [&](const char* target) {
+                    for (const char* existing : extensions) {
+                        if (existing != nullptr && std::strcmp(existing, target) == 0) {
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+                auto is_available = [&](const char* target) {
+                    if (available.empty()) {
+                        return true;
+                    }
+                    for (const VkExtensionProperties& prop : available) {
+                        if (std::strcmp(prop.extensionName, target) == 0) {
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+                for (const char* ext : plugin_exts) {
+                    if (ext == nullptr || ext[0] == '\0' || has_ext(ext)) {
+                        continue;
+                    }
+                    if (!is_available(ext)) {
+                        Log("bine-shader-mods: frame plugin requested unsupported device "
+                            "extension %s; skipping\n",
+                            ext);
+                        continue;
+                    }
+                    extensions.push_back(ext);
+                }
+            }
+        }
         stripped.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
         stripped.ppEnabledExtensionNames = extensions.data();
     }
