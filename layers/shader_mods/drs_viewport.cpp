@@ -1530,6 +1530,7 @@ void BeforeDraw(VkCommandBuffer cmd) {
             } else if (cs->has_saved_rendering_info && !cs->saved_color_attachments.empty()) {
                 const bool split_has_depth =
                     cs->saved_has_depth_attachment || cs->saved_has_stencil_attachment;
+                const Frames::FrameImage split_color = cs->current_pass_color0;
                 if (cs->pass_is_3d_scene && !cs->current_pass_uniforms.empty()) {
                     const bool better_pass =
                         cs->last_scene_uniforms.empty() ||
@@ -1573,7 +1574,7 @@ void BeforeDraw(VkCommandBuffer cmd) {
                                                          : d.cmd_begin_rendering_khr;
                     if (end_fn != nullptr && begin_fn != nullptr) {
                         end_fn(cmd);
-                        TryRunSynthesizedUpscalerBeforeUi(cmd, split_has_depth);
+                        TryRunSynthesizedUpscalerBeforeUi(cmd, split_has_depth, &split_color);
                         bool upscaled_now = false;
                         VkRenderingFlags r_flags = 0;
                         VkRect2D r_area{};
