@@ -2842,25 +2842,25 @@ void PushDescriptorSet(VkCommandBuffer command_buffer, VkPipelineBindPoint bind_
     }
 }
 
-void PushDescriptorSetWithTemplate(VkCommandBuffer command_buffer,
+bool PushDescriptorSetWithTemplate(VkCommandBuffer command_buffer,
                                    VkPipelineBindPoint bind_point, VkPipelineLayout layout,
                                    uint32_t set, VkDescriptorUpdateTemplate descriptor_template,
                                    const void* data) {
     if (!Recording()) {
-        return;
+        return true;
     }
     diag_desc_push_templates.fetch_add(1, std::memory_order_relaxed);
     std::unique_lock<std::mutex> cmd_guard;
     CommandRecord* record = LockCommandLocked(command_buffer, &cmd_guard);
     if (record == nullptr) {
         diag_desc_cmd_misses.fetch_add(1, std::memory_order_relaxed);
-        return;
+        return true;
     }
     std::vector<FrameUniform>* pushed_uniforms = nullptr;
     std::vector<DescriptorBinding>* bindings =
         PushSetLocked(record, bind_point, layout, set, &pushed_uniforms);
     if (bindings == nullptr) {
-        return;
+        return true;
     }
     // A template the layer did not create (or a push template from another layer/instance) does
     // not tell which bindings pData overwrites. Drop the whole set: keeping stale images would
@@ -2873,19 +2873,28 @@ void PushDescriptorSetWithTemplate(VkCommandBuffer command_buffer,
         if (pushed_uniforms != nullptr) {
             pushed_uniforms->clear();
         }
-        return;
+        return true;
     }
+    bool image_changed = false;
     const unsigned char* base = static_cast<const unsigned char*>(data);
     for (const Descriptors::UpdateTemplateEntry& entry : *entries) {
+        const size_t prev_count = bindings->size();
         RemoveDescriptorBindingRange(bindings, entry.binding, entry.dst_array_element,
                                      entry.count);
+        if (bindings->size() != prev_count) {
+            image_changed = true;
+        }
         RemovePushedUniformBinding(pushed_uniforms, entry.binding);
         if (base != nullptr) {
             RecordPushedUniforms(pushed_uniforms, set, entry.binding, entry.count, entry.type,
                                  base + entry.offset, entry.stride);
         }
         bool storage = false;
-        if (base == nullptr || !ImageBindingType(entry.type, &storage)) {
+        if (!ImageBindingType(entry.type, &storage)) {
+            continue;
+        }
+        image_changed = true;
+        if (base == nullptr) {
             continue;
         }
         const unsigned char* range = base + entry.offset;
@@ -2904,6 +2913,7 @@ void PushDescriptorSetWithTemplate(VkCommandBuffer command_buffer,
                                                       storage});
         }
     }
+    return image_changed;
 }
 
 void NoteFramebuffer(VkFramebuffer framebuffer, uint32_t count, const VkImageView* views) {

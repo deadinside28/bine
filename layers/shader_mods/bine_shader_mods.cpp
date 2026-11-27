@@ -1840,6 +1840,24 @@ VKAPI_ATTR VkResult VKAPI_CALL UnmapMemory2KHR(VkDevice device, const VkMemoryUn
     return unmap(device, info);
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL AllocateMemory(VkDevice device,
+                                              const VkMemoryAllocateInfo* info,
+                                              const VkAllocationCallbacks* allocator,
+                                              VkDeviceMemory* memory) {
+    const auto alloc = Device(device).allocate_memory;
+    if (alloc == nullptr) {
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+    const VkResult result = alloc(device, info, allocator, memory);
+    if (result == VK_SUCCESS && info != nullptr && memory != nullptr && *memory != VK_NULL_HANDLE &&
+        Frames::Enabled()) {
+        const DeviceData& d = Device(device);
+        FramePipeline::Synthesized::NoteMemoryAllocation(device, *memory, info->memoryTypeIndex,
+                                                         d.physical, d.instance, d.next_gipa);
+    }
+    return result;
+}
+
 VKAPI_ATTR void VKAPI_CALL FreeMemory(VkDevice device, VkDeviceMemory memory,
                                       const VkAllocationCallbacks* allocator) {
     const auto free = Device(device).free_memory;
@@ -1851,6 +1869,7 @@ VKAPI_ATTR void VKAPI_CALL FreeMemory(VkDevice device, VkDeviceMemory memory,
     if (Frames::Enabled()) {
         Descriptors::ForgetMemoryMap(memory);
         FramePipeline::Synthesized::ForgetMemoryMap(memory);
+        FramePipeline::Synthesized::ForgetMemoryAllocation(memory);
     }
     free(device, memory, allocator);
 }
@@ -2168,11 +2187,12 @@ VKAPI_ATTR void VKAPI_CALL CmdPushDescriptorSetWithTemplateKHR(
         return;
     }
     const VkPipelineBindPoint bind_point = PushTemplateBindPoint(descriptor_template);
+    bool image_changed = true;
     if (Frames::Enabled()) {
-        Frames::PushDescriptorSetWithTemplate(cmdbuf, bind_point, layout, set,
-                                              descriptor_template, data);
+        image_changed = Frames::PushDescriptorSetWithTemplate(
+            cmdbuf, bind_point, layout, set, descriptor_template, data);
     }
-    if (DrsViewport::Active()) {
+    if (DrsViewport::Active() && image_changed) {
         DrsViewport::OnBindDescriptorSets(cmdbuf, bind_point);
     }
     push(cmdbuf, descriptor_template, layout, set, data);
@@ -2187,11 +2207,12 @@ VKAPI_ATTR void VKAPI_CALL CmdPushDescriptorSetWithTemplate(
         return;
     }
     const VkPipelineBindPoint bind_point = PushTemplateBindPoint(descriptor_template);
+    bool image_changed = true;
     if (Frames::Enabled()) {
-        Frames::PushDescriptorSetWithTemplate(cmdbuf, bind_point, layout, set,
-                                              descriptor_template, data);
+        image_changed = Frames::PushDescriptorSetWithTemplate(
+            cmdbuf, bind_point, layout, set, descriptor_template, data);
     }
-    if (DrsViewport::Active()) {
+    if (DrsViewport::Active() && image_changed) {
         DrsViewport::OnBindDescriptorSets(cmdbuf, bind_point);
     }
     push(cmdbuf, descriptor_template, layout, set, data);
@@ -2255,11 +2276,13 @@ VKAPI_ATTR void VKAPI_CALL CmdPushDescriptorSetWithTemplate2KHR(
     }
     if (info != nullptr) {
         const VkPipelineBindPoint bind_point = PushTemplateBindPoint(info->descriptorUpdateTemplate);
+        bool image_changed = true;
         if (Frames::Enabled()) {
-            Frames::PushDescriptorSetWithTemplate(cmdbuf, bind_point, info->layout, info->set,
-                                                  info->descriptorUpdateTemplate, info->pData);
+            image_changed = Frames::PushDescriptorSetWithTemplate(
+                cmdbuf, bind_point, info->layout, info->set, info->descriptorUpdateTemplate,
+                info->pData);
         }
-        if (DrsViewport::Active()) {
+        if (DrsViewport::Active() && image_changed) {
             DrsViewport::OnBindDescriptorSets(cmdbuf, bind_point);
         }
     }
@@ -2275,11 +2298,13 @@ VKAPI_ATTR void VKAPI_CALL CmdPushDescriptorSetWithTemplate2(
     }
     if (info != nullptr) {
         const VkPipelineBindPoint bind_point = PushTemplateBindPoint(info->descriptorUpdateTemplate);
+        bool image_changed = true;
         if (Frames::Enabled()) {
-            Frames::PushDescriptorSetWithTemplate(cmdbuf, bind_point, info->layout, info->set,
-                                                  info->descriptorUpdateTemplate, info->pData);
+            image_changed = Frames::PushDescriptorSetWithTemplate(
+                cmdbuf, bind_point, info->layout, info->set, info->descriptorUpdateTemplate,
+                info->pData);
         }
-        if (DrsViewport::Active()) {
+        if (DrsViewport::Active() && image_changed) {
             DrsViewport::OnBindDescriptorSets(cmdbuf, bind_point);
         }
     }
@@ -3424,7 +3449,7 @@ bool IsFrameHook(const char* name) {
         "vkMapMemory2",               "vkMapMemory2KHR",
         "vkUnmapMemory",              "vkUnmapMemory2",
         "vkUnmapMemory2KHR",          "vkCreateDescriptorSetLayout",
-        "vkFreeMemory",
+        "vkAllocateMemory",           "vkFreeMemory",
         "vkDestroyDescriptorSetLayout", "vkCreatePipelineLayout",
         "vkDestroyPipelineLayout",    "vkGetDescriptorEXT",
         "vkCmdBindDescriptorBuffersEXT", "vkCmdSetDescriptorBufferOffsetsEXT",
@@ -3576,6 +3601,7 @@ PFN_vkVoidFunction Own(const char* name) {
         {"vkUnmapMemory", reinterpret_cast<PFN_vkVoidFunction>(&UnmapMemory)},
         {"vkUnmapMemory2", reinterpret_cast<PFN_vkVoidFunction>(&UnmapMemory2)},
         {"vkUnmapMemory2KHR", reinterpret_cast<PFN_vkVoidFunction>(&UnmapMemory2KHR)},
+        {"vkAllocateMemory", reinterpret_cast<PFN_vkVoidFunction>(&AllocateMemory)},
         {"vkFreeMemory", reinterpret_cast<PFN_vkVoidFunction>(&FreeMemory)},
         {"vkCreateDescriptorSetLayout",
          reinterpret_cast<PFN_vkVoidFunction>(&CreateDescriptorSetLayout)},

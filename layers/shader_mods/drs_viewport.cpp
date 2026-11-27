@@ -383,6 +383,9 @@ void BeginCommandBuffer(VkCommandBuffer cmd) {
         cs->last_drs_any_color = ds.last_drs_any_color;
         cs->last_drs_depth = ds.last_drs_depth;
         cs->last_scene_uniforms = ds.last_scene_uniforms;
+        cs->best_scene_uniforms_draws = ds.best_scene_uniforms_draws;
+        cs->best_scene_uniforms_mrt = ds.best_scene_uniforms_mrt;
+        cs->viewport_y_flipped = ds.viewport_y_flipped_in_frame;
         cs->last_scene_pass_mrt = ds.last_scene_pass_mrt_in_frame;
     }
     {
@@ -801,18 +804,22 @@ VkPipeline OnBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipe
                 cs->vp_sc_dirty = true;
             }
             cs->bound_pipe_skip_non_drs = pit->second.is_depth_only || pit->second.is_shadow;
+            cs->bound_pipe_has_sampled_images = pit->second.has_sampled_image_bindings;
             if (cs->in_drs_pass) {
-                VkPipeline chosen = pit->second.last_scaled_variant != VK_NULL_HANDLE
-                                        ? pit->second.last_scaled_variant
-                                        : (pit->second.drs_viewport_only != VK_NULL_HANDLE
-                                               ? pit->second.drs_viewport_only
-                                               : pit->second.original);
+                VkPipeline chosen =
+                    (cs->has_samplable_drs_images && pit->second.has_sampled_image_bindings &&
+                     pit->second.last_scaled_variant != VK_NULL_HANDLE)
+                        ? pit->second.last_scaled_variant
+                        : (pit->second.drs_viewport_only != VK_NULL_HANDLE
+                               ? pit->second.drs_viewport_only
+                               : pit->second.original);
                 cs->active_hw_graphics = chosen;
                 return chosen;
             }
         } else {
             cs->vp_sc_dirty = true;
             cs->bound_pipe_skip_non_drs = false;
+            cs->bound_pipe_has_sampled_images = true;
         }
         cs->active_hw_graphics = pipeline;
     } else if (point == VK_PIPELINE_BIND_POINT_COMPUTE) {
@@ -885,6 +892,9 @@ void CmdSetViewport(VkCommandBuffer cmd, uint32_t first, uint32_t count,
         for (uint32_t i = 0; i < count; ++i) {
             cs->app_viewports[first + i] = viewports[i];
             cs->app_viewport_set[first + i] = true;
+            if (cs->in_drs_pass && cs->pass_is_3d_scene && viewports[i].height < 0.0f) {
+                cs->viewport_y_flipped = true;
+            }
         }
         cs->vp_sc_dirty = false;
         in_drs = cs->in_drs_pass;
@@ -1045,6 +1055,14 @@ void CmdSetViewportWithCount(VkCommandBuffer cmd, uint32_t count, const VkViewpo
         CommandState* cs = LockCommandState(state, cmd, &cmd_guard, true);
         cs->app_viewports_with_count.assign(viewports, viewports + count);
         cs->viewport_with_count_ext = ext;
+        if (cs->in_drs_pass && cs->pass_is_3d_scene) {
+            for (uint32_t i = 0; i < count; ++i) {
+                if (viewports[i].height < 0.0f) {
+                    cs->viewport_y_flipped = true;
+                    break;
+                }
+            }
+        }
         cs->vp_sc_dirty = false;
         in_drs = cs->in_drs_pass;
         is_3d_scene = cs->pass_is_3d_scene;
@@ -1194,15 +1212,20 @@ void BeforeDraw(VkCommandBuffer cmd) {
             return;
         }
         apply_vp_sc = cs->vp_sc_dirty;
+        if (cs->in_drs_pass && cs->pass_is_3d_scene) {
+            ++cs->current_pass_draws;
+        }
         if (cs->bound_graphics != VK_NULL_HANDLE) {
             if (cs->in_drs_pass) {
                 if (cs->pass_is_3d_scene && !cs->captured_pass_uniforms) {
                     need_uniforms = true;
                 }
-                need_sampled = !cs->mask_cache_valid ||
-                               cs->mask_cache_pipeline != cs->bound_graphics ||
-                               cs->mask_cache_generation != cs->descriptor_generation;
-            } else if (!cs->bound_pipe_skip_non_drs &&
+                if (cs->bound_pipe_has_sampled_images && cs->has_samplable_drs_images) {
+                    need_sampled = !cs->mask_cache_valid ||
+                                   cs->mask_cache_pipeline != cs->bound_graphics ||
+                                   cs->mask_cache_generation != cs->descriptor_generation;
+                }
+            } else if (!cs->bound_pipe_skip_non_drs && cs->bound_pipe_has_sampled_images &&
                        (cs->had_drs_scene || cs->ds_had_drs_scene_cached)) {
                 need_sampled = !cs->mask_cache_valid ||
                                cs->mask_cache_pipeline != cs->bound_graphics ||
@@ -1254,12 +1277,12 @@ void BeforeDraw(VkCommandBuffer cmd) {
             if (cs->in_drs_pass && cs->pass_is_3d_scene) {
                 cs->captured_pass_uniforms = true;
                 if (!bound_uniforms.empty()) {
-                    if (cs->last_scene_uniforms.empty()) {
-                        cs->last_scene_uniforms = bound_uniforms;
+                    if (cs->current_pass_uniforms.empty()) {
+                        cs->current_pass_uniforms = bound_uniforms;
                     } else {
                         for (const Frames::FrameUniform& u : bound_uniforms) {
                             bool replaced = false;
-                            for (Frames::FrameUniform& existing : cs->last_scene_uniforms) {
+                            for (Frames::FrameUniform& existing : cs->current_pass_uniforms) {
                                 if (existing.set == u.set && existing.binding == u.binding) {
                                     existing = u;
                                     replaced = true;
@@ -1267,13 +1290,16 @@ void BeforeDraw(VkCommandBuffer cmd) {
                                 }
                             }
                             if (!replaced) {
-                                cs->last_scene_uniforms.push_back(u);
+                                cs->current_pass_uniforms.push_back(u);
                             }
                         }
                     }
-                    if (cs->device != VK_NULL_HANDLE) {
-                        FrameStateForLocked(state, cs->device).last_scene_uniforms =
-                            cs->last_scene_uniforms;
+                    if (cs->last_scene_uniforms.empty()) {
+                        cs->last_scene_uniforms = cs->current_pass_uniforms;
+                        if (cs->device != VK_NULL_HANDLE) {
+                            FrameStateForLocked(state, cs->device).last_scene_uniforms =
+                                cs->last_scene_uniforms;
+                        }
                     }
                 }
             }
@@ -1727,8 +1753,18 @@ void MergeSubmittedCommandStateLocked(GlobalState& state, VkCommandBuffer cmd, b
         if (cs.last_drs_depth.image != VK_NULL_HANDLE) {
             ds.last_drs_depth = cs.last_drs_depth;
         }
-        if (!cs.last_scene_uniforms.empty()) {
+        if (!cs.last_scene_uniforms.empty() &&
+            (ds.last_scene_uniforms.empty() ||
+             (cs.best_scene_uniforms_mrt && !ds.best_scene_uniforms_mrt &&
+              cs.best_scene_uniforms_draws >= 4) ||
+             (cs.best_scene_uniforms_mrt == ds.best_scene_uniforms_mrt &&
+              cs.best_scene_uniforms_draws >= ds.best_scene_uniforms_draws))) {
             ds.last_scene_uniforms = cs.last_scene_uniforms;
+            ds.best_scene_uniforms_draws = cs.best_scene_uniforms_draws;
+            ds.best_scene_uniforms_mrt = cs.best_scene_uniforms_mrt;
+        }
+        if (cs.viewport_y_flipped) {
+            ds.viewport_y_flipped_in_frame = true;
         }
     }
 }

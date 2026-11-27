@@ -11,6 +11,7 @@
 // BINE_FRAME_CAMERA_META / BINE_FRAME_SCENARIO_HINT for the modes; each mode runs in its own
 // process because the layer resolves both once.
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -615,6 +616,261 @@ int CheckViewProjAndProjOnly() {
     return 0;
 }
 
+int CheckD3DYFlipAndReversedZ() {
+    const VkDevice device = FakeDevice(0x9000);
+    // D3D11 reversed-Z projection (Proj[1][1] = +1.0 > 0, Proj[2][2] = 0, Proj[3][2] = +0.1,
+    // Proj[2][3] = +1.0 -> w = +z_view, z_ndc = 0.1 / z_view).
+    auto make_d3d_proj = [](float out[16]) {
+        std::memset(out, 0, sizeof(float) * 16);
+        out[0] = 1.0f;
+        out[5] = 1.0f;
+        out[10] = 0.0f;
+        out[11] = 1.0f;
+        out[14] = 0.1f;
+    };
+    auto make_view_translate = [](float tx, float ty, float tz, float out[16]) {
+        std::memset(out, 0, sizeof(float) * 16);
+        out[0] = out[5] = out[10] = out[15] = 1.0f;
+        out[12] = tx;
+        out[13] = ty;
+        out[14] = tz;
+    };
+    auto mul4x4 = [](const float a[16], const float b[16], float out[16]) {
+        for (int c = 0; c < 4; ++c) {
+            for (int r = 0; r < 4; ++r) {
+                float s = 0.0f;
+                for (int k = 0; k < 4; ++k) {
+                    s += a[k * 4 + r] * b[c * 4 + k];
+                }
+                out[c * 4 + r] = s;
+            }
+        }
+    };
+    auto mul_mat_vec = [](const float m[16], const float v[4], float out[4]) {
+        for (int r = 0; r < 4; ++r) {
+            out[r] = m[0 * 4 + r] * v[0] + m[1 * 4 + r] * v[1] + m[2 * 4 + r] * v[2] +
+                     m[3 * 4 + r] * v[3];
+        }
+    };
+
+    float proj[16];
+    make_d3d_proj(proj);
+
+    // Frame 1: camera at origin (view = I), Frame 2: camera moves UP in world +Y by +1.0
+    // (view_ty = -1.0), so a stationary world point P=(0.5, 2.0, 5.0) moves DOWN in screen uv.y!
+    float view1[16];
+    float view2[16];
+    make_view_translate(0.0f, 0.0f, 0.0f, view1);
+    make_view_translate(0.0f, -1.0f, 0.0f, view2);
+
+    alignas(16) unsigned char host[256] = {};
+    const VkBuffer buf = FakeBuffer(0x9010);
+    const VkDeviceMemory mem = FakeMemory(0x9020);
+    Synthesized::NoteBuffer(device, buf, sizeof(host));
+    Synthesized::NoteBufferMemory(device, buf, mem, 0);
+    Synthesized::NoteMemoryMap(device, mem, host, 0, sizeof(host));
+
+    // Test 1a: Separate View + Proj with viewport_y_flipped = true.
+    std::memcpy(host, view1, sizeof(view1));
+    std::memcpy(host + 64, proj, sizeof(proj));
+    FrameInterceptInput in1 = CameraInput(device, 1, buf, 0, sizeof(host));
+    in1.viewport_y_flipped = true;
+    const Synthesized::Camera c1 = Synthesized::CameraFor(in1);
+    if (!c1.valid || !c1.reversed_z) {
+        return Fail("D3D separate View+Proj was not recognized as valid reversed-Z");
+    }
+
+    std::memcpy(host, view2, sizeof(view2));
+    std::memcpy(host + 64, proj, sizeof(proj));
+    FrameInterceptInput in2 = CameraInput(device, 2, buf, 0, sizeof(host));
+    in2.viewport_y_flipped = true;
+    const Synthesized::Camera c2 = Synthesized::CameraFor(in2);
+    if (!c2.valid || !c2.reversed_z) {
+        return Fail("D3D frame 2 separate View+Proj failed");
+    }
+
+    // World point P = (0.5, 2.0, 5.0).
+    // In frame 1 (D3D): clip1 = (0.5, +2.0, 0.1, 5.0) -> ndc_d3d.y = +0.4 -> Vulkan uv1.y = 0.5 - 0.5*0.4 = 0.3!
+    // In frame 2 (D3D): P_view2 = (0.5, 1.0, 5.0) -> ndc_d3d.y = +0.2 -> Vulkan uv2.y = 0.5 - 0.5*0.2 = 0.4!
+    // Reconstruct in frame 2 using camera_mv.comp math:
+    //   ndc2_vk = (0.5/5.0, -0.2) = (0.1, -0.2), depth2 = 0.1 / 5.0 = 0.02
+    const float ndc2_vk[4] = {0.1f, -0.2f, 0.02f, 1.0f};
+    float world_rec[4];
+    mul_mat_vec(c2.inv_view_proj, ndc2_vk, world_rec);
+    const float w_pos[4] = {world_rec[0] / world_rec[3], world_rec[1] / world_rec[3],
+                            world_rec[2] / world_rec[3], 1.0f};
+    float prev_clip[4];
+    mul_mat_vec(c2.prev_view_proj, w_pos, prev_clip);
+    const float prev_uv_x = (prev_clip[0] / prev_clip[3]) * 0.5f + 0.5f;
+    const float prev_uv_y = (prev_clip[1] / prev_clip[3]) * 0.5f + 0.5f;
+    if (std::fabs(prev_uv_x - 0.55f) > 1e-3f || std::fabs(prev_uv_y - 0.30f) > 1e-3f) {
+        return Fail("D3D Y-flip produced inverted or wrong previous_uv for separate View+Proj");
+    }
+
+    // Test 1b: Combined ViewProj with viewport_y_flipped = true must also flip & detect reversed-Z.
+    Synthesized::ForgetDevice(device);
+    float vp_view1[16];
+    float vp_view2[16];
+    make_view_translate(1.0f, 0.0f, 0.0f, vp_view1);
+    make_view_translate(1.0f, -1.0f, 0.0f, vp_view2);
+    float vp1[16];
+    float vp2[16];
+    mul4x4(proj, vp_view1, vp1);
+    mul4x4(proj, vp_view2, vp2);
+    std::memset(host, 0, sizeof(host));
+    std::memcpy(host, vp1, sizeof(vp1));
+    Synthesized::NoteBuffer(device, buf, sizeof(host));
+    Synthesized::NoteBufferMemory(device, buf, mem, 0);
+    Synthesized::NoteMemoryMap(device, mem, host, 0, sizeof(host));
+    FrameInterceptInput in3 = CameraInput(device, 3, buf, 0, sizeof(host));
+    in3.viewport_y_flipped = true;
+    const Synthesized::Camera c3 = Synthesized::CameraFor(in3);
+    if (!c3.valid || !c3.reversed_z) {
+        return Fail("combined ViewProj did not detect reversed-Z");
+    }
+    std::memcpy(host, vp2, sizeof(vp2));
+    FrameInterceptInput in4 = CameraInput(device, 4, buf, 0, sizeof(host));
+    in4.viewport_y_flipped = true;
+    const Synthesized::Camera c4 = Synthesized::CameraFor(in4);
+    if (!c4.valid || !c4.reversed_z) {
+        return Fail("combined ViewProj frame 4 failed");
+    }
+    mul_mat_vec(c4.inv_view_proj, ndc2_vk, world_rec);
+    const float w_pos2[4] = {world_rec[0] / world_rec[3], world_rec[1] / world_rec[3],
+                             world_rec[2] / world_rec[3], 1.0f};
+    mul_mat_vec(c4.prev_view_proj, w_pos2, prev_clip);
+    const float prev_uv_y2 = (prev_clip[1] / prev_clip[3]) * 0.5f + 0.5f;
+    if (std::fabs(prev_uv_y2 - 0.30f) > 1e-3f) {
+        return Fail("D3D Y-flip produced wrong previous_uv for combined ViewProj");
+    }
+
+    // Test 1c: Already-Vulkan Y-down Proj (proj[5] < 0) with viewport_y_flipped = true must NOT double-flip.
+    Synthesized::ForgetDevice(device);
+    float vk_proj[16];
+    make_d3d_proj(vk_proj);
+    vk_proj[5] = -1.0f;
+    std::memset(host, 0, sizeof(host));
+    std::memcpy(host, view1, sizeof(view1));
+    std::memcpy(host + 64, vk_proj, sizeof(vk_proj));
+    Synthesized::NoteBuffer(device, buf, sizeof(host));
+    Synthesized::NoteBufferMemory(device, buf, mem, 0);
+    Synthesized::NoteMemoryMap(device, mem, host, 0, sizeof(host));
+    FrameInterceptInput in5 = CameraInput(device, 5, buf, 0, sizeof(host));
+    in5.viewport_y_flipped = true;
+    const Synthesized::Camera c5 = Synthesized::CameraFor(in5);
+    if (!c5.valid) {
+        return Fail("Vulkan Y-down Proj failed");
+    }
+    std::memcpy(host, view2, sizeof(view2));
+    FrameInterceptInput in6 = CameraInput(device, 6, buf, 0, sizeof(host));
+    in6.viewport_y_flipped = true;
+    const Synthesized::Camera c6 = Synthesized::CameraFor(in6);
+    // In Vulkan Y-down: ndc2.y = -0.2 (since view2.ty = -1, P_view2.y = +1, proj[5] = -1 -> y_clip = -1 -> ndc2.y = -0.2).
+    mul_mat_vec(c6.inv_view_proj, ndc2_vk, world_rec);
+    const float w_pos3[4] = {world_rec[0] / world_rec[3], world_rec[1] / world_rec[3],
+                             world_rec[2] / world_rec[3], 1.0f};
+    mul_mat_vec(c6.prev_view_proj, w_pos3, prev_clip);
+    const float prev_uv_y3 = (prev_clip[1] / prev_clip[3]) * 0.5f + 0.5f;
+    // In frame 1 (Vulkan Y-down): P_view1.y = +2, proj[5] = -1 -> ndc1.y = -0.4 -> uv1.y = 0.3!
+    if (std::fabs(prev_uv_y3 - 0.30f) > 1e-3f) {
+        return Fail("Vulkan Y-down Proj was double-flipped when viewport_y_flipped=true");
+    }
+
+    Synthesized::ForgetDevice(device);
+    return 0;
+}
+
+int CheckCameraRankingAndSlotCache() {
+    const VkDevice device = FakeDevice(0x9100);
+    float proj[16] = {1.0f, 0, 0, 0, 0, -1.0f, 0, 0, 0, 0, 0.0f, 1.0f, 0, 0, 0.1f, 0};
+    float sky_view[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    float obj_view[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 3.0f, 0, 0, 1};
+    float cam_view[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 9.0f, 0, 0, 1};
+
+    auto mul4x4 = [](const float a[16], const float b[16], float out[16]) {
+        for (int c = 0; c < 4; ++c) {
+            for (int r = 0; r < 4; ++r) {
+                float s = 0.0f;
+                for (int k = 0; k < 4; ++k) {
+                    s += a[k * 4 + r] * b[c * 4 + k];
+                }
+                out[c * 4 + r] = s;
+            }
+        }
+    };
+    float sky_vp[16];
+    float obj_vp[16];
+    mul4x4(proj, sky_view, sky_vp);
+    mul4x4(proj, obj_view, obj_vp);
+
+    alignas(16) unsigned char sky_host[64] = {};
+    alignas(16) unsigned char obj_host[64] = {};
+    alignas(16) unsigned char cam_host[256] = {};
+    std::memcpy(sky_host, sky_vp, sizeof(sky_vp));
+    std::memcpy(obj_host, obj_vp, sizeof(obj_vp));
+    // Place separate View + Proj at offset 64 & 128 in cam_host.
+    std::memcpy(cam_host + 64, cam_view, sizeof(cam_view));
+    std::memcpy(cam_host + 128, proj, sizeof(proj));
+
+    const VkBuffer sky_buf = FakeBuffer(0x9110);
+    const VkBuffer obj_buf = FakeBuffer(0x9111);
+    const VkBuffer cam_buf = FakeBuffer(0x9112);
+    Synthesized::NoteBuffer(device, sky_buf, sizeof(sky_host));
+    Synthesized::NoteBuffer(device, obj_buf, sizeof(obj_host));
+    Synthesized::NoteBuffer(device, cam_buf, sizeof(cam_host));
+    Synthesized::NoteBufferMemory(device, sky_buf, FakeMemory(0x9120), 0);
+    Synthesized::NoteBufferMemory(device, obj_buf, FakeMemory(0x9121), 0);
+    Synthesized::NoteBufferMemory(device, cam_buf, FakeMemory(0x9122), 0);
+    Synthesized::NoteMemoryMap(device, FakeMemory(0x9120), sky_host, 0, sizeof(sky_host));
+    Synthesized::NoteMemoryMap(device, FakeMemory(0x9121), obj_host, 0, sizeof(obj_host));
+    Synthesized::NoteMemoryMap(device, FakeMemory(0x9122), cam_host, 0, sizeof(cam_host));
+
+    FrameInterceptInput input = CameraInput(device, 1, sky_buf, 0, sizeof(sky_host));
+    input.uniforms[0].binding = 0;
+    Frames::FrameUniform u_obj{0, 1, obj_buf, 0, sizeof(obj_host), false};
+    Frames::FrameUniform u_cam{0, 2, cam_buf, 0, sizeof(cam_host), false};
+    input.uniforms.push_back(u_obj);
+    input.uniforms.push_back(u_cam);
+
+    const Synthesized::Camera c1 = Synthesized::CameraFor(input);
+    if (!c1.valid || std::fabs(c1.view[12] - 9.0f) > 1e-4f) {
+        return Fail("camera ranking did not prefer separate View+Proj over MVP and skybox");
+    }
+
+    // Frame 2: cached slot fast-path reads ONLY the cached (set=0, binding=2, offset=64/128).
+    // Verify by removing sky_buf/obj_buf and updating cam_view[12] to 10.0f.
+    cam_view[12] = 10.0f;
+    std::memcpy(cam_host + 64, cam_view, sizeof(cam_view));
+    input.frame = 2;
+    const Synthesized::Camera c2 = Synthesized::CameraFor(input);
+    if (!c2.valid || std::fabs(c2.view[12] - 10.0f) > 1e-4f) {
+        return Fail("cached camera slot fast-path did not return updated camera");
+    }
+
+    // Frame 3: uncached ReBAR cap (512 bytes) rejects camera at offset 640, accepts at 128.
+    Synthesized::ForgetDevice(device);
+    alignas(16) unsigned char rebar_host[1024] = {};
+    std::memcpy(rebar_host + 640, cam_view, sizeof(cam_view));
+    std::memcpy(rebar_host + 704, proj, sizeof(proj));
+    const VkBuffer rebar_buf = FakeBuffer(0x9130);
+    const VkDeviceMemory rebar_mem = FakeMemory(0x9140);
+    Synthesized::NoteBuffer(device, rebar_buf, sizeof(rebar_host));
+    Synthesized::NoteBufferMemory(device, rebar_buf, rebar_mem, 0);
+    Synthesized::NoteMemoryHostCached(rebar_mem, false);
+    Synthesized::NoteMemoryMap(device, rebar_mem, rebar_host, 0, sizeof(rebar_host));
+    if (Synthesized::CameraFor(CameraInput(device, 1, rebar_buf, 0, sizeof(rebar_host))).valid) {
+        return Fail("uncached ReBAR mapping scanned past 512-byte cap");
+    }
+    std::memcpy(rebar_host + 128, cam_view, sizeof(cam_view));
+    std::memcpy(rebar_host + 192, proj, sizeof(proj));
+    if (!Synthesized::CameraFor(CameraInput(device, 2, rebar_buf, 0, sizeof(rebar_host))).valid) {
+        return Fail("uncached ReBAR mapping failed to find camera within 512 bytes");
+    }
+
+    Synthesized::ForgetDevice(device);
+    return 0;
+}
+
 // CopyUniformSets writes the copied entries under dstBinding (not srcBinding) and replaces the
 // destination range; descriptors of another type written over a uniform drop it as well.
 int CheckDescriptorCopies() {
@@ -1052,6 +1308,12 @@ int main(int argc, char** argv) {
         }
         if (result == 0) {
             result = CheckViewProjAndProjOnly();
+        }
+        if (result == 0) {
+            result = CheckD3DYFlipAndReversedZ();
+        }
+        if (result == 0) {
+            result = CheckCameraRankingAndSlotCache();
         }
     } else if (std::strcmp(mode, "pillarbox") == 0) {
         result = CheckSynthesizedPillarbox();

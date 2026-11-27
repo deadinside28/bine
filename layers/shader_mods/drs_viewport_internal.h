@@ -237,7 +237,16 @@ struct CommandState {
     bool vp_sc_dirty = true;
     bool ds_had_drs_scene_cached = false;
     bool bound_pipe_skip_non_drs = false;
+    bool bound_pipe_has_sampled_images = true;
+    bool has_samplable_drs_images = false;
     bool jitter_suppressed = false;
+    bool viewport_y_flipped = false;
+    uint32_t current_pass_draws = 0;
+    bool current_pass_is_mrt = false;
+    std::vector<Frames::FrameUniform> current_pass_uniforms;
+    uint32_t best_scene_uniforms_draws = 0;
+    bool best_scene_uniforms_mrt = false;
+    std::vector<VkImage> current_pass_attachments;
     uint32_t pass_display_w = 0;
     uint32_t pass_display_h = 0;
     uint32_t pass_render_w = 0;
@@ -372,6 +381,9 @@ struct DeviceFrameState {
     Frames::FrameImage last_drs_any_color;
     Frames::FrameImage last_drs_depth;
     std::vector<Frames::FrameUniform> last_scene_uniforms;
+    uint32_t best_scene_uniforms_draws = 0;
+    bool best_scene_uniforms_mrt = false;
+    bool viewport_y_flipped_in_frame = false;
 };
 
 constexpr size_t kDrsCmdShardCount = 64;

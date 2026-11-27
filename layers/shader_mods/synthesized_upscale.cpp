@@ -1058,6 +1058,7 @@ void JitterPixels(uint64_t frame, uint32_t phases, float out[2], float prev[2]) 
 namespace {
 
 constexpr size_t kMaxUniformBytes = 4096;
+constexpr size_t kMaxUncachedCameraScanBytes = 512;
 
 struct BufferInfo {
     VkDeviceSize size = 0;
@@ -1071,6 +1072,7 @@ struct MemoryMap {
     VkDeviceSize offset = 0;
     VkDeviceSize size = 0;
     VkDevice device = VK_NULL_HANDLE;
+    bool host_cached = true;
 };
 
 struct UpdateBytes {
@@ -1096,6 +1098,8 @@ struct Registry {
     std::shared_mutex mutex;
     std::unordered_map<VkBuffer, BufferInfo> buffers;
     std::unordered_map<VkDeviceMemory, MemoryMap> maps;
+    std::unordered_map<VkDeviceMemory, bool> memory_host_cached;
+    std::unordered_map<VkPhysicalDevice, VkPhysicalDeviceMemoryProperties> phys_mem_props;
     std::unordered_map<VkBuffer, std::vector<UpdateBytes>> updates;
     std::unordered_map<VkDescriptorSet, std::vector<UniformBinding>> sets;
 };
@@ -1249,27 +1253,55 @@ bool ReadUniform(const FrameUniform& uniform, size_t relative_offset, void* out,
 }
 
 /// How many bytes of the descriptor can be read from `relative_offset`: the bound range (0 and
-/// VK_WHOLE_SIZE mean "to the end of the buffer"), at most kMaxUniformBytes and never past the
-/// recorded buffer size, so a VK_WHOLE_SIZE range on a small UBO is not rejected as too large.
-size_t ReadableBytes(const FrameUniform& uniform, size_t relative_offset) {
+/// VK_WHOLE_SIZE mean "to the end of the buffer"), at most kMaxUniformBytes (or
+/// kMaxUncachedCameraScanBytes for non-HOST_CACHED ReBAR/WC mappings) and never past the recorded
+/// buffer size.
+size_t ReadableBytes(const FrameUniform& uniform, size_t relative_offset,
+                     bool* out_host_cached = nullptr) {
+    bool host_cached = true;
     VkDeviceSize size = kMaxUniformBytes;
     if (uniform.range != 0 && uniform.range != VK_WHOLE_SIZE) {
         if (relative_offset >= uniform.range) {
+            if (out_host_cached != nullptr) {
+                *out_host_cached = true;
+            }
             return 0;
         }
         size = std::min<VkDeviceSize>(size, uniform.range - relative_offset);
     }
     VkDeviceSize begin = uniform.offset;
     if (!AddChecked(&begin, relative_offset)) {
+        if (out_host_cached != nullptr) {
+            *out_host_cached = true;
+        }
         return 0;
     }
     Registry& registry = GetRegistry();
     std::scoped_lock guard{registry.mutex};
     const auto buffer = registry.buffers.find(uniform.buffer);
-    if (buffer != registry.buffers.end() && buffer->second.size != 0) {
-        size = begin < buffer->second.size
-                   ? std::min<VkDeviceSize>(size, buffer->second.size - begin)
-                   : 0;
+    if (buffer != registry.buffers.end()) {
+        if (buffer->second.size != 0) {
+            size = begin < buffer->second.size
+                       ? std::min<VkDeviceSize>(size, buffer->second.size - begin)
+                       : 0;
+        }
+        if (buffer->second.memory != VK_NULL_HANDLE) {
+            const auto map = registry.maps.find(buffer->second.memory);
+            if (map != registry.maps.end()) {
+                host_cached = map->second.host_cached;
+            } else {
+                const auto hc = registry.memory_host_cached.find(buffer->second.memory);
+                if (hc != registry.memory_host_cached.end()) {
+                    host_cached = hc->second;
+                }
+            }
+        }
+    }
+    if (!host_cached) {
+        size = std::min<VkDeviceSize>(size, kMaxUncachedCameraScanBytes);
+    }
+    if (out_host_cached != nullptr) {
+        *out_host_cached = host_cached;
     }
     return static_cast<size_t>(size);
 }
@@ -1412,7 +1444,8 @@ bool LooksViewProj(const float m[16]) {
     const float r0_len2 = m[0] * m[0] + m[4] * m[4] + m[8] * m[8];
     const float r1_len2 = m[1] * m[1] + m[5] * m[5] + m[9] * m[9];
     const float r2_len2 = m[2] * m[2] + m[6] * m[6] + m[10] * m[10];
-    if (r0_len2 < 1e-6f || r1_len2 < 1e-6f || r2_len2 < 1e-6f) {
+    if (r0_len2 < 1e-6f || r1_len2 < 1e-6f ||
+        (r2_len2 < 1e-6f && std::fabs(m[14]) < 1e-6f)) {
         return false;
     }
     const float r0_len = std::sqrt(r0_len2);
@@ -1428,67 +1461,149 @@ bool LooksViewProj(const float m[16]) {
     return std::fabs(dot01) <= 0.1f && std::fabs(dot03) <= 0.15f && std::fabs(dot13) <= 0.15f;
 }
 
+enum class CameraLayoutKind : uint8_t {
+    kNone = 0,
+    kSeparateViewProj = 1,
+    kCombinedViewProj = 2,
+};
+
+struct CameraSlotCache {
+    bool valid = false;
+    uint32_t set = 0;
+    uint32_t binding = 0;
+    CameraLayoutKind kind = CameraLayoutKind::kNone;
+    size_t view_offset = 0;
+    bool view_transposed = false;
+    size_t proj_offset = 0;
+    bool proj_transposed = false;
+    size_t vp_offset = 0;
+    bool vp_transposed = false;
+};
+
+struct ScanMatch {
+    CameraLayoutKind kind = CameraLayoutKind::kNone;
+    size_t view_offset = 0;
+    bool view_transposed = false;
+    size_t proj_offset = 0;
+    bool proj_transposed = false;
+    size_t vp_offset = 0;
+    bool vp_transposed = false;
+    float view[16] = {0.0f};
+    float proj[16] = {0.0f};
+    float vp[16] = {0.0f};
+};
+
+bool HasNonZeroTranslation(const float m[16]) {
+    return std::fabs(m[12]) + std::fabs(m[13]) + std::fabs(m[14]) > 1e-3f;
+}
+
+bool IsReversedZViewProj(const float vp[16]) {
+    const float r2_len = std::sqrt(vp[2] * vp[2] + vp[6] * vp[6] + vp[10] * vp[10]);
+    const float r3_len = std::sqrt(vp[3] * vp[3] + vp[7] * vp[7] + vp[11] * vp[11]);
+    const float dot23 = vp[2] * vp[3] + vp[6] * vp[7] + vp[10] * vp[11];
+    return r3_len > 0.5f && r2_len < 0.05f * r3_len && dot23 <= 1e-4f;
+}
+
+void ApplyD3DYFlip(float vp[16]) {
+    vp[1] = -vp[1];
+    vp[5] = -vp[5];
+    vp[9] = -vp[9];
+    vp[13] = -vp[13];
+}
+
 /// Scans a uniform buffer for a projection, a view and the view-projection they form, or a
-/// combined perspective ViewProj matrix. Returns the column-major VP plus the optional separate
-/// matrices.
-bool ScanMatrices(const float* source, size_t bytes, float view[16], float proj[16],
-                  float vp[16], bool* has_view, bool* has_proj) {
+/// combined perspective ViewProj matrix. Steps by 4 floats (16-byte vec4/std140 alignment) and
+/// returns the column-major VP plus the optional separate matrices and byte offsets.
+bool ScanMatrices(const float* source, size_t bytes, ScanMatch* out) {
     const size_t floats = bytes / sizeof(float);
     bool found_proj = false;
     bool found_view = false;
     bool found_vp = false;
+    bool found_vp_translated = false;
+    size_t proj_off = 0;
+    bool proj_trans = false;
+    size_t view_off = 0;
+    bool view_trans = false;
+    size_t vp_off = 0;
+    bool vp_trans = false;
     float local_proj[16] = {0.0f};
     float local_view[16] = {0.0f};
     float local_vp[16] = {0.0f};
-    for (size_t offset = 0; offset + 16 <= floats; ++offset) {
+    for (size_t offset = 0; offset + 16 <= floats; offset += 4) {
         const float* candidate = source + offset;
         float transposed[16];
         Transpose(candidate, transposed);
+        const bool cand_proj = LooksProjection(candidate);
+        const bool trans_proj = !cand_proj && LooksProjection(transposed);
         if (!found_proj) {
-            if (LooksProjection(candidate)) {
+            if (cand_proj) {
                 std::memcpy(local_proj, candidate, sizeof(local_proj));
+                proj_off = offset * sizeof(float);
+                proj_trans = false;
                 found_proj = true;
-            } else if (LooksProjection(transposed)) {
+            } else if (trans_proj) {
                 std::memcpy(local_proj, transposed, sizeof(local_proj));
+                proj_off = offset * sizeof(float);
+                proj_trans = true;
                 found_proj = true;
             }
         }
         if (!found_view) {
             if (LooksView(candidate)) {
                 std::memcpy(local_view, candidate, sizeof(local_view));
+                view_off = offset * sizeof(float);
+                view_trans = false;
                 found_view = true;
             } else if (LooksView(transposed)) {
                 std::memcpy(local_view, transposed, sizeof(local_view));
+                view_off = offset * sizeof(float);
+                view_trans = true;
                 found_view = true;
             }
         }
-        if (!found_vp && !LooksProjection(candidate) && !LooksProjection(transposed)) {
+        if (!cand_proj && !trans_proj && !found_vp_translated) {
+            const float* matched_vp = nullptr;
+            bool matched_trans = false;
             if (LooksViewProj(candidate)) {
-                std::memcpy(local_vp, candidate, sizeof(local_vp));
-                found_vp = true;
+                matched_vp = candidate;
+                matched_trans = false;
             } else if (LooksViewProj(transposed)) {
-                std::memcpy(local_vp, transposed, sizeof(local_vp));
-                found_vp = true;
+                matched_vp = transposed;
+                matched_trans = true;
+            }
+            if (matched_vp != nullptr) {
+                const bool has_trans = HasNonZeroTranslation(matched_vp);
+                if (!found_vp || has_trans) {
+                    std::memcpy(local_vp, matched_vp, sizeof(local_vp));
+                    vp_off = offset * sizeof(float);
+                    vp_trans = matched_trans;
+                    found_vp = true;
+                    found_vp_translated = has_trans;
+                }
             }
         }
         if (found_view && found_proj) {
             break;
         }
     }
-    Identity(view);
-    Identity(proj);
+    Identity(out->view);
+    Identity(out->proj);
     if (found_view && found_proj) {
-        std::memcpy(view, local_view, sizeof(local_view));
-        std::memcpy(proj, local_proj, sizeof(local_proj));
-        Multiply(proj, view, vp);
-        *has_view = true;
-        *has_proj = true;
+        out->kind = CameraLayoutKind::kSeparateViewProj;
+        out->view_offset = view_off;
+        out->view_transposed = view_trans;
+        out->proj_offset = proj_off;
+        out->proj_transposed = proj_trans;
+        std::memcpy(out->view, local_view, sizeof(local_view));
+        std::memcpy(out->proj, local_proj, sizeof(local_proj));
+        Multiply(local_proj, local_view, out->vp);
         return true;
     }
     if (found_vp) {
-        std::memcpy(vp, local_vp, sizeof(local_vp));
-        *has_view = false;
-        *has_proj = false;
+        out->kind = CameraLayoutKind::kCombinedViewProj;
+        out->vp_offset = vp_off;
+        out->vp_transposed = vp_trans;
+        std::memcpy(out->vp, local_vp, sizeof(local_vp));
         return true;
     }
     // Reject proj-only (view = Identity) or view-only: without a view component, camera_mv would
@@ -1516,9 +1631,10 @@ void DeriveNearFar(const float proj[16], Camera* camera) {
             camera->far_plane = high;
         }
     }
-    // Reversed Z: near maps to 1, far to 0 (D3D-style proj[10] == 0).
+    // Reversed Z: near maps to 1, far to 0 (D3D-style proj[10] == 0 or tiny negative).
     camera->reversed_z =
-        std::fabs(proj[10]) < 1e-5f && proj[14] > 0.0f && proj[11] > 0.5f;
+        std::fabs(proj[10]) < 0.05f && (proj[10] * proj[11] <= 1e-5f) && proj[14] > 0.0f &&
+        std::fabs(proj[11]) > 0.5f;
 }
 
 struct UniformMissKey {
@@ -1534,6 +1650,7 @@ struct CameraCache {
     bool has_history = false;
     Camera current;
     float previous_vp[16] = {0.0f};
+    CameraSlotCache slot;
     std::vector<UniformMissKey> failed_uniforms;
 };
 
@@ -1552,13 +1669,107 @@ bool HasFailedUniform(const std::vector<UniformMissKey>& failed, VkBuffer buffer
     return false;
 }
 
+bool FinalizeCameraMatch(const ScanMatch& match, bool viewport_y_flipped, bool explicit_key,
+                         Camera* camera) {
+    float vp[16];
+    std::memcpy(vp, match.vp, sizeof(vp));
+    const bool has_proj = match.kind == CameraLayoutKind::kSeparateViewProj;
+    if (viewport_y_flipped && (!has_proj || match.proj[5] > 0.0f)) {
+        ApplyD3DYFlip(vp);
+    }
+    if (!Invert(vp, camera->inv_view_proj)) {
+        return false;
+    }
+    std::memcpy(camera->view, match.view, sizeof(match.view));
+    std::memcpy(camera->proj, match.proj, sizeof(match.proj));
+    if (has_proj) {
+        DeriveNearFar(match.proj, camera);
+    } else {
+        camera->reversed_z = IsReversedZViewProj(match.vp);
+    }
+    camera->valid = true;
+    camera->quality = explicit_key ? BINE_CHANNEL_EXACT : BINE_CHANNEL_ESTIMATED;
+    return true;
+}
+
+bool TryReadCachedSlot(const FrameInterceptInput& input, const CameraSlotCache& slot,
+                       Camera* camera) {
+    if (!slot.valid || slot.kind == CameraLayoutKind::kNone) {
+        return false;
+    }
+    for (const FrameUniform& uniform : input.uniforms) {
+        if (uniform.set != slot.set || uniform.binding != slot.binding) {
+            continue;
+        }
+        ScanMatch match;
+        match.kind = slot.kind;
+        if (slot.kind == CameraLayoutKind::kSeparateViewProj) {
+            float raw_view[16];
+            float raw_proj[16];
+            if (!ReadUniform(uniform, slot.view_offset, raw_view, sizeof(raw_view)) ||
+                !ReadUniform(uniform, slot.proj_offset, raw_proj, sizeof(raw_proj))) {
+                continue;
+            }
+            if (slot.view_transposed) {
+                Transpose(raw_view, match.view);
+            } else {
+                std::memcpy(match.view, raw_view, sizeof(raw_view));
+            }
+            if (slot.proj_transposed) {
+                Transpose(raw_proj, match.proj);
+            } else {
+                std::memcpy(match.proj, raw_proj, sizeof(raw_proj));
+            }
+            if (!LooksView(match.view) || !LooksProjection(match.proj)) {
+                continue;
+            }
+            Multiply(match.proj, match.view, match.vp);
+            if (FinalizeCameraMatch(match, input.viewport_y_flipped, false, camera)) {
+                return true;
+            }
+        } else if (slot.kind == CameraLayoutKind::kCombinedViewProj) {
+            float raw_vp[16];
+            if (!ReadUniform(uniform, slot.vp_offset, raw_vp, sizeof(raw_vp))) {
+                continue;
+            }
+            if (slot.vp_transposed) {
+                Transpose(raw_vp, match.vp);
+            } else {
+                std::memcpy(match.vp, raw_vp, sizeof(raw_vp));
+            }
+            if (LooksProjection(match.vp) || !LooksViewProj(match.vp)) {
+                continue;
+            }
+            Identity(match.view);
+            Identity(match.proj);
+            if (FinalizeCameraMatch(match, input.viewport_y_flipped, false, camera)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool ReadCamera(const FrameInterceptInput& input, Camera* camera,
-                std::vector<UniformMissKey>* failed_uniforms) {
+                std::vector<UniformMissKey>* failed_uniforms, CameraSlotCache* slot) {
     uint32_t key_set = 0;
     uint32_t key_binding = 0;
     uint32_t key_offset = 0;
     const bool explicit_key = ParseUbo(
         ProfileOrEnv("BINE_CAMERA_UBO", "camera_ubo"), &key_set, &key_binding, &key_offset);
+    if (!explicit_key && slot != nullptr && slot->valid) {
+        if (TryReadCachedSlot(input, *slot, camera)) {
+            return true;
+        }
+        slot->valid = false;
+    }
+
+    int best_rank = 0;
+    ScanMatch best_match;
+    uint32_t best_set = 0;
+    uint32_t best_binding = 0;
+    Camera best_camera;
+
     std::vector<float> bytes;
     for (const FrameUniform& uniform : input.uniforms) {
         if (explicit_key &&
@@ -1595,36 +1806,54 @@ bool ReadCamera(const FrameInterceptInput& input, Camera* camera,
             continue;
         }
         bytes.resize(got / sizeof(float));
-        float view[16];
-        float proj[16];
-        float vp[16];
-        bool has_view = false;
-        bool has_proj = false;
-        const bool scanned = ScanMatrices(bytes.data(), bytes.size() * sizeof(float), view,
-                                          proj, vp, &has_view, &has_proj);
-        if (!scanned) {
+        ScanMatch match;
+        if (!ScanMatrices(bytes.data(), bytes.size() * sizeof(float), &match)) {
             if (failed_uniforms != nullptr) {
                 failed_uniforms->push_back(UniformMissKey{uniform.buffer, effective_offset});
             }
             continue;
         }
-        const bool inverted = Invert(vp, camera->inv_view_proj);
-        if (!inverted) {
+        Camera candidate_cam;
+        if (!FinalizeCameraMatch(match, input.viewport_y_flipped, explicit_key, &candidate_cam)) {
             if (failed_uniforms != nullptr) {
                 failed_uniforms->push_back(UniformMissKey{uniform.buffer, effective_offset});
             }
             continue;
         }
-        std::memcpy(camera->view, view, sizeof(view));
-        std::memcpy(camera->proj, proj, sizeof(proj));
-        if (has_proj) {
-            DeriveNearFar(proj, camera);
+        int rank = 1;
+        if (match.kind == CameraLayoutKind::kSeparateViewProj) {
+            rank = 3;
+        } else if (HasNonZeroTranslation(match.vp)) {
+            rank = 2;
         }
-        camera->valid = true;
-        camera->quality = explicit_key ? BINE_CHANNEL_EXACT : BINE_CHANNEL_ESTIMATED;
-        return true;
+        if (rank > best_rank) {
+            best_rank = rank;
+            best_match = match;
+            best_set = uniform.set;
+            best_binding = uniform.binding;
+            best_camera = candidate_cam;
+            if (rank == 3 || explicit_key) {
+                break;
+            }
+        }
     }
-    return false;
+    if (best_rank == 0) {
+        return false;
+    }
+    *camera = best_camera;
+    if (!explicit_key && slot != nullptr) {
+        slot->valid = true;
+        slot->set = best_set;
+        slot->binding = best_binding;
+        slot->kind = best_match.kind;
+        slot->view_offset = best_match.view_offset;
+        slot->view_transposed = best_match.view_transposed;
+        slot->proj_offset = best_match.proj_offset;
+        slot->proj_transposed = best_match.proj_transposed;
+        slot->vp_offset = best_match.vp_offset;
+        slot->vp_transposed = best_match.vp_transposed;
+    }
+    return true;
 }
 
 } // namespace
@@ -1641,6 +1870,7 @@ Camera CameraFor(const FrameInterceptInput& input) {
         cache.has_history = false;
         cache.current = Camera{};
         std::memset(cache.previous_vp, 0, sizeof(cache.previous_vp));
+        cache.slot = CameraSlotCache{};
         cache.failed_uniforms.clear();
     }
     if (cache.frame != input.frame) {
@@ -1655,7 +1885,7 @@ Camera CameraFor(const FrameInterceptInput& input) {
         return Camera{};
     }
     Camera camera;
-    if (!ReadCamera(input, &camera, &cache.failed_uniforms)) {
+    if (!ReadCamera(input, &camera, &cache.failed_uniforms, &cache.slot)) {
         return camera; // a later pass in the same frame may carry the UBO
     }
     float current_vp[16];
@@ -1689,11 +1919,14 @@ void Reset() {
     cache.has_history = false;
     cache.current = Camera{};
     std::memset(cache.previous_vp, 0, sizeof(cache.previous_vp));
+    cache.slot = CameraSlotCache{};
     cache.failed_uniforms.clear();
     Registry& registry = GetRegistry();
     std::scoped_lock registry_guard{registry.mutex};
     registry.buffers.clear();
     registry.maps.clear();
+    registry.memory_host_cached.clear();
+    registry.phys_mem_props.clear();
     registry.updates.clear();
     registry.sets.clear();
     {
@@ -1748,6 +1981,62 @@ void NoteBufferMemory(VkDevice device, VkBuffer buffer, VkDeviceMemory memory,
     }
 }
 
+void NoteMemoryAllocation(VkDevice /*device*/, VkDeviceMemory memory, uint32_t memory_type_index,
+                          VkPhysicalDevice physical, VkInstance instance,
+                          PFN_vkGetInstanceProcAddr next_gipa) {
+    if (!Active() || memory == VK_NULL_HANDLE) {
+        return;
+    }
+    Registry& registry = GetRegistry();
+    std::scoped_lock guard{registry.mutex};
+    bool host_cached = true;
+    if (physical != VK_NULL_HANDLE) {
+        auto prop_it = registry.phys_mem_props.find(physical);
+        if (prop_it == registry.phys_mem_props.end() && instance != VK_NULL_HANDLE &&
+            next_gipa != nullptr) {
+            const auto get_mem = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
+                next_gipa(instance, "vkGetPhysicalDeviceMemoryProperties"));
+            if (get_mem != nullptr) {
+                VkPhysicalDeviceMemoryProperties props{};
+                get_mem(physical, &props);
+                prop_it = registry.phys_mem_props.emplace(physical, props).first;
+            }
+        }
+        if (prop_it != registry.phys_mem_props.end() &&
+            memory_type_index < prop_it->second.memoryTypeCount) {
+            host_cached = (prop_it->second.memoryTypes[memory_type_index].propertyFlags &
+                           VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
+        }
+    }
+    registry.memory_host_cached[memory] = host_cached;
+    const auto map_it = registry.maps.find(memory);
+    if (map_it != registry.maps.end()) {
+        map_it->second.host_cached = host_cached;
+    }
+}
+
+void NoteMemoryHostCached(VkDeviceMemory memory, bool host_cached) {
+    if (!Active() || memory == VK_NULL_HANDLE) {
+        return;
+    }
+    Registry& registry = GetRegistry();
+    std::scoped_lock guard{registry.mutex};
+    registry.memory_host_cached[memory] = host_cached;
+    const auto map_it = registry.maps.find(memory);
+    if (map_it != registry.maps.end()) {
+        map_it->second.host_cached = host_cached;
+    }
+}
+
+void ForgetMemoryAllocation(VkDeviceMemory memory) {
+    if (!Active()) {
+        return;
+    }
+    Registry& registry = GetRegistry();
+    std::scoped_lock guard{registry.mutex};
+    registry.memory_host_cached.erase(memory);
+}
+
 void NoteMemoryMap(VkDevice device, VkDeviceMemory memory, void* pointer, VkDeviceSize offset,
                    VkDeviceSize size) {
     if (!Active() || memory == VK_NULL_HANDLE || pointer == nullptr) {
@@ -1755,7 +2044,12 @@ void NoteMemoryMap(VkDevice device, VkDeviceMemory memory, void* pointer, VkDevi
     }
     Registry& registry = GetRegistry();
     std::scoped_lock guard{registry.mutex};
-    registry.maps[memory] = MemoryMap{pointer, offset, size, device};
+    bool host_cached = true;
+    const auto hc_it = registry.memory_host_cached.find(memory);
+    if (hc_it != registry.memory_host_cached.end()) {
+        host_cached = hc_it->second;
+    }
+    registry.maps[memory] = MemoryMap{pointer, offset, size, device, host_cached};
 }
 
 void ForgetMemoryMap(VkDeviceMemory memory) {
@@ -2063,6 +2357,7 @@ void ForgetDevice(VkDevice device) {
             cache.has_history = false;
             cache.current = Camera{};
             std::memset(cache.previous_vp, 0, sizeof(cache.previous_vp));
+            cache.slot = CameraSlotCache{};
             cache.failed_uniforms.clear();
         }
     }
@@ -2078,6 +2373,7 @@ void ForgetDevice(VkDevice device) {
     }
     for (auto it = registry.maps.begin(); it != registry.maps.end();) {
         if (it->second.device == device) {
+            registry.memory_host_cached.erase(it->first);
             it = registry.maps.erase(it);
         } else {
             ++it;
