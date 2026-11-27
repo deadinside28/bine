@@ -56,6 +56,7 @@ struct DeviceVerdictState {
     bool veto_logged = false;
     uint32_t logged_mask = 0;
 
+    bool permanent_veto = false;
     uint32_t veto_remaining = 0;
     uint32_t next_veto_duration = 0;
     uint32_t clean_upscaled_streak = 0;
@@ -80,7 +81,7 @@ std::atomic<uint32_t> g_vetoed_device_count{0};
 void UpdateVetoedCountLocked(const VerdictStore& store) {
     uint32_t count = 0;
     for (const auto& [dev, st] : store.devices) {
-        if (dev != VK_NULL_HANDLE && st.veto_remaining > 0) {
+        if (dev != VK_NULL_HANDLE && (st.permanent_veto || st.veto_remaining > 0)) {
             ++count;
         }
     }
@@ -113,11 +114,37 @@ const char* ReasonName(Reason reason) {
         return "boundary_failed";
     case Reason::MixedResolution:
         return "mixed_resolution";
+    case Reason::HeapUnsupported:
+        return "heap_unsupported";
     }
     return "unknown";
 }
 
 } // namespace
+
+void NotePermanentDisable(VkDevice device, Reason reason, uint32_t arg0, uint32_t arg1) {
+    if (device == VK_NULL_HANDLE) {
+        return;
+    }
+    bool should_log = false;
+    {
+        VerdictStore& store = Store();
+        std::scoped_lock guard{store.mutex};
+        DeviceVerdictState& st = store.devices[device];
+        if (!st.permanent_veto || st.last_veto_reason != reason) {
+            st.permanent_veto = true;
+            st.last_veto_reason = reason;
+            st.veto_remaining = 0;
+            should_log = true;
+        }
+        UpdateVetoedCountLocked(store);
+    }
+    if (should_log) {
+        Log("bine-shader-mods: drs_viewport: disabling DRS permanently for device=%p "
+            "(reason=%s, source=%u, heapIndexStride=%u)\n",
+            static_cast<void*>(device), ReasonName(reason), arg0, arg1);
+    }
+}
 
 void NoteUnresolved(VkDevice device, Reason reason, uint32_t w, uint32_t h, VkFormat fmt) {
     if (device == VK_NULL_HANDLE) {
@@ -179,7 +206,7 @@ bool Vetoed(VkDevice device) {
     VerdictStore& store = Store();
     std::scoped_lock guard{store.mutex};
     const auto it = store.devices.find(device);
-    return it != store.devices.end() && it->second.veto_remaining > 0;
+    return it != store.devices.end() && (it->second.permanent_veto || it->second.veto_remaining > 0);
 }
 
 void OnPresent(VkDevice device, bool upscaled, bool had_drs_scene, uint32_t last_w,
@@ -215,6 +242,11 @@ void OnPresent(VkDevice device, bool upscaled, bool had_drs_scene, uint32_t last
         st.reason_w = 0;
         st.reason_h = 0;
         st.reason_fmt = VK_FORMAT_UNDEFINED;
+
+        if (st.permanent_veto) {
+            UpdateVetoedCountLocked(store);
+            return;
+        }
 
         if (!VetoEnabled()) {
             st.veto_remaining = 0;
@@ -311,6 +343,10 @@ void OnSwapchainChanged(VkDevice device, uint32_t width, uint32_t height) {
         }
         // Always clear active veto/backoff on swapchain recreation or resize so scene/menu/mode
         // transitions immediately re-probe DRS cleanly instead of waiting out a stale veto.
+        if (st.permanent_veto) {
+            UpdateVetoedCountLocked(store);
+            return;
+        }
         if (st.veto_remaining > 0) {
             cleared_veto = true;
         }
@@ -351,12 +387,12 @@ void GetSummary(VkDevice device, bool* out_vetoed, uint32_t* out_veto_remaining,
         return;
     }
     const DeviceVerdictState& st = it->second;
-    const bool vetoed = VetoEnabled() && st.veto_remaining > 0;
+    const bool vetoed = st.permanent_veto || (VetoEnabled() && st.veto_remaining > 0);
     if (out_vetoed != nullptr) {
         *out_vetoed = vetoed;
     }
     if (out_veto_remaining != nullptr) {
-        *out_veto_remaining = st.veto_remaining;
+        *out_veto_remaining = st.permanent_veto ? 0u : st.veto_remaining;
     }
     if (out_next_duration != nullptr) {
         *out_next_duration =

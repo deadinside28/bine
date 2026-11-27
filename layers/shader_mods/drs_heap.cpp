@@ -69,8 +69,9 @@ struct DeviceHeapState {
     std::unordered_map<uint32_t, VkImage> hash_to_image;
     std::unordered_map<VkImage, std::vector<uint32_t>> image_to_hashes;
 
-    // Cached table state so SyncTable only writes on change.
-    std::unordered_set<VkImage> last_drs_images;
+    // Stable device-level set of DRS render targets; entries are removed only on ForgetImage
+    // or when the pass scale changes.
+    std::unordered_set<VkImage> drs_targets;
     float last_scale_x = 1.0f;
     float last_scale_y = 1.0f;
     bool last_active = false;
@@ -388,7 +389,7 @@ void NoteWrittenResourceDescriptors(VkDevice device, uint32_t resource_count,
         auto& hashes = dev->image_to_hashes[image];
         if (std::find(hashes.begin(), hashes.end(), hash) == hashes.end()) {
             hashes.push_back(hash);
-            if (dev->last_active && dev->last_drs_images.count(image) != 0) {
+            if (dev->last_active && dev->drs_targets.count(image) != 0) {
                 table_dirty = true;
             }
         }
@@ -398,7 +399,7 @@ void NoteWrittenResourceDescriptors(VkDevice device, uint32_t resource_count,
         }
     }
     if (table_dirty) {
-        RebuildTableLocked(*dev, dev->last_drs_images, dev->last_scale_x, dev->last_scale_y,
+        RebuildTableLocked(*dev, dev->drs_targets, dev->last_scale_x, dev->last_scale_y,
                            dev->last_active);
     }
 }
@@ -428,15 +429,15 @@ void ForgetImage(VkDevice device, VkImage image) {
         }
         dev->image_to_hashes.erase(it);
     }
-    if (dev->last_drs_images.erase(image) > 0 && dev->last_active) {
-        RebuildTableLocked(*dev, dev->last_drs_images, dev->last_scale_x, dev->last_scale_y,
+    if (dev->drs_targets.erase(image) > 0 && dev->last_active) {
+        RebuildTableLocked(*dev, dev->drs_targets, dev->last_scale_x, dev->last_scale_y,
                            dev->last_active);
     }
 }
 
-void SyncTable(VkDevice device, const std::unordered_set<VkImage>& drs_images,
-               float scale_x, float scale_y, bool active) {
-    if (device == VK_NULL_HANDLE) {
+void NoteDrsRenderTargets(VkDevice device, const std::unordered_set<VkImage>& images,
+                          float scale_x, float scale_y) {
+    if (device == VK_NULL_HANDLE || images.empty() || (scale_x >= 1.0f && scale_y >= 1.0f)) {
         return;
     }
     DeviceHeapState* dev = nullptr;
@@ -450,28 +451,23 @@ void SyncTable(VkDevice device, const std::unordered_set<VkImage>& drs_images,
         dev = it->second.get();
     }
     std::scoped_lock dev_guard{dev->mutex};
-    if (!active) {
-        if (!dev->last_active && dev->mapped != nullptr && dev->mapped->header.count == 0) {
-            return;
+    const bool scale_changed =
+        dev->last_active && (dev->last_scale_x != scale_x || dev->last_scale_y != scale_y);
+    if (scale_changed) {
+        dev->drs_targets.clear();
+    }
+    bool added = false;
+    for (VkImage img : images) {
+        if (img != VK_NULL_HANDLE && dev->drs_targets.insert(img).second) {
+            added = true;
         }
-        dev->last_active = false;
-        dev->last_drs_images.clear();
-        dev->last_scale_x = 1.0f;
-        dev->last_scale_y = 1.0f;
-        RebuildTableLocked(*dev, dev->last_drs_images, 1.0f, 1.0f, false);
-        return;
     }
-
-    if (dev->last_active && dev->last_scale_x == scale_x && dev->last_scale_y == scale_y &&
-        dev->last_drs_images == drs_images) {
-        return;
+    if (!dev->last_active || scale_changed || added) {
+        dev->last_active = true;
+        dev->last_scale_x = scale_x;
+        dev->last_scale_y = scale_y;
+        RebuildTableLocked(*dev, dev->drs_targets, scale_x, scale_y, true);
     }
-
-    dev->last_active = true;
-    dev->last_scale_x = scale_x;
-    dev->last_scale_y = scale_y;
-    dev->last_drs_images = drs_images;
-    RebuildTableLocked(*dev, dev->last_drs_images, scale_x, scale_y, true);
 }
 
 } // namespace BineShaderMods::DrsHeap

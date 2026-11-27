@@ -225,7 +225,6 @@ void ForgetImage(VkDevice /*device*/, VkImage image) {
     state.image_layouts.erase(image);
     for (auto& [dev, ds] : state.device_frames) {
         ds.drs_scaled_images.erase(image);
-        SyncHeapTableLocked(state, dev, ds);
         ds.fullres_images.erase(image);
         ds.persistent_images.erase(image);
         if (ds.last_drs_color.image == image) {
@@ -643,11 +642,80 @@ void BeginRenderPass(VkCommandBuffer cmd, VkRenderPassBeginInfo* info) {
     EvaluateAndEnterPass(cmd, &info->renderArea, inputs);
 }
 
+namespace {
+
+VkPipeline ChooseHeapGraphicsPipelineLocked(const GlobalState& state, const CommandState& cs,
+                                            const GraphicsPipelineRecord& rec,
+                                            bool* out_need_create, bool* out_scaled_viewport,
+                                            float* out_sx, float* out_sy) {
+    *out_need_create = false;
+    *out_scaled_viewport = false;
+    *out_sx = 0.0f;
+    *out_sy = 0.0f;
+    const VkDevice dev = cs.device != VK_NULL_HANDLE ? cs.device : rec.device;
+    const bool vetoed = Verdict::Vetoed(dev);
+    const auto ds_it =
+        dev != VK_NULL_HANDLE ? state.device_frames.find(dev) : state.device_frames.end();
+    const DeviceFrameState* ds = ds_it != state.device_frames.end() ? &ds_it->second : nullptr;
+    const bool already_upscaled =
+        cs.upscaled_in_cmd ||
+        (ds != nullptr && ds->upscaled_in_current_frame && ds->upscaled_frame == ds->current_frame);
+    const bool in_drs_window =
+        !vetoed && !already_upscaled &&
+        (cs.had_drs_scene || cs.ds_had_drs_scene_cached ||
+         (ds != nullptr && ds->had_drs_scene_in_frame));
+    if (!vetoed && !already_upscaled && cs.in_drs_pass) {
+        if (rec.heap_scaled_attempted) {
+            return rec.heap_scaled_variant != VK_NULL_HANDLE
+                       ? rec.heap_scaled_variant
+                       : (rec.drs_viewport_only != VK_NULL_HANDLE ? rec.drs_viewport_only
+                                                                  : rec.original);
+        }
+        *out_need_create = true;
+        *out_scaled_viewport = true;
+        if (cs.pass_display_w != 0 && cs.pass_display_h != 0 && cs.pass_render_w != 0 &&
+            cs.pass_render_h != 0) {
+            *out_sx = static_cast<float>(cs.pass_render_w) / static_cast<float>(cs.pass_display_w);
+            *out_sy = static_cast<float>(cs.pass_render_h) / static_cast<float>(cs.pass_display_h);
+        } else if (cs.scene_display_w != 0 && cs.scene_display_h != 0) {
+            float raw_sx = 1.0f, raw_sy = 1.0f, sx = 1.0f, sy = 1.0f;
+            uint32_t rw = 0, rh = 0, dw = 0, dh = 0;
+            ResolveExtentsLocked(state, cs.scene_display_w, cs.scene_display_h, &rw, &rh, &dw, &dh,
+                                 &sx, &sy, &raw_sx, &raw_sy);
+            const uint32_t srw = FramePipeline::Synthesized::ScaledEven(cs.scene_display_w, raw_sx);
+            const uint32_t srh = FramePipeline::Synthesized::ScaledEven(cs.scene_display_h, raw_sy);
+            if (srw != 0 && srh != 0) {
+                *out_sx = static_cast<float>(srw) / static_cast<float>(cs.scene_display_w);
+                *out_sy = static_cast<float>(srh) / static_cast<float>(cs.scene_display_h);
+            }
+        }
+        return VK_NULL_HANDLE;
+    }
+    if (!vetoed && in_drs_window && !cs.bound_pipe_skip_non_drs &&
+        rec.has_sampled_image_bindings) {
+        if (rec.heap_unscaled_attempted) {
+            return rec.heap_unscaled_variant != VK_NULL_HANDLE ? rec.heap_unscaled_variant
+                                                                 : rec.original;
+        }
+        *out_need_create = true;
+        *out_scaled_viewport = false;
+        return VK_NULL_HANDLE;
+    }
+    return rec.original;
+}
+
+} // namespace
+
 void AfterBeginRenderPass(VkCommandBuffer cmd) {
     if (!Active()) {
         return;
     }
     VkPipeline to_bind = VK_NULL_HANDLE;
+    VkPipeline create_app_pipe = VK_NULL_HANDLE;
+    bool need_create = false;
+    bool create_scaled_vp = false;
+    float create_sx = 0.0f;
+    float create_sy = 0.0f;
     bool had_outside_bind = false;
     {
         GlobalState& state = State();
@@ -657,8 +725,9 @@ void AfterBeginRenderPass(VkCommandBuffer cmd) {
         if (cs == nullptr) {
             return;
         }
-        if (cs->graphics_bound_outside_pass && cs->bound_graphics != VK_NULL_HANDLE) {
-            had_outside_bind = true;
+        const bool heap_mode = DrsHeap::HeapMode(cs->device);
+        if ((cs->graphics_bound_outside_pass || heap_mode) && cs->bound_graphics != VK_NULL_HANDLE) {
+            had_outside_bind = cs->graphics_bound_outside_pass;
             cs->graphics_bound_outside_pass = false;
             const auto pit = state.graphics_pipelines.find(cs->bound_graphics);
             if (pit != state.graphics_pipelines.end()) {
@@ -671,29 +740,66 @@ void AfterBeginRenderPass(VkCommandBuffer cmd) {
                 }
                 cs->bound_pipe_skip_non_drs =
                     pit->second.is_depth_only || pit->second.is_shadow;
-                if (cs->in_drs_pass) {
-                    to_bind = pit->second.last_scaled_variant != VK_NULL_HANDLE
-                                  ? pit->second.last_scaled_variant
-                                  : (pit->second.drs_viewport_only != VK_NULL_HANDLE
-                                         ? pit->second.drs_viewport_only
-                                         : pit->second.original);
+                cs->bound_pipe_has_sampled_images = pit->second.has_sampled_image_bindings;
+                if (heap_mode && pit->second.is_descriptor_heap) {
+                    to_bind = ChooseHeapGraphicsPipelineLocked(
+                        state, *cs, pit->second, &need_create, &create_scaled_vp, &create_sx,
+                        &create_sy);
+                    if (need_create) {
+                        create_app_pipe = cs->bound_graphics;
+                    } else if (to_bind == cs->active_hw_graphics) {
+                        to_bind = VK_NULL_HANDLE;
+                    } else {
+                        cs->active_hw_graphics = to_bind;
+                    }
                 } else {
-                    to_bind = pit->second.original;
-                }
-                if (to_bind == cs->active_hw_graphics) {
-                    to_bind = VK_NULL_HANDLE;
-                } else {
-                    cs->active_hw_graphics = to_bind;
+                    if (cs->in_drs_pass) {
+                        to_bind = pit->second.last_scaled_variant != VK_NULL_HANDLE
+                                      ? pit->second.last_scaled_variant
+                                      : (pit->second.drs_viewport_only != VK_NULL_HANDLE
+                                             ? pit->second.drs_viewport_only
+                                             : pit->second.original);
+                    } else {
+                        to_bind = pit->second.original;
+                    }
+                    if (to_bind == cs->active_hw_graphics) {
+                        to_bind = VK_NULL_HANDLE;
+                    } else {
+                        cs->active_hw_graphics = to_bind;
+                    }
                 }
             } else {
                 cs->vp_sc_dirty = true;
             }
         }
     }
+    if (need_create && create_app_pipe != VK_NULL_HANDLE) {
+        const VkPipeline variant = GetOrCreateHeapGraphicsVariant(
+            create_app_pipe, create_scaled_vp, create_sx, create_sy);
+        GlobalState& state = State();
+        std::shared_lock guard{state.mutex};
+        std::unique_lock<std::mutex> cmd_guard;
+        CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false);
+        if (cs != nullptr && cs->bound_graphics == create_app_pipe) {
+            const auto pit = state.graphics_pipelines.find(create_app_pipe);
+            if (pit != state.graphics_pipelines.end()) {
+                VkPipeline desired = variant;
+                if (desired == VK_NULL_HANDLE) {
+                    desired = create_scaled_vp && pit->second.drs_viewport_only != VK_NULL_HANDLE
+                                  ? pit->second.drs_viewport_only
+                                  : pit->second.original;
+                }
+                if (desired != VK_NULL_HANDLE && desired != cs->active_hw_graphics) {
+                    cs->active_hw_graphics = desired;
+                    to_bind = desired;
+                }
+            }
+        }
+    }
     if (to_bind != VK_NULL_HANDLE && Device(cmd).cmd_bind_pipeline != nullptr) {
         Device(cmd).cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, to_bind);
     }
-    if (had_outside_bind) {
+    if (had_outside_bind || to_bind != VK_NULL_HANDLE) {
         ApplyActiveViewportScissor(cmd);
     }
 }
@@ -794,44 +900,91 @@ VkPipeline OnBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipe
     if (!Active() || pipeline == VK_NULL_HANDLE) {
         return pipeline;
     }
-    GlobalState& state = State();
-    std::shared_lock guard{state.mutex};
-    std::unique_lock<std::mutex> cmd_guard;
-    CommandState* cs = LockCommandState(state, cmd, &cmd_guard, true);
-    if (point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
-        cs->bound_graphics = pipeline;
-        cs->mask_cache_valid = false;
-        cs->graphics_bound_outside_pass = !cs->in_pass;
-        const auto pit = state.graphics_pipelines.find(pipeline);
-        if (pit != state.graphics_pipelines.end()) {
-            const bool has_dyn_vp = pit->second.has_dynamic_viewport ||
-                                    pit->second.has_dynamic_viewport_with_count;
-            const bool has_dyn_sc = pit->second.has_dynamic_scissor ||
-                                    pit->second.has_dynamic_scissor_with_count;
-            if (!(has_dyn_vp && has_dyn_sc)) {
+    bool need_create = false;
+    bool create_scaled_vp = false;
+    float create_sx = 0.0f;
+    float create_sy = 0.0f;
+    {
+        GlobalState& state = State();
+        std::shared_lock guard{state.mutex};
+        std::unique_lock<std::mutex> cmd_guard;
+        CommandState* cs = LockCommandState(state, cmd, &cmd_guard, true);
+        if (point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+            cs->bound_graphics = pipeline;
+            cs->mask_cache_valid = false;
+            cs->graphics_bound_outside_pass = !cs->in_pass;
+            const auto pit = state.graphics_pipelines.find(pipeline);
+            if (pit != state.graphics_pipelines.end()) {
+                const bool has_dyn_vp = pit->second.has_dynamic_viewport ||
+                                        pit->second.has_dynamic_viewport_with_count;
+                const bool has_dyn_sc = pit->second.has_dynamic_scissor ||
+                                        pit->second.has_dynamic_scissor_with_count;
+                if (!(has_dyn_vp && has_dyn_sc)) {
+                    cs->vp_sc_dirty = true;
+                }
+                cs->bound_pipe_skip_non_drs =
+                    pit->second.is_depth_only || pit->second.is_shadow;
+                cs->bound_pipe_has_sampled_images = pit->second.has_sampled_image_bindings;
+                if (cs->device == VK_NULL_HANDLE) {
+                    cs->device = pit->second.device;
+                }
+                if (pit->second.is_descriptor_heap && DrsHeap::HeapMode(cs->device)) {
+                    const VkPipeline chosen = ChooseHeapGraphicsPipelineLocked(
+                        state, *cs, pit->second, &need_create, &create_scaled_vp, &create_sx,
+                        &create_sy);
+                    if (!need_create) {
+                        cs->active_hw_graphics = chosen;
+                        return chosen;
+                    }
+                } else if (cs->in_drs_pass) {
+                    VkPipeline chosen =
+                        (cs->has_samplable_drs_images && pit->second.has_sampled_image_bindings &&
+                         pit->second.last_scaled_variant != VK_NULL_HANDLE)
+                            ? pit->second.last_scaled_variant
+                            : (pit->second.drs_viewport_only != VK_NULL_HANDLE
+                                   ? pit->second.drs_viewport_only
+                                   : pit->second.original);
+                    cs->active_hw_graphics = chosen;
+                    return chosen;
+                } else {
+                    cs->active_hw_graphics = pipeline;
+                    return pipeline;
+                }
+            } else {
                 cs->vp_sc_dirty = true;
+                cs->bound_pipe_skip_non_drs = false;
+                cs->bound_pipe_has_sampled_images = true;
+                cs->active_hw_graphics = pipeline;
+                return pipeline;
             }
-            cs->bound_pipe_skip_non_drs = pit->second.is_depth_only || pit->second.is_shadow;
-            cs->bound_pipe_has_sampled_images = pit->second.has_sampled_image_bindings;
-            if (cs->in_drs_pass) {
-                VkPipeline chosen =
-                    (cs->has_samplable_drs_images && pit->second.has_sampled_image_bindings &&
-                     pit->second.last_scaled_variant != VK_NULL_HANDLE)
-                        ? pit->second.last_scaled_variant
-                        : (pit->second.drs_viewport_only != VK_NULL_HANDLE
-                               ? pit->second.drs_viewport_only
-                               : pit->second.original);
-                cs->active_hw_graphics = chosen;
-                return chosen;
-            }
+        } else if (point == VK_PIPELINE_BIND_POINT_COMPUTE) {
+            cs->bound_compute = pipeline;
+            return pipeline;
         } else {
-            cs->vp_sc_dirty = true;
-            cs->bound_pipe_skip_non_drs = false;
-            cs->bound_pipe_has_sampled_images = true;
+            return pipeline;
         }
-        cs->active_hw_graphics = pipeline;
-    } else if (point == VK_PIPELINE_BIND_POINT_COMPUTE) {
-        cs->bound_compute = pipeline;
+    }
+    if (need_create) {
+        const VkPipeline variant =
+            GetOrCreateHeapGraphicsVariant(pipeline, create_scaled_vp, create_sx, create_sy);
+        GlobalState& state = State();
+        std::shared_lock guard{state.mutex};
+        std::unique_lock<std::mutex> cmd_guard;
+        CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false);
+        const auto pit = state.graphics_pipelines.find(pipeline);
+        VkPipeline chosen = variant;
+        if (chosen == VK_NULL_HANDLE) {
+            if (create_scaled_vp && pit != state.graphics_pipelines.end() &&
+                pit->second.drs_viewport_only != VK_NULL_HANDLE) {
+                chosen = pit->second.drs_viewport_only;
+            } else {
+                chosen = pipeline;
+            }
+        }
+        if (cs != nullptr && cs->bound_graphics == pipeline) {
+            cs->active_hw_graphics = chosen;
+        }
+        return chosen;
     }
     return pipeline;
 }
@@ -1588,6 +1741,7 @@ bool AdjustDispatch(VkCommandBuffer cmd, uint32_t* group_x, uint32_t* group_y,
 
     VkPipeline drs_pipe = VK_NULL_HANDLE;
     VkPipeline compute_mask_pipeline = VK_NULL_HANDLE;
+    VkPipeline heap_compute_pipeline = VK_NULL_HANDLE;
     DrsBindingMask compute_mask;
     bool should_scale = false;
     {
@@ -1668,7 +1822,7 @@ bool AdjustDispatch(VkCommandBuffer cmd, uint32_t* group_x, uint32_t* group_y,
             compute_mask_pipeline = cs.bound_compute;
         }
         bool untracked_sampling_dispatch = false;
-        if (!touches_drs_image && sampled.empty() && had_drs_scene &&
+        if (!heap_mode && !touches_drs_image && sampled.empty() && had_drs_scene &&
             cs.bound_compute != VK_NULL_HANDLE) {
             const auto cit = state.compute_pipelines.find(cs.bound_compute);
             if (cit != state.compute_pipelines.end() &&
@@ -1785,7 +1939,26 @@ bool AdjustDispatch(VkCommandBuffer cmd, uint32_t* group_x, uint32_t* group_y,
                 }
             }
         }
-        SyncHeapTableLocked(state, device, ds);
+        if (should_scale) {
+            SyncHeapTableLocked(state, device, ds);
+        }
+        if (heap_mode && !Verdict::Vetoed(device) && cs.bound_compute != VK_NULL_HANDLE) {
+            const auto cit = state.compute_pipelines.find(cs.bound_compute);
+            if (cit != state.compute_pipelines.end() && cit->second.is_descriptor_heap) {
+                // Limitation: storage outputs are not known at record time in heap mode, so
+                // group scaling relies on had_drs_scene && screen_sized_groups only; any
+                // sampled-image compute dispatch in the DRS window uses the heap variant so
+                // DRS inputs are UV-scaled and non-DRS inputs fall back to 1.0 in the table.
+                const bool in_drs_window = had_drs_scene && !already_upscaled;
+                if (should_scale || (in_drs_window && cit->second.has_sampled_image_bindings)) {
+                    if (cit->second.heap_variant_attempted) {
+                        drs_pipe = cit->second.heap_variant;
+                    } else {
+                        heap_compute_pipeline = cs.bound_compute;
+                    }
+                }
+            }
+        }
         if (TraceEnabled()) {
             const Frames::FrameImage* out_img = !storage.empty() ? &storage.front() : nullptr;
             uint32_t flags = should_scale ? kTfDrs : 0u;
@@ -1801,29 +1974,43 @@ bool AdjustDispatch(VkCommandBuffer cmd, uint32_t* group_x, uint32_t* group_y,
         }
     }
 
-    if (should_scale && compute_mask_pipeline != VK_NULL_HANDLE) {
+    if (heap_compute_pipeline != VK_NULL_HANDLE) {
+        const VkPipeline variant = GetOrCreateHeapComputeVariant(heap_compute_pipeline);
+        if (variant != VK_NULL_HANDLE) {
+            drs_pipe = variant;
+        }
+    } else if (should_scale && compute_mask_pipeline != VK_NULL_HANDLE) {
         const VkPipeline variant =
             GetOrCreateMaskedComputeVariant(compute_mask_pipeline, compute_mask);
         if (variant != VK_NULL_HANDLE) {
             drs_pipe = variant;
         }
     }
-    if (should_scale && drs_pipe != VK_NULL_HANDLE && Device(cmd).cmd_bind_pipeline != nullptr) {
+    if (drs_pipe != VK_NULL_HANDLE && Device(cmd).cmd_bind_pipeline != nullptr) {
+        {
+            GlobalState& state = State();
+            std::unique_lock<std::mutex> cmd_guard;
+            if (CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false);
+                cs != nullptr) {
+                cs->compute_variant_bound = true;
+            }
+        }
         Device(cmd).cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, drs_pipe);
     }
     return should_scale;
 }
 
 void AfterDispatch(VkCommandBuffer cmd, bool was_drs) {
-    if (!Active() || !was_drs) {
+    if (!Active()) {
         return;
     }
     VkPipeline orig = VK_NULL_HANDLE;
     {
         GlobalState& state = State();
         std::unique_lock<std::mutex> cmd_guard;
-        if (const CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false);
-            cs != nullptr) {
+        if (CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false);
+            cs != nullptr && (was_drs || cs->compute_variant_bound)) {
+            cs->compute_variant_bound = false;
             orig = cs->bound_compute;
         }
     }
@@ -1900,7 +2087,6 @@ void MergeSubmittedCommandStateLocked(GlobalState& state, VkCommandBuffer cmd, b
             ds.scene_display_h_in_frame = cs.scene_display_h;
         }
         ds.drs_scaled_images.clear();
-        SyncHeapTableLocked(state, cs.device, ds);
     } else if (cs.had_drs_scene) {
         // Multi-command-buffer frame: publish pending scene state for the next command buffer of
         // the same frame.
@@ -2036,7 +2222,6 @@ void OnPresent(VkDevice device) {
                 OnPresentDiagLocked(ds, pv.upscaled, pv.drs_passes, pv.mixed, true);
                 Verdict::OnPresent(dev, pv.upscaled, pv.had_drs_scene, pv.last_w, pv.last_h,
                                    pv.last_fmt, pv.passive_3d_returned);
-                SyncHeapTableLocked(state, dev, ds);
                 if (dev == device) {
                     called_for_device = true;
                 }

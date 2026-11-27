@@ -270,7 +270,7 @@ bool SpirvHasSampledImage(const std::vector<uint32_t>& code) {
     return false;
 }
 
-#ifdef VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR
+#if defined(VK_KHR_maintenance5) || defined(VK_VERSION_1_4)
 using PipelineCreateFlags2 = VkPipelineCreateFlags2KHR;
 #else
 using PipelineCreateFlags2 = uint64_t;
@@ -278,7 +278,7 @@ using PipelineCreateFlags2 = uint64_t;
 
 PipelineCreateFlags2 GetEffectivePipelineCreateFlags(VkPipelineCreateFlags flags,
                                                      const void* pnext) {
-#ifdef VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR
+#if defined(VK_KHR_maintenance5) || defined(VK_VERSION_1_4)
     for (auto* node = static_cast<const VkBaseInStructure*>(pnext); node != nullptr;
          node = node->pNext) {
         if (node->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR) {
@@ -298,7 +298,7 @@ void StripFailOnCompileRequiredFlags(VkPipelineCreateFlags* flags, void* pnext_c
         *flags &= ~VkPipelineCreateFlags(VK_PIPELINE_CREATE_EARLY_RETURN_ON_FAILURE_BIT);
 #endif
     }
-#ifdef VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR
+#if defined(VK_KHR_maintenance5) || defined(VK_VERSION_1_4)
     for (auto* node = static_cast<VkBaseOutStructure*>(pnext_copy); node != nullptr;
          node = node->pNext) {
         if (node->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR) {
@@ -906,6 +906,25 @@ std::vector<uint64_t> FindEligibleHeapImageBindings(
     return out;
 }
 
+void CheckHeapMappingsSupported(VkDevice device,
+                                const std::vector<VkDescriptorSetAndBindingMappingEXT>& mappings) {
+    for (const auto& m : mappings) {
+        if ((m.resourceMask & VK_SPIRV_RESOURCE_TYPE_SAMPLED_IMAGE_BIT_EXT) == 0) {
+            continue;
+        }
+        if (m.source != VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_PUSH_INDEX_EXT ||
+            m.sourceData.pushIndex.heapIndexStride != 1) {
+            const uint32_t stride =
+                m.source == VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_PUSH_INDEX_EXT
+                    ? m.sourceData.pushIndex.heapIndexStride
+                    : 0u;
+            Verdict::NotePermanentDisable(device, Verdict::Reason::HeapUnsupported,
+                                          static_cast<uint32_t>(m.source), stride);
+            return;
+        }
+    }
+}
+
 uint32_t ChooseUnusedHeapSynthSet(
     const std::vector<VkDescriptorSetAndBindingMappingEXT>& mappings) {
     uint32_t max_set = 0;
@@ -1171,9 +1190,16 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
     VkPipeline variant = VK_NULL_HANDLE;
     if (any_modified && d.create_graphics_pipelines != nullptr) {
         StripFailOnCompileRequiredFlags(&info.flags, const_cast<void*>(info.pNext));
-        if (d.create_graphics_pipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &variant) !=
-            VK_SUCCESS) {
+        const VkResult res =
+            d.create_graphics_pipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &variant);
+        if (res != VK_SUCCESS) {
             variant = VK_NULL_HANDLE;
+            static std::atomic<bool> logged_gfx_fail{false};
+            if (!logged_gfx_fail.exchange(true, std::memory_order_relaxed)) {
+                Log("drs_viewport: heap-mode graphics variant creation failed (res=%d, "
+                    "scaled=%d), falling back\n",
+                    static_cast<int>(res), scaled_viewport ? 1 : 0);
+            }
         }
     }
     for (void* chain : pnext_copies) {
@@ -1220,6 +1246,10 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
     }
     attempted = true;
     slot = variant;
+    if (variant != VK_NULL_HANDLE) {
+        const uint32_t total = patched_shaders.fetch_add(1, std::memory_order_relaxed) + 1;
+        FramePipeline::Synthesized::SetDrsPatchedShaders(total);
+    }
     for (VkPipeline lib : owned_libraries) {
         rec.owned_libraries.push_back(lib);
     }
@@ -1340,6 +1370,10 @@ VkPipeline GetOrCreateHeapComputeVariant(VkPipeline original) {
     }
     rec.heap_variant_attempted = true;
     rec.heap_variant = variant;
+    if (variant != VK_NULL_HANDLE) {
+        const uint32_t total = patched_shaders.fetch_add(1, std::memory_order_relaxed) + 1;
+        FramePipeline::Synthesized::SetDrsPatchedShaders(total);
+    }
     if (module != VK_NULL_HANDLE) {
         rec.drs_modules.push_back(module);
     }
@@ -1629,6 +1663,11 @@ void NoteGraphicsPipelines(VkDevice device, uint32_t count,
         }
 
         rec.stage_mappings = std::move(stage_mappings);
+        if (rec.is_descriptor_heap && DrsHeap::HeapMode(device)) {
+            for (const StageDescriptorMappings& m : rec.stage_mappings) {
+                CheckHeapMappingsSupported(device, m.mappings);
+            }
+        }
         GlobalState& state = State();
         std::scoped_lock guard{state.mutex};
         state.graphics_pipelines[pipelines[i]] = std::move(rec);
@@ -1677,6 +1716,15 @@ void NoteComputePipelines(VkDevice device, uint32_t count,
             }
         }
         rec.stage_mappings = std::move(stage_mappings);
+        const PipelineCreateFlags2 effective_flags =
+            GetEffectivePipelineCreateFlags(infos[i].flags, infos[i].pNext);
+#ifdef VK_EXT_descriptor_heap
+        rec.is_descriptor_heap =
+            (effective_flags & VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT) != 0;
+#endif
+        if (rec.is_descriptor_heap && DrsHeap::HeapMode(device)) {
+            CheckHeapMappingsSupported(device, rec.stage_mappings.mappings);
+        }
 
         if (has_code && d.create_compute_pipelines != nullptr &&
             d.create_shader_module != nullptr) {
@@ -1688,12 +1736,6 @@ void NoteComputePipelines(VkDevice device, uint32_t count,
             rec.has_stage_code = true;
             rec.scale_x = scale_x;
             rec.scale_y = scale_y;
-            const PipelineCreateFlags2 effective_flags =
-                GetEffectivePipelineCreateFlags(infos[i].flags, infos[i].pNext);
-#ifdef VK_EXT_descriptor_heap
-            rec.is_descriptor_heap =
-                (effective_flags & VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT) != 0;
-#endif
         }
 
         GlobalState& state = State();

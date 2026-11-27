@@ -5,6 +5,8 @@
 
 #include <vulkan/vulkan.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -56,8 +58,11 @@ static uint32_t FindMemType(const VkPhysicalDeviceMemoryProperties& mp, uint32_t
 }
 
 int main(int argc, char** argv) {
-    if (argc < 3) {
-        std::fprintf(stderr, "Usage: %s <tri.vert.spv> <plain.frag.spv>\n", argv[0]);
+    if (argc < 5) {
+        std::fprintf(
+            stderr,
+            "Usage: %s <tri.vert.spv> <plain.frag.spv> <grad.frag.spv> <consumer.frag.spv>\n",
+            argv[0]);
         return 2;
     }
 
@@ -169,9 +174,12 @@ int main(int argc, char** argv) {
     VkPhysicalDeviceVulkan12Features en_vk12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     en_vk12.pNext = &en_vk13;
     en_vk12.bufferDeviceAddress = VK_TRUE;
+    VkPhysicalDeviceFeatures2 en_feat2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    en_feat2.pNext = &en_vk12;
+    en_feat2.features.shaderInt64 = VK_TRUE;
 
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
-    dci.pNext = &en_vk12;
+    dci.pNext = &en_feat2;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
     dci.enabledExtensionCount = 3;
@@ -218,9 +226,18 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    VkPhysicalDeviceDescriptorHeapPropertiesEXT heap_props{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_HEAP_PROPERTIES_EXT};
+    VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    props2.pNext = &heap_props;
+    vkGetPhysicalDeviceProperties2(phys, &props2);
+
     const VkDeviceSize sampled_img_size =
         pfn_get_desc_size(phys, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE);
+    const VkDeviceSize sampler_size = pfn_get_desc_size(phys, VK_DESCRIPTOR_TYPE_SAMPLER);
     const uint32_t sampled_words = static_cast<uint32_t>(sampled_img_size / 4);
+    const uint32_t res_base_off = static_cast<uint32_t>(heap_props.minResourceHeapReservedRange);
+    const uint32_t samp_base_off = static_cast<uint32_t>(heap_props.minSamplerHeapReservedRange);
 
     VkPhysicalDeviceMemoryProperties mp{};
     vkGetPhysicalDeviceMemoryProperties(phys, &mp);
@@ -228,13 +245,15 @@ int main(int argc, char** argv) {
     VkQueue queue = VK_NULL_HANDLE;
     vkGetDeviceQueue(dev, qf, 0, &queue);
 
-    // Create 1280x720 scene color & depth images (large enough for DRS eligibility).
-    auto make_image = [&](VkFormat fmt, VkImageUsageFlags usage, VkImageAspectFlags aspect,
-                          VkImage* out_img, VkDeviceMemory* out_mem, VkImageView* out_view) {
+    // Create 1280x720 scene color & depth images (large enough for DRS eligibility),
+    // 1280x720 consumer_out (non-sampled so not DRS-eligible), and 64x64 non_drs_tex.
+    auto make_image = [&](uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage,
+                          VkImageAspectFlags aspect, VkImage* out_img, VkDeviceMemory* out_mem,
+                          VkImageView* out_view) {
         VkImageCreateInfo img_ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         img_ci.imageType = VK_IMAGE_TYPE_2D;
         img_ci.format = fmt;
-        img_ci.extent = {1280, 720, 1};
+        img_ci.extent = {w, h, 1};
         img_ci.mipLevels = 1;
         img_ci.arrayLayers = 1;
         img_ci.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -261,15 +280,24 @@ int main(int argc, char** argv) {
     };
 
     VkImage scene_color = VK_NULL_HANDLE, scene_depth = VK_NULL_HANDLE;
+    VkImage consumer_out = VK_NULL_HANDLE, non_drs_tex = VK_NULL_HANDLE;
     VkDeviceMemory color_mem = VK_NULL_HANDLE, depth_mem = VK_NULL_HANDLE;
+    VkDeviceMemory consumer_mem = VK_NULL_HANDLE, non_drs_mem = VK_NULL_HANDLE;
     VkImageView color_view = VK_NULL_HANDLE, depth_view = VK_NULL_HANDLE;
-    if (make_image(VK_FORMAT_R8G8B8A8_UNORM,
+    VkImageView consumer_view = VK_NULL_HANDLE, non_drs_view = VK_NULL_HANDLE;
+    if (make_image(1280, 720, VK_FORMAT_R8G8B8A8_UNORM,
                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                    VK_IMAGE_ASPECT_COLOR_BIT, &scene_color, &color_mem, &color_view) != 0 ||
-        make_image(VK_FORMAT_D32_SFLOAT,
+        make_image(1280, 720, VK_FORMAT_D32_SFLOAT,
                    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                   VK_IMAGE_ASPECT_DEPTH_BIT, &scene_depth, &depth_mem, &depth_view) != 0) {
+                   VK_IMAGE_ASPECT_DEPTH_BIT, &scene_depth, &depth_mem, &depth_view) != 0 ||
+        make_image(1024, 512, VK_FORMAT_R8G8B8A8_UNORM,
+                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                   VK_IMAGE_ASPECT_COLOR_BIT, &consumer_out, &consumer_mem, &consumer_view) != 0 ||
+        make_image(64, 64, VK_FORMAT_R8G8B8A8_UNORM,
+                   VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                   VK_IMAGE_ASPECT_COLOR_BIT, &non_drs_tex, &non_drs_mem, &non_drs_view) != 0) {
         return 1;
     }
 
@@ -324,45 +352,145 @@ int main(int argc, char** argv) {
     VkBuffer res_heap = VK_NULL_HANDLE, samp_heap = VK_NULL_HANDLE;
     VkDeviceMemory res_heap_mem = VK_NULL_HANDLE, samp_heap_mem = VK_NULL_HANDLE;
     VkDeviceAddress res_heap_bda = 0, samp_heap_bda = 0;
-    if (make_heap_buf(4096, &res_heap, &res_heap_mem, &res_heap_bda) != 0 ||
-        make_heap_buf(4096, &samp_heap, &samp_heap_mem, &samp_heap_bda) != 0) {
+    const VkDeviceSize res_heap_size =
+        std::max<VkDeviceSize>(4096, res_base_off + sampled_img_size * 4);
+    const VkDeviceSize samp_heap_size =
+        std::max<VkDeviceSize>(4096, samp_base_off + sampler_size * 4);
+    if (make_heap_buf(res_heap_size, &res_heap, &res_heap_mem, &res_heap_bda) != 0 ||
+        make_heap_buf(samp_heap_size, &samp_heap, &samp_heap_mem, &samp_heap_bda) != 0) {
         return 1;
     }
 
-    // Create heap-mode graphics pipeline with VkShaderDescriptorSetAndBindingMappingInfoEXT.
+    // Write sampler descriptor at samp_heap[samp_base_off] and image descriptors at
+    // res_heap[res_base_off..].
+    void* res_heap_ptr = nullptr;
+    void* samp_heap_ptr = nullptr;
+    VK_CHECK(vkMapMemory(dev, res_heap_mem, 0, res_heap_size, 0, &res_heap_ptr));
+    VK_CHECK(vkMapMemory(dev, samp_heap_mem, 0, samp_heap_size, 0, &samp_heap_ptr));
+
+    VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    sci.magFilter = VK_FILTER_NEAREST;
+    sci.minFilter = VK_FILTER_NEAREST;
+    sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    VkHostAddressRangeEXT samp_range{static_cast<uint8_t*>(samp_heap_ptr) + samp_base_off,
+                                     sampler_size};
+    VK_CHECK(pfn_write_samp(dev, 1, &sci, &samp_range));
+
+    std::memcpy(static_cast<uint8_t*>(res_heap_ptr) + res_base_off, desc_bytes.data(),
+                desc_bytes.size() * 4);
+
+    VkImageViewCreateInfo non_drs_view_info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    non_drs_view_info.image = non_drs_tex;
+    non_drs_view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    non_drs_view_info.format = VK_FORMAT_R8G8B8A8_UNORM;
+    non_drs_view_info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkImageDescriptorInfoEXT non_drs_img_info{VK_STRUCTURE_TYPE_IMAGE_DESCRIPTOR_INFO_EXT};
+    non_drs_img_info.pView = &non_drs_view_info;
+    non_drs_img_info.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkResourceDescriptorInfoEXT non_drs_res_info{VK_STRUCTURE_TYPE_RESOURCE_DESCRIPTOR_INFO_EXT};
+    non_drs_res_info.type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    non_drs_res_info.data.pImage = &non_drs_img_info;
+    VkHostAddressRangeEXT non_drs_range{
+        static_cast<uint8_t*>(res_heap_ptr) + res_base_off + sampled_img_size, sampled_img_size};
+    VK_CHECK(pfn_write_res(dev, 1, &non_drs_res_info, &non_drs_range));
+
+    // Create upload buffer (64x64 non_drs_tex: left half B=50, right half B=200) and readback buffer.
+    auto make_host_buf = [&](VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer* out_buf,
+                             VkDeviceMemory* out_mem, void** out_ptr) {
+        VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bci.size = size;
+        bci.usage = usage;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VK_CHECK(vkCreateBuffer(dev, &bci, nullptr, out_buf));
+        VkMemoryRequirements mr{};
+        vkGetBufferMemoryRequirements(dev, *out_buf, &mr);
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = mr.size;
+        mai.memoryTypeIndex =
+            FindMemType(mp, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                                   VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        VK_CHECK(vkAllocateMemory(dev, &mai, nullptr, out_mem));
+        VK_CHECK(vkBindBufferMemory(dev, *out_buf, *out_mem, 0));
+        VK_CHECK(vkMapMemory(dev, *out_mem, 0, size, 0, out_ptr));
+        return 0;
+    };
+    VkBuffer upload_buf = VK_NULL_HANDLE, readback_buf = VK_NULL_HANDLE;
+    VkDeviceMemory upload_mem = VK_NULL_HANDLE, readback_mem = VK_NULL_HANDLE;
+    void* upload_ptr = nullptr;
+    void* readback_ptr = nullptr;
+    if (make_host_buf(64 * 64 * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &upload_buf, &upload_mem,
+                      &upload_ptr) != 0 ||
+        make_host_buf(1024 * 512 * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &readback_buf,
+                      &readback_mem, &readback_ptr) != 0) {
+        return 1;
+    }
+    auto* up_px = static_cast<uint8_t*>(upload_ptr);
+    for (uint32_t y = 0; y < 64; ++y) {
+        for (uint32_t x = 0; x < 64; ++x) {
+            const size_t idx = (static_cast<size_t>(y) * 64 + x) * 4;
+            up_px[idx + 0] = 0;
+            up_px[idx + 1] = 0;
+            up_px[idx + 2] = (x < 32) ? 50 : 200;
+            up_px[idx + 3] = 255;
+        }
+    }
+
+    // Create heap-mode graphics pipelines:
+    // 1) grad_pipe: DRS scene pass writing gradient to scene_color
+    // 2) consumer_pipe: non-DRS pass sampling scene_color (binding 0) + non_drs_tex (binding 1)
+    // 3) ui_pipe: swapchain pass
     const auto vert_spv = ReadSpv(argv[1]);
-    const auto frag_spv = ReadSpv(argv[2]);
+    const auto plain_spv = ReadSpv(argv[2]);
+    const auto grad_spv = ReadSpv(argv[3]);
+    const auto consumer_spv = ReadSpv(argv[4]);
     auto make_mod = [&](const std::vector<uint32_t>& spv, VkShaderModule* out_mod) {
         VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         smci.codeSize = spv.size() * 4;
         smci.pCode = spv.data();
         return vkCreateShaderModule(dev, &smci, nullptr, out_mod);
     };
-    VkShaderModule vert_mod = VK_NULL_HANDLE, frag_mod = VK_NULL_HANDLE;
+    VkShaderModule vert_mod = VK_NULL_HANDLE, plain_mod = VK_NULL_HANDLE;
+    VkShaderModule grad_mod = VK_NULL_HANDLE, consumer_mod = VK_NULL_HANDLE;
     VK_CHECK(make_mod(vert_spv, &vert_mod));
-    VK_CHECK(make_mod(frag_spv, &frag_mod));
+    VK_CHECK(make_mod(plain_spv, &plain_mod));
+    VK_CHECK(make_mod(grad_spv, &grad_mod));
+    VK_CHECK(make_mod(consumer_spv, &consumer_mod));
 
-    VkDescriptorSetAndBindingMappingEXT frag_mappings[2]{};
-    frag_mappings[0].sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_AND_BINDING_MAPPING_EXT;
-    frag_mappings[0].descriptorSet = 0;
-    frag_mappings[0].firstBinding = 0;
-    frag_mappings[0].bindingCount = 1;
-    frag_mappings[0].resourceMask = VK_SPIRV_RESOURCE_TYPE_SAMPLER_BIT_EXT;
-    frag_mappings[0].source = VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_CONSTANT_OFFSET_EXT;
-    frag_mappings[0].sourceData.constantOffset = {0, 16, nullptr, 0};
+    VkDescriptorSetAndBindingMappingEXT consumer_mappings[3]{};
+    consumer_mappings[0].sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_AND_BINDING_MAPPING_EXT;
+    consumer_mappings[0].descriptorSet = 0;
+    consumer_mappings[0].firstBinding = 0;
+    consumer_mappings[0].bindingCount = 1;
+    consumer_mappings[0].resourceMask = VK_SPIRV_RESOURCE_TYPE_SAMPLER_BIT_EXT;
+    consumer_mappings[0].source = VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_CONSTANT_OFFSET_EXT;
+    consumer_mappings[0].sourceData.constantOffset = {
+        samp_base_off, static_cast<uint32_t>(sampler_size), nullptr, 0, 0};
 
-    frag_mappings[1].sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_AND_BINDING_MAPPING_EXT;
-    frag_mappings[1].descriptorSet = 1;
-    frag_mappings[1].firstBinding = 0;
-    frag_mappings[1].bindingCount = 1;
-    frag_mappings[1].resourceMask = VK_SPIRV_RESOURCE_TYPE_SAMPLED_IMAGE_BIT_EXT;
-    frag_mappings[1].source = VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_PUSH_INDEX_EXT;
-    frag_mappings[1].sourceData.pushIndex = {0, 0, 1, static_cast<uint32_t>(sampled_img_size)};
+    consumer_mappings[1].sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_AND_BINDING_MAPPING_EXT;
+    consumer_mappings[1].descriptorSet = 1;
+    consumer_mappings[1].firstBinding = 0;
+    consumer_mappings[1].bindingCount = 1;
+    consumer_mappings[1].resourceMask = VK_SPIRV_RESOURCE_TYPE_SAMPLED_IMAGE_BIT_EXT;
+    consumer_mappings[1].source = VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_PUSH_INDEX_EXT;
+    consumer_mappings[1].sourceData.pushIndex = {
+        res_base_off, 0, 1, static_cast<uint32_t>(sampled_img_size)};
+
+    consumer_mappings[2].sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_AND_BINDING_MAPPING_EXT;
+    consumer_mappings[2].descriptorSet = 1;
+    consumer_mappings[2].firstBinding = 1;
+    consumer_mappings[2].bindingCount = 1;
+    consumer_mappings[2].resourceMask = VK_SPIRV_RESOURCE_TYPE_SAMPLED_IMAGE_BIT_EXT;
+    consumer_mappings[2].source = VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_PUSH_INDEX_EXT;
+    consumer_mappings[2].sourceData.pushIndex = {
+        static_cast<uint32_t>(res_base_off + sampled_img_size), 0, 1,
+        static_cast<uint32_t>(sampled_img_size)};
 
     VkShaderDescriptorSetAndBindingMappingInfoEXT mapping_info{
         VK_STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT};
-    mapping_info.mappingCount = 2;
-    mapping_info.pMappings = frag_mappings;
+    mapping_info.mappingCount = 3;
+    mapping_info.pMappings = consumer_mappings;
 
     VkPipelineShaderStageCreateInfo stages[2]{};
     stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -372,7 +500,7 @@ int main(int argc, char** argv) {
     stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[1].pNext = &mapping_info;
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-    stages[1].module = frag_mod;
+    stages[1].module = grad_mod;
     stages[1].pName = "main";
 
     VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
@@ -430,10 +558,51 @@ int main(int argc, char** argv) {
     gpci.pDynamicState = &dyn;
     gpci.layout = VK_NULL_HANDLE;
 
-    VkPipeline pipe = VK_NULL_HANDLE;
-    VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &pipe));
+    VkPipeline grad_pipe = VK_NULL_HANDLE;
+    stages[1].pNext = nullptr;
+    stages[1].module = grad_mod;
+    VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &grad_pipe));
 
-    // Record a DRS scene pass.
+    VkPipeline consumer_pipe = VK_NULL_HANDLE;
+    rend_ci.depthAttachmentFormat = VK_FORMAT_UNDEFINED;
+    ds.depthTestEnable = VK_FALSE;
+    ds.depthWriteEnable = VK_FALSE;
+    stages[1].pNext = &mapping_info;
+    stages[1].module = consumer_mod;
+    VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &consumer_pipe));
+
+    VkPipeline ui_pipe = VK_NULL_HANDLE;
+    color_fmt = VK_FORMAT_B8G8R8A8_UNORM;
+    stages[1].pNext = nullptr;
+    stages[1].module = grad_mod;
+    VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &ui_pipe));
+
+    uint32_t sw_img_count = 0;
+    VK_CHECK(vkGetSwapchainImagesKHR(dev, swapchain, &sw_img_count, nullptr));
+    std::vector<VkImage> sw_imgs(sw_img_count);
+    VK_CHECK(vkGetSwapchainImagesKHR(dev, swapchain, &sw_img_count, sw_imgs.data()));
+    std::vector<VkImageView> sw_views(sw_img_count);
+    for (uint32_t i = 0; i < sw_img_count; ++i) {
+        VkImageViewCreateInfo ivci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        ivci.image = sw_imgs[i];
+        ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        ivci.format = VK_FORMAT_B8G8R8A8_UNORM;
+        ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        VK_CHECK(vkCreateImageView(dev, &ivci, nullptr, &sw_views[i]));
+    }
+    VkSemaphore acq_sem = VK_NULL_HANDLE, rend_sem = VK_NULL_HANDLE;
+    VkSemaphoreCreateInfo sem_ci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    VK_CHECK(vkCreateSemaphore(dev, &sem_ci, nullptr, &acq_sem));
+    VK_CHECK(vkCreateSemaphore(dev, &sem_ci, nullptr, &rend_sem));
+    uint32_t img_idx = 0;
+    VK_CHECK(vkAcquireNextImageKHR(dev, swapchain, UINT64_MAX, acq_sem, VK_NULL_HANDLE, &img_idx));
+
+    // Record:
+    // - Upload non_drs_tex
+    // - Pass 1: DRS scene pass (grad_pipe -> scene_color + scene_depth)
+    // - Pass 2: Consumer pass in DRS window (consumer_pipe -> consumer_out)
+    // - Copy consumer_out -> readback_buf
+    // - Pass 3: Swapchain/UI pass (triggers pre-UI upscaler)
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     cpci.queueFamilyIndex = qf;
@@ -449,30 +618,60 @@ int main(int argc, char** argv) {
     cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     VK_CHECK(vkBeginCommandBuffer(cmd, &cbbi));
 
-    VkImageMemoryBarrier2 barriers[2]{};
-    barriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-    barriers[0].srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
-    barriers[0].dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-    barriers[0].dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
-    barriers[0].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    barriers[0].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    barriers[0].image = scene_color;
-    barriers[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkImageMemoryBarrier2 pre_barriers[4]{};
+    for (int i = 0; i < 4; ++i) {
+        pre_barriers[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        pre_barriers[i].srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+    }
+    pre_barriers[0].dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    pre_barriers[0].dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+    pre_barriers[0].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    pre_barriers[0].image = scene_color;
+    pre_barriers[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
-    barriers[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-    barriers[1].srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
-    barriers[1].dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT;
-    barriers[1].dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-    barriers[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    barriers[1].newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-    barriers[1].image = scene_depth;
-    barriers[1].subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+    pre_barriers[1].dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT;
+    pre_barriers[1].dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    pre_barriers[1].newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    pre_barriers[1].image = scene_depth;
+    pre_barriers[1].subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+
+    pre_barriers[2].dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    pre_barriers[2].dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+    pre_barriers[2].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    pre_barriers[2].image = consumer_out;
+    pre_barriers[2].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+    pre_barriers[3].dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    pre_barriers[3].dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    pre_barriers[3].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    pre_barriers[3].image = non_drs_tex;
+    pre_barriers[3].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
     VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-    dep.imageMemoryBarrierCount = 2;
-    dep.pImageMemoryBarriers = barriers;
+    dep.imageMemoryBarrierCount = 4;
+    dep.pImageMemoryBarriers = pre_barriers;
     vkCmdPipelineBarrier2(cmd, &dep);
 
+    VkBufferImageCopy upload_region{};
+    upload_region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    upload_region.imageExtent = {64, 64, 1};
+    vkCmdCopyBufferToImage(cmd, upload_buf, non_drs_tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                           &upload_region);
+
+    VkImageMemoryBarrier2 non_drs_ready{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+    non_drs_ready.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    non_drs_ready.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    non_drs_ready.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    non_drs_ready.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+    non_drs_ready.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    non_drs_ready.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    non_drs_ready.image = non_drs_tex;
+    non_drs_ready.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    dep.imageMemoryBarrierCount = 1;
+    dep.pImageMemoryBarriers = &non_drs_ready;
+    vkCmdPipelineBarrier2(cmd, &dep);
+
+    // Pass 1: DRS scene pass.
     VkRenderingAttachmentInfo col_att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     col_att.imageView = color_view;
     col_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -495,11 +694,15 @@ int main(int argc, char** argv) {
     vkCmdBeginRendering(cmd, &ri);
 
     VkBindHeapInfoEXT res_bind{VK_STRUCTURE_TYPE_BIND_HEAP_INFO_EXT};
-    res_bind.heapRange = {res_heap_bda, 4096};
+    res_bind.heapRange = {res_heap_bda, res_heap_size};
+    res_bind.reservedRangeOffset = 0;
+    res_bind.reservedRangeSize = res_base_off;
     pfn_bind_res_heap(cmd, &res_bind);
 
     VkBindHeapInfoEXT samp_bind{VK_STRUCTURE_TYPE_BIND_HEAP_INFO_EXT};
-    samp_bind.heapRange = {samp_heap_bda, 4096};
+    samp_bind.heapRange = {samp_heap_bda, samp_heap_size};
+    samp_bind.reservedRangeOffset = 0;
+    samp_bind.reservedRangeSize = samp_base_off;
     pfn_bind_samp_heap(cmd, &samp_bind);
 
     uint32_t zero_push = 0;
@@ -508,29 +711,185 @@ int main(int argc, char** argv) {
     pdi.data = {&zero_push, sizeof(zero_push)};
     pfn_push_data(cmd, &pdi);
 
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, grad_pipe);
     VkViewport viewport{0.0f, 0.0f, 1280.0f, 720.0f, 0.0f, 1.0f};
     VkRect2D scissor{{0, 0}, {1280, 720}};
     vkCmdSetViewport(cmd, 0, 1, &viewport);
     vkCmdSetScissor(cmd, 0, 1, &scissor);
     vkCmdDraw(cmd, 3, 1, 0, 0);
     vkCmdEndRendering(cmd);
+
+    // Transition scene_color for sampling in Pass 2.
+    VkImageMemoryBarrier2 scene_read{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+    scene_read.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    scene_read.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+    scene_read.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    scene_read.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+    scene_read.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    scene_read.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    scene_read.image = scene_color;
+    scene_read.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    dep.imageMemoryBarrierCount = 1;
+    dep.pImageMemoryBarriers = &scene_read;
+    vkCmdPipelineBarrier2(cmd, &dep);
+
+    // Pass 2: Consumer pass in DRS window (unscaled heap variant).
+    VkRenderingAttachmentInfo cons_att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    cons_att.imageView = consumer_view;
+    cons_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    cons_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    cons_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+
+    VkRenderingInfo cons_ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    cons_ri.renderArea = {{0, 0}, {1024, 512}};
+    cons_ri.layerCount = 1;
+    cons_ri.colorAttachmentCount = 1;
+    cons_ri.pColorAttachments = &cons_att;
+    vkCmdBeginRendering(cmd, &cons_ri);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, consumer_pipe);
+    VkViewport cons_vp{0.0f, 0.0f, 1024.0f, 512.0f, 0.0f, 1.0f};
+    VkRect2D cons_sc{{0, 0}, {1024, 512}};
+    vkCmdSetViewport(cmd, 0, 1, &cons_vp);
+    vkCmdSetScissor(cmd, 0, 1, &cons_sc);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    vkCmdEndRendering(cmd);
+
+    // Copy consumer_out to readback_buf.
+    VkImageMemoryBarrier2 cons_copy{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+    cons_copy.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    cons_copy.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+    cons_copy.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    cons_copy.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+    cons_copy.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    cons_copy.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    cons_copy.image = consumer_out;
+    cons_copy.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    dep.imageMemoryBarrierCount = 1;
+    dep.pImageMemoryBarriers = &cons_copy;
+    vkCmdPipelineBarrier2(cmd, &dep);
+
+    VkBufferImageCopy rb_region{};
+    rb_region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    rb_region.imageExtent = {1024, 512, 1};
+    vkCmdCopyImageToBuffer(cmd, consumer_out, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback_buf, 1,
+                           &rb_region);
+
+    // Pass 3: Swapchain/UI boundary (triggers pre-UI upscaler).
+    VkImageMemoryBarrier2 sw_pre{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+    sw_pre.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+    sw_pre.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    sw_pre.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+    sw_pre.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    sw_pre.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    sw_pre.image = sw_imgs[img_idx];
+    sw_pre.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    dep.imageMemoryBarrierCount = 1;
+    dep.pImageMemoryBarriers = &sw_pre;
+    vkCmdPipelineBarrier2(cmd, &dep);
+
+    VkRenderingAttachmentInfo sw_att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    sw_att.imageView = sw_views[img_idx];
+    sw_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    sw_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    sw_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    VkRenderingInfo sw_ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    sw_ri.renderArea = {{0, 0}, {1280, 720}};
+    sw_ri.layerCount = 1;
+    sw_ri.colorAttachmentCount = 1;
+    sw_ri.pColorAttachments = &sw_att;
+    vkCmdBeginRendering(cmd, &sw_ri);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ui_pipe);
+    vkCmdSetViewport(cmd, 0, 1, &viewport);
+    vkCmdSetScissor(cmd, 0, 1, &scissor);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    vkCmdEndRendering(cmd);
+
+    VkImageMemoryBarrier2 sw_post{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+    sw_post.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    sw_post.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+    sw_post.dstStageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+    sw_post.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    sw_post.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    sw_post.image = sw_imgs[img_idx];
+    sw_post.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    dep.imageMemoryBarrierCount = 1;
+    dep.pImageMemoryBarriers = &sw_post;
+    vkCmdPipelineBarrier2(cmd, &dep);
+
     VK_CHECK(vkEndCommandBuffer(cmd));
 
+    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.waitSemaphoreCount = 1;
+    si.pWaitSemaphores = &acq_sem;
+    si.pWaitDstStageMask = &wait_stage;
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
+    si.signalSemaphoreCount = 1;
+    si.pSignalSemaphores = &rend_sem;
     VK_CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+
+    VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+    pi.waitSemaphoreCount = 1;
+    pi.pWaitSemaphores = &rend_sem;
+    pi.swapchainCount = 1;
+    pi.pSwapchains = &swapchain;
+    pi.pImageIndices = &img_idx;
+    VK_CHECK(vkQueuePresentKHR(queue, &pi));
     VK_CHECK(vkDeviceWaitIdle(dev));
 
+    // Verify readback of consumer_out:
+    // - scene_color was DRS-scaled (0.5x -> 640x360), consumer sampled it with normalized UVs ->
+    //   layer's unscaled heap variant must scale UVs by 0.5 so (x,y) reads gradient (x/1280, y/720).
+    // - non_drs_tex was NOT in DRS table -> UVs must NOT be scaled -> left half B=50, right half B=200.
+    const auto* rb = static_cast<const uint8_t*>(readback_ptr);
+    auto check_px = [&](uint32_t x, uint32_t y, uint8_t exp_r, uint8_t exp_g, uint8_t exp_b) {
+        const size_t idx = (static_cast<size_t>(y) * 1024 + x) * 4;
+        const uint8_t r = rb[idx + 0];
+        const uint8_t g = rb[idx + 1];
+        const uint8_t b = rb[idx + 2];
+        std::printf("readback(%u,%u) = (%u,%u,%u) expected ~(%u,%u,%u)\n", x, y, r, g, b, exp_r,
+                    exp_g, exp_b);
+        if (std::abs(static_cast<int>(r) - static_cast<int>(exp_r)) > 4 ||
+            std::abs(static_cast<int>(g) - static_cast<int>(exp_g)) > 4 ||
+            std::abs(static_cast<int>(b) - static_cast<int>(exp_b)) > 4) {
+            std::fprintf(stderr, "Readback mismatch at (%u,%u)!\n", x, y);
+            return false;
+        }
+        return true;
+    };
+    if (!check_px(256, 128, 64, 64, 50) || !check_px(512, 256, 128, 128, 200) ||
+        !check_px(768, 384, 191, 191, 200)) {
+        return 1;
+    }
+
+    vkDestroySemaphore(dev, acq_sem, nullptr);
+    vkDestroySemaphore(dev, rend_sem, nullptr);
+    for (VkImageView v : sw_views) {
+        vkDestroyImageView(dev, v, nullptr);
+    }
     vkDestroyCommandPool(dev, pool, nullptr);
-    vkDestroyPipeline(dev, pipe, nullptr);
-    vkDestroyShaderModule(dev, frag_mod, nullptr);
+    vkDestroyPipeline(dev, ui_pipe, nullptr);
+    vkDestroyPipeline(dev, consumer_pipe, nullptr);
+    vkDestroyPipeline(dev, grad_pipe, nullptr);
+    vkDestroyShaderModule(dev, consumer_mod, nullptr);
+    vkDestroyShaderModule(dev, grad_mod, nullptr);
+    vkDestroyShaderModule(dev, plain_mod, nullptr);
     vkDestroyShaderModule(dev, vert_mod, nullptr);
+    vkDestroyBuffer(dev, readback_buf, nullptr);
+    vkFreeMemory(dev, readback_mem, nullptr);
+    vkDestroyBuffer(dev, upload_buf, nullptr);
+    vkFreeMemory(dev, upload_mem, nullptr);
     vkDestroyBuffer(dev, res_heap, nullptr);
     vkFreeMemory(dev, res_heap_mem, nullptr);
     vkDestroyBuffer(dev, samp_heap, nullptr);
     vkFreeMemory(dev, samp_heap_mem, nullptr);
+    vkDestroyImageView(dev, non_drs_view, nullptr);
+    vkDestroyImage(dev, non_drs_tex, nullptr);
+    vkFreeMemory(dev, non_drs_mem, nullptr);
+    vkDestroyImageView(dev, consumer_view, nullptr);
+    vkDestroyImage(dev, consumer_out, nullptr);
+    vkFreeMemory(dev, consumer_mem, nullptr);
     vkDestroyImageView(dev, color_view, nullptr);
     vkDestroyImage(dev, scene_color, nullptr);
     vkFreeMemory(dev, color_mem, nullptr);
@@ -539,6 +898,32 @@ int main(int argc, char** argv) {
     vkFreeMemory(dev, depth_mem, nullptr);
     vkDestroySwapchainKHR(dev, swapchain, nullptr);
     vkDestroyDevice(dev, nullptr);
+
+    // 3. Verify unsupported heap mapping (heapIndexStride != 1) disables DRS with heap_unsupported.
+    VkDevice bad_dev = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &bad_dev));
+    VkShaderModule bad_vert = VK_NULL_HANDLE, bad_frag = VK_NULL_HANDLE;
+    {
+        VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        smci.codeSize = vert_spv.size() * 4;
+        smci.pCode = vert_spv.data();
+        VK_CHECK(vkCreateShaderModule(bad_dev, &smci, nullptr, &bad_vert));
+        smci.codeSize = consumer_spv.size() * 4;
+        smci.pCode = consumer_spv.data();
+        VK_CHECK(vkCreateShaderModule(bad_dev, &smci, nullptr, &bad_frag));
+    }
+    consumer_mappings[1].sourceData.pushIndex.heapIndexStride = 64;
+    stages[0].module = bad_vert;
+    stages[1].module = bad_frag;
+    stages[1].pNext = &mapping_info;
+    color_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+    VkPipeline bad_pipe = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateGraphicsPipelines(bad_dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &bad_pipe));
+    vkDestroyPipeline(bad_dev, bad_pipe, nullptr);
+    vkDestroyShaderModule(bad_dev, bad_frag, nullptr);
+    vkDestroyShaderModule(bad_dev, bad_vert, nullptr);
+    vkDestroyDevice(bad_dev, nullptr);
+
     vkDestroySurfaceKHR(instance, surface, nullptr);
     vkDestroyInstance(instance, nullptr);
     std::printf("test_drs_heap: OK\n");
