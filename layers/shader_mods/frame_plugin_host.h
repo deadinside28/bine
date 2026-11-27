@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "bine/frame_plugin.h"
 #include "bine/frame_pipeline_sdk.h"
@@ -51,6 +52,10 @@ const char* ModeName();
 /// BINE_FRAME_INTERCEPT_ROLES (or all roles when unset).
 bine_frame_role_bits_t InterceptRoles();
 bool RoleAllowed(bine_frame_role_bits_t role);
+
+/// Loads the configured plugin library (without init/query_caps) and returns any Vulkan device
+/// extensions requested via query_required_vk_extensions, if the vtable provides it.
+void QueryRequiredDeviceExtensions(VkPhysicalDevice physical, std::vector<const char*>* out_exts);
 
 /// Loads the plugin on first use, applies caps/required-channel checks, calls evaluate().
 HostResult Evaluate(const Frames::FrameDeviceInfo& device, VkCommandBuffer command_buffer,

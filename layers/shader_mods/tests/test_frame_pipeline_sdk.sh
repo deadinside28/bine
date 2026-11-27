@@ -444,4 +444,226 @@ for catalog in exec bind_first fallback skip taa translator legacy caps_abi caps
     nix-shell -p python3 --run "python3 '$here/check_json.py' '$work/$catalog.jsonl'"
 done
 
+# Test 1: 72-byte v1 plugin (without query_required_vk_extensions) must be accepted by the host.
+cat > "$work/v1_72_plugin.cpp" <<'CPP'
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <vulkan/vulkan.h>
+#include "bine/frame_plugin.h"
+
+namespace {
+struct Vtable72 {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    BINE_FRAME_PTR_FIELD(const char *, name);
+    uint32_t plugin_version;
+    uint32_t reserved;
+    BINE_FRAME_PTR_FIELD(BineFramePluginInitFn, init);
+    BINE_FRAME_PTR_FIELD(BineFramePluginShutdownFn, shutdown);
+    BINE_FRAME_PTR_FIELD(BineFramePluginQueryCapsFn, query_caps);
+    BINE_FRAME_PTR_FIELD(BineFramePluginDispatchUpscalerFn, dispatch_upscaler);
+    BINE_FRAME_PTR_FIELD(BineFramePluginDispatchDenoiserFn, dispatch_denoiser);
+    BINE_FRAME_PTR_FIELD(BineFramePluginDispatchFrameGenFn, dispatch_frame_gen);
+};
+static_assert(sizeof(Vtable72) == BINE_FRAME_PLUGIN_VTABLE_MIN_V1_SIZE,
+              "Vtable72 must be 72 bytes");
+
+struct State {
+    PFN_vkCmdClearColorImage cmd_clear = nullptr;
+};
+State& GetState() { static State s; return s; }
+void LogLine(const std::string& line) {
+    if (const char* p = std::getenv("BINE_DUMMY_PLUGIN_LOG"); p && *p) {
+        std::ofstream f(p, std::ios::app);
+        f << line << '\n';
+    }
+}
+int32_t QueryCaps(BineFramePluginCaps* caps) {
+    bine_frame_plugin_caps_vtable_init(caps);
+    caps->roles = BINE_FRAME_ROLE_UPSCALER | BINE_FRAME_ROLE_RT_DENOISER;
+    caps->supported_tiers_mask = 0x1eu;
+    caps->accept_estimated = 1;
+    return VK_SUCCESS;
+}
+int32_t Init(const BineFrameHostInfo* host, void** out_ctx) {
+    GetState().cmd_clear = reinterpret_cast<PFN_vkCmdClearColorImage>(
+        host->get_device_proc_addr(host->device, "vkCmdClearColorImage"));
+    *out_ctx = &GetState();
+    LogLine("init v1_72");
+    return GetState().cmd_clear ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
+}
+void Shutdown(void*) { LogLine("shutdown v1_72"); }
+BineFrameEvalStatus ClearImg(State* s, VkCommandBuffer cmd, const BineFrameImage& out, float v) {
+    VkClearColorValue c{};
+    c.float32[0] = c.float32[1] = c.float32[2] = v;
+    c.float32[3] = 1.0f;
+    VkImageSubresourceRange r{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkImageLayout l = out.layout_before != VK_IMAGE_LAYOUT_UNDEFINED
+                          ? static_cast<VkImageLayout>(out.layout_before)
+                          : VK_IMAGE_LAYOUT_GENERAL;
+    s->cmd_clear(cmd, out.image, l, &c, 1, &r);
+    return BINE_FRAME_EVAL_EXECUTED;
+}
+BineFrameEvalStatus DispUp(void* ctx, const BineUpscalerDispatchDesc* d) {
+    LogLine("evaluate upscaler v1_72");
+    return ClearImg(static_cast<State*>(ctx), d->command_buffer, d->output_colour, 43.0f);
+}
+BineFrameEvalStatus DispDen(void* ctx, const BineRtDenoiserDispatchDesc* d) {
+    LogLine("evaluate denoiser v1_72");
+    return ClearImg(static_cast<State*>(ctx), d->command_buffer, d->denoised_out, 42.0f);
+}
+} // namespace
+extern "C" BINE_FRAME_PLUGIN_EXPORT const BineFramePluginVtable* BineFramePluginGetVtable(void) {
+    static const Vtable72 v = [] {
+        Vtable72 t{};
+        t.struct_size = sizeof(t);
+        t.abi_version = BINE_FRAME_PLUGIN_ABI_VERSION;
+        t.name = "v1_72_plugin";
+        t.plugin_version = 1;
+        t.init = Init;
+        t.shutdown = Shutdown;
+        t.query_caps = QueryCaps;
+        t.dispatch_upscaler = DispUp;
+        t.dispatch_denoiser = DispDen;
+        return t;
+    }();
+    return reinterpret_cast<const BineFramePluginVtable*>(&v);
+}
+CPP
+
+# Test 2: 80-byte v1.1 plugin with query_required_vk_extensions called before vkCreateDevice
+# and sharpness forwarded from BINE_SHARPNESS.
+cat > "$work/v11_ext_plugin.cpp" <<'CPP'
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <string>
+#include <vulkan/vulkan.h>
+#include "bine/frame_plugin.h"
+
+namespace {
+struct State {
+    PFN_vkCmdClearColorImage cmd_clear = nullptr;
+};
+State& GetState() { static State s; return s; }
+void LogLine(const std::string& line) {
+    if (const char* p = std::getenv("BINE_DUMMY_PLUGIN_LOG"); p && *p) {
+        std::ofstream f(p, std::ios::app);
+        f << line << '\n';
+    }
+}
+int32_t QueryVkExts(BineFramePluginVkExtensions* ext) {
+    if (ext == nullptr || ext->struct_size < sizeof(*ext) ||
+        ext->abi_version != BINE_FRAME_PLUGIN_ABI_VERSION) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    ext->instance_extension_count = 0;
+    if (ext->device_extensions == nullptr || ext->device_extension_count < 1) {
+        ext->device_extension_count = 1;
+        return VK_SUCCESS;
+    }
+    ext->device_extensions[0] = "VK_KHR_create_renderpass2";
+    ext->device_extension_count = 1;
+    LogLine("query_required_vk_extensions");
+    return VK_SUCCESS;
+}
+int32_t QueryCaps(BineFramePluginCaps* caps) {
+    bine_frame_plugin_caps_vtable_init(caps);
+    caps->roles = BINE_FRAME_ROLE_UPSCALER | BINE_FRAME_ROLE_RT_DENOISER;
+    caps->supported_tiers_mask = 0x1eu;
+    caps->accept_estimated = 1;
+    return VK_SUCCESS;
+}
+int32_t Init(const BineFrameHostInfo* host, void** out_ctx) {
+    GetState().cmd_clear = reinterpret_cast<PFN_vkCmdClearColorImage>(
+        host->get_device_proc_addr(host->device, "vkCmdClearColorImage"));
+    *out_ctx = &GetState();
+    LogLine("init v11_ext");
+    return GetState().cmd_clear ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
+}
+void Shutdown(void*) { LogLine("shutdown v11_ext"); }
+BineFrameEvalStatus ClearImg(State* s, VkCommandBuffer cmd, const BineFrameImage& out, float v) {
+    VkClearColorValue c{};
+    c.float32[0] = c.float32[1] = c.float32[2] = v;
+    c.float32[3] = 1.0f;
+    VkImageSubresourceRange r{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkImageLayout l = out.layout_before != VK_IMAGE_LAYOUT_UNDEFINED
+                          ? static_cast<VkImageLayout>(out.layout_before)
+                          : VK_IMAGE_LAYOUT_GENERAL;
+    s->cmd_clear(cmd, out.image, l, &c, 1, &r);
+    return BINE_FRAME_EVAL_EXECUTED;
+}
+BineFrameEvalStatus DispUp(void* ctx, const BineUpscalerDispatchDesc* d) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "evaluate upscaler sharpness=%.2f",
+                  static_cast<double>(d->inputs.sharpness));
+    LogLine(buf);
+    return ClearImg(static_cast<State*>(ctx), d->command_buffer, d->output_colour, 43.0f);
+}
+BineFrameEvalStatus DispDen(void* ctx, const BineRtDenoiserDispatchDesc* d) {
+    LogLine("evaluate denoiser v11_ext");
+    return ClearImg(static_cast<State*>(ctx), d->command_buffer, d->denoised_out, 42.0f);
+}
+} // namespace
+extern "C" BINE_FRAME_PLUGIN_EXPORT const BineFramePluginVtable* BineFramePluginGetVtable(void) {
+    static const BineFramePluginVtable v = [] {
+        BineFramePluginVtable t{};
+        t.struct_size = sizeof(t);
+        t.abi_version = BINE_FRAME_PLUGIN_ABI_VERSION;
+        t.name = "v11_ext_plugin";
+        t.plugin_version = 1;
+        t.init = Init;
+        t.shutdown = Shutdown;
+        t.query_caps = QueryCaps;
+        t.dispatch_upscaler = DispUp;
+        t.dispatch_denoiser = DispDen;
+        t.query_required_vk_extensions = QueryVkExts;
+        return t;
+    }();
+    return &v;
+}
+CPP
+
+nix-shell -p gcc vulkan-headers --run "
+    g++ -std=c++20 -O1 -Wall -Wextra -fPIC -shared -I'$here/../../../include' \
+        '$work/v1_72_plugin.cpp' -o '$work/libv1_72_plugin.so' && \
+    g++ -std=c++20 -O1 -Wall -Wextra -fPIC -shared -I'$here/../../../include' \
+        '$work/v11_ext_plugin.cpp' -o '$work/libv11_ext_plugin.so'"
+
+run_client "$work/v1_72.jsonl" "$work/libv1_72_plugin.so" replace executed "" "" "" \
+    "$work/v1_72.plugin" upscaler "${upscaler_shaders[@]}" > "$work/v1_72.out"
+
+BINE_SHARPNESS=0.35 BINE_TEST_CHECK_DEVICE_PROC=vkCreateRenderPass2KHR \
+    run_client "$work/v11_ext.jsonl" "$work/libv11_ext_plugin.so" replace executed "" "" "" \
+    "$work/v11_ext.plugin" upscaler "${upscaler_shaders[@]}" > "$work/v11_ext.out"
+
+nix-shell -p python3 --run "python3 - '$work' <<'PY'
+import os
+import sys
+
+work = sys.argv[1]
+
+v1_out = open(os.path.join(work, 'v1_72.out'), encoding='utf-8').read()
+assert 'denoiser_output=42.0' in v1_out, v1_out
+assert 'upscaler_output=43.0' in v1_out, v1_out
+v1_log = open(os.path.join(work, 'v1_72.plugin'), encoding='utf-8').read()
+assert 'init v1_72' in v1_log and 'evaluate upscaler v1_72' in v1_log, v1_log
+print('frame_pipeline_sdk: 72-byte v1 plugin accepted OK')
+
+v11_out = open(os.path.join(work, 'v11_ext.out'), encoding='utf-8').read()
+assert 'device_proc=vkCreateRenderPass2KHR present=1' in v11_out, v11_out
+assert 'denoiser_output=42.0' in v11_out, v11_out
+assert 'upscaler_output=43.0' in v11_out, v11_out
+v11_log = open(os.path.join(work, 'v11_ext.plugin'), encoding='utf-8').read()
+lines = v11_log.splitlines()
+assert 'query_required_vk_extensions' in lines, lines
+assert 'init v11_ext' in lines, lines
+assert lines.index('query_required_vk_extensions') < lines.index('init v11_ext'), lines
+assert 'evaluate upscaler sharpness=0.35' in lines, lines
+print('frame_pipeline_sdk: v1.1 query_required_vk_extensions pre-device + sharpness OK')
+PY"
+
 echo "test_frame_pipeline_sdk: OK"
