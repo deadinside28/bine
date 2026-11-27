@@ -244,6 +244,8 @@ struct CommandState {
     uint32_t fullres_check_generation = UINT32_MAX;
     uint32_t trace_samples_in_pass = 0;
     uint32_t passive_checks_in_pass = 0;
+    /// Debug (skip_pass): drop the draws of the current pass.
+    bool debug_skip = false;
     /// Persistent full-resolution image found at draw time (shared lock); moved into
     /// DeviceFrameState::persistent_images under the exclusive lock.
     VkImage pending_persistent_image = VK_NULL_HANDLE;

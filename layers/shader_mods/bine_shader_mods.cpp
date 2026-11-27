@@ -996,6 +996,9 @@ VKAPI_ATTR void VKAPI_CALL CmdDraw(VkCommandBuffer cmdbuf, uint32_t vertex_count
     if (DrsViewport::Active()) {
         DrsViewport::BeforeDraw(cmdbuf);
     }
+    if (DrsViewport::Active() && DrsViewport::SkipDraw(cmdbuf)) {
+        return;
+    }
     if (Frames::Enabled() &&
         Frames::Draw(cmdbuf, vertex_count, instance_count, false)) {
         return; // a frame plugin replaced this pass
@@ -1008,6 +1011,9 @@ VKAPI_ATTR void VKAPI_CALL CmdDrawIndexed(VkCommandBuffer cmdbuf, uint32_t index
                                           int32_t vertex_offset, uint32_t first_instance) {
     if (DrsViewport::Active()) {
         DrsViewport::BeforeDraw(cmdbuf);
+    }
+    if (DrsViewport::Active() && DrsViewport::SkipDraw(cmdbuf)) {
+        return;
     }
     if (Frames::Enabled() && Frames::Draw(cmdbuf, index_count, instance_count, true)) {
         return;
