@@ -178,6 +178,7 @@ void SyncBoundPipelineDiag(CommandState& cs, const GraphicsPipelineRecord* rec) 
         pd.pipe_depth_write_off = rec->depth_write_off;
         pd.pipe_blend0_on = rec->blend0_on;
         pd.pipe_is_ui = rec->is_ui;
+        pd.pipe_role_ui2d = rec->role_ui2d;
         pd.pipe_vs_hash = rec->vs_hash;
         pd.pipe_fs_hash = rec->fs_hash;
         pd.pipe_cat_id = rec->catalog_id;
@@ -186,6 +187,7 @@ void SyncBoundPipelineDiag(CommandState& cs, const GraphicsPipelineRecord* rec) 
         pd.pipe_depth_write_off = false;
         pd.pipe_blend0_on = false;
         pd.pipe_is_ui = false;
+        pd.pipe_role_ui2d = false;
         pd.pipe_vs_hash = 0;
         pd.pipe_fs_hash = 0;
         pd.pipe_cat_id = 0;
@@ -206,6 +208,9 @@ void RecordPassDrawDiag(CommandState& cs) {
     }
     if (pd.pipe_is_ui) {
         ++pd.ui_draws;
+    }
+    if (pd.pipe_role_ui2d) {
+        ++pd.role_ui2d_draws;
     }
     if (pd.pipe_fs_hash != 0) {
         if (pd.last_fs_idx < pd.fs_counts.size() && pd.fs_counts[pd.last_fs_idx].first == pd.pipe_fs_hash) {

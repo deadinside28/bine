@@ -42,6 +42,7 @@ struct TraceRecord {
     uint32_t depth_write_off = 0;
     uint32_t blend0_on = 0;
     uint32_t ui_draws = 0;
+    uint32_t role_ui2d_draws = 0;
     uint32_t distinct_pipelines = 0;
     uint32_t first_ui_draw_idx = UINT32_MAX;
     uint64_t first_ui_vs_hash = 0;
@@ -344,6 +345,7 @@ void TracePassEnd(VkCommandBuffer cmd, const CommandState& cs) {
     rec.depth_write_off = cs.pass_diag.depth_write_off;
     rec.blend0_on = cs.pass_diag.blend0_on;
     rec.ui_draws = cs.pass_diag.ui_draws;
+    rec.role_ui2d_draws = cs.pass_diag.role_ui2d_draws;
     rec.distinct_pipelines = static_cast<uint32_t>(cs.pass_diag.seen_pipelines.size());
     rec.first_ui_draw_idx = cs.pass_diag.first_ui_draw_idx;
     rec.first_ui_vs_hash = cs.pass_diag.first_ui_vs_hash;
@@ -441,13 +443,13 @@ void DumpTrace(const char* why, uint64_t frame, bool force) {
             }
             Log("bine-shader-mods: drs_viewport: trace +%8.3fms %-12s cb=%04llx rec=%llu "
                 "cur=%llu %ux%u fmt=%d img=%05llx [%s] draws=%u dt_off=%u dw_off=%u blend0=%u "
-                "ui=%u pipes=%u%s%s\n",
+                "ui=%u ui2d=%u pipes=%u%s%s\n",
                 static_cast<double>(e.t_us - t0) / 1000.0, KindName(e.kind),
                 static_cast<unsigned long long>((e.cmd >> 4) & 0xffffu),
                 static_cast<unsigned long long>(e.rec_frame),
                 static_cast<unsigned long long>(e.cur_frame), e.w, e.h, e.fmt,
                 static_cast<unsigned long long>((e.image >> 4) & 0xfffffu), flags, e.draws,
-                e.depth_test_off, e.depth_write_off, e.blend0_on, e.ui_draws, e.distinct_pipelines,
+                e.depth_test_off, e.depth_write_off, e.blend0_on, e.ui_draws, e.role_ui2d_draws, e.distinct_pipelines,
                 first_ui, fs_list);
             continue;
         }
