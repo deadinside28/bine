@@ -1677,6 +1677,7 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
         cs.pass_is_3d_scene = false;
         cs.captured_pass_uniforms = false;
         cs.current_pass_draws = 0;
+        cs.current_pass_has_draws = false;
         cs.trace_samples_in_pass = 0;
         cs.passive_checks_in_pass = 0;
         ResetPassDiagCounters(cs);

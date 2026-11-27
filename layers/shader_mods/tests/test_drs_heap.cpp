@@ -694,6 +694,8 @@ int main(int argc, char** argv) {
     VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &ui_pipe));
 
     VkPipeline ui_pattern_pipe = VK_NULL_HANDLE;
+    VkPipeline ui_pattern_clear_pipe = VK_NULL_HANDLE;
+    VkPipeline ui_pattern_mrt_pipe = VK_NULL_HANDLE;
     if (has_ui_pattern) {
         stages[1].module = ui_pattern_mod;
         stages[1].pNext = nullptr;
@@ -704,6 +706,24 @@ int main(int argc, char** argv) {
         ds.depthCompareOp = VK_COMPARE_OP_EQUAL;
         VK_CHECK(
             vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &ui_pattern_pipe));
+
+        ds.depthTestEnable = VK_FALSE;
+        ds.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+        VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr,
+                                           &ui_pattern_clear_pipe));
+
+        VkFormat mrt_fmts[2] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM};
+        VkPipelineColorBlendAttachmentState mrt_cb_atts[2] = {cba, cba};
+        rend_ci.colorAttachmentCount = 2;
+        rend_ci.pColorAttachmentFormats = mrt_fmts;
+        cb.attachmentCount = 2;
+        cb.pAttachments = mrt_cb_atts;
+        VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr,
+                                           &ui_pattern_mrt_pipe));
+        rend_ci.colorAttachmentCount = 1;
+        rend_ci.pColorAttachmentFormats = &color_fmt;
+        cb.attachmentCount = 1;
+        cb.pAttachments = &cba;
     }
 
     uint32_t sw_img_count = 0;
@@ -1442,6 +1462,380 @@ int main(int argc, char** argv) {
                 }
             }
         }
+
+        if (expect_split) {
+            // Frame 2c: split target (scene_b) != last_drs_color (scene_color):
+            // Pass 1 renders 3D into scene_color (A), Pass 2 starts with UI into scene_b (B).
+            VK_CHECK(vkAcquireNextImageKHR(dev, swapchain, UINT64_MAX, acq_sem, VK_NULL_HANDLE,
+                                           &img_idx));
+            VK_CHECK(vkResetCommandPool(dev, pool, 0));
+            VK_CHECK(vkBeginCommandBuffer(cmd, &cbbi));
+
+            VkImageMemoryBarrier2 f2c_pre[3]{};
+            for (int i = 0; i < 3; ++i) {
+                f2c_pre[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                f2c_pre[i].srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                f2c_pre[i].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                f2c_pre[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            }
+            f2c_pre[0].dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+            f2c_pre[0].dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+            f2c_pre[0].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            f2c_pre[0].image = scene_color;
+            f2c_pre[1].dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+            f2c_pre[1].dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+            f2c_pre[1].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            f2c_pre[1].image = scene_b;
+            f2c_pre[2].dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT;
+            f2c_pre[2].dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            f2c_pre[2].newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            f2c_pre[2].image = scene_depth;
+            f2c_pre[2].subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+            dep.imageMemoryBarrierCount = 3;
+            dep.pImageMemoryBarriers = f2c_pre;
+            vkCmdPipelineBarrier2(cmd, &dep);
+
+            vkCmdBeginRendering(cmd, &f5_ri);
+            pfn_bind_res_heap(cmd, &res_bind);
+            pfn_bind_samp_heap(cmd, &samp_bind);
+            pfn_push_data(cmd, &pdi);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, grad_pipe);
+            vkCmdSetViewport(cmd, 0, 1, &viewport);
+            vkCmdSetScissor(cmd, 0, 1, &scissor);
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+            vkCmdEndRendering(cmd);
+
+            VkRenderingAttachmentInfo f2c_b_att = f5_col;
+            f2c_b_att.imageView = b_view;
+            VkRenderingInfo f2c_b_ri = f5_ri;
+            f2c_b_ri.pColorAttachments = &f2c_b_att;
+            vkCmdBeginRendering(cmd, &f2c_b_ri);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ui_pattern_clear_pipe);
+            vkCmdSetViewport(cmd, 0, 1, &viewport);
+            vkCmdSetScissor(cmd, 0, 1, &scissor);
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+            vkCmdEndRendering(cmd);
+
+            VkImageMemoryBarrier2 f2c_copy[2]{};
+            for (int i = 0; i < 2; ++i) {
+                f2c_copy[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                f2c_copy[i].srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+                f2c_copy[i].srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+                f2c_copy[i].dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+                f2c_copy[i].dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+                f2c_copy[i].oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                f2c_copy[i].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                f2c_copy[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            }
+            f2c_copy[0].image = scene_color;
+            f2c_copy[1].image = scene_b;
+            dep.imageMemoryBarrierCount = 2;
+            dep.pImageMemoryBarriers = f2c_copy;
+            vkCmdPipelineBarrier2(cmd, &dep);
+
+            vkCmdCopyImageToBuffer(cmd, scene_b, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   comp_readback_buf, 1, &f5_rb_region);
+            sw_att.imageView = sw_views[img_idx];
+            sw_pre.image = sw_imgs[img_idx];
+            dep.imageMemoryBarrierCount = 1;
+            dep.pImageMemoryBarriers = &sw_pre;
+            vkCmdPipelineBarrier2(cmd, &dep);
+            vkCmdBeginRendering(cmd, &sw_ri);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ui_pipe);
+            vkCmdSetViewport(cmd, 0, 1, &viewport);
+            vkCmdSetScissor(cmd, 0, 1, &scissor);
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+            vkCmdEndRendering(cmd);
+            sw_post.image = sw_imgs[img_idx];
+            dep.imageMemoryBarrierCount = 1;
+            dep.pImageMemoryBarriers = &sw_post;
+            vkCmdPipelineBarrier2(cmd, &dep);
+            VK_CHECK(vkEndCommandBuffer(cmd));
+            VK_CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+            VK_CHECK(vkQueuePresentKHR(queue, &pi));
+            VK_CHECK(vkDeviceWaitIdle(dev));
+
+            if (ui_rb[idx_ui0 + 0] > 5 || ui_rb[idx_ui0 + 1] < 250 ||
+                ui_rb[idx_ui0 + 2] > 5 || ui_rb[idx_ui1 + 0] > 5 ||
+                ui_rb[idx_ui1 + 1] > 5 || ui_rb[idx_ui1 + 2] < 250) {
+                std::fprintf(stderr,
+                             "Frame 2c: split target B (scene_b) was zoomed or not 1:1!\n");
+                return 1;
+            }
+
+            // Frame 2d: offscreen UI target (RGBA8 + depth mid-frame UI draw) after HDR scene
+            // must NOT trigger frame upscale; HDR scene is still upscaled later at UI boundary.
+            VK_CHECK(vkAcquireNextImageKHR(dev, swapchain, UINT64_MAX, acq_sem, VK_NULL_HANDLE,
+                                           &img_idx));
+            VK_CHECK(vkResetCommandPool(dev, pool, 0));
+            VK_CHECK(vkBeginCommandBuffer(cmd, &cbbi));
+
+            VkImageMemoryBarrier2 f2d_pre[4]{};
+            for (int i = 0; i < 4; ++i) {
+                f2d_pre[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                f2d_pre[i].srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                f2d_pre[i].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                f2d_pre[i].dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+                f2d_pre[i].dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+                f2d_pre[i].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                f2d_pre[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            }
+            f2d_pre[0].image = hdr_scene;
+            f2d_pre[1].image = scene_b;
+            f2d_pre[2].image = consumer_out;
+            f2d_pre[3].dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT;
+            f2d_pre[3].dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            f2d_pre[3].newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            f2d_pre[3].image = scene_depth;
+            f2d_pre[3].subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+            dep.imageMemoryBarrierCount = 4;
+            dep.pImageMemoryBarriers = f2d_pre;
+            vkCmdPipelineBarrier2(cmd, &dep);
+
+            // Pass 1: HDR DRS scene pass (hdr_scene + scene_depth)
+            VkRenderingAttachmentInfo f2d_hdr_att = f5_col;
+            f2d_hdr_att.imageView = hdr_view;
+            VkRenderingInfo f2d_hdr_ri = f5_ri;
+            f2d_hdr_ri.pColorAttachments = &f2d_hdr_att;
+            vkCmdBeginRendering(cmd, &f2d_hdr_ri);
+            pfn_bind_res_heap(cmd, &res_bind);
+            pfn_bind_samp_heap(cmd, &samp_bind);
+            pfn_push_data(cmd, &pdi);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, grad_hdr_pipe);
+            vkCmdSetViewport(cmd, 0, 1, &viewport);
+            vkCmdSetScissor(cmd, 0, 1, &scissor);
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+            vkCmdEndRendering(cmd);
+
+            // Pass 2: Offscreen RGBA8 + depth UI draw (scene_b + scene_depth) -> must NOT split!
+            vkCmdBeginRendering(cmd, &f2c_b_ri);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ui_pattern_clear_pipe);
+            vkCmdSetViewport(cmd, 0, 1, &viewport);
+            vkCmdSetScissor(cmd, 0, 1, &scissor);
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+            vkCmdEndRendering(cmd);
+
+            VkImageMemoryBarrier2 f2d_to_ro{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+            f2d_to_ro.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+            f2d_to_ro.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+            f2d_to_ro.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+            f2d_to_ro.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+            f2d_to_ro.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+            f2d_to_ro.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            f2d_to_ro.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            f2d_to_ro.image = hdr_scene;
+            f2d_to_ro.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            dep.imageMemoryBarrierCount = 1;
+            dep.pImageMemoryBarriers = &f2d_to_ro;
+            vkCmdPipelineBarrier2(cmd, &dep);
+
+            // Pass 3: Consumer UI boundary sampling hdr_scene (slot 4).
+            VkRenderingAttachmentInfo f2d_cons_att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            f2d_cons_att.imageView = consumer_view;
+            f2d_cons_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            f2d_cons_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            f2d_cons_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            VkRenderingInfo f2d_cons_ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+            f2d_cons_ri.renderArea = {{0, 0}, {1024, 512}};
+            f2d_cons_ri.layerCount = 1;
+            f2d_cons_ri.colorAttachmentCount = 1;
+            f2d_cons_ri.pColorAttachments = &f2d_cons_att;
+            vkCmdBeginRendering(cmd, &f2d_cons_ri);
+            uint32_t hdr_set_off = static_cast<uint32_t>(sampled_img_size * 4);
+            VkPushDataInfoEXT hdr_pdi = pdi;
+            hdr_pdi.data.address = &hdr_set_off;
+            pfn_push_data(cmd, &hdr_pdi);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, consumer_pipe);
+            VkViewport cons_vp{0.0f, 0.0f, 1024.0f, 512.0f, 0.0f, 1.0f};
+            VkRect2D cons_sc{{0, 0}, {1024, 512}};
+            vkCmdSetViewport(cmd, 0, 1, &cons_vp);
+            vkCmdSetScissor(cmd, 0, 1, &cons_sc);
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+            vkCmdEndRendering(cmd);
+
+            VkImageMemoryBarrier2 f2d_rb{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+            f2d_rb.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+            f2d_rb.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+            f2d_rb.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            f2d_rb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+            f2d_rb.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            f2d_rb.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            f2d_rb.image = consumer_out;
+            f2d_rb.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            dep.imageMemoryBarrierCount = 1;
+            dep.pImageMemoryBarriers = &f2d_rb;
+            vkCmdPipelineBarrier2(cmd, &dep);
+            VkBufferImageCopy cons_rb_region{};
+            cons_rb_region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            cons_rb_region.imageExtent = {1024, 512, 1};
+            vkCmdCopyImageToBuffer(cmd, consumer_out, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   post_readback_buf, 1, &cons_rb_region);
+
+            sw_att.imageView = sw_views[img_idx];
+            sw_pre.image = sw_imgs[img_idx];
+            dep.imageMemoryBarrierCount = 1;
+            dep.pImageMemoryBarriers = &sw_pre;
+            vkCmdPipelineBarrier2(cmd, &dep);
+            vkCmdBeginRendering(cmd, &sw_ri);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ui_pipe);
+            vkCmdSetViewport(cmd, 0, 1, &viewport);
+            vkCmdSetScissor(cmd, 0, 1, &scissor);
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+            vkCmdEndRendering(cmd);
+            sw_post.image = sw_imgs[img_idx];
+            dep.imageMemoryBarrierCount = 1;
+            dep.pImageMemoryBarriers = &sw_post;
+            vkCmdPipelineBarrier2(cmd, &dep);
+            VK_CHECK(vkEndCommandBuffer(cmd));
+            VK_CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+            VK_CHECK(vkQueuePresentKHR(queue, &pi));
+            VK_CHECK(vkDeviceWaitIdle(dev));
+
+            const auto* f2d_px = static_cast<const uint8_t*>(post_readback_ptr);
+            const size_t f2d_idx = (static_cast<size_t>(384) * 1024 + 768) * 4;
+            if (f2d_px[f2d_idx + 0] < 160 || f2d_px[f2d_idx + 1] < 160) {
+                std::fprintf(stderr,
+                             "Frame 2d: offscreen RGBA8 UI blocked HDR upscale! "
+                             "(768,384)=(%u,%u,%u)\n",
+                             f2d_px[f2d_idx + 0], f2d_px[f2d_idx + 1], f2d_px[f2d_idx + 2]);
+                return 1;
+            }
+
+            // Frame 2e: split at draw 0 of a CLEAR MRT pass: no row artifacts across the frame,
+            // and attachment 1 (scene_b) is sampled afterwards at UV scale 1.0.
+            VK_CHECK(vkAcquireNextImageKHR(dev, swapchain, UINT64_MAX, acq_sem, VK_NULL_HANDLE,
+                                           &img_idx));
+            VK_CHECK(vkResetCommandPool(dev, pool, 0));
+            VK_CHECK(vkBeginCommandBuffer(cmd, &cbbi));
+
+            dep.imageMemoryBarrierCount = 3;
+            dep.pImageMemoryBarriers = f2c_pre;
+            vkCmdPipelineBarrier2(cmd, &dep);
+
+            VkImageMemoryBarrier2 f2e_cons_pre{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+            f2e_cons_pre.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            f2e_cons_pre.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+            f2e_cons_pre.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+            f2e_cons_pre.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            f2e_cons_pre.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            f2e_cons_pre.image = consumer_out;
+            f2e_cons_pre.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            dep.imageMemoryBarrierCount = 1;
+            dep.pImageMemoryBarriers = &f2e_cons_pre;
+            vkCmdPipelineBarrier2(cmd, &dep);
+
+            VkRenderingAttachmentInfo mrt_cols[2] = {f5_col, f2c_b_att};
+            VkRenderingInfo mrt_ri = f5_ri;
+            mrt_ri.colorAttachmentCount = 2;
+            mrt_ri.pColorAttachments = mrt_cols;
+            vkCmdBeginRendering(cmd, &mrt_ri);
+            pfn_bind_res_heap(cmd, &res_bind);
+            pfn_bind_samp_heap(cmd, &samp_bind);
+            pfn_push_data(cmd, &pdi);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ui_pattern_mrt_pipe);
+            vkCmdSetViewport(cmd, 0, 1, &viewport);
+            vkCmdSetScissor(cmd, 0, 1, &scissor);
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+
+            // Mark right half of attachment 1 (scene_b) blue at full resolution.
+            VkClearAttachment clr_b{};
+            clr_b.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            clr_b.colorAttachment = 1;
+            clr_b.clearValue.color = {{0.0f, 0.0f, 1.0f, 1.0f}};
+            VkClearRect clr_rect{{{640, 0}, {640, 720}}, 0, 1};
+            vkCmdClearAttachments(cmd, 1, &clr_b, 1, &clr_rect);
+            vkCmdEndRendering(cmd);
+
+            VkImageMemoryBarrier2 f2e_post[2]{};
+            f2e_post[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+            f2e_post[0].srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+            f2e_post[0].srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+            f2e_post[0].dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            f2e_post[0].dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+            f2e_post[0].oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            f2e_post[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            f2e_post[0].image = scene_color;
+            f2e_post[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+            f2e_post[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+            f2e_post[1].srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+            f2e_post[1].srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+            f2e_post[1].dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+            f2e_post[1].dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+            f2e_post[1].oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            f2e_post[1].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            f2e_post[1].image = scene_b;
+            f2e_post[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            dep.imageMemoryBarrierCount = 2;
+            dep.pImageMemoryBarriers = f2e_post;
+            vkCmdPipelineBarrier2(cmd, &dep);
+
+            vkCmdCopyImageToBuffer(cmd, scene_color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   comp_readback_buf, 1, &f5_rb_region);
+
+            // Consumer samples slot 2 & 3 (binding 1 = scene_b).
+            vkCmdBeginRendering(cmd, &f2d_cons_ri);
+            uint32_t b_set_off = static_cast<uint32_t>(sampled_img_size * 2);
+            VkPushDataInfoEXT b_pdi = pdi;
+            b_pdi.data.address = &b_set_off;
+            pfn_push_data(cmd, &b_pdi);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, consumer_pipe);
+            vkCmdSetViewport(cmd, 0, 1, &cons_vp);
+            vkCmdSetScissor(cmd, 0, 1, &cons_sc);
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+            vkCmdEndRendering(cmd);
+
+            dep.imageMemoryBarrierCount = 1;
+            dep.pImageMemoryBarriers = &f2d_rb;
+            vkCmdPipelineBarrier2(cmd, &dep);
+            vkCmdCopyImageToBuffer(cmd, consumer_out, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   post_readback_buf, 1, &cons_rb_region);
+
+            sw_att.imageView = sw_views[img_idx];
+            sw_pre.image = sw_imgs[img_idx];
+            dep.imageMemoryBarrierCount = 1;
+            dep.pImageMemoryBarriers = &sw_pre;
+            vkCmdPipelineBarrier2(cmd, &dep);
+            vkCmdBeginRendering(cmd, &sw_ri);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ui_pipe);
+            vkCmdSetViewport(cmd, 0, 1, &viewport);
+            vkCmdSetScissor(cmd, 0, 1, &scissor);
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+            vkCmdEndRendering(cmd);
+            sw_post.image = sw_imgs[img_idx];
+            dep.imageMemoryBarrierCount = 1;
+            dep.pImageMemoryBarriers = &sw_post;
+            vkCmdPipelineBarrier2(cmd, &dep);
+            VK_CHECK(vkEndCommandBuffer(cmd));
+            VK_CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+            VK_CHECK(vkQueuePresentKHR(queue, &pi));
+            VK_CHECK(vkDeviceWaitIdle(dev));
+
+            // Verify several rows across the frame match the expected 1px pattern (no row artifacts).
+            const uint32_t check_rows[] = {10, 180, 359, 540, 700};
+            for (uint32_t ry : check_rows) {
+                const size_t e_idx = (static_cast<size_t>(ry) * 1280 + 100) * 4;
+                const size_t o_idx = (static_cast<size_t>(ry) * 1280 + 101) * 4;
+                if (ui_rb[e_idx + 0] > 5 || ui_rb[e_idx + 1] < 250 || ui_rb[e_idx + 2] > 5 ||
+                    ui_rb[o_idx + 0] > 5 || ui_rb[o_idx + 1] > 5 || ui_rb[o_idx + 2] < 250) {
+                    std::fprintf(stderr,
+                                 "Frame 2e: row %u artifact in CLEAR MRT split! "
+                                 "even=(%u,%u,%u) odd=(%u,%u,%u)\n",
+                                 ry, ui_rb[e_idx + 0], ui_rb[e_idx + 1], ui_rb[e_idx + 2],
+                                 ui_rb[o_idx + 0], ui_rb[o_idx + 1], ui_rb[o_idx + 2]);
+                    return 1;
+                }
+            }
+            // Verify attachment 1 (scene_b) sampled at UV scale 1.0 (x=960 -> blue >= 250).
+            const size_t b_idx = (static_cast<size_t>(256) * 1024 + 768) * 4;
+            if (f2d_px[b_idx + 2] < 250) {
+                std::fprintf(stderr,
+                             "Frame 2e: MRT attachment 1 (scene_b) sampled at wrong UV scale! "
+                             "(768,256) B=%u\n",
+                             f2d_px[b_idx + 2]);
+                return 1;
+            }
+        }
     }
 
     // Frame 3: 8-bit no-depth scene-sized pass (ui_layer_img, LOAD_OP_LOAD) stays full-res
@@ -1792,6 +2186,12 @@ int main(int argc, char** argv) {
     }
     vkDestroyCommandPool(dev, pool, nullptr);
     vkDestroyPipeline(dev, ui_pipe, nullptr);
+    if (ui_pattern_mrt_pipe != VK_NULL_HANDLE) {
+        vkDestroyPipeline(dev, ui_pattern_mrt_pipe, nullptr);
+    }
+    if (ui_pattern_clear_pipe != VK_NULL_HANDLE) {
+        vkDestroyPipeline(dev, ui_pattern_clear_pipe, nullptr);
+    }
     if (ui_pattern_pipe != VK_NULL_HANDLE) {
         vkDestroyPipeline(dev, ui_pattern_pipe, nullptr);
     }

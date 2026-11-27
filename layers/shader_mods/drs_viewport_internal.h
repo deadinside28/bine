@@ -296,6 +296,7 @@ struct CommandState {
     bool jitter_suppressed = false;
     bool viewport_y_flipped = false;
     uint32_t current_pass_draws = 0;
+    bool current_pass_has_draws = false;
     bool current_pass_is_mrt = false;
     std::vector<Frames::FrameUniform> current_pass_uniforms;
     uint32_t best_scene_uniforms_draws = 0;
