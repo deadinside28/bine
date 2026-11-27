@@ -21,6 +21,7 @@
 #include <vulkan/vulkan.h>
 
 #include <limits>
+#include <thread>
 #include <vector>
 #include <string>
 #include <fstream>
@@ -8551,7 +8552,99 @@ int RunMetaphorEarlyNextFrameTest(const char* vert_path, const char* scene_frag_
                      kSceneW, kSceneH, 500, 200)[3];
     const bool two_in_flight_ok = (c2_up > 0.9f);
 
+    // D. Late vkQueueSubmit(CB_N) arriving AFTER frame N+1 already rolled over:
+    //    CB_N's saw_swapchain_pass and upscaled_in_cmd must NOT poison frame N+1.
+    uint32_t sc_d0 = acquire_sc();
+    vkResetCommandBuffer(cmds[0], 0);
+    vkBeginCommandBuffer(cmds[0], &bi);
+    draw_scene(cmds[0]);
+    record_swapchain_pass(cmds[0], sc_d0);
+    // Intentionally do NOT submit cmds[0] yet!
+
+    uint32_t sc_d1 = acquire_sc();
+    vkResetCommandBuffer(cmds[1], 0);
+    vkBeginCommandBuffer(cmds[1], &bi);
+    for (int s = 0; s < 3; ++s) {
+        draw_shadow(cmds[1]);
+    }
+    draw_hdr_no_depth(cmds[1]);
+    draw_hdr_no_depth(cmds[1]);
+    draw_mrt(cmds[1]); // rolls ds forward to frame N+1
+
+    // Late submit of CB_N after frame N+1 already rolled over.
+    submit_cb(cmds[0]);
+
+    draw_scene(cmds[1]);
+    record_swapchain_pass(cmds[1], sc_d1);
+    submit_cb(cmds[1]);
+    present_sc(sc_d0);
+    present_sc(sc_d1);
+    const float d1_up =
+        read_rgba_at(scene_color.image, rgba16f, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                     kSceneW, kSceneH, 500, 200)[3];
+    const bool late_submit_ok = (d1_up > 0.9f);
+
+    // E. Concurrent present thread (DrsViewport::OnPresent + Frames::Present) overlapping
+    //    command recording of frame N+1 on a separate command pool across 8 frames.
+    VkCommandPool pool2 = VK_NULL_HANDLE;
+    {
+        VkCommandPoolCreateInfo cpci{};
+        cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        cpci.queueFamilyIndex = qf;
+        cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        vkCreateCommandPool(device, &cpci, nullptr, &pool2);
+    }
+    VkCommandBuffer cb_cs = VK_NULL_HANDLE;
+    {
+        VkCommandBufferAllocateInfo cbai{};
+        cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cbai.commandPool = pool2;
+        cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cbai.commandBufferCount = 1;
+        vkAllocateCommandBuffers(device, &cbai, &cb_cs);
+    }
+    bool concurrent_present_ok = true;
+    for (int iter = 0; iter < 8; ++iter) {
+        uint32_t sc_e0 = acquire_sc();
+        vkResetCommandBuffer(cmds[0], 0);
+        vkBeginCommandBuffer(cmds[0], &bi);
+        draw_scene(cmds[0]);
+        record_swapchain_pass(cmds[0], sc_e0);
+        submit_cb(cmds[0]);
+
+        uint32_t sc_e1 = acquire_sc();
+        std::thread present_thread([&]() { present_sc(sc_e0); });
+
+        vkResetCommandBuffer(cb_cs, 0);
+        vkBeginCommandBuffer(cb_cs, &bi);
+        for (int s = 0; s < 3; ++s) {
+            draw_shadow(cb_cs);
+        }
+        draw_hdr_no_depth(cb_cs);
+        draw_hdr_no_depth(cb_cs);
+        draw_mrt(cb_cs);
+        draw_scene(cb_cs);
+        record_swapchain_pass(cb_cs, sc_e1);
+        vkEndCommandBuffer(cb_cs);
+
+        present_thread.join();
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cb_cs;
+        vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
+        vkQueueWaitIdle(queue);
+        present_sc(sc_e1);
+        const float e1_up =
+            read_rgba_at(scene_color.image, rgba16f, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                         kSceneW, kSceneH, 500, 200)[3];
+        if (e1_up <= 0.9f) {
+            concurrent_present_ok = false;
+        }
+    }
+
     vkDeviceWaitIdle(device);
+    vkDestroyCommandPool(device, pool2, nullptr);
     for (VkImageView v : sc_views) {
         vkDestroyImageView(device, v, nullptr);
     }
@@ -8587,10 +8680,14 @@ int RunMetaphorEarlyNextFrameTest(const char* vert_path, const char* scene_frag_
     vkDestroyInstance(instance, nullptr);
 
     std::printf("drs_viewport metaphor_early_next_frame: cross_cb=%s same_cb=%s "
-                "two_in_flight=%s\n",
+                "two_in_flight=%s late_submit=%s concurrent_present=%s\n",
                 cross_cb_ok ? "ok" : "bad", same_cb_ok ? "ok" : "bad",
-                two_in_flight_ok ? "ok" : "bad");
-    return (cross_cb_ok && same_cb_ok && two_in_flight_ok) ? 0 : 1;
+                two_in_flight_ok ? "ok" : "bad", late_submit_ok ? "ok" : "bad",
+                concurrent_present_ok ? "ok" : "bad");
+    return (cross_cb_ok && same_cb_ok && two_in_flight_ok && late_submit_ok &&
+            concurrent_present_ok)
+               ? 0
+               : 1;
 }
 
 } // namespace
