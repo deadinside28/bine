@@ -404,6 +404,7 @@ void ApplyActiveViewportScissor(VkCommandBuffer cmd) {
     bool in_drs = false;
     bool is_3d_scene = false;
     bool jitter_suppressed = false;
+    uint64_t eff_frame = 0;
     uint32_t render_w = 0;
     uint32_t render_h = 0;
     uint32_t display_w = 0;
@@ -422,6 +423,13 @@ void ApplyActiveViewportScissor(VkCommandBuffer cmd) {
         in_drs = cs->in_drs_pass;
         is_3d_scene = cs->pass_is_3d_scene;
         jitter_suppressed = cs->jitter_suppressed;
+        eff_frame = cs->recorded_frame;
+        if (eff_frame == 0 && cs->device != VK_NULL_HANDLE) {
+            const auto ds_it = state.device_frames.find(cs->device);
+            if (ds_it != state.device_frames.end()) {
+                eff_frame = ds_it->second.current_frame;
+            }
+        }
         if (cs->pass_display_w != 0 && cs->pass_display_h != 0 && cs->pass_render_w != 0 &&
             cs->pass_render_h != 0) {
             display_w = cs->pass_display_w;
@@ -579,8 +587,8 @@ void ApplyActiveViewportScissor(VkCommandBuffer cmd) {
             render_w != 0 && display_w != 0) {
             const uint32_t phases =
                 FramePipeline::Synthesized::JitterPhases(render_w, display_w);
-            FramePipeline::Synthesized::JitterPixels(Frames::CurrentFrame(), phases, jitter,
-                                                     prev_jitter);
+            FramePipeline::Synthesized::JitterPixels(
+                eff_frame != 0 ? eff_frame : Frames::CurrentFrame(), phases, jitter, prev_jitter);
         }
         for (uint32_t i = 0; i < vp_with_count_n; ++i) {
             vp_wc_ptr[i] = ScaleViewport(vp_wc_ptr[i], scale_x, scale_y, jitter[0], jitter[1]);
@@ -637,6 +645,7 @@ void ApplyActiveViewportScissor(VkCommandBuffer cmd) {
 void ResetDeviceFrameStateLocked(DeviceFrameState& ds, VkDevice device, bool preserve_early_queue) {
     ds.upscaled_in_current_frame = false;
     ds.upscaled_submitted_in_frame = false;
+    ds.had_pass_or_dispatch_in_frame = false;
     if (!preserve_early_queue) {
         ds.early_next_frame_active = false;
         ds.early_prev_queue.clear();
@@ -666,20 +675,19 @@ void ResetDeviceFrameStateLocked(DeviceFrameState& ds, VkDevice device, bool pre
 
 void ResetAllFrameStatesLocked(GlobalState& state) {
     for (auto& [dev, ds] : state.device_frames) {
+        ++ds.presented_frames;
         ResetDeviceFrameStateLocked(ds, dev);
+        ds.current_frame = ds.presented_frames + 1;
     }
     FramePipeline::Synthesized::SetDrsUpscaledInFrame(false, UINT64_MAX, VK_NULL_HANDLE);
     FramePipeline::Synthesized::SetDrsPassesInFrame(0, VK_NULL_HANDLE);
 }
 
-void SyncFrameNumberLocked(DeviceFrameState& ds, VkDevice device, uint64_t cur_frame) {
-    if (ds.early_next_frame_active && !ds.early_prev_queue.empty() &&
-        ds.current_frame == cur_frame + ds.early_prev_queue.size()) {
-        return;
-    }
-    if (ds.current_frame != cur_frame) {
-        ResetDeviceFrameStateLocked(ds, device);
-        ds.current_frame = cur_frame;
+void SyncFrameNumberLocked(DeviceFrameState& ds, VkDevice device) {
+    const uint64_t expected_frame = ds.presented_frames + 1 + ds.early_prev_queue.size();
+    if (ds.current_frame != expected_frame) {
+        ResetDeviceFrameStateLocked(ds, device, !ds.early_prev_queue.empty());
+        ds.current_frame = expected_frame;
     }
 }
 
@@ -818,6 +826,7 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd) {
     bool can_run_plugin = false;
     bool use_staging_blit = false;
     VkDevice device = VK_NULL_HANDLE;
+    uint64_t eff_frame = 0;
     {
         GlobalState& state = State();
         std::scoped_lock guard{state.mutex};
@@ -831,12 +840,12 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd) {
         if (device == VK_NULL_HANDLE) {
             return;
         }
-        const uint64_t cur_frame = Frames::CurrentFrame();
         DeviceFrameState& ds = FrameStateForLocked(state, device);
-        SyncFrameNumberLocked(ds, device, cur_frame);
+        SyncFrameNumberLocked(ds, device);
+        eff_frame = cs.recorded_frame != 0 ? cs.recorded_frame : ds.current_frame;
         const bool already_upscaled =
             cs.upscaled_in_cmd ||
-            (ds.upscaled_in_current_frame && ds.upscaled_frame == ds.current_frame);
+            (ds.upscaled_in_current_frame && ds.upscaled_frame == eff_frame);
         const bool had_drs_scene = cs.had_drs_scene || ds.had_drs_scene_in_frame;
         const bool last_pass_mrt = cs.last_scene_pass_mrt || ds.last_scene_pass_mrt_in_frame;
         color_src =
@@ -1077,7 +1086,7 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd) {
 
     // 4. Build the synthesized upscaler intercept input and invoke the plugin when views/format are
     //    plugin-eligible.
-    const uint64_t intercept_frame = Frames::CurrentFrame();
+    const uint64_t intercept_frame = eff_frame;
     bool executed = false;
     bool spatial_only = true;
     uint32_t cam_quality = BINE_CHANNEL_MISSING;
@@ -1334,9 +1343,8 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
             cs.device = Device(cmd).device;
         }
         const VkDevice device = cs.device;
-        const uint64_t submit_frame = Frames::CurrentFrame();
         DeviceFrameState& ds = FrameStateForLocked(state, device);
-        SyncFrameNumberLocked(ds, device, submit_frame);
+        SyncFrameNumberLocked(ds, device);
         cs.ds_had_drs_scene_cached = ds.had_drs_scene_in_frame;
         cs.jitter_suppressed = ds.prev_frame_spatial_only;
 
@@ -1358,9 +1366,10 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
         // pass of frame N (in a fresh command buffer with no 3D scene of its own) must not
         // read frame N+1's in-progress scene state and raise a false mrt_boundary.
         if (ds.early_next_frame_active && !ds.early_prev_queue.empty() &&
-            ds.current_frame == submit_frame + ds.early_prev_queue.size() &&
+            ds.current_frame == ds.presented_frames + 1 + ds.early_prev_queue.size() &&
             inputs.swapchain_hit && !cs.had_pass_or_dispatch && !cs.had_drs_scene &&
             !ds.upscaled_in_current_frame && ds.early_prev_queue.back().upscaled) {
+            cs.recorded_frame = ds.early_prev_queue.back().frame;
             cs.in_pass = true;
             cs.in_drs_pass = false;
             cs.pass_is_3d_scene = false;
@@ -1460,8 +1469,9 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                 }
                 ds.early_prev_queue.push_back(pv);
                 ResetDeviceFrameStateLocked(ds, device, /*preserve_early_queue=*/true);
-                ds.current_frame = submit_frame + ds.early_prev_queue.size();
+                ds.current_frame = ds.presented_frames + 1 + ds.early_prev_queue.size();
                 ds.early_next_frame_active = true;
+                cs.recorded_frame = ds.current_frame;
                 cs.upscaled_in_cmd = false;
                 cs.had_drs_scene = false;
                 cs.had_hdr = false;
@@ -1483,7 +1493,11 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
             ds.saw_swapchain_pass_in_frame = true;
         }
 
-        const uint64_t cur_frame = ds.current_frame;
+        if (cs.recorded_frame == 0) {
+            cs.recorded_frame = ds.current_frame;
+        }
+        const uint64_t cur_frame = cs.recorded_frame;
+        ds.had_pass_or_dispatch_in_frame = true;
         cs.in_pass = true;
         cs.in_drs_pass = false;
         cs.pass_is_3d_scene = false;

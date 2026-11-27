@@ -3085,6 +3085,14 @@ bool IsSwapchainView(VkImageView view) {
     return IsSwapchainViewLocked(view);
 }
 
+bool IsSwapchainImage(VkImage image) {
+    if (image == VK_NULL_HANDLE) {
+        return false;
+    }
+    std::shared_lock guard{mutex};
+    return swapchain_images.count(image) != 0;
+}
+
 FrameImage LookupView(VkImageView view, uint32_t fallback_format, VkImageLayout layout) {
     std::shared_lock guard{mutex};
     return ImageOfViewLocked(view, fallback_format, layout);

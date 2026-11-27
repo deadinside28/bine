@@ -365,9 +365,8 @@ void BeginCommandBuffer(VkCommandBuffer cmd) {
     const VkDevice dev = Device(cmd).device;
     GlobalState& state = State();
     std::scoped_lock guard{state.mutex};
-    const uint64_t cur_frame = Frames::CurrentFrame();
     DeviceFrameState& ds = FrameStateForLocked(state, dev);
-    SyncFrameNumberLocked(ds, dev, cur_frame);
+    SyncFrameNumberLocked(ds, dev);
     auto cs = std::make_unique<CommandState>();
     cs->device = dev;
     // If an earlier command buffer in the same frame recorded a 3D scene pass without yet reaching
@@ -475,6 +474,15 @@ void NotePipelineBarrier(VkCommandBuffer cmd, uint32_t count,
     if (!Active() || barriers == nullptr || count == 0) {
         return;
     }
+    bool saw_present_barrier_on_swapchain = false;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (barriers[i].image != VK_NULL_HANDLE &&
+            barriers[i].newLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR &&
+            Frames::IsSwapchainImage(barriers[i].image)) {
+            saw_present_barrier_on_swapchain = true;
+            break;
+        }
+    }
     GlobalState& state = State();
     std::scoped_lock guard{state.mutex};
     for (uint32_t i = 0; i < count; ++i) {
@@ -482,11 +490,15 @@ void NotePipelineBarrier(VkCommandBuffer cmd, uint32_t count,
             barriers[i].newLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
             state.image_layouts[barriers[i].image] = barriers[i].newLayout;
         }
-        if (barriers[i].image != VK_NULL_HANDLE &&
-            barriers[i].newLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) {
-            std::unique_lock<std::mutex> cmd_guard;
-            if (CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false);
-                cs != nullptr) {
+    }
+    if (saw_present_barrier_on_swapchain) {
+        std::unique_lock<std::mutex> cmd_guard;
+        if (CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false); cs != nullptr) {
+            const VkDevice dev = cs->device != VK_NULL_HANDLE ? cs->device : Device(cmd).device;
+            const auto ds_it = state.device_frames.find(dev);
+            const bool ds_had_pass =
+                ds_it != state.device_frames.end() && ds_it->second.had_pass_or_dispatch_in_frame;
+            if (cs->had_pass_or_dispatch || ds_had_pass) {
                 cs->saw_swapchain_pass = true;
             }
         }
@@ -498,6 +510,15 @@ void NotePipelineBarrier2(VkCommandBuffer cmd, const VkDependencyInfo* info) {
         info->imageMemoryBarrierCount == 0) {
         return;
     }
+    bool saw_present_barrier_on_swapchain = false;
+    for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
+        const VkImageMemoryBarrier2& b = info->pImageMemoryBarriers[i];
+        if (b.image != VK_NULL_HANDLE && b.newLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR &&
+            Frames::IsSwapchainImage(b.image)) {
+            saw_present_barrier_on_swapchain = true;
+            break;
+        }
+    }
     GlobalState& state = State();
     std::scoped_lock guard{state.mutex};
     for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
@@ -505,10 +526,15 @@ void NotePipelineBarrier2(VkCommandBuffer cmd, const VkDependencyInfo* info) {
         if (b.image != VK_NULL_HANDLE && b.newLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
             state.image_layouts[b.image] = b.newLayout;
         }
-        if (b.image != VK_NULL_HANDLE && b.newLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) {
-            std::unique_lock<std::mutex> cmd_guard;
-            if (CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false);
-                cs != nullptr) {
+    }
+    if (saw_present_barrier_on_swapchain) {
+        std::unique_lock<std::mutex> cmd_guard;
+        if (CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false); cs != nullptr) {
+            const VkDevice dev = cs->device != VK_NULL_HANDLE ? cs->device : Device(cmd).device;
+            const auto ds_it = state.device_frames.find(dev);
+            const bool ds_had_pass =
+                ds_it != state.device_frames.end() && ds_it->second.had_pass_or_dispatch_in_frame;
+            if (cs->had_pass_or_dispatch || ds_had_pass) {
                 cs->saw_swapchain_pass = true;
             }
         }
@@ -844,6 +870,8 @@ void CmdSetViewport(VkCommandBuffer cmd, uint32_t first, uint32_t count,
     bool is_3d_scene = false;
     bool jitter_suppressed = false;
     bool need_resolve = false;
+    uint64_t eff_frame = 0;
+    VkDevice device = VK_NULL_HANDLE;
     uint32_t render_w = 0, render_h = 0, display_w = 0, display_h = 0;
     float scale_x = 1.0f, scale_y = 1.0f;
     {
@@ -862,6 +890,8 @@ void CmdSetViewport(VkCommandBuffer cmd, uint32_t first, uint32_t count,
         in_drs = cs->in_drs_pass;
         is_3d_scene = cs->pass_is_3d_scene;
         jitter_suppressed = cs->jitter_suppressed;
+        eff_frame = cs->recorded_frame;
+        device = cs->device;
         if (in_drs) {
             if (cs->pass_display_w != 0 && cs->pass_display_h != 0 && cs->pass_render_w != 0 &&
                 cs->pass_render_h != 0) {
@@ -894,9 +924,16 @@ void CmdSetViewport(VkCommandBuffer cmd, uint32_t first, uint32_t count,
     float prev_jitter[2] = {0.0f, 0.0f};
     if (is_3d_scene && !jitter_suppressed && FramePipeline::Synthesized::JitterInjection() &&
         render_w != 0 && display_w != 0) {
+        if (eff_frame == 0) {
+            GlobalState& state = State();
+            std::shared_lock guard{state.mutex};
+            const VkDevice dev = device != VK_NULL_HANDLE ? device : Device(cmd).device;
+            const auto it = state.device_frames.find(dev);
+            eff_frame = it != state.device_frames.end() ? it->second.current_frame
+                                                        : Frames::CurrentFrame();
+        }
         const uint32_t phases = FramePipeline::Synthesized::JitterPhases(render_w, display_w);
-        FramePipeline::Synthesized::JitterPixels(Frames::CurrentFrame(), phases, jitter,
-                                                 prev_jitter);
+        FramePipeline::Synthesized::JitterPixels(eff_frame, phases, jitter, prev_jitter);
     }
     VkViewport stack_scaled[16];
     std::vector<VkViewport> heap_scaled;
@@ -998,6 +1035,8 @@ void CmdSetViewportWithCount(VkCommandBuffer cmd, uint32_t count, const VkViewpo
     bool is_3d_scene = false;
     bool jitter_suppressed = false;
     bool need_resolve = false;
+    uint64_t eff_frame = 0;
+    VkDevice device = VK_NULL_HANDLE;
     uint32_t render_w = 0, render_h = 0, display_w = 0, display_h = 0;
     float scale_x = 1.0f, scale_y = 1.0f;
     {
@@ -1010,6 +1049,8 @@ void CmdSetViewportWithCount(VkCommandBuffer cmd, uint32_t count, const VkViewpo
         in_drs = cs->in_drs_pass;
         is_3d_scene = cs->pass_is_3d_scene;
         jitter_suppressed = cs->jitter_suppressed;
+        eff_frame = cs->recorded_frame;
+        device = cs->device;
         if (in_drs) {
             if (cs->pass_display_w != 0 && cs->pass_display_h != 0 && cs->pass_render_w != 0 &&
                 cs->pass_render_h != 0) {
@@ -1042,9 +1083,16 @@ void CmdSetViewportWithCount(VkCommandBuffer cmd, uint32_t count, const VkViewpo
     float prev_jitter[2] = {0.0f, 0.0f};
     if (is_3d_scene && !jitter_suppressed && FramePipeline::Synthesized::JitterInjection() &&
         render_w != 0 && display_w != 0) {
+        if (eff_frame == 0) {
+            GlobalState& state = State();
+            std::shared_lock guard{state.mutex};
+            const VkDevice dev = device != VK_NULL_HANDLE ? device : Device(cmd).device;
+            const auto it = state.device_frames.find(dev);
+            eff_frame = it != state.device_frames.end() ? it->second.current_frame
+                                                        : Frames::CurrentFrame();
+        }
         const uint32_t phases = FramePipeline::Synthesized::JitterPhases(render_w, display_w);
-        FramePipeline::Synthesized::JitterPixels(Frames::CurrentFrame(), phases, jitter,
-                                                 prev_jitter);
+        FramePipeline::Synthesized::JitterPixels(eff_frame, phases, jitter, prev_jitter);
     }
     VkViewport stack_scaled[16];
     std::vector<VkViewport> heap_scaled;
@@ -1425,9 +1473,13 @@ bool AdjustDispatch(VkCommandBuffer cmd, uint32_t* group_x, uint32_t* group_y,
             cs.device = Device(cmd).device;
         }
         const VkDevice device = cs.device;
-        const uint64_t cur_frame = Frames::CurrentFrame();
         DeviceFrameState& ds = FrameStateForLocked(state, device);
-        SyncFrameNumberLocked(ds, device, cur_frame);
+        SyncFrameNumberLocked(ds, device);
+        if (cs.recorded_frame == 0) {
+            cs.recorded_frame = ds.current_frame;
+        }
+        const uint64_t cur_frame = cs.recorded_frame;
+        ds.had_pass_or_dispatch_in_frame = true;
         cs.ds_had_drs_scene_cached = ds.had_drs_scene_in_frame;
         cs.had_pass_or_dispatch = true;
         const bool already_upscaled =
@@ -1620,6 +1672,22 @@ void MergeSubmittedCommandStateLocked(GlobalState& state, VkCommandBuffer cmd, b
         return;
     }
     DeviceFrameState& ds = FrameStateForLocked(state, device);
+    if (cs.recorded_frame != 0 && cs.recorded_frame != ds.current_frame) {
+        if (cs.recorded_frame < ds.current_frame) {
+            for (PendingFrameVerdict& pv : ds.early_prev_queue) {
+                if (pv.frame == cs.recorded_frame) {
+                    pv.upscaled |= cs.upscaled_in_cmd;
+                    pv.drs_passes = std::max(pv.drs_passes, cs.drs_passes);
+                    if (pv.scene_w == 0 && cs.scene_display_w != 0) {
+                        pv.scene_w = cs.scene_display_w;
+                        pv.scene_h = cs.scene_display_h;
+                    }
+                    break;
+                }
+            }
+        }
+        return;
+    }
     if (cs.saw_swapchain_pass) {
         ds.swapchain_submitted_in_frame = true;
         ds.saw_swapchain_pass_in_frame = true;
@@ -1633,6 +1701,10 @@ void MergeSubmittedCommandStateLocked(GlobalState& state, VkCommandBuffer cmd, b
         ds.upscaled_submitted_in_frame = true;
         ds.had_drs_scene_in_frame = false;
         ds.drs_passes_in_frame = cs.drs_passes;
+        if (cs.scene_display_w != 0) {
+            ds.scene_display_w_in_frame = cs.scene_display_w;
+            ds.scene_display_h_in_frame = cs.scene_display_h;
+        }
         ds.drs_scaled_images.clear();
     } else if (cs.had_drs_scene) {
         // Multi-command-buffer frame: publish pending scene state for the next command buffer of
@@ -1723,7 +1795,6 @@ void OnPresent(VkDevice device) {
     {
         GlobalState& state = State();
         std::scoped_lock guard{state.mutex};
-        presented_frame = Frames::CurrentFrame();
         bool called_for_device = false;
         display_w = state.last_swapchain_w;
         display_h = state.last_swapchain_h;
@@ -1737,6 +1808,8 @@ void OnPresent(VkDevice device) {
             if (report_device == VK_NULL_HANDLE) {
                 report_device = dev;
             }
+            ++ds.presented_frames;
+            presented_frame = ds.presented_frames;
             // A device that already started recording frame N+1 before this present keeps its early
             // state; resetting it here would mix full-res and scaled-res targets in that frame.
             // Process frame N's verdict using the FIFO snapshot saved when frame N+1 started early.
@@ -1780,6 +1853,7 @@ void OnPresent(VkDevice device) {
                 called_for_device = true;
             }
             ResetDeviceFrameStateLocked(ds, dev);
+            ds.current_frame = ds.presented_frames + 1;
         }
         if (device != VK_NULL_HANDLE && !called_for_device) {
             Verdict::OnPresent(device, false, false);

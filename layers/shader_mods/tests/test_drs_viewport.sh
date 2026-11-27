@@ -907,7 +907,7 @@ env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
 
 check_no_vuid "$work/metaphor-early-next-frame.out" "metaphor_early_next_frame stdout"
 check_no_vuid "$work/metaphor-early-next-frame.err" "metaphor_early_next_frame stderr"
-grep -q "drs_viewport metaphor_early_next_frame: cross_cb=ok same_cb=ok two_in_flight=ok" "$work/metaphor-early-next-frame.out"
+grep -q "drs_viewport metaphor_early_next_frame: cross_cb=ok same_cb=ok two_in_flight=ok late_submit=ok concurrent_present=ok" "$work/metaphor-early-next-frame.out"
 ! grep -q "reason=boundary_failed" "$work/layer-metaphor-early-next-frame.log"
 ! grep -q "reason=mrt_boundary" "$work/layer-metaphor-early-next-frame.log"
 ! grep -q "drs veto enabled" "$work/layer-metaphor-early-next-frame.log"
