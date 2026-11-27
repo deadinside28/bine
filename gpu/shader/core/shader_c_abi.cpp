@@ -44,6 +44,8 @@ struct BineShaderIrOpaque {
     GcnV2::Ir::Program* ptr = nullptr;
     bool owns = true;
     std::vector<GcnV2::Ir::RegisterModel> owned_models;
+    std::vector<uint32_t> mem_resource_slots;
+    std::vector<uint32_t> mem_sampler_slots;
 };
 
 struct BineShaderIrUsesOpaque {
@@ -56,6 +58,75 @@ using namespace GcnV2;
 
 static_assert(size_t(BINE_IR_OP_COUNT) == size_t(Ir::Op::Count),
               "BineShaderIrOp must match GcnV2::Ir::Op count");
+
+static_assert(uint32_t(BINE_SHADER_USAGE_READ) == uint32_t(Core::UsageRead) &&
+                  uint32_t(BINE_SHADER_USAGE_WRITE) == uint32_t(Core::UsageWrite) &&
+                  uint32_t(BINE_SHADER_USAGE_ATOMIC) == uint32_t(Core::UsageAtomic) &&
+                  uint32_t(BINE_SHADER_USAGE_SAMPLE) == uint32_t(Core::UsageSample) &&
+                  uint32_t(BINE_SHADER_USAGE_GATHER) == uint32_t(Core::UsageGather) &&
+                  uint32_t(BINE_SHADER_USAGE_LOAD) == uint32_t(Core::UsageLoad) &&
+                  uint32_t(BINE_SHADER_USAGE_STORE) == uint32_t(Core::UsageStore) &&
+                  uint32_t(BINE_SHADER_USAGE_QUERY) == uint32_t(Core::UsageQuery) &&
+                  uint32_t(BINE_SHADER_USAGE_COMPARE) == uint32_t(Core::UsageCompare) &&
+                  uint32_t(BINE_SHADER_USAGE_FORMATTED) == uint32_t(Core::UsageFormatted) &&
+                  uint32_t(BINE_SHADER_USAGE_TYPED) == uint32_t(Core::UsageTyped) &&
+                  uint32_t(BINE_SHADER_USAGE_R128) == uint32_t(Core::UsageR128) &&
+                  uint32_t(BINE_SHADER_USAGE_ARRAY) == uint32_t(Core::UsageArray) &&
+                  uint32_t(BINE_SHADER_USAGE_GATHER_LEVEL_ZERO) ==
+                      uint32_t(Core::UsageGatherLevelZero),
+              "BineShaderResourceUsage must match GcnV2::Core::ResourceUsage");
+
+static_assert(uint32_t(BINE_SHADER_IMAGE_DIM_1D) == uint32_t(Core::ImageDim::Dim1D) &&
+                  uint32_t(BINE_SHADER_IMAGE_DIM_2D) == uint32_t(Core::ImageDim::Dim2D) &&
+                  uint32_t(BINE_SHADER_IMAGE_DIM_3D) == uint32_t(Core::ImageDim::Dim3D),
+              "BineShaderImageDim must match GcnV2::Core::ImageDim");
+
+static_assert(uint32_t(BINE_SHADER_SAMPLE_CLASS_FLOAT) == uint32_t(Core::SampleClass::Float) &&
+                  uint32_t(BINE_SHADER_SAMPLE_CLASS_UINT) == uint32_t(Core::SampleClass::UInt) &&
+                  uint32_t(BINE_SHADER_SAMPLE_CLASS_SINT) == uint32_t(Core::SampleClass::SInt),
+              "BineShaderSampleClass must match GcnV2::Core::SampleClass");
+
+static_assert(uint32_t(BINE_SHADER_SWIZZLE_ZERO) == uint32_t(Core::ComponentSwizzle::Zero) &&
+                  uint32_t(BINE_SHADER_SWIZZLE_ONE) == uint32_t(Core::ComponentSwizzle::One) &&
+                  uint32_t(BINE_SHADER_SWIZZLE_RED) == uint32_t(Core::ComponentSwizzle::Red) &&
+                  uint32_t(BINE_SHADER_SWIZZLE_GREEN) == uint32_t(Core::ComponentSwizzle::Green) &&
+                  uint32_t(BINE_SHADER_SWIZZLE_BLUE) == uint32_t(Core::ComponentSwizzle::Blue) &&
+                  uint32_t(BINE_SHADER_SWIZZLE_ALPHA) == uint32_t(Core::ComponentSwizzle::Alpha),
+              "BineShaderComponentSwizzle must match GcnV2::Core::ComponentSwizzle");
+
+static_assert(
+    uint32_t(BINE_SHADER_SYSVAL_NONE) == uint32_t(Core::SystemValueKind::None) &&
+        uint32_t(BINE_SHADER_SYSVAL_POSITION) == uint32_t(Core::SystemValueKind::Position) &&
+        uint32_t(BINE_SHADER_SYSVAL_FRAG_COORD) == uint32_t(Core::SystemValueKind::FragCoord) &&
+        uint32_t(BINE_SHADER_SYSVAL_FRONT_FACING) == uint32_t(Core::SystemValueKind::FrontFacing) &&
+        uint32_t(BINE_SHADER_SYSVAL_INVOCATION_ID) ==
+            uint32_t(Core::SystemValueKind::InvocationId) &&
+        uint32_t(BINE_SHADER_SYSVAL_VERTEX_ID) == uint32_t(Core::SystemValueKind::VertexId) &&
+        uint32_t(BINE_SHADER_SYSVAL_INSTANCE_ID) == uint32_t(Core::SystemValueKind::InstanceId) &&
+        uint32_t(BINE_SHADER_SYSVAL_PRIMITIVE_ID) == uint32_t(Core::SystemValueKind::PrimitiveId) &&
+        uint32_t(BINE_SHADER_SYSVAL_TESS_COORD) == uint32_t(Core::SystemValueKind::TessCoord) &&
+        uint32_t(BINE_SHADER_SYSVAL_POINT_SIZE) == uint32_t(Core::SystemValueKind::PointSize) &&
+        uint32_t(BINE_SHADER_SYSVAL_LAYER) == uint32_t(Core::SystemValueKind::Layer) &&
+        uint32_t(BINE_SHADER_SYSVAL_VIEWPORT_INDEX) ==
+            uint32_t(Core::SystemValueKind::ViewportIndex) &&
+        uint32_t(BINE_SHADER_SYSVAL_CLIP_DISTANCE) ==
+            uint32_t(Core::SystemValueKind::ClipDistance) &&
+        uint32_t(BINE_SHADER_SYSVAL_CULL_DISTANCE) ==
+            uint32_t(Core::SystemValueKind::CullDistance) &&
+        uint32_t(BINE_SHADER_SYSVAL_SAMPLE_ID) == uint32_t(Core::SystemValueKind::SampleId) &&
+        uint32_t(BINE_SHADER_SYSVAL_SAMPLE_MASK) == uint32_t(Core::SystemValueKind::SampleMask) &&
+        uint32_t(BINE_SHADER_SYSVAL_LOCAL_INVOCATION_ID) ==
+            uint32_t(Core::SystemValueKind::LocalInvocationId) &&
+        uint32_t(BINE_SHADER_SYSVAL_WORKGROUP_ID) == uint32_t(Core::SystemValueKind::WorkgroupId) &&
+        uint32_t(BINE_SHADER_SYSVAL_LOCAL_INVOCATION_INDEX) ==
+            uint32_t(Core::SystemValueKind::LocalInvocationIndex) &&
+        uint32_t(BINE_SHADER_SYSVAL_SUBGROUP_LANE) ==
+            uint32_t(Core::SystemValueKind::SubgroupLane) &&
+        uint32_t(BINE_SHADER_SYSVAL_BASE_VERTEX) == uint32_t(Core::SystemValueKind::BaseVertex) &&
+        uint32_t(BINE_SHADER_SYSVAL_BASE_INSTANCE) ==
+            uint32_t(Core::SystemValueKind::BaseInstance) &&
+        uint32_t(BINE_SHADER_SYSVAL_ANCILLARY) == uint32_t(Core::SystemValueKind::Ancillary),
+    "BineShaderSystemValueKind must match GcnV2::Core::SystemValueKind");
 
 void CopyCString(char* dst, uint32_t cap, std::string_view src) noexcept {
     if (dst == nullptr || cap == 0) {
@@ -71,7 +142,13 @@ void CopyCString(char* dst, uint32_t cap, std::string_view src) noexcept {
 Ir::Type ToIrType(uint32_t t) noexcept {
     switch (t) {
     case BINE_SHADER_TYPE_U1: return Ir::Type::U1;
+    // Scalar 8/16/32-bit unsigned integer types widen to 32-bit registers in the neutral IR,
+    // and 64-bit unsigned integers map to 64-bit register pairs.
+    case BINE_SHADER_TYPE_U8:
+    case BINE_SHADER_TYPE_U16:
+    case BINE_SHADER_TYPE_U32:
     case BINE_SHADER_TYPE_B32: return Ir::Type::B32;
+    case BINE_SHADER_TYPE_U64:
     case BINE_SHADER_TYPE_B64: return Ir::Type::B64;
     case BINE_SHADER_TYPE_F16: return Ir::Type::F16;
     case BINE_SHADER_TYPE_F32: return Ir::Type::F32;
@@ -93,8 +170,16 @@ uint8_t FromIrType(Ir::Type t) noexcept {
 }
 
 uint32_t FromIrOpFlags(uint32_t f) noexcept {
-    uint32_t out = f & ~(static_cast<uint32_t>(Ir::FlagRegionMerge) |
-                         static_cast<uint32_t>(BINE_IR_FLAG_REGION_MERGE));
+    uint32_t out = 0u;
+    if ((f & static_cast<uint32_t>(Ir::FlagSigned)) != 0u) {
+        out |= BINE_IR_FLAG_SIGNED;
+    }
+    if ((f & static_cast<uint32_t>(Ir::FlagHigh)) != 0u) {
+        out |= BINE_IR_FLAG_HIGH;
+    }
+    if ((f & static_cast<uint32_t>(Ir::FlagRoundZero)) != 0u) {
+        out |= BINE_IR_FLAG_ROUND_ZERO;
+    }
     if ((f & static_cast<uint32_t>(Ir::FlagRegionMerge)) != 0u) {
         out |= BINE_IR_FLAG_REGION_MERGE;
     }
@@ -102,8 +187,18 @@ uint32_t FromIrOpFlags(uint32_t f) noexcept {
 }
 
 uint32_t ToIrOpFlags(uint32_t f) noexcept {
-    uint32_t out = f & ~(static_cast<uint32_t>(Ir::FlagRegionMerge) |
-                         static_cast<uint32_t>(BINE_IR_FLAG_REGION_MERGE));
+    // Explicitly map only supported neutral IR flags; strip VOP3-only modifiers (e.g.
+    // BINE_IR_FLAG_ABS0 at bit 3) so they cannot alias Ir::FlagDivergent (1u << 3).
+    uint32_t out = 0u;
+    if ((f & BINE_IR_FLAG_SIGNED) != 0u) {
+        out |= static_cast<uint32_t>(Ir::FlagSigned);
+    }
+    if ((f & BINE_IR_FLAG_HIGH) != 0u) {
+        out |= static_cast<uint32_t>(Ir::FlagHigh);
+    }
+    if ((f & BINE_IR_FLAG_ROUND_ZERO) != 0u) {
+        out |= static_cast<uint32_t>(Ir::FlagRoundZero);
+    }
     if ((f & BINE_IR_FLAG_REGION_MERGE) != 0u) {
         out |= static_cast<uint32_t>(Ir::FlagRegionMerge);
     }
@@ -867,6 +962,16 @@ uint32_t IrAddMem(BineShaderIrHandle ir, const BineShaderMemInfo* mem, const cha
         m.group = idx;
     }
     ir->ptr->mem.push_back(m);
+    if (ir->mem_resource_slots.size() <= idx) {
+        ir->mem_resource_slots.resize(idx + 1u, BINE_SHADER_NO_SLOT);
+        ir->mem_sampler_slots.resize(idx + 1u, BINE_SHADER_NO_SLOT);
+    }
+    ir->mem_resource_slots[idx] =
+        mem->resource_slot_plus1 != 0u ? static_cast<uint32_t>(mem->resource_slot_plus1 - 1u)
+                                      : BINE_SHADER_NO_SLOT;
+    ir->mem_sampler_slots[idx] =
+        mem->sampler_slot_plus1 != 0u ? static_cast<uint32_t>(mem->sampler_slot_plus1 - 1u)
+                                     : BINE_SHADER_NO_SLOT;
     return idx;
 }
 void IrAddUnsupported(BineShaderIrHandle ir, const char* reason) {
@@ -1029,6 +1134,16 @@ int IrGetMem(const BineShaderIrOpaque* ir, uint32_t mem_idx, BineShaderMemInfo* 
         return 0;
     }
     *out_mem = FromIrMemInfo(ir->ptr->mem[mem_idx]);
+    if (mem_idx < ir->mem_resource_slots.size() &&
+        ir->mem_resource_slots[mem_idx] != BINE_SHADER_NO_SLOT &&
+        ir->mem_resource_slots[mem_idx] < 255u) {
+        out_mem->resource_slot_plus1 = static_cast<uint8_t>(ir->mem_resource_slots[mem_idx] + 1u);
+    }
+    if (mem_idx < ir->mem_sampler_slots.size() &&
+        ir->mem_sampler_slots[mem_idx] != BINE_SHADER_NO_SLOT &&
+        ir->mem_sampler_slots[mem_idx] < 255u) {
+        out_mem->sampler_slot_plus1 = static_cast<uint8_t>(ir->mem_sampler_slots[mem_idx] + 1u);
+    }
     return 1;
 }
 const char* IrMemName(const BineShaderIrOpaque* ir, uint16_t name_idx) {
@@ -2507,7 +2622,8 @@ extern "C" int bine_shader_core_compile_with_frontend(
     }
 
     std::vector<BineShaderResourceBinding> bindings(res_count);
-    uint32_t first_sampler_idx = BINE_SHADER_NO_SLOT;
+    uint32_t only_sampler_idx = BINE_SHADER_NO_SLOT;
+    uint32_t sampler_count = 0u;
     for (uint32_t i = 0; i < res_count; ++i) {
         const BineShaderResourceDesc& d = res_descs[i];
         BineShaderResourceBinding& b = bindings[i];
@@ -2515,16 +2631,32 @@ extern "C" int bine_shader_core_compile_with_frontend(
         b.kind = static_cast<uint8_t>(d.kind);
         b.usage_mask = d.usage_mask;
         b.vk_format = d.vk_format;
-        b.dim = static_cast<uint8_t>(d.image_dim);
-        b.sample_class = static_cast<uint8_t>(d.sample_class);
+        b.dim = static_cast<uint8_t>(d.image_dim & BINE_SHADER_RES_DIM_MASK);
+        b.sample_class = static_cast<uint8_t>(d.sample_class & BINE_SHADER_RES_SAMPLE_CLASS_MASK);
+        b.storage_format = static_cast<uint8_t>(
+            (d.image_dim >> BINE_SHADER_RES_STORAGE_FMT_SHIFT) & BINE_SHADER_RES_STORAGE_FMT_MASK);
+        b.arrayed = (d.image_dim & BINE_SHADER_RES_ARRAYED_BIT) != 0u ? 1u : 0u;
+        b.cube_coords = (d.image_dim & BINE_SHADER_RES_CUBE_COORDS_BIT) != 0u ? 1u : 0u;
+        b.is_srgb = (d.image_dim & BINE_SHADER_RES_IS_SRGB_BIT) != 0u ? 1u : 0u;
         for (size_t c = 0; c < 4; ++c) {
             b.comp_swizzle[c] = static_cast<uint8_t>(d.comp_swizzle[c]);
         }
         b.opaque_frontend_key = d.opaque_frontend_key;
-        b.binding = d.slot;
-        b.descriptor_set = 0u;
-        if (d.kind == BINE_SHADER_RESOURCE_SAMPLER && first_sampler_idx == BINE_SHADER_NO_SLOT) {
-            first_sampler_idx = i;
+        b.descriptor_set =
+            (d.image_dim & BINE_SHADER_RES_HAS_SET_BIT) != 0u
+                ? ((d.image_dim >> BINE_SHADER_RES_SET_SHIFT) & BINE_SHADER_RES_SET_MASK)
+                : 0u;
+        b.binding =
+            (d.sample_class & BINE_SHADER_RES_HAS_BINDING_BIT) != 0u
+                ? ((d.sample_class >> BINE_SHADER_RES_BINDING_SHIFT) & BINE_SHADER_RES_BINDING_MASK)
+                : d.slot;
+        if (d.kind == BINE_SHADER_RESOURCE_SAMPLER) {
+            if (sampler_count == 0u) {
+                only_sampler_idx = i;
+            } else {
+                only_sampler_idx = BINE_SHADER_NO_SLOT;
+            }
+            ++sampler_count;
         }
     }
 
@@ -2533,29 +2665,53 @@ extern "C" int bine_shader_core_compile_with_frontend(
     std::vector<uint32_t> node_slots(mem_count, BINE_SHADER_NO_SLOT);
     std::vector<uint32_t> node_sampler_slots(mem_count, BINE_SHADER_NO_SLOT);
     if (core_api->ir_get_mem != nullptr) {
+        const auto find_resource_by_slot = [&](uint32_t target_slot, bool prefer_non_sampler) {
+            uint32_t fallback = BINE_SHADER_NO_SLOT;
+            for (uint32_t r = 0; r < res_count; ++r) {
+                if (bindings[r].slot != target_slot) {
+                    continue;
+                }
+                if (!prefer_non_sampler || bindings[r].kind != BINE_SHADER_RESOURCE_SAMPLER) {
+                    return r;
+                }
+                if (fallback == BINE_SHADER_NO_SLOT) {
+                    fallback = r;
+                }
+            }
+            return fallback;
+        };
+        const auto find_sampler_by_slot = [&](uint32_t target_slot) {
+            uint32_t fallback = BINE_SHADER_NO_SLOT;
+            for (uint32_t r = 0; r < res_count; ++r) {
+                if (bindings[r].slot != target_slot) {
+                    continue;
+                }
+                if (bindings[r].kind == BINE_SHADER_RESOURCE_SAMPLER) {
+                    return r;
+                }
+                if (fallback == BINE_SHADER_NO_SLOT) {
+                    fallback = r;
+                }
+            }
+            return fallback;
+        };
         for (uint32_t i = 0; i < mem_count; ++i) {
             BineShaderMemInfo mem{};
-            if (core_api->ir_get_mem(ir_guard.handle, i, &mem) != 0 &&
-                mem.resource_arg != BINE_SHADER_NO_ARG && res_count > 0u) {
-                uint32_t matched = BINE_SHADER_NO_SLOT;
-                if (res_count == 1u) {
-                    matched = 0u;
-                } else {
-                    for (uint32_t r = 0; r < res_count; ++r) {
-                        if (bindings[r].slot == i || bindings[r].slot == mem.resource_arg) {
-                            matched = r;
-                            break;
-                        }
-                    }
-                    if (matched == BINE_SHADER_NO_SLOT) {
-                        matched = 0u;
-                    }
-                }
-                node_slots[i] = matched;
-                if (mem.sampler_arg != BINE_SHADER_NO_ARG &&
-                    first_sampler_idx != BINE_SHADER_NO_SLOT) {
-                    node_sampler_slots[i] = first_sampler_idx;
-                }
+            if (core_api->ir_get_mem(ir_guard.handle, i, &mem) == 0 || res_count == 0u) {
+                continue;
+            }
+            if (mem.resource_slot_plus1 != 0u) {
+                const uint32_t target_slot = static_cast<uint32_t>(mem.resource_slot_plus1 - 1u);
+                const bool prefer_non_sampler = mem.space == BINE_IR_MEM_SPACE_IMAGE;
+                node_slots[i] = find_resource_by_slot(target_slot, prefer_non_sampler);
+            } else if (mem.resource_arg != BINE_SHADER_NO_ARG && res_count == 1u) {
+                node_slots[i] = 0u;
+            }
+            if (mem.sampler_slot_plus1 != 0u) {
+                const uint32_t target_slot = static_cast<uint32_t>(mem.sampler_slot_plus1 - 1u);
+                node_sampler_slots[i] = find_sampler_by_slot(target_slot);
+            } else if (mem.sampler_arg != BINE_SHADER_NO_ARG && sampler_count == 1u) {
+                node_sampler_slots[i] = only_sampler_idx;
             }
         }
     }
