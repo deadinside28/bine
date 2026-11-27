@@ -5,11 +5,17 @@
 // EXEC masking) without including or calling anything from `v2/decode/`.
 #include <bit>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "bine/shader_frontend_abi.h"
+
+namespace SynthMinimal {
+using std::memset;
+#include "../examples/shader_frontend_minimal/shader_frontend_minimal.c"
+} // namespace SynthMinimal
 #include "shader/core/resource_binding_desc.h"
 #include "shader/core/shader_interfaces.h"
 #include "shader/core/stage_interface_desc.h"
@@ -451,8 +457,15 @@ void ValidateSpirv(std::span<const u32> words, std::string_view label) {
             }
             msg += text;
         });
-    Expect(tools.Validate(words.data(), words.size()),
-           std::string(label) + ": spirv-val failed: " + msg);
+    const bool valid = tools.Validate(words.data(), words.size());
+    if (!valid && msg.empty()) {
+        std::string disasm;
+        if (tools.Disassemble(words.data(), words.size(), &disasm)) {
+            std::printf("=== %.*s SPIR-V ===\n%s\n", int(label.size()), label.data(),
+                        disasm.c_str());
+        }
+    }
+    Expect(valid, std::string(label) + ": spirv-val failed: " + msg);
 #endif
 }
 
@@ -803,6 +816,305 @@ void TestSyntheticNonGcnFrontendWithCompileAbi() {
     }
 }
 
+void TestShaderCAbiTypesFlagsAndMinimalExample() {
+    const BineShaderCoreApi* api = bine_shader_core_get_api();
+    Expect(api != nullptr, "bine_shader_core_get_api non-null");
+
+    // 1. Verify ToIrType maps U8/U16/U32 -> B32 and U64 -> B64, and ToIrOpFlags strips ABS0.
+    {
+        BineShaderRegisterModel reg_model{};
+        bine_shader_register_model_init(&reg_model);
+        reg_model.native_wave_size = 32u;
+        reg_model.exec_var = BINE_SHADER_FRONTEND_INVALID_VAR;
+        reg_model.cond_var = BINE_SHADER_FRONTEND_INVALID_VAR;
+        reg_model.carry_var = BINE_SHADER_FRONTEND_INVALID_VAR;
+        reg_model.aux_var = BINE_SHADER_FRONTEND_INVALID_VAR;
+        reg_model.bank_count = 1u;
+        reg_model.banks[0].id = 0u;
+        reg_model.banks[0].is_uniform = 1u;
+        reg_model.banks[0].count = 8u;
+        reg_model.banks[0].base_var = 0u;
+        reg_model.banks[0].value_type = BINE_SHADER_TYPE_U32;
+        reg_model.banks[0].name_prefix = "u";
+        reg_model.total_vars = 8u;
+
+        BineShaderCfgHandle cfg = api->cfg_create();
+        BineShaderIrHandle ir = api->ir_create(&reg_model);
+        Expect(cfg != nullptr && ir != nullptr, "cfg/ir create");
+
+        BineCfgFlowInst flow{};
+        flow.length = 4u;
+        flow.kind = BINE_CFG_FLOW_END_PROGRAM;
+        flow.branch_cond = BINE_CFG_BRANCH_END;
+        flow.exec_op = BINE_CFG_EXEC_NONE;
+        char err[128]{};
+        uint32_t err_pc = 0u;
+        Expect(api->cfg_build(cfg, &flow, 1u, err, sizeof(err), &err_pc) != 0, "cfg_build");
+        Expect(api->cfg_compute_dominators(cfg, err, sizeof(err)) != 0, "cfg_compute_dominators");
+        Expect(api->cfg_find_loops(cfg, err, sizeof(err)) != 0, "cfg_find_loops");
+        Expect(api->cfg_structure(cfg, err, sizeof(err)) != 0, "cfg_structure");
+        uint32_t blocks[1]{};
+        Expect(api->ir_prepare_blocks(ir, cfg, blocks, 1u, err, sizeof(err)) != 0,
+               "ir_prepare_blocks");
+
+        const uint32_t v_u8 = api->ir_add_value(ir, BINE_SHADER_TYPE_U8, 0u, BINE_IR_VALUE_ENTRY, 0u, 0u);
+        const uint32_t v_u16 = api->ir_add_value(ir, BINE_SHADER_TYPE_U16, 0u, BINE_IR_VALUE_ENTRY, 1u, 0u);
+        const uint32_t v_u32 = api->ir_add_value(ir, BINE_SHADER_TYPE_U32, 0u, BINE_IR_VALUE_ENTRY, 2u, 0u);
+        const uint32_t v_u64 = api->ir_add_value(ir, BINE_SHADER_TYPE_U64, 0u, BINE_IR_VALUE_ENTRY, 4u, 0u);
+
+        auto check_val_type = [&](uint32_t val, uint8_t expected, const char* label) {
+            BineShaderValueInfo info{};
+            Expect(api->ir_get_value(ir, val, &info) != 0, label);
+            Expect(info.type == expected, label);
+        };
+        check_val_type(v_u8, BINE_SHADER_TYPE_B32, "U8 widens to B32");
+        check_val_type(v_u16, BINE_SHADER_TYPE_B32, "U16 widens to B32");
+        check_val_type(v_u32, BINE_SHADER_TYPE_B32, "U32 maps to B32");
+        check_val_type(v_u64, BINE_SHADER_TYPE_B64, "U64 maps to B64");
+
+        // BINE_IR_FLAG_ABS0 (1<<3) must NOT become Ir::FlagDivergent (1<<3);
+        // supported flags (SIGNED, HIGH, ROUND_ZERO, REGION_MERGE) must survive.
+        const uint32_t args[2]{v_u32, v_u32};
+        const uint32_t in_flags = BINE_IR_FLAG_SIGNED | BINE_IR_FLAG_HIGH |
+                                  BINE_IR_FLAG_ROUND_ZERO | BINE_IR_FLAG_ABS0 |
+                                  BINE_IR_FLAG_CLAMP | BINE_IR_FLAG_REGION_MERGE;
+        api->ir_add_inst(ir, 0u, BINE_IR_OP_IADD, BINE_SHADER_TYPE_U32, 0u, args, 2u, 0u,
+                         in_flags, 0u);
+        BineShaderInstInfo inst_info{};
+        Expect(api->ir_get_inst(ir, 0u, 0u, &inst_info) != 0, "ir_get_inst");
+        Expect((inst_info.flags & BINE_IR_FLAG_ABS0) == 0u, "ABS0 stripped and not FlagDivergent");
+        Expect((inst_info.flags & BINE_IR_FLAG_CLAMP) == 0u, "CLAMP stripped");
+        Expect(inst_info.flags == (BINE_IR_FLAG_SIGNED | BINE_IR_FLAG_HIGH |
+                                   BINE_IR_FLAG_ROUND_ZERO | BINE_IR_FLAG_REGION_MERGE),
+               "supported flags preserved");
+
+        api->ir_destroy(ir);
+        api->cfg_destroy(cfg);
+    }
+
+    // 2. Compile examples/shader_frontend_minimal/shader_frontend_minimal.c end-to-end.
+    {
+        const BineShaderFrontendVtable* vt = SynthMinimal::BineShaderFrontendGetVtable();
+        Expect(vt != nullptr && vt->describe_stage != nullptr && vt->translate_to_ir != nullptr,
+               "shader_frontend_minimal vtable");
+
+        const uint8_t synth_code[16] = {
+            0x00u, 0x00u, 0x01u, 0x01u, // FSIN r1, r0
+            0x00u, 0x01u, 0x02u, 0x02u, // FCOS r2, r1
+            0x00u, 0x02u, 0x03u, 0x03u, // ATOMIC_ADD r3, r2, slot0
+            0x00u, 0x00u, 0x00u, 0x04u  // END
+        };
+
+        BineShaderStageDesc stage_desc{};
+        bine_shader_stage_desc_init(&stage_desc);
+        Expect(vt->describe_stage(synth_code, sizeof(synth_code), BINE_SHADER_STAGE_COMPUTE,
+                                  &stage_desc) != 0,
+               "minimal describe_stage");
+
+        BineShaderStageInterface stage_iface{};
+        bine_shader_stage_interface_init(&stage_iface);
+        stage_iface.stage = stage_desc.stage;
+        stage_iface.subgroup_size = stage_desc.wave_size;
+        stage_iface.local_size[0] = stage_desc.workgroup_size[0];
+        stage_iface.local_size[1] = stage_desc.workgroup_size[1];
+        stage_iface.local_size[2] = stage_desc.workgroup_size[2];
+
+        BineSpirvEmitOptions emit_opts{};
+        emit_opts.struct_size = uint32_t(sizeof(emit_opts));
+        emit_opts.abi_version = BINE_SHADER_FRONTEND_ABI_VERSION;
+        emit_opts.subgroup_size = stage_desc.wave_size;
+
+        std::vector<u32> words;
+        auto sink = [](void* ctx, const uint32_t* w, uint32_t count) {
+            auto* out = static_cast<std::vector<u32>*>(ctx);
+            out->assign(w, w + count);
+        };
+        char reason[128]{};
+        char detail[256]{};
+        const int ok = bine_shader_core_compile_with_frontend(
+            api, vt, synth_code, sizeof(synth_code), BINE_SHADER_STAGE_COMPUTE, &stage_iface,
+            &emit_opts, sink, &words, reason, sizeof(reason), detail, sizeof(detail));
+        Expect(ok != 0, std::string("shader_frontend_minimal compile failed: ") + reason + " " +
+                              detail);
+        if (ok != 0) {
+            ValidateSpirv(words, "ShaderFrontendMinimal");
+        }
+    }
+
+    // 3. Compile a shader with 2 different images and 2 different samplers + explicit bindings.
+    {
+        auto get_reg_model = [](uint32_t, BineShaderRegisterModel* out_model) -> int {
+            bine_shader_register_model_init(out_model);
+            out_model->native_wave_size = 32u;
+            out_model->exec_var = BINE_SHADER_FRONTEND_INVALID_VAR;
+            out_model->cond_var = BINE_SHADER_FRONTEND_INVALID_VAR;
+            out_model->carry_var = BINE_SHADER_FRONTEND_INVALID_VAR;
+            out_model->aux_var = BINE_SHADER_FRONTEND_INVALID_VAR;
+            out_model->bank_count = 2u;
+            out_model->banks[0].id = 0u;
+            out_model->banks[0].is_uniform = 1u;
+            out_model->banks[0].count = 16u;
+            out_model->banks[0].base_var = 0u;
+            out_model->banks[0].value_type = BINE_SHADER_TYPE_B32;
+            out_model->banks[0].name_prefix = "u";
+            out_model->banks[1].id = 1u;
+            out_model->banks[1].is_uniform = 0u;
+            out_model->banks[1].count = 16u;
+            out_model->banks[1].base_var = 16u;
+            out_model->banks[1].value_type = BINE_SHADER_TYPE_F32;
+            out_model->banks[1].name_prefix = "v";
+            out_model->total_vars = 32u;
+            return 1;
+        };
+
+        auto translate_to_ir = [](const void*, uint64_t, uint32_t, void* builder_ctx,
+                                  BineShaderResourceDesc* out_resources, uint32_t max_resources,
+                                  uint32_t* out_resource_count) -> int {
+            auto* ctx = static_cast<BineShaderFrontendBuildContext*>(builder_ctx);
+            BineCfgFlowInst flow{};
+            flow.length = 4u;
+            flow.kind = BINE_CFG_FLOW_END_PROGRAM;
+            flow.branch_cond = BINE_CFG_BRANCH_END;
+            flow.exec_op = BINE_CFG_EXEC_NONE;
+            char err[128]{};
+            uint32_t err_pc = 0u;
+            if (ctx->api->cfg_build(ctx->cfg, &flow, 1u, err, sizeof(err), &err_pc) == 0 ||
+                ctx->api->cfg_compute_dominators(ctx->cfg, err, sizeof(err)) == 0 ||
+                ctx->api->cfg_find_loops(ctx->cfg, err, sizeof(err)) == 0 ||
+                ctx->api->cfg_structure(ctx->cfg, err, sizeof(err)) == 0) {
+                return 0;
+            }
+            uint32_t blocks[1]{};
+            if (ctx->api->ir_prepare_blocks(ctx->ir, ctx->cfg, blocks, 1u, err, sizeof(err)) == 0) {
+                return 0;
+            }
+
+            const uint32_t uv_x = ctx->api->ir_add_value(ctx->ir, BINE_SHADER_TYPE_F32, 0u,
+                                                         BINE_IR_VALUE_ENTRY, 16u, 0u);
+            const uint32_t uv_y = ctx->api->ir_add_value(ctx->ir, BINE_SHADER_TYPE_F32, 0u,
+                                                         BINE_IR_VALUE_ENTRY, 17u, 0u);
+            const uint32_t args[2]{uv_x, uv_y};
+
+            auto emit_sample = [&](uint32_t img_slot, uint32_t smp_slot, uint32_t pc) {
+                BineShaderMemInfo mem{};
+                mem.kind = BINE_IR_MEM_IMAGE_SAMPLE;
+                mem.space = BINE_IR_MEM_SPACE_IMAGE;
+                mem.access = BINE_IR_MEM_ACCESS_READ;
+                mem.words = 1u;
+                mem.address_arg = 0u;
+                mem.address_words = 2u;
+                mem.exec_arg = BINE_SHADER_NO_ARG;
+                mem.index_arg = BINE_SHADER_NO_ARG;
+                mem.offset_arg = BINE_SHADER_NO_ARG;
+                mem.soffset_arg = BINE_SHADER_NO_ARG;
+                mem.resource_arg = BINE_SHADER_NO_ARG;
+                mem.sampler_arg = BINE_SHADER_NO_ARG;
+                mem.data_arg = BINE_SHADER_NO_ARG;
+                mem.dmask = 0x1u;
+                mem.image_mods = BINE_IR_IMAGE_MOD_LEVEL0;
+                mem.group = BINE_SHADER_NO_BLOCK;
+                mem.resource_slot_plus1 = static_cast<uint8_t>(img_slot + 1u);
+                mem.sampler_slot_plus1 = static_cast<uint8_t>(smp_slot + 1u);
+                const uint32_t mem_idx = ctx->api->ir_add_mem(ctx->ir, &mem, "sample_2d");
+                return ctx->api->ir_add_inst(ctx->ir, 0u, BINE_IR_OP_IMAGE_SAMPLE,
+                                             BINE_SHADER_TYPE_B32, 0u, args, 2u, mem_idx, 0u, pc);
+            };
+
+            const uint32_t s0 = emit_sample(0u, 2u, 0u);
+            const uint32_t s1 = emit_sample(1u, 3u, 4u);
+            const uint32_t add_args[2]{s0, s1};
+            ctx->api->ir_add_inst(ctx->ir, 0u, BINE_IR_OP_IADD, BINE_SHADER_TYPE_B32, 0u,
+                                  add_args, 2u, 0u, 0u, 8u);
+
+            if (out_resources != nullptr && max_resources >= 4u && out_resource_count != nullptr) {
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    bine_shader_resource_desc_init(&out_resources[i]);
+                    out_resources[i].slot = i;
+                    out_resources[i].image_dim = BINE_SHADER_IMAGE_DIM_2D;
+                    out_resources[i].sample_class = BINE_SHADER_SAMPLE_CLASS_FLOAT;
+                    out_resources[i].comp_swizzle[0] = BINE_SHADER_SWIZZLE_RED;
+                    out_resources[i].comp_swizzle[1] = BINE_SHADER_SWIZZLE_GREEN;
+                    out_resources[i].comp_swizzle[2] = BINE_SHADER_SWIZZLE_BLUE;
+                    out_resources[i].comp_swizzle[3] = BINE_SHADER_SWIZZLE_ALPHA;
+                }
+                out_resources[0].kind = BINE_SHADER_RESOURCE_SAMPLED_IMAGE;
+                out_resources[0].usage_mask = BINE_SHADER_USAGE_SAMPLE;
+                bine_shader_resource_desc_set_binding(&out_resources[0], 1u, 10u);
+
+                out_resources[1].kind = BINE_SHADER_RESOURCE_SAMPLED_IMAGE;
+                out_resources[1].usage_mask = BINE_SHADER_USAGE_SAMPLE;
+                bine_shader_resource_desc_set_binding(&out_resources[1], 1u, 11u);
+
+                out_resources[2].kind = BINE_SHADER_RESOURCE_SAMPLER;
+                out_resources[2].usage_mask = BINE_SHADER_USAGE_SAMPLE;
+                bine_shader_resource_desc_set_binding(&out_resources[2], 1u, 12u);
+
+                out_resources[3].kind = BINE_SHADER_RESOURCE_SAMPLER;
+                out_resources[3].usage_mask = BINE_SHADER_USAGE_SAMPLE;
+                bine_shader_resource_desc_set_binding(&out_resources[3], 1u, 13u);
+
+                *out_resource_count = 4u;
+            }
+            return 1;
+        };
+
+        BineShaderFrontendVtable vt{};
+        bine_shader_frontend_vtable_init(&vt);
+        vt.frontend_name = "multi-sampler-test";
+        vt.get_register_model = get_reg_model;
+        vt.translate_to_ir = translate_to_ir;
+
+        BineShaderStageInterface stage_iface{};
+        bine_shader_stage_interface_init(&stage_iface);
+        stage_iface.stage = BINE_SHADER_STAGE_COMPUTE;
+        stage_iface.subgroup_size = 32u;
+        stage_iface.local_size[0] = 32u;
+        stage_iface.local_size[1] = 1u;
+        stage_iface.local_size[2] = 1u;
+
+        BineSpirvEmitOptions emit_opts{};
+        emit_opts.struct_size = uint32_t(sizeof(emit_opts));
+        emit_opts.abi_version = BINE_SHADER_FRONTEND_ABI_VERSION;
+        emit_opts.subgroup_size = 32u;
+
+        std::vector<u32> words;
+        auto sink = [](void* ctx, const uint32_t* w, uint32_t count) {
+            auto* out = static_cast<std::vector<u32>*>(ctx);
+            out->assign(w, w + count);
+        };
+        const uint32_t dummy_code[2]{0u, 0u};
+        char reason[128]{};
+        char detail[256]{};
+        const int ok = bine_shader_core_compile_with_frontend(
+            api, &vt, dummy_code, sizeof(dummy_code), BINE_SHADER_STAGE_COMPUTE, &stage_iface,
+            &emit_opts, sink, &words, reason, sizeof(reason), detail, sizeof(detail));
+        Expect(ok != 0, std::string("Multi-sampler compile failed: ") + reason + " " + detail);
+        if (ok != 0) {
+            ValidateSpirv(words, "MultiSamplerFrontend");
+            auto has_binding = [&](uint32_t binding_val) {
+                for (size_t idx = 5u; idx + 3u < words.size();) {
+                    const uint32_t op_word = words[idx];
+                    const uint32_t wc = op_word >> 16u;
+                    const uint32_t op = op_word & 0xFFFFu;
+                    if (wc == 0u) {
+                        break;
+                    }
+                    if (op == 71u && wc == 4u && words[idx + 2u] == 33u &&
+                        words[idx + 3u] == binding_val) {
+                        return true;
+                    }
+                    idx += wc;
+                }
+                return false;
+            };
+            Expect(has_binding(10u), "image 0 binding 10 present");
+            Expect(has_binding(11u), "image 1 binding 11 present");
+            Expect(has_binding(12u), "sampler 0 binding 12 present");
+            Expect(has_binding(13u), "sampler 1 binding 13 present");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -810,6 +1122,7 @@ int main() {
     TestNeutralCfgAndSsaPipeline();
     TestNeutralSpirvEmissionAndValidation();
     TestSyntheticNonGcnFrontendWithCompileAbi();
+    TestShaderCAbiTypesFlagsAndMinimalExample();
     if (failures != 0) {
         std::printf("shader-core-neutral-test: %d failure(s)\n", failures);
         return 1;
