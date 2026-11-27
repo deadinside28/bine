@@ -73,7 +73,7 @@ Ir::Type ToIrType(uint32_t t) noexcept {
     case BINE_SHADER_TYPE_U1: return Ir::Type::U1;
     case BINE_SHADER_TYPE_B32: return Ir::Type::B32;
     case BINE_SHADER_TYPE_B64: return Ir::Type::B64;
-    case BINE_SHADER_FRONTEND_F16: return Ir::Type::F16;
+    case BINE_SHADER_TYPE_F16: return Ir::Type::F16;
     case BINE_SHADER_TYPE_F32: return Ir::Type::F32;
     case BINE_SHADER_TYPE_F64: return Ir::Type::F64;
     default: return Ir::Type::Undefined;
@@ -85,7 +85,7 @@ uint8_t FromIrType(Ir::Type t) noexcept {
     case Ir::Type::U1: return BINE_SHADER_TYPE_U1;
     case Ir::Type::B32: return BINE_SHADER_TYPE_B32;
     case Ir::Type::B64: return BINE_SHADER_TYPE_B64;
-    case Ir::Type::F16: return BINE_SHADER_FRONTEND_F16;
+    case Ir::Type::F16: return BINE_SHADER_TYPE_F16;
     case Ir::Type::F32: return BINE_SHADER_TYPE_F32;
     case Ir::Type::F64: return BINE_SHADER_TYPE_F64;
     default: return BINE_SHADER_TYPE_UNDEFINED;
@@ -156,6 +156,9 @@ BineShaderMemInfo FromIrMemInfo(const Ir::MemInfo& m) noexcept {
     out.dfmt = m.dfmt;
     out.nfmt = m.nfmt;
     out.dmask = m.dmask;
+    out.atomic_op = static_cast<uint8_t>(m.atomic_op);
+    out.image_query_op = static_cast<uint8_t>(m.image_query_op);
+    out.return_old = m.return_old ? 1u : 0u;
     out.name = m.name;
     out.group = m.group;
     out.flags = m.flags;
@@ -197,6 +200,9 @@ Ir::MemInfo ToIrMemInfo(const BineShaderMemInfo& m) noexcept {
     out.dfmt = m.dfmt;
     out.nfmt = m.nfmt;
     out.dmask = m.dmask;
+    out.atomic_op = static_cast<Ir::AtomicOp>(m.atomic_op);
+    out.image_query_op = static_cast<Ir::ImageQueryOp>(m.image_query_op);
+    out.return_old = m.return_old != 0;
     out.name = m.name;
     out.group = m.group;
     out.flags = m.flags;
@@ -2416,6 +2422,150 @@ const BineShaderCoreApi kShaderCoreApi{
 
 extern "C" const BineShaderCoreApi* bine_shader_core_get_api(void) {
     return &kShaderCoreApi;
+}
+
+extern "C" int bine_shader_core_compile_with_frontend(
+    const BineShaderCoreApi* core_api, const BineShaderFrontendVtable* frontend,
+    const void* code_bytes, uint64_t code_size, uint32_t stage_hint,
+    const BineShaderStageInterface* stage_iface, const BineSpirvEmitOptions* options,
+    BineSpvWordsSinkFn spirv_sink, void* spirv_ctx, char* err_reason, uint32_t err_reason_cap,
+    char* err_detail, uint32_t err_detail_cap) {
+    if (core_api == nullptr) {
+        core_api = &kShaderCoreApi;
+    }
+    if (frontend == nullptr || stage_iface == nullptr ||
+        frontend->get_register_model == nullptr || frontend->translate_to_ir == nullptr ||
+        core_api->cfg_create == nullptr || core_api->cfg_destroy == nullptr ||
+        core_api->ir_create == nullptr || core_api->ir_destroy == nullptr ||
+        core_api->spv_emit == nullptr) {
+        CopyCString(err_reason, err_reason_cap, "invalid_args");
+        return 0;
+    }
+    if (frontend->struct_size != 0 &&
+        frontend->struct_size < sizeof(BineShaderFrontendVtable)) {
+        CopyCString(err_reason, err_reason_cap, "frontend_abi_mismatch");
+        return 0;
+    }
+    if (frontend->abi_version != 0 &&
+        frontend->abi_version != BINE_SHADER_FRONTEND_ABI_VERSION) {
+        CopyCString(err_reason, err_reason_cap, "frontend_abi_version");
+        return 0;
+    }
+
+    BineShaderRegisterModel reg_model{};
+    bine_shader_register_model_init(&reg_model);
+    const uint32_t wave_size = stage_iface->subgroup_size != 0 ? stage_iface->subgroup_size : 64u;
+    if (frontend->get_register_model(wave_size, &reg_model) == 0) {
+        CopyCString(err_reason, err_reason_cap, "register_model");
+        return 0;
+    }
+
+    struct CfgGuard {
+        const BineShaderCoreApi* api;
+        BineShaderCfgHandle handle;
+        ~CfgGuard() {
+            if (handle != nullptr && api->cfg_destroy != nullptr) {
+                api->cfg_destroy(handle);
+            }
+        }
+    } cfg_guard{core_api, core_api->cfg_create()};
+
+    struct IrGuard {
+        const BineShaderCoreApi* api;
+        BineShaderIrHandle handle;
+        ~IrGuard() {
+            if (handle != nullptr && api->ir_destroy != nullptr) {
+                api->ir_destroy(handle);
+            }
+        }
+    } ir_guard{core_api, core_api->ir_create(&reg_model)};
+
+    if (cfg_guard.handle == nullptr || ir_guard.handle == nullptr) {
+        CopyCString(err_reason, err_reason_cap, "alloc_failed");
+        return 0;
+    }
+
+    BineShaderStageInterface local_iface = *stage_iface;
+    BineShaderFrontendBuildContext build_ctx{};
+    bine_shader_frontend_build_context_init(&build_ctx);
+    build_ctx.api = core_api;
+    build_ctx.cfg = cfg_guard.handle;
+    build_ctx.ir = ir_guard.handle;
+    build_ctx.reg_model = &reg_model;
+    build_ctx.stage_iface = &local_iface;
+
+    constexpr uint32_t kMaxResources = 128u;
+    std::vector<BineShaderResourceDesc> res_descs(kMaxResources);
+    uint32_t res_count = 0u;
+    if (frontend->translate_to_ir(code_bytes, code_size, stage_hint, &build_ctx, res_descs.data(),
+                                  kMaxResources, &res_count) == 0) {
+        CopyCString(err_reason, err_reason_cap, "translate_to_ir");
+        return 0;
+    }
+    if (res_count > kMaxResources) {
+        res_count = kMaxResources;
+    }
+
+    std::vector<BineShaderResourceBinding> bindings(res_count);
+    uint32_t first_sampler_idx = BINE_SHADER_NO_SLOT;
+    for (uint32_t i = 0; i < res_count; ++i) {
+        const BineShaderResourceDesc& d = res_descs[i];
+        BineShaderResourceBinding& b = bindings[i];
+        b.slot = d.slot;
+        b.kind = static_cast<uint8_t>(d.kind);
+        b.usage_mask = d.usage_mask;
+        b.vk_format = d.vk_format;
+        b.dim = static_cast<uint8_t>(d.image_dim);
+        b.sample_class = static_cast<uint8_t>(d.sample_class);
+        for (size_t c = 0; c < 4; ++c) {
+            b.comp_swizzle[c] = static_cast<uint8_t>(d.comp_swizzle[c]);
+        }
+        b.opaque_frontend_key = d.opaque_frontend_key;
+        b.binding = d.slot;
+        b.descriptor_set = 0u;
+        if (d.kind == BINE_SHADER_RESOURCE_SAMPLER && first_sampler_idx == BINE_SHADER_NO_SLOT) {
+            first_sampler_idx = i;
+        }
+    }
+
+    const uint32_t mem_count =
+        core_api->ir_mem_count != nullptr ? core_api->ir_mem_count(ir_guard.handle) : 0u;
+    std::vector<uint32_t> node_slots(mem_count, BINE_SHADER_NO_SLOT);
+    std::vector<uint32_t> node_sampler_slots(mem_count, BINE_SHADER_NO_SLOT);
+    if (core_api->ir_get_mem != nullptr) {
+        for (uint32_t i = 0; i < mem_count; ++i) {
+            BineShaderMemInfo mem{};
+            if (core_api->ir_get_mem(ir_guard.handle, i, &mem) != 0 &&
+                mem.resource_arg != BINE_SHADER_NO_ARG && res_count > 0u) {
+                uint32_t matched = BINE_SHADER_NO_SLOT;
+                if (res_count == 1u) {
+                    matched = 0u;
+                } else {
+                    for (uint32_t r = 0; r < res_count; ++r) {
+                        if (bindings[r].slot == i || bindings[r].slot == mem.resource_arg) {
+                            matched = r;
+                            break;
+                        }
+                    }
+                    if (matched == BINE_SHADER_NO_SLOT) {
+                        matched = 0u;
+                    }
+                }
+                node_slots[i] = matched;
+                if (mem.sampler_arg != BINE_SHADER_NO_ARG &&
+                    first_sampler_idx != BINE_SHADER_NO_SLOT) {
+                    node_sampler_slots[i] = first_sampler_idx;
+                }
+            }
+        }
+    }
+
+    return core_api->spv_emit(
+        ir_guard.handle, cfg_guard.handle, bindings.empty() ? nullptr : bindings.data(), res_count,
+        node_slots.empty() ? nullptr : node_slots.data(), mem_count,
+        node_sampler_slots.empty() ? nullptr : node_sampler_slots.data(), mem_count, &local_iface,
+        options, spirv_sink, spirv_ctx, err_reason, err_reason_cap, err_detail, err_detail_cap,
+        nullptr);
 }
 
 namespace GcnV2::CoreAbi {

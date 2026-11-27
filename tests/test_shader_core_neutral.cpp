@@ -3,11 +3,13 @@
 // Platform-neutral test for the v2 translator core (`v2/cfg/` + `v2/ir/`): constructs a synthetic
 // 32-lane non-GCN RegisterModel and neutral Cfg::FlowInst program (if/else + natural loop +
 // EXEC masking) without including or calling anything from `v2/decode/`.
+#include <bit>
 #include <cstdio>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "bine/shader_frontend_abi.h"
 #include "shader/core/resource_binding_desc.h"
 #include "shader/core/shader_interfaces.h"
 #include "shader/core/stage_interface_desc.h"
@@ -632,12 +634,182 @@ void TestNeutralSpirvEmissionAndValidation() {
     }
 }
 
+void TestSyntheticNonGcnFrontendWithCompileAbi() {
+    // 1. Verify neutral IR interpreter treats FSin/FCos as radians.
+    {
+        Ir::Program ir{&kWave32Model};
+        Ir::Block blk{};
+        blk.cfg_block = 0;
+        blk.order = 0;
+        const u32 half_pi = ir.AddInst(blk, Ir::Op::Const, Ir::Type::F32, true, {},
+                                       std::bit_cast<u32>(1.57079637f));
+        const u32 pi =
+            ir.AddInst(blk, Ir::Op::Const, Ir::Type::F32, true, {}, std::bit_cast<u32>(3.14159274f));
+        const u32 s = ir.AddInst(blk, Ir::Op::FSin, Ir::Type::F32, true, {half_pi});
+        const u32 c = ir.AddInst(blk, Ir::Op::FCos, Ir::Type::F32, true, {pi});
+        ir.blocks.push_back(std::move(blk));
+        Ir::Interpreter interp{ir};
+        Ir::MachineState state{};
+        std::string err;
+        const bool interp_ok = interp.RunBlock(0u, state, &err);
+        Expect(interp_ok, "Neutral FSin/FCos interpreter ok: " + err);
+        if (interp_ok) {
+            const float sin_res = std::bit_cast<float>(u32(interp.Value(s).lanes[0]));
+            const float cos_res = std::bit_cast<float>(u32(interp.Value(c).lanes[0]));
+            Expect(sin_res > 0.999f && sin_res < 1.001f, "Neutral FSin(pi/2) == 1.0");
+            Expect(cos_res < -0.999f && cos_res > -1.001f, "Neutral FCos(pi) == -1.0");
+        }
+    }
+
+    // 2. Minimal synthetic non-GCN frontend driven via BineShaderFrontendVtable and
+    //    bine_shader_core_compile_with_frontend: no EXEC, no GCN mnemonics, radian FSin/FCos,
+    //    and explicit BINE_SHADER_ATOMIC_ADD.
+    auto get_reg_model = [](uint32_t wave_size, BineShaderRegisterModel* out_model) -> int {
+        if (out_model == nullptr) {
+            return 0;
+        }
+        bine_shader_register_model_init(out_model);
+        out_model->native_wave_size = wave_size != 0u ? wave_size : 32u;
+        out_model->bank_count = 2u;
+        out_model->banks[0].id = 0;
+        out_model->banks[0].is_uniform = 1;
+        out_model->banks[0].count = 8;
+        out_model->banks[0].base_var = 0;
+        out_model->banks[0].value_type = BINE_SHADER_TYPE_B32;
+        out_model->banks[0].name_prefix = "u";
+        out_model->banks[1].id = 1;
+        out_model->banks[1].is_uniform = 0;
+        out_model->banks[1].count = 16;
+        out_model->banks[1].base_var = 8;
+        out_model->banks[1].value_type = BINE_SHADER_TYPE_B32;
+        out_model->banks[1].name_prefix = "v";
+        out_model->total_vars = 24u;
+        return 1;
+    };
+
+    auto translate_to_ir = [](const void* /*code_bytes*/, uint64_t /*code_size*/,
+                              uint32_t /*stage_hint*/, void* core_ir_builder,
+                              BineShaderResourceDesc* out_resources, uint32_t max_resources,
+                              uint32_t* out_resource_count) -> int {
+        auto* ctx = static_cast<BineShaderFrontendBuildContext*>(core_ir_builder);
+        if (ctx == nullptr || ctx->api == nullptr || ctx->cfg == nullptr || ctx->ir == nullptr) {
+            return 0;
+        }
+        BineCfgFlowInst flow[2]{};
+        flow[0].length = 4u;
+        flow[0].kind = BINE_CFG_FLOW_NORMAL;
+        flow[1].length = 4u;
+        flow[1].kind = BINE_CFG_FLOW_END_PROGRAM;
+
+        char err[128]{};
+        if (ctx->api->cfg_build(ctx->cfg, flow, 2u, err, sizeof(err), nullptr) == 0 ||
+            ctx->api->cfg_compute_dominators(ctx->cfg, err, sizeof(err)) == 0 ||
+            ctx->api->cfg_find_loops(ctx->cfg, err, sizeof(err)) == 0 ||
+            ctx->api->cfg_structure(ctx->cfg, err, sizeof(err)) == 0) {
+            return 0;
+        }
+        uint32_t cfg_blocks[4]{};
+        if (ctx->api->ir_prepare_blocks(ctx->ir, ctx->cfg, cfg_blocks, 4u, err, sizeof(err)) == 0) {
+            return 0;
+        }
+        const uint32_t angle = ctx->api->ir_add_inst(
+            ctx->ir, 0u, BINE_IR_OP_CONST, BINE_SHADER_TYPE_F32, 1u, nullptr, 0u,
+            std::bit_cast<uint32_t>(1.57079637f), 0u, 0u);
+        const uint32_t sin_v = ctx->api->ir_add_inst(
+            ctx->ir, 0u, BINE_IR_OP_FSIN, BINE_SHADER_TYPE_F32, 1u, &angle, 1u, 0u, 0u, 0u);
+        const uint32_t cos_v = ctx->api->ir_add_inst(
+            ctx->ir, 0u, BINE_IR_OP_FCOS, BINE_SHADER_TYPE_F32, 1u, &angle, 1u, 0u, 0u, 0u);
+        const uint32_t sin_b = ctx->api->ir_add_inst(
+            ctx->ir, 0u, BINE_IR_OP_BITCAST, BINE_SHADER_TYPE_B32, 1u, &sin_v, 1u, 0u, 0u, 0u);
+        const uint32_t cos_b = ctx->api->ir_add_inst(
+            ctx->ir, 0u, BINE_IR_OP_BITCAST, BINE_SHADER_TYPE_B32, 1u, &cos_v, 1u, 0u, 0u, 0u);
+        const uint32_t add_args[2]{sin_b, cos_b};
+        const uint32_t sum_b = ctx->api->ir_add_inst(
+            ctx->ir, 0u, BINE_IR_OP_IADD, BINE_SHADER_TYPE_B32, 1u, add_args, 2u, 0u, 0u, 0u);
+        const uint32_t buf_res = ctx->api->ir_add_value(
+            ctx->ir, BINE_SHADER_TYPE_B32, 1u, BINE_IR_VALUE_ENTRY, 0u, 0u);
+        const uint32_t zero_off = ctx->api->ir_add_inst(
+            ctx->ir, 0u, BINE_IR_OP_CONST, BINE_SHADER_TYPE_B32, 1u, nullptr, 0u, 0u, 0u, 0u);
+
+        BineShaderMemInfo atomic_mem{};
+        atomic_mem.kind = BINE_IR_MEM_BUFFER_ATOMIC;
+        atomic_mem.space = BINE_IR_MEM_SPACE_GLOBAL;
+        atomic_mem.access =
+            BINE_IR_MEM_ACCESS_ATOMIC | BINE_IR_MEM_ACCESS_READ | BINE_IR_MEM_ACCESS_WRITE;
+        atomic_mem.words = 1u;
+        atomic_mem.data_words = 1u;
+        atomic_mem.size = 4u;
+        atomic_mem.address_arg = 0u;
+        atomic_mem.address_words = 1u;
+        atomic_mem.exec_arg = BINE_SHADER_NO_ARG;
+        atomic_mem.index_arg = BINE_SHADER_NO_ARG;
+        atomic_mem.offset_arg = BINE_SHADER_NO_ARG;
+        atomic_mem.soffset_arg = BINE_SHADER_NO_ARG;
+        atomic_mem.resource_arg = 1u;
+        atomic_mem.resource_dwords = 1u;
+        atomic_mem.sampler_arg = BINE_SHADER_NO_ARG;
+        atomic_mem.data_arg = 2u;
+        atomic_mem.atomic_op = BINE_SHADER_ATOMIC_ADD;
+        atomic_mem.return_old = 1u;
+        atomic_mem.flags = BINE_IR_MEM_OFFEN;
+        const uint32_t mem_idx = ctx->api->ir_add_mem(ctx->ir, &atomic_mem, "synth_atomic_add");
+        const uint32_t mem_args[3]{zero_off, buf_res, sum_b};
+        ctx->api->ir_add_inst(ctx->ir, 0u, BINE_IR_OP_BUFFER_ATOMIC, BINE_SHADER_TYPE_B32, 0u,
+                              mem_args, 3u, mem_idx, 0u, 0u);
+
+        if (out_resources != nullptr && max_resources >= 1u && out_resource_count != nullptr) {
+            bine_shader_resource_desc_init(&out_resources[0]);
+            out_resources[0].slot = 0u;
+            out_resources[0].kind = BINE_SHADER_RESOURCE_STORAGE_BUF;
+            out_resources[0].usage_mask = Core::UsageRead | Core::UsageWrite;
+            *out_resource_count = 1u;
+        }
+        return 1;
+    };
+
+    BineShaderFrontendVtable vt{};
+    bine_shader_frontend_vtable_init(&vt);
+    vt.frontend_name = "synthetic-non-gcn";
+    vt.get_register_model = get_reg_model;
+    vt.translate_to_ir = translate_to_ir;
+
+    BineShaderStageInterface stage_iface{};
+    bine_shader_stage_interface_init(&stage_iface);
+    stage_iface.stage = BINE_SHADER_STAGE_COMPUTE;
+    stage_iface.subgroup_size = 32u;
+    stage_iface.local_size[0] = 32u;
+    stage_iface.local_size[1] = 1u;
+    stage_iface.local_size[2] = 1u;
+
+    BineSpirvEmitOptions emit_opts{};
+    emit_opts.struct_size = uint32_t(sizeof(emit_opts));
+    emit_opts.abi_version = BINE_SHADER_FRONTEND_ABI_VERSION;
+    emit_opts.subgroup_size = 32u;
+
+    std::vector<u32> words;
+    auto sink = [](void* ctx, const uint32_t* w, uint32_t count) {
+        auto* out = static_cast<std::vector<u32>*>(ctx);
+        out->assign(w, w + count);
+    };
+    const uint32_t dummy_code[2]{0u, 0u};
+    char reason[128]{};
+    char detail[256]{};
+    const int ok = bine_shader_core_compile_with_frontend(
+        bine_shader_core_get_api(), &vt, dummy_code, sizeof(dummy_code), BINE_SHADER_STAGE_COMPUTE,
+        &stage_iface, &emit_opts, sink, &words, reason, sizeof(reason), detail, sizeof(detail));
+    Expect(ok != 0, std::string("Synthetic non-GCN compile failed: ") + reason + " " + detail);
+    if (ok != 0) {
+        ValidateSpirv(words, "SyntheticNonGcnFrontend");
+    }
+}
+
 } // namespace
 
 int main() {
     TestRegisterModelContract();
     TestNeutralCfgAndSsaPipeline();
     TestNeutralSpirvEmissionAndValidation();
+    TestSyntheticNonGcnFrontendWithCompileAbi();
     if (failures != 0) {
         std::printf("shader-core-neutral-test: %d failure(s)\n", failures);
         return 1;
