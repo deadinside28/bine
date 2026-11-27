@@ -933,7 +933,7 @@ bool Builder::EmitImageQuery(const Ir::Inst& inst, const Ir::MemInfo& mem, const
             SetValue(results[word], NoteType(value, T(Basic::U32)), T(Basic::U32));
         }
     };
-    if (name.starts_with("IMAGE_GET_RESINFO")) {
+    if (mem.image_query_op == Ir::ImageQueryOp::ResInfo) {
         const auto args = program_.Args(inst);
         const Sirit::Id lod = AsU32(Value(args[mem.address_arg]));
         const u32 dimensions = ctx.resource != nullptr ? ImageCoordinateCount(ctx.resource)
@@ -955,6 +955,9 @@ bool Builder::EmitImageQuery(const Ir::Inst& inst, const Ir::MemInfo& mem, const
             }
         }
         return true;
+    }
+    if (mem.image_query_op != Ir::ImageQueryOp::Lod) {
+        return Fail("image_query", std::string(name));
     }
     u32 sampler_slot = 0;
     const Sirit::Id sampled = LoadSampledImage(inst, mem, ctx, sampler_slot);
@@ -1385,45 +1388,28 @@ bool Builder::EmitImageAtomic(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     } else {
         return Fail("image_atomic_format", std::string(name));
     }
-    constexpr std::string_view prefix = "IMAGE_ATOMIC_";
-    if (!name.starts_with(prefix)) {
+    const Ir::AtomicOp op = mem.atomic_op;
+    switch (op) {
+    case Ir::AtomicOp::Swap:
+    case Ir::AtomicOp::CmpSwap:
+    case Ir::AtomicOp::Add:
+    case Ir::AtomicOp::Sub:
+    case Ir::AtomicOp::SMin:
+    case Ir::AtomicOp::UMin:
+    case Ir::AtomicOp::SMax:
+    case Ir::AtomicOp::UMax:
+    case Ir::AtomicOp::And:
+    case Ir::AtomicOp::Or:
+    case Ir::AtomicOp::Xor:
+    case Ir::AtomicOp::Inc:
+    case Ir::AtomicOp::Dec:
+        break;
+    default:
+        // Float/unknown atomics are not supported without device float atomic features.
         return Fail("image_atomic", std::string(name));
     }
-    const std::string_view token = name.substr(prefix.size());
-    enum class Op : u8 { Swap, CmpSwap, Add, Sub, SMin, UMin, SMax, UMax, And, Or, Xor, Inc, Dec };
-    Op op{};
-    if (token == "SWAP") {
-        op = Op::Swap;
-    } else if (token == "CMPSWAP") {
-        op = Op::CmpSwap;
-    } else if (token == "ADD") {
-        op = Op::Add;
-    } else if (token == "SUB") {
-        op = Op::Sub;
-    } else if (token == "SMIN") {
-        op = Op::SMin;
-    } else if (token == "UMIN") {
-        op = Op::UMin;
-    } else if (token == "SMAX") {
-        op = Op::SMax;
-    } else if (token == "UMAX") {
-        op = Op::UMax;
-    } else if (token == "AND") {
-        op = Op::And;
-    } else if (token == "OR") {
-        op = Op::Or;
-    } else if (token == "XOR") {
-        op = Op::Xor;
-    } else if (token == "INC") {
-        op = Op::Inc;
-    } else if (token == "DEC") {
-        op = Op::Dec;
-    } else {
-        // IMAGE_ATOMIC_FADD/FMIN/FMAX/FCMPSWAP need float atomics the device does not request.
-        return Fail("image_atomic", std::string(name));
-    }
-    const bool implicit = op == Op::Inc || op == Op::Dec;
-    const u32 data_words = op == Op::CmpSwap ? 2u : implicit ? 0u : 1u;
+    const bool implicit = op == Ir::AtomicOp::Inc || op == Ir::AtomicOp::Dec;
+    const u32 data_words = op == Ir::AtomicOp::CmpSwap ? 2u : implicit ? 0u : 1u;
     const auto args = program_.Args(inst);
     if (data_words != 0 &&
         (mem.data_arg == Ir::NoArg || mem.data_arg + data_words > args.size())) {
@@ -1452,48 +1438,50 @@ bool Builder::EmitImageAtomic(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     }
     Sirit::Id old{};
     switch (op) {
-    case Op::Swap:
+    case Ir::AtomicOp::Swap:
         old = module_.OpAtomicExchange(scalar_type, pointer, scope, semantics, value(0));
         break;
-    case Op::CmpSwap:
+    case Ir::AtomicOp::CmpSwap:
         // GCN CMPSWAP: VGPR0 is the new value, VGPR1 the comparator; SPIR-V takes them in
         // that order and the comparator last (the old backend's EmitImageAtomicCmpSwap32).
         old = module_.OpAtomicCompareExchange(scalar_type, pointer, scope, semantics, semantics,
                                               value(0), value(1));
         break;
-    case Op::Add:
+    case Ir::AtomicOp::Add:
         old = module_.OpAtomicIAdd(scalar_type, pointer, scope, semantics, value(0));
         break;
-    case Op::Sub:
+    case Ir::AtomicOp::Sub:
         old = module_.OpAtomicISub(scalar_type, pointer, scope, semantics, value(0));
         break;
-    case Op::SMin:
+    case Ir::AtomicOp::SMin:
         old = module_.OpAtomicSMin(scalar_type, pointer, scope, semantics, value(0));
         break;
-    case Op::UMin:
+    case Ir::AtomicOp::UMin:
         old = module_.OpAtomicUMin(scalar_type, pointer, scope, semantics, value(0));
         break;
-    case Op::SMax:
+    case Ir::AtomicOp::SMax:
         old = module_.OpAtomicSMax(scalar_type, pointer, scope, semantics, value(0));
         break;
-    case Op::UMax:
+    case Ir::AtomicOp::UMax:
         old = module_.OpAtomicUMax(scalar_type, pointer, scope, semantics, value(0));
         break;
-    case Op::And:
+    case Ir::AtomicOp::And:
         old = module_.OpAtomicAnd(scalar_type, pointer, scope, semantics, value(0));
         break;
-    case Op::Or:
+    case Ir::AtomicOp::Or:
         old = module_.OpAtomicOr(scalar_type, pointer, scope, semantics, value(0));
         break;
-    case Op::Xor:
+    case Ir::AtomicOp::Xor:
         old = module_.OpAtomicXor(scalar_type, pointer, scope, semantics, value(0));
         break;
-    case Op::Inc:
+    case Ir::AtomicOp::Inc:
         old = module_.OpAtomicIIncrement(scalar_type, pointer, scope, semantics);
         break;
-    case Op::Dec:
+    case Ir::AtomicOp::Dec:
         old = module_.OpAtomicIDecrement(scalar_type, pointer, scope, semantics);
         break;
+    default:
+        return Fail("image_atomic", std::string(name));
     }
     const std::vector<u32> results = MemResults(inst.imm);
     if (!results.empty() && results[0] != Ir::NoValue) {

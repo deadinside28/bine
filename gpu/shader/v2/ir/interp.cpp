@@ -539,11 +539,10 @@ bool Interpreter::RunBlock(u32 ir_block, MachineState& state, std::string* error
                         v = std::sqrt(a);
                         break;
                     case Op::FSin:
-                        // V_SIN/V_COS take revolutions, as the old frontend's emitter does.
-                        v = std::sin(6.28318548f * a);
+                        v = std::sin(a);
                         break;
                     case Op::FCos:
-                        v = std::cos(6.28318548f * a);
+                        v = std::cos(a);
                         break;
                     case Op::FLdexp:
                         v = std::ldexp(a, s32(get(1, lane)));
