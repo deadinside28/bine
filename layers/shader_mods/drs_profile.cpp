@@ -105,6 +105,8 @@ std::string TakeSummary() {
     return buf;
 }
 
+std::atomic<bool> g_ui_split_off{false};
+bool UiSplitOff() { return g_ui_split_off.load(std::memory_order_relaxed); }
 std::atomic<int32_t> g_skip_pass{-1};
 int32_t SkipPass() { return g_skip_pass.load(std::memory_order_relaxed); }
 
@@ -188,6 +190,14 @@ void PollForceOff() {
     if (g_force_off.exchange(off, std::memory_order_relaxed) != off) {
         Log("bine-shader-mods: drs_viewport: runtime DRS %s (%s)\n", off ? "forced off" : "restored",
             path.c_str());
+    }
+    {
+        static const std::string split_off_path = RuntimeFilePath("ui_split_off");
+        struct stat sst {};
+        const bool so = ::stat(split_off_path.c_str(), &sst) == 0;
+        if (g_ui_split_off.exchange(so, std::memory_order_relaxed) != so) {
+            Log("bine-shader-mods: drs_viewport: debug ui_split_off=%d\n", so ? 1 : 0);
+        }
     }
     // Debug: skip_pass holds a 1-based pass index within the frame whose draws are dropped.
     static const std::string skip_path = RuntimeFilePath("skip_pass");

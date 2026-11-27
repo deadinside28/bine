@@ -842,3 +842,25 @@ void RestoreAppHeapState(VkCommandBuffer cmd) {
 }
 
 } // namespace BineShaderMods::DrsHeap
+
+namespace BineShaderMods::DrsHeap {
+
+bool IsUpscaledSource(VkDevice device, VkImage image) {
+    if (device == VK_NULL_HANDLE || image == VK_NULL_HANDLE) {
+        return false;
+    }
+    DeviceHeapState* dev = nullptr;
+    {
+        GlobalHeapState& gs = State();
+        std::shared_lock guard{gs.mutex};
+        const auto it = gs.devices.find(device);
+        if (it == gs.devices.end()) {
+            return false;
+        }
+        dev = it->second.get();
+    }
+    std::scoped_lock dev_guard{dev->mutex};
+    return dev->upscaled_sources.count(image) > 0 && dev->drs_targets.count(image) > 0;
+}
+
+} // namespace BineShaderMods::DrsHeap

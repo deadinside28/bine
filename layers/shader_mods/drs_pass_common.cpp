@@ -2152,11 +2152,28 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                     written_images.push_back(inputs.depth_target.image);
                 }
             }
+            // The GPU table is shared by the whole frame and read when the GPU executes, not when
+            // the draw was recorded. An image that was rendered at DRS size earlier in THIS frame
+            // and is written at full size after the frame's upscale (pass split / post-upscale
+            // passes) must stay a DRS target: its pre-upscale readers still need the DRS scale.
+            // Its post-upscale state is expressed by the POST table (upscaled source).
+            std::vector<VkImage> removed_images;
+            removed_images.reserve(written_images.size());
             for (VkImage img : written_images) {
+                if (already_upscaled &&
+                    (ds.drs_scaled_images.count(img) > 0 || DrsHeap::IsUpscaledSource(device, img))) {
+                    DrsHeap::NoteUpscaledSource(device, img);
+                    continue;
+                }
                 cs.drs_scaled_images.erase(img);
                 ds.drs_scaled_images.erase(img);
+                removed_images.push_back(img);
             }
-            DrsHeap::NoteNonDrsImageWrites(device, written_images);
+            for (VkImage img : removed_images) {
+                TraceEvent(kTraceTableDel, cmd, cs.recorded_frame, ds.current_frame, 0, 0,
+                           VK_FORMAT_UNDEFINED, 0, 1, img);
+            }
+            DrsHeap::NoteNonDrsImageWrites(device, removed_images);
         }
         if (cs.in_drs_pass) {
             const float pass_sx =
