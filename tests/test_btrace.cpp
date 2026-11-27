@@ -712,19 +712,23 @@ void TestCli(int argc, char** argv, const fs::path& dir) {
            "inspect prints the frame timings");
     Expect(output.find("references: 1") != std::string::npos,
            "inspect prints the reference images");
-    Expect(output.find("compile: ok") != std::string::npos &&
-               output.find("structural=ok") != std::string::npos,
-           "inspect compiles and structurally validates the shaders");
-    Expect(output.find("spirv-val=ok") != std::string::npos ||
-               output.find("spirv-val=not-linked") != std::string::npos,
-           "inspect reports the SPIR-V validator state");
+    const bool has_ps4_frontend =
+        output.find("compile: skipped (built without PS4 GCN frontend)") == std::string::npos;
+    if (has_ps4_frontend) {
+        Expect(output.find("compile: ok") != std::string::npos &&
+                   output.find("structural=ok") != std::string::npos,
+               "inspect compiles and structurally validates the shaders");
+        Expect(output.find("spirv-val=ok") != std::string::npos ||
+                   output.find("spirv-val=not-linked") != std::string::npos,
+               "inspect reports the SPIR-V validator state");
 
-    Expect(Run(executable, "--compile '" + trace.string() + "'", log) == 0,
-           "CLI --compile of a .btrace");
-    output = ReadLog(log);
-    Expect(output.find("compile: ok") != std::string::npos &&
-               output.find("motion: camera=viewproj4x4") != std::string::npos,
-           "compile prints the motion plan");
+        Expect(Run(executable, "--compile '" + trace.string() + "'", log) == 0,
+               "CLI --compile of a .btrace");
+        output = ReadLog(log);
+        Expect(output.find("compile: ok") != std::string::npos &&
+                   output.find("motion: camera=viewproj4x4") != std::string::npos,
+               "compile prints the motion plan");
+    }
 
     // The image gate: identical frames pass, a shifted frame fails, and the diff map is written.
     const fs::path reference = dir / "reference.ppm";
