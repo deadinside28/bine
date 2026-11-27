@@ -128,6 +128,158 @@ static_assert(
         uint32_t(BINE_SHADER_SYSVAL_ANCILLARY) == uint32_t(Core::SystemValueKind::Ancillary),
     "BineShaderSystemValueKind must match GcnV2::Core::SystemValueKind");
 
+static_assert(
+    uint32_t(BINE_SHADER_NUMERIC_FORMAT_UNKNOWN) == uint32_t(Core::NumericFormat::Unknown) &&
+        uint32_t(BINE_SHADER_NUMERIC_FORMAT_UNORM) == uint32_t(Core::NumericFormat::Unorm) &&
+        uint32_t(BINE_SHADER_NUMERIC_FORMAT_SNORM) == uint32_t(Core::NumericFormat::Snorm) &&
+        uint32_t(BINE_SHADER_NUMERIC_FORMAT_USCALED) == uint32_t(Core::NumericFormat::Uscaled) &&
+        uint32_t(BINE_SHADER_NUMERIC_FORMAT_SSCALED) == uint32_t(Core::NumericFormat::Sscaled) &&
+        uint32_t(BINE_SHADER_NUMERIC_FORMAT_UINT) == uint32_t(Core::NumericFormat::Uint) &&
+        uint32_t(BINE_SHADER_NUMERIC_FORMAT_SINT) == uint32_t(Core::NumericFormat::Sint) &&
+        uint32_t(BINE_SHADER_NUMERIC_FORMAT_SRGB) == uint32_t(Core::NumericFormat::Srgb) &&
+        uint32_t(BINE_SHADER_NUMERIC_FORMAT_FLOAT) == uint32_t(Core::NumericFormat::Float) &&
+        uint32_t(BINE_SHADER_NUMERIC_FORMAT_SNORM_NZ) == uint32_t(Core::NumericFormat::SnormNz),
+    "BineShaderNumericFormat must match GcnV2::Core::NumericFormat");
+
+static_assert(
+    uint32_t(BINE_SHADER_NUM_CONV_NONE) == uint32_t(Core::NumberConversion::None) &&
+        uint32_t(BINE_SHADER_NUM_CONV_UINT_TO_USCALED) ==
+            uint32_t(Core::NumberConversion::UintToUscaled) &&
+        uint32_t(BINE_SHADER_NUM_CONV_SINT_TO_SSCALED) ==
+            uint32_t(Core::NumberConversion::SintToSscaled) &&
+        uint32_t(BINE_SHADER_NUM_CONV_UNORM_TO_UBNORM) ==
+            uint32_t(Core::NumberConversion::UnormToUbnorm) &&
+        uint32_t(BINE_SHADER_NUM_CONV_SINT8_TO_SNORM_NZ) ==
+            uint32_t(Core::NumberConversion::Sint8ToSnormNz) &&
+        uint32_t(BINE_SHADER_NUM_CONV_SINT16_TO_SNORM_NZ) ==
+            uint32_t(Core::NumberConversion::Sint16ToSnormNz) &&
+        uint32_t(BINE_SHADER_NUM_CONV_UINT32_TO_UNORM) ==
+            uint32_t(Core::NumberConversion::Uint32ToUnorm) &&
+        uint32_t(BINE_SHADER_NUM_CONV_SRGB_TO_NORM) ==
+            uint32_t(Core::NumberConversion::SrgbToNorm),
+    "BineShaderNumberConversion must match GcnV2::Core::NumberConversion");
+
+static_assert(
+    uint32_t(BINE_SHADER_IMAGE_FMT_UNKNOWN) == uint32_t(Core::ImageFormatClass::Unknown) &&
+        uint32_t(BINE_SHADER_IMAGE_FMT_R32_UINT) == uint32_t(Core::ImageFormatClass::R32Uint) &&
+        uint32_t(BINE_SHADER_IMAGE_FMT_R32_SINT) == uint32_t(Core::ImageFormatClass::R32Sint) &&
+        uint32_t(BINE_SHADER_IMAGE_FMT_R32_FLOAT) == uint32_t(Core::ImageFormatClass::R32Float),
+    "BineShaderImageFormatClass must match GcnV2::Core::ImageFormatClass");
+
+static_assert(
+    uint32_t(BINE_SHADER_BINDLESS_PLAIN_2D) == uint32_t(Core::BindlessImageClass::Plain2D) &&
+        uint32_t(BINE_SHADER_BINDLESS_ARRAY_2D) == uint32_t(Core::BindlessImageClass::Array2D) &&
+        uint32_t(BINE_SHADER_BINDLESS_DEPTH_2D) == uint32_t(Core::BindlessImageClass::Depth2D) &&
+        uint32_t(BINE_SHADER_BINDLESS_DEPTH_2D_ARRAY) ==
+            uint32_t(Core::BindlessImageClass::Depth2DArray) &&
+        uint32_t(BINE_SHADER_BINDLESS_UINT_2D) == uint32_t(Core::BindlessImageClass::UInt2D) &&
+        uint32_t(BINE_SHADER_BINDLESS_UINT_2D_ARRAY) ==
+            uint32_t(Core::BindlessImageClass::UInt2DArray) &&
+        uint32_t(BINE_SHADER_BINDLESS_SINT_2D) == uint32_t(Core::BindlessImageClass::SInt2D) &&
+        uint32_t(BINE_SHADER_BINDLESS_SINT_2D_ARRAY) ==
+            uint32_t(Core::BindlessImageClass::SInt2DArray) &&
+        uint32_t(BINE_SHADER_BINDLESS_FLOAT_1D) == uint32_t(Core::BindlessImageClass::Float1D) &&
+        uint32_t(BINE_SHADER_BINDLESS_FLOAT_1D_ARRAY) ==
+            uint32_t(Core::BindlessImageClass::Float1DArray) &&
+        uint32_t(BINE_SHADER_BINDLESS_UINT_1D) == uint32_t(Core::BindlessImageClass::UInt1D) &&
+        uint32_t(BINE_SHADER_BINDLESS_UINT_1D_ARRAY) ==
+            uint32_t(Core::BindlessImageClass::UInt1DArray) &&
+        uint32_t(BINE_SHADER_BINDLESS_SINT_1D) == uint32_t(Core::BindlessImageClass::SInt1D) &&
+        uint32_t(BINE_SHADER_BINDLESS_SINT_1D_ARRAY) ==
+            uint32_t(Core::BindlessImageClass::SInt1DArray) &&
+        uint32_t(BINE_SHADER_BINDLESS_FLOAT_3D) == uint32_t(Core::BindlessImageClass::Float3D) &&
+        uint32_t(BINE_SHADER_BINDLESS_UINT_3D) == uint32_t(Core::BindlessImageClass::UInt3D) &&
+        uint32_t(BINE_SHADER_BINDLESS_SINT_3D) == uint32_t(Core::BindlessImageClass::SInt3D) &&
+        uint32_t(BINE_SHADER_BINDLESS_COUNT) == uint32_t(Core::BindlessImageClass::Count),
+    "BineShaderBindlessImageClass must match GcnV2::Core::BindlessImageClass");
+
+static_assert(
+    uint32_t(BINE_SHADER_INTERP_SMOOTH) == uint32_t(Core::InterpMode::Smooth) &&
+        uint32_t(BINE_SHADER_INTERP_NO_PERSPECTIVE) == uint32_t(Core::InterpMode::NoPerspective) &&
+        uint32_t(BINE_SHADER_INTERP_FLAT) == uint32_t(Core::InterpMode::Flat) &&
+        uint32_t(BINE_SHADER_INTERP_PER_VERTEX) == uint32_t(Core::InterpMode::PerVertex),
+    "BineShaderInterpMode must match GcnV2::Core::InterpMode");
+
+static_assert(
+    uint32_t(BINE_SHADER_INTERP_LOC_CENTER) == uint32_t(Core::InterpLocation::Center) &&
+        uint32_t(BINE_SHADER_INTERP_LOC_NONE) == uint32_t(Core::InterpLocation::None) &&
+        uint32_t(BINE_SHADER_INTERP_LOC_CENTROID) == uint32_t(Core::InterpLocation::Centroid) &&
+        uint32_t(BINE_SHADER_INTERP_LOC_SAMPLE) == uint32_t(Core::InterpLocation::Sample),
+    "BineShaderInterpLocation must match GcnV2::Core::InterpLocation");
+
+static_assert(
+    uint32_t(BINE_SHADER_NUMERIC_CLASS_FLOAT) == uint32_t(Core::NumericClass::Float) &&
+        uint32_t(BINE_SHADER_NUMERIC_CLASS_SINT) == uint32_t(Core::NumericClass::Sint) &&
+        uint32_t(BINE_SHADER_NUMERIC_CLASS_UINT) == uint32_t(Core::NumericClass::Uint),
+    "BineShaderNumericClass must match GcnV2::Core::NumericClass");
+
+static_assert(
+    uint32_t(BINE_SHADER_COLOR_EXPORT_ZERO) == uint32_t(Core::ColorExportFormat::Zero) &&
+        uint32_t(BINE_SHADER_COLOR_EXPORT_R32) == uint32_t(Core::ColorExportFormat::R32) &&
+        uint32_t(BINE_SHADER_COLOR_EXPORT_GR32) == uint32_t(Core::ColorExportFormat::GR32) &&
+        uint32_t(BINE_SHADER_COLOR_EXPORT_AR32) == uint32_t(Core::ColorExportFormat::AR32) &&
+        uint32_t(BINE_SHADER_COLOR_EXPORT_ABGR_FP16) ==
+            uint32_t(Core::ColorExportFormat::AbgrFp16) &&
+        uint32_t(BINE_SHADER_COLOR_EXPORT_ABGR_UNORM16) ==
+            uint32_t(Core::ColorExportFormat::AbgrUnorm16) &&
+        uint32_t(BINE_SHADER_COLOR_EXPORT_ABGR_SNORM16) ==
+            uint32_t(Core::ColorExportFormat::AbgrSnorm16) &&
+        uint32_t(BINE_SHADER_COLOR_EXPORT_ABGR_UINT16) ==
+            uint32_t(Core::ColorExportFormat::AbgrUint16) &&
+        uint32_t(BINE_SHADER_COLOR_EXPORT_ABGR_SINT16) ==
+            uint32_t(Core::ColorExportFormat::AbgrSint16) &&
+        uint32_t(BINE_SHADER_COLOR_EXPORT_ABGR_32) == uint32_t(Core::ColorExportFormat::Abgr32),
+    "BineShaderColorExportFormat must match GcnV2::Core::ColorExportFormat");
+
+static_assert(
+    uint32_t(BINE_SHADER_EXPORT_OUTPUT_NONE) == uint32_t(Core::ExportOutputKind::None) &&
+        uint32_t(BINE_SHADER_EXPORT_OUTPUT_POINT_SIZE) ==
+            uint32_t(Core::ExportOutputKind::PointSize) &&
+        uint32_t(BINE_SHADER_EXPORT_OUTPUT_LAYER) == uint32_t(Core::ExportOutputKind::Layer) &&
+        uint32_t(BINE_SHADER_EXPORT_OUTPUT_VIEWPORT_INDEX) ==
+            uint32_t(Core::ExportOutputKind::ViewportIndex) &&
+        uint32_t(BINE_SHADER_EXPORT_OUTPUT_CLIP_DISTANCE) ==
+            uint32_t(Core::ExportOutputKind::ClipDistance) &&
+        uint32_t(BINE_SHADER_EXPORT_OUTPUT_CULL_DISTANCE) ==
+            uint32_t(Core::ExportOutputKind::CullDistance),
+    "BineShaderExportOutputKind must match GcnV2::Core::ExportOutputKind");
+
+static_assert(
+    uint32_t(BINE_SHADER_TESS_PRIM_ISOLINE) == uint32_t(Core::TessPrimitive::Isoline) &&
+        uint32_t(BINE_SHADER_TESS_PRIM_TRIANGLE) == uint32_t(Core::TessPrimitive::Triangle) &&
+        uint32_t(BINE_SHADER_TESS_PRIM_QUAD) == uint32_t(Core::TessPrimitive::Quad),
+    "BineShaderTessPrimitive must match GcnV2::Core::TessPrimitive");
+
+static_assert(
+    uint32_t(BINE_SHADER_TESS_SPACING_EQUAL) == uint32_t(Core::TessSpacing::Equal) &&
+        uint32_t(BINE_SHADER_TESS_SPACING_FRACTIONAL_ODD) ==
+            uint32_t(Core::TessSpacing::FractionalOdd) &&
+        uint32_t(BINE_SHADER_TESS_SPACING_FRACTIONAL_EVEN) ==
+            uint32_t(Core::TessSpacing::FractionalEven),
+    "BineShaderTessSpacing must match GcnV2::Core::TessSpacing");
+
+static_assert(
+    uint32_t(BINE_SHADER_TESS_WINDING_CCW) == uint32_t(Core::TessWinding::Ccw) &&
+        uint32_t(BINE_SHADER_TESS_WINDING_CW) == uint32_t(Core::TessWinding::Cw),
+    "BineShaderTessWinding must match GcnV2::Core::TessWinding");
+
+static_assert(
+    uint32_t(BINE_SHADER_GEOM_IN_POINTS) == uint32_t(Core::GeomInputPrim::Points) &&
+        uint32_t(BINE_SHADER_GEOM_IN_LINES) == uint32_t(Core::GeomInputPrim::Lines) &&
+        uint32_t(BINE_SHADER_GEOM_IN_LINES_ADJACENCY) ==
+            uint32_t(Core::GeomInputPrim::LinesAdjacency) &&
+        uint32_t(BINE_SHADER_GEOM_IN_TRIANGLES) == uint32_t(Core::GeomInputPrim::Triangles) &&
+        uint32_t(BINE_SHADER_GEOM_IN_TRIANGLES_ADJACENCY) ==
+            uint32_t(Core::GeomInputPrim::TrianglesAdjacency),
+    "BineShaderGeomInputPrim must match GcnV2::Core::GeomInputPrim");
+
+static_assert(
+    uint32_t(BINE_SHADER_GEOM_OUT_POINTS) == uint32_t(Core::GeomOutputPrim::Points) &&
+        uint32_t(BINE_SHADER_GEOM_OUT_LINE_STRIP) == uint32_t(Core::GeomOutputPrim::LineStrip) &&
+        uint32_t(BINE_SHADER_GEOM_OUT_TRIANGLE_STRIP) ==
+            uint32_t(Core::GeomOutputPrim::TriangleStrip),
+    "BineShaderGeomOutputPrim must match GcnV2::Core::GeomOutputPrim");
+
 void CopyCString(char* dst, uint32_t cap, std::string_view src) noexcept {
     if (dst == nullptr || cap == 0) {
         return;
@@ -810,6 +962,8 @@ BineShaderIrHandle IrClone(const BineShaderIrOpaque* src) {
             h->owned_models.push_back(*src->ptr->reg_model);
             h->owned.reg_model = &h->owned_models.back();
         }
+        h->mem_resource_slots = src->mem_resource_slots;
+        h->mem_sampler_slots = src->mem_sampler_slots;
     }
     h->ptr = &h->owned;
     h->owns = true;
