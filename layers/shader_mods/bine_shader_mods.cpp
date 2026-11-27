@@ -2420,17 +2420,12 @@ VKAPI_ATTR VkResult VKAPI_CALL QueuePresent(VkQueue queue, const VkPresentInfoKH
     if (HotReload::Enabled()) {
         HotReload::Poll(queue); // a queue shares its device's dispatch key
     }
+    const VkResult result = SwapchainUpscale::Active()
+                                ? SwapchainUpscale::QueuePresentKHR(queue, info)
+                                : Overlay::Present(queue, info, data.queue_present);
     if (DrsViewport::Active()) {
         DrsViewport::OnPresent(data.device);
     }
-    if (SwapchainUpscale::Active()) {
-        const VkResult result = SwapchainUpscale::QueuePresentKHR(queue, info);
-        if (Frames::Enabled()) {
-            Frames::Present();
-        }
-        return result;
-    }
-    const VkResult result = Overlay::Present(queue, info, data.queue_present);
     if (Frames::Enabled()) {
         Frames::Present();
     }
