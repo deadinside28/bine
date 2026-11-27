@@ -605,15 +605,9 @@ bool Builder::EmitAluFloat(const Ir::Inst& inst, std::span<const u32> args, Siri
         case Ir::Op::FRsqrt: return set(module_.OpInverseSqrt(type, x));
         case Ir::Op::FSqrt: return set(module_.OpSqrt(type, x));
         case Ir::Op::FSin:
-        case Ir::Op::FCos: {
-            // GCN's V_SIN/V_COS take revolutions: the old frontend multiplies by 2π before the
-            // instruction (EmitFPSin/EmitFPCos in emit_spirv_floating_point.cpp). Without the
-            // same multiply the module computes a different function; inFAMOUS cs 58652d72
-            // feeds the result into fract(x*x*0.875969) and the particle positions diverged.
-            const Sirit::Id turns = module_.OpFMul(type, ConstF32(6.28318548f), x);
-            return set(inst.op == Ir::Op::FSin ? module_.OpSin(type, turns)
-                                               : module_.OpCos(type, turns));
-        }
+            return set(module_.OpSin(type, x));
+        case Ir::Op::FCos:
+            return set(module_.OpCos(type, x));
         default: return Fail("alu_op", Ir::OpName(inst.op));
         }
     }
