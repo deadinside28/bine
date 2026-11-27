@@ -1381,16 +1381,21 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
         const bool pass_pipe_is_shadow = bound_pipe_is_shadow && cs.graphics_bound_outside_pass;
         // If frame N+1 already started early in another command buffer, a trailing swapchain
         // pass of frame N (in a fresh command buffer with no 3D scene of its own) must not
-        // read frame N+1's in-progress scene state and raise a false mrt_boundary.
+        // read frame N+1's in-progress scene state (including frame N+1's drs_scaled_images,
+        // which would DRS-scale UV by 0.5x on frame N's already-upscaled swapchain blit!).
         if (ds.early_next_frame_active && !ds.early_prev_queue.empty() &&
             ds.current_frame == ds.presented_frames + 1 + ds.early_prev_queue.size() &&
             inputs.swapchain_hit && !cs.had_pass_or_dispatch && !cs.had_drs_scene &&
-            !ds.upscaled_in_current_frame && ds.early_prev_queue.back().upscaled) {
-            cs.recorded_frame = ds.early_prev_queue.back().frame;
+            ds.early_prev_queue.front().upscaled) {
+            cs.recorded_frame = ds.early_prev_queue.front().frame;
             cs.in_pass = true;
             cs.in_drs_pass = false;
             cs.pass_is_3d_scene = false;
+            cs.upscaled_in_cmd = true;
+            cs.saw_swapchain_pass = true;
             cs.had_pass_or_dispatch = true;
+            cs.drs_scaled_images.clear();
+            cs.has_samplable_drs_images = false;
             cs.vp_sc_dirty = true;
             ++cs.descriptor_generation;
             cs.mask_cache_valid = false;
@@ -1881,7 +1886,8 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                 break;
             }
         }
-        if (!any_other_drs_image) {
+        if (!any_other_drs_image &&
+            (cs.recorded_frame == 0 || ds.current_frame == cs.recorded_frame)) {
             for (VkImage img : ds.drs_scaled_images) {
                 if (!is_current_att(img)) {
                     any_other_drs_image = true;

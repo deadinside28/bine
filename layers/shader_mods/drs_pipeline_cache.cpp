@@ -1207,8 +1207,18 @@ void ForgetPipeline(VkDevice device, VkPipeline pipeline) {
 
 /// True when `image` is a DRS-compressed render target of this command buffer or frame.
 bool IsDrsImage(const CommandState& cs, const DeviceFrameState* ds, VkImage image) {
-    return cs.drs_scaled_images.count(image) != 0 ||
-           (ds != nullptr && ds->drs_scaled_images.count(image) != 0);
+    if (cs.drs_scaled_images.count(image) != 0) {
+        return true;
+    }
+    if (ds == nullptr) {
+        return false;
+    }
+    // Never let frame N+1's in-progress DRS targets taint an older frame N's command buffer
+    // (e.g. frame N's post-upscale UI or swapchain blit recorded after frame N+1 started).
+    if (cs.recorded_frame != 0 && ds->current_frame != cs.recorded_frame) {
+        return false;
+    }
+    return ds->drs_scaled_images.count(image) != 0;
 }
 
 /// The DRS bindings a draw samples. An image the descriptor tracker could not attribute to a
