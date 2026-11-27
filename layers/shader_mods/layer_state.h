@@ -63,6 +63,14 @@ struct DeviceData {
     PFN_vkGetDescriptorEXT get_descriptor_ext = nullptr;
     PFN_vkCmdBindDescriptorBuffersEXT cmd_bind_descriptor_buffers_ext = nullptr;
     PFN_vkCmdSetDescriptorBufferOffsetsEXT cmd_set_descriptor_buffer_offsets_ext = nullptr;
+    PFN_vkGetBufferMemoryRequirements get_buffer_memory_requirements = nullptr;
+#ifdef VK_EXT_descriptor_heap
+    PFN_vkWriteResourceDescriptorsEXT write_resource_descriptors_ext = nullptr;
+    PFN_vkWriteSamplerDescriptorsEXT write_sampler_descriptors_ext = nullptr;
+    PFN_vkCmdBindResourceHeapEXT cmd_bind_resource_heap_ext = nullptr;
+    PFN_vkCmdBindSamplerHeapEXT cmd_bind_sampler_heap_ext = nullptr;
+    PFN_vkCmdPushDataEXT cmd_push_data_ext = nullptr;
+#endif
     PFN_vkDestroyDevice destroy = nullptr;
     PFN_vkCreateShaderModule create_shader_module = nullptr;
     PFN_vkDestroyShaderModule destroy_shader_module = nullptr;
