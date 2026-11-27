@@ -750,7 +750,7 @@ env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
 
 check_no_vuid "$work/verdict.out" "verdict stdout"
 check_no_vuid "$work/verdict.err" "verdict stderr"
-grep -q "drs_viewport verdict: desc_heap_hidden=ok pre_swapchain=ok mrt_veto=ok fmt_veto=ok" "$work/verdict.out"
+grep -q "drs_viewport verdict: desc_buffer_hidden=ok pre_swapchain=ok mrt_veto=ok fmt_veto=ok" "$work/verdict.out"
 grep -q "drs veto enabled for 60 frames (reason=mrt_boundary" "$work/layer-verdict.log"
 grep -q "drs veto enabled for 60 frames (reason=ineligible_chain_break" "$work/layer-verdict.log"
 grep -q "vkCreateDevice extensions:" "$work/layer-verdict.log"
@@ -803,7 +803,7 @@ env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
 
 check_no_vuid "$work/no-veto.out" "no_veto stdout"
 check_no_vuid "$work/no-veto.err" "no_veto stderr"
-grep -q "drs_viewport verdict: desc_heap_hidden=ok pre_swapchain=ok mrt_veto=ok fmt_veto=ok" "$work/no-veto.out"
+grep -q "drs_viewport verdict: desc_buffer_hidden=ok pre_swapchain=ok mrt_veto=ok fmt_veto=ok" "$work/no-veto.out"
 if grep -q "drs veto enabled" "$work/layer-no-veto.log"; then
     echo "test_drs_viewport: BINE_DRS_UNRESOLVED_VETO=0 still enabled veto" >&2
     exit 1
@@ -819,8 +819,11 @@ int main() {
     using namespace BineShaderMods::Hidden;
     unsetenv("BINE_DRS_HIDE_DESCRIPTOR_HEAP");
     unsetenv("BINE_DRS_HIDE_DESCRIPTOR_BUFFER");
-    assert(Is("VK_EXT_descriptor_heap"));
+    assert(!Is("VK_EXT_descriptor_heap"));
+    assert(Is("VK_EXT_descriptor_buffer"));
     assert(Is(VK_EXT_SHADER_MODULE_IDENTIFIER_EXTENSION_NAME));
+    setenv("BINE_DRS_HIDE_DESCRIPTOR_HEAP", "1", 1);
+    assert(Is("VK_EXT_descriptor_heap"));
     setenv("BINE_DRS_HIDE_DESCRIPTOR_HEAP", "0", 1);
     assert(!Is("VK_EXT_descriptor_heap"));
     setenv("BINE_DRS_HIDE_DESCRIPTOR_BUFFER", "0", 1);

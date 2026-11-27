@@ -58,7 +58,8 @@ void NoteRenderPass(VkRenderPass pass, const VkRenderPassCreateInfo* info);
 void NoteRenderPass2(VkRenderPass pass, const VkRenderPassCreateInfo2* info);
 void ForgetRenderPass(VkRenderPass pass);
 
-void NoteShaderModule(VkDevice device, VkShaderModule module, const uint32_t* code, size_t bytes);
+void NoteShaderModule(VkDevice device, VkShaderModule module, const uint32_t* code, size_t bytes,
+                      const void* pnext = nullptr);
 void ForgetShaderModule(VkDevice device, VkShaderModule module);
 
 void NoteGraphicsPipelines(VkDevice device, uint32_t count,

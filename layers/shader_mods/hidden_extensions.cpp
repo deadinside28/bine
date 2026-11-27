@@ -16,7 +16,7 @@ bool HideDescriptorHeapEnabled() {
         return false;
     }
     const char* env = std::getenv("BINE_DRS_HIDE_DESCRIPTOR_HEAP");
-    return env == nullptr || std::strcmp(env, "0") != 0;
+    return env != nullptr && std::strcmp(env, "0") != 0;
 }
 
 bool HideDescriptorBufferEnabled() {
