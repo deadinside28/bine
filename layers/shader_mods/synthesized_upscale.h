@@ -204,6 +204,9 @@ void NoteCmdUpdateBuffer(VkDevice device, VkBuffer buffer, VkDeviceSize offset, 
 
 /// Uniform buffer descriptors written through vkUpdateDescriptorSets / templates, so a pass knows
 /// which VkBuffer its camera UBO names.
+/// A device enabled VK_EXT/VALVE_mutable_descriptor_type: a binding may change descriptor type,
+/// so every write must be checked against stale uniform slots (no lock-free skip).
+void SetMutableDescriptorsPossible(bool possible);
 void NoteDescriptorWrites(VkDevice device, uint32_t count, const VkWriteDescriptorSet* writes);
 void NoteUniformTemplate(VkDevice device, VkDescriptorSet set, uint32_t binding, uint32_t first,
                          uint32_t count, VkDescriptorType type, const void* data, size_t stride);

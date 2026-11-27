@@ -1,0 +1,427 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: MIT
+//
+// bine shader mods: mixed-resolution frame detection and the frame event trace for
+// `scale_mode=drs_viewport`.
+//
+// A frame whose 3D scene is only partly rendered through the compressed viewport mixes
+// full-resolution and render-size content: a DRS pass that samples a full-resolution input with
+// pixel coordinates reads its top-left 1/scale corner, and the pre-UI upscale then stretches that
+// corner over the screen. Such frames are detected here, kept out of the upscaler and vetoed. The
+// trace records what every command buffer did per frame so the log shows why a frame mixed.
+
+#include "drs_viewport_internal.h"
+
+#include <array>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+namespace BineShaderMods::DrsViewport {
+namespace {
+
+struct TraceRecord {
+    uint64_t t_us = 0;
+    uint64_t cmd = 0;
+    uint64_t rec_frame = 0;
+    uint64_t cur_frame = 0;
+    uint32_t w = 0;
+    uint32_t h = 0;
+    int32_t fmt = 0;
+    uint32_t flags = 0;
+    uint32_t arg = 0;
+    uint64_t image = 0;
+    uint16_t kind = 0;
+};
+
+constexpr size_t kTraceCapacity = 1024;
+constexpr uint32_t kMaxDumps = 80;
+constexpr uint64_t kMinDumpIntervalUs = 1000000;
+constexpr size_t kMaxDumpLines = 360;
+
+struct TraceStore {
+    std::mutex mutex;
+    std::array<TraceRecord, kTraceCapacity> ring{};
+    uint64_t count = 0;
+    uint64_t last_dump_us = 0;
+    uint32_t dumps = 0;
+};
+
+TraceStore& Trace() {
+    static TraceStore store;
+    return store;
+}
+
+uint64_t NowUs() {
+    static const auto start = std::chrono::steady_clock::now();
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                     std::chrono::steady_clock::now() - start)
+                                     .count());
+}
+
+std::atomic<uint32_t> g_mixed_frames{0};
+std::atomic<uint32_t> g_rollovers{0};
+
+const char* KindName(uint16_t kind) {
+    switch (kind) {
+    case kTraceBeginCb:
+        return "BEGIN_CB";
+    case kTracePass:
+        return "PASS";
+    case kTraceDispatch:
+        return "DISPATCH";
+    case kTraceRollover:
+        return "ROLLOVER";
+    case kTraceUpscale:
+        return "UPSCALE";
+    case kTraceUpscaleSkip:
+        return "UPSCALE_SKIP";
+    case kTraceSubmit:
+        return "SUBMIT";
+    case kTracePresent:
+        return "PRESENT";
+    case kTraceMixed:
+        return "MIXED";
+    case kTraceSample:
+        return "SAMPLE";
+    case kTraceAdopt:
+        return "ADOPT";
+    default:
+        return "?";
+    }
+}
+
+void FormatFlags(uint32_t flags, char* out, size_t size) {
+    static constexpr struct {
+        uint32_t bit;
+        const char* name;
+    } kNames[] = {
+        {kTfDrs, "drs"},           {kTfDepth, "depth"},         {kTfSwap, "swap"},
+        {kTfHdr, "hdr"},           {kTfUiBoundary, "ui"},       {kTfMrt, "mrt"},
+        {kTfAlreadyUpscaled, "ups"}, {kTfHadDrsScene, "scene"}, {kTfVetoed, "veto"},
+        {kTfFullSceneColor, "fsc"}, {kTfTargetsEligible, "elig"}, {kTfFullSceneDepth, "fsd"},
+        {kTfAttachFullres, "att_full"}, {kTfLoadPreserve, "load"}, {kTfMixed, "MIXED"},
+        {kTfTouchesDrs, "drs_img"}, {kTfOtherFrame, "other_frame"},
+    };
+    size_t pos = 0;
+    out[0] = '\0';
+    for (const auto& n : kNames) {
+        if ((flags & n.bit) == 0) {
+            continue;
+        }
+        const int k = std::snprintf(out + pos, size - pos, "%s%s", pos != 0 ? "," : "", n.name);
+        if (k <= 0 || static_cast<size_t>(k) >= size - pos) {
+            break;
+        }
+        pos += static_cast<size_t>(k);
+    }
+}
+
+} // namespace
+
+const char* MixedKindName(uint8_t kind) {
+    switch (kind) {
+    case kMixedOverwrite:
+        return "overwrite";
+    case kMixedAttach:
+        return "attach";
+    case kMixedSample:
+        return "sample";
+    case kMixedStorage:
+        return "storage";
+    case kMixedPersistent:
+        return "persistent";
+    default:
+        return "none";
+    }
+}
+
+bool MixedGuardEnabled() {
+    static const bool enabled = [] {
+        const char* value = ImplicitProfile::Lookup("BINE_DRS_MIXED_GUARD", "drs_mixed_guard");
+        return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
+}
+
+void NoteMixedLocked(CommandState& cs, DeviceFrameState* ds, VkCommandBuffer cmd, uint8_t kind,
+                     uint32_t w, uint32_t h, VkFormat fmt) {
+    const bool first = !cs.mixed_res && (ds == nullptr || !ds->mixed_in_frame);
+    cs.mixed_res = true;
+    if (cs.mixed_kind == kMixedNone) {
+        cs.mixed_kind = kind;
+    }
+    if (ds != nullptr) {
+        ds->mixed_in_frame = true;
+        if (ds->mixed_kind == kMixedNone) {
+            ds->mixed_kind = kind;
+        }
+    }
+    if (!TraceEnabled()) {
+        return;
+    }
+    TraceEvent(kTraceMixed, cmd, cs.recorded_frame, ds != nullptr ? ds->current_frame : 0, w, h,
+               fmt, 0, kind);
+    if (first) {
+        DumpTrace(MixedKindName(kind), cs.recorded_frame);
+    }
+}
+
+void CheckDrsDrawSamplesFullres(VkCommandBuffer cmd) {
+    std::vector<Frames::FrameImage> sampled;
+    std::vector<Frames::FrameImage> storage;
+    Frames::QueryBoundResources(cmd, false, &sampled, &storage, nullptr, nullptr, nullptr);
+    if (sampled.empty()) {
+        return;
+    }
+    GlobalState& state = State();
+    std::scoped_lock guard{state.mutex};
+    std::unique_lock<std::mutex> cmd_guard;
+    CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false);
+    if (cs == nullptr || !cs->in_drs_pass || cs->mixed_res || cs->device == VK_NULL_HANDLE) {
+        return;
+    }
+    DeviceFrameState& ds = FrameStateForLocked(state, cs->device);
+    if (cs->recorded_frame != 0 && cs->recorded_frame != ds.current_frame) {
+        return;
+    }
+    for (const Frames::FrameImage& img : sampled) {
+        if (ds.fullres_images.count(img.image) != 0) {
+            NoteMixedLocked(*cs, &ds, cmd, kMixedSample, img.width, img.height, img.format);
+            return;
+        }
+    }
+}
+
+void PassivePersistentCheck(VkCommandBuffer cmd) {
+    std::vector<Frames::FrameImage> sampled;
+    std::vector<Frames::FrameImage> storage;
+    Frames::QueryBoundResources(cmd, false, &sampled, &storage, nullptr, nullptr, nullptr);
+    if (sampled.empty()) {
+        return;
+    }
+    VkDevice device = VK_NULL_HANDLE;
+    VkImage hit = VK_NULL_HANDLE;
+    {
+        GlobalState& state = State();
+        std::scoped_lock guard{state.mutex};
+        std::unique_lock<std::mutex> cmd_guard;
+        CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false);
+        if (cs == nullptr || cs->device == VK_NULL_HANDLE) {
+            return;
+        }
+        device = cs->device;
+        const DeviceFrameState& ds = FrameStateForLocked(state, device);
+        for (const Frames::FrameImage& img : sampled) {
+            if (ds.persistent_images.count(img.image) != 0) {
+                hit = img.image;
+                break;
+            }
+        }
+    }
+    if (hit != VK_NULL_HANDLE) {
+        Verdict::NoteMixedPersistentSeen(device);
+    }
+}
+
+void MergePendingPersistentLocked(CommandState& cs, DeviceFrameState& ds) {
+    if (cs.pending_persistent_image == VK_NULL_HANDLE) {
+        return;
+    }
+    // Bounded: a game that keeps creating such images must not grow the set without limit.
+    if (ds.persistent_images.size() >= 32) {
+        ds.persistent_images.clear();
+    }
+    ds.persistent_images.insert(cs.pending_persistent_image);
+    cs.pending_persistent_image = VK_NULL_HANDLE;
+}
+
+void AdoptCurrentFrameLocked(CommandState& cs, DeviceFrameState& ds) {
+    // Only a command buffer begun after the frame's swapchain pass (so it cannot hold that
+    // frame's scene) and without scene work of its own is the next frame's: DXVK records the next
+    // frame's shadow maps into it before a scene pass in another command buffer rolls the frame
+    // over. Left on the old number, its later scene passes mix two frames' DRS state.
+    if (!cs.began_after_swapchain || cs.recorded_frame == 0 ||
+        cs.recorded_frame >= ds.current_frame || cs.had_drs_scene || cs.upscaled_in_cmd ||
+        cs.saw_swapchain_pass || cs.drs_passes != 0 || cs.mixed_res) {
+        return;
+    }
+    const uint64_t old_frame = cs.recorded_frame;
+    cs.recorded_frame = ds.current_frame;
+    if (ds.had_drs_scene_in_frame && !ds.upscaled_in_current_frame) {
+        cs.had_drs_scene = true;
+        cs.ds_had_drs_scene_cached = true;
+        cs.had_hdr = ds.had_hdr_in_frame;
+        cs.drs_passes = ds.drs_passes_in_frame;
+        cs.scene_display_w = ds.scene_display_w_in_frame;
+        cs.scene_display_h = ds.scene_display_h_in_frame;
+        cs.drs_scaled_images = ds.drs_scaled_images;
+        cs.last_drs_color = ds.last_drs_color;
+        cs.last_drs_any_color = ds.last_drs_any_color;
+        cs.last_drs_depth = ds.last_drs_depth;
+        cs.last_scene_uniforms = ds.last_scene_uniforms;
+        cs.best_scene_uniforms_draws = ds.best_scene_uniforms_draws;
+        cs.best_scene_uniforms_mrt = ds.best_scene_uniforms_mrt;
+        cs.viewport_y_flipped = ds.viewport_y_flipped_in_frame;
+        cs.last_scene_pass_mrt = ds.last_scene_pass_mrt_in_frame;
+    } else {
+        cs.drs_scaled_images.clear();
+    }
+    ++cs.descriptor_generation;
+    cs.mask_cache_valid = false;
+    TraceEvent(kTraceAdopt, VK_NULL_HANDLE, old_frame, ds.current_frame, 0, 0,
+               VK_FORMAT_UNDEFINED, 0, 0);
+}
+
+bool TraceEnabled() { return DiagnosticsInterval() > 0; }
+
+void TraceEvent(uint16_t kind, VkCommandBuffer cmd, uint64_t rec_frame, uint64_t cur_frame,
+                uint32_t w, uint32_t h, VkFormat fmt, uint32_t flags, uint32_t arg,
+                VkImage image) {
+    if (!TraceEnabled()) {
+        return;
+    }
+    TraceRecord rec;
+    rec.t_us = NowUs();
+    rec.cmd = reinterpret_cast<uint64_t>(cmd);
+    rec.rec_frame = rec_frame;
+    rec.cur_frame = cur_frame;
+    rec.w = w;
+    rec.h = h;
+    rec.fmt = static_cast<int32_t>(fmt);
+    rec.flags = flags;
+    rec.arg = arg;
+    rec.kind = kind;
+    rec.image = reinterpret_cast<uint64_t>(image);
+    TraceStore& store = Trace();
+    std::scoped_lock guard{store.mutex};
+    store.ring[store.count % kTraceCapacity] = rec;
+    ++store.count;
+}
+
+void DumpTrace(const char* why, uint64_t frame) {
+    if (!TraceEnabled()) {
+        return;
+    }
+    std::vector<TraceRecord> events;
+    {
+        TraceStore& store = Trace();
+        std::scoped_lock guard{store.mutex};
+        const uint64_t now = NowUs();
+        if (store.dumps >= kMaxDumps ||
+            (store.dumps != 0 && now - store.last_dump_us < kMinDumpIntervalUs)) {
+            return;
+        }
+        ++store.dumps;
+        store.last_dump_us = now;
+        const uint64_t available = std::min<uint64_t>(store.count, kTraceCapacity);
+        // Start after the third-newest present: the dump covers the frame being recorded plus the
+        // two presented before it.
+        uint64_t first = store.count - available;
+        uint32_t presents = 0;
+        for (uint64_t i = store.count; i > store.count - available; --i) {
+            if (store.ring[(i - 1) % kTraceCapacity].kind == kTracePresent && ++presents == 3) {
+                first = i;
+                break;
+            }
+        }
+        if (store.count - first > kMaxDumpLines) {
+            first = store.count - kMaxDumpLines;
+        }
+        events.reserve(store.count - first);
+        for (uint64_t i = first; i < store.count; ++i) {
+            events.push_back(store.ring[i % kTraceCapacity]);
+        }
+    }
+    if (events.empty()) {
+        return;
+    }
+    const uint64_t t0 = events.front().t_us;
+    Log("bine-shader-mods: drs_viewport: trace begin why=%s frame=%llu t=%.3f events=%zu\n", why,
+        static_cast<unsigned long long>(frame), static_cast<double>(t0) / 1e6, events.size());
+    for (const TraceRecord& e : events) {
+        char flags[160];
+        FormatFlags(e.flags, flags, sizeof(flags));
+        const char* arg_name = "";
+        char arg_buf[32];
+        arg_buf[0] = '\0';
+        if (e.kind == kTraceMixed || e.kind == kTraceUpscaleSkip) {
+            arg_name = e.kind == kTraceMixed ? MixedKindName(static_cast<uint8_t>(e.arg)) : "";
+            if (e.kind == kTraceUpscaleSkip) {
+                std::snprintf(arg_buf, sizeof(arg_buf), "reason=%u", e.arg);
+                arg_name = arg_buf;
+            }
+        } else if (e.arg != 0) {
+            std::snprintf(arg_buf, sizeof(arg_buf), "n=%u", e.arg);
+            arg_name = arg_buf;
+        }
+        Log("bine-shader-mods: drs_viewport: trace +%8.3fms %-12s cb=%04llx rec=%llu cur=%llu "
+            "%ux%u fmt=%d img=%05llx [%s] %s\n",
+            static_cast<double>(e.t_us - t0) / 1000.0, KindName(e.kind),
+            static_cast<unsigned long long>((e.cmd >> 4) & 0xffffu),
+            static_cast<unsigned long long>(e.rec_frame),
+            static_cast<unsigned long long>(e.cur_frame), e.w, e.h, e.fmt,
+            static_cast<unsigned long long>((e.image >> 4) & 0xfffffu), flags, arg_name);
+    }
+    Log("bine-shader-mods: drs_viewport: trace end\n");
+}
+
+namespace {
+
+uint32_t PassBucket(uint32_t passes) {
+    if (passes == 0) {
+        return 0;
+    }
+    if (passes <= 5) {
+        return 1;
+    }
+    if (passes <= 15) {
+        return 2;
+    }
+    return 3;
+}
+
+} // namespace
+
+void OnPresentDiagLocked(DeviceFrameState& ds, bool upscaled, uint32_t drs_passes, bool mixed,
+                         bool early) {
+    NoteFrameDiag(mixed, ds.rollovers_since_present);
+    ds.rollovers_since_present = 0;
+    const uint32_t prev = ds.last_presented_drs_passes;
+    ds.last_presented_drs_passes = drs_passes;
+    if (!TraceEnabled()) {
+        return;
+    }
+    TraceEvent(kTracePresent, VK_NULL_HANDLE, ds.presented_frames, ds.current_frame, 0, 0,
+               VK_FORMAT_UNDEFINED,
+               (upscaled ? kTfAlreadyUpscaled : 0u) | (mixed ? kTfMixed : 0u) |
+                   (early ? kTfOtherFrame : 0u),
+               drs_passes);
+    if (prev != UINT32_MAX && PassBucket(prev) != PassBucket(drs_passes)) {
+        char why[64];
+        std::snprintf(why, sizeof(why), "regime_%u_to_%u", prev, drs_passes);
+        DumpTrace(why, ds.presented_frames);
+        return;
+    }
+    // An upscale built on very few DRS passes is the zoomed-corner symptom; sample it now and then.
+    static uint32_t few_passes_frames = 0;
+    if (upscaled && drs_passes > 0 && drs_passes <= 5 && (few_passes_frames++ % 1200) == 0) {
+        DumpTrace("few_drs_passes", ds.presented_frames);
+    }
+}
+
+void NoteFrameDiag(bool mixed, uint32_t rollovers) {
+    if (mixed) {
+        g_mixed_frames.fetch_add(1, std::memory_order_relaxed);
+    }
+    g_rollovers.fetch_add(rollovers, std::memory_order_relaxed);
+}
+
+void TakeFrameDiagCounters(uint32_t* mixed_frames, uint32_t* rollovers, double* seconds) {
+    *mixed_frames = g_mixed_frames.exchange(0, std::memory_order_relaxed);
+    *rollovers = g_rollovers.exchange(0, std::memory_order_relaxed);
+    *seconds = static_cast<double>(NowUs()) / 1e6;
+}
+
+} // namespace BineShaderMods::DrsViewport

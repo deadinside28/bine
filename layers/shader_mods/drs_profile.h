@@ -1,0 +1,77 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: MIT
+//
+// bine shader mods: CPU cost profile of the layer's per-command hooks (`drs_profile=1` /
+// BINE_DRS_PROFILE=1) and a runtime DRS kill switch for A/B measurements in one session.
+//
+// The hooks run synchronously on the application's recording thread (DXVK: dxvk-cs), so their
+// summed time is the layer's direct CPU cost per frame. Totals are reported in the drs_viewport
+// status line every 120 presents.
+
+#pragma once
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <string>
+
+namespace BineShaderMods::DrsProfile {
+
+enum Slot : uint32_t {
+    kPushTemplate = 0,  // vkCmdPushDescriptorSetWithTemplate*: layer work before the driver call
+    kPushSet,           // vkCmdPushDescriptorSet*
+    kBindSets,          // vkCmdBindDescriptorSets*
+    kBindPipeline,      // vkCmdBindPipeline: layer work around the driver call
+    kDraw,              // vkCmdDraw*: DrsViewport::BeforeDraw + frame capture hook
+    kDrawSlow,          // BeforeDraw calls that queried bound resources (count + time)
+    kQueryBound,        // Frames::QueryBoundResources from BeforeDraw / dispatch / pass entry
+    kDispatch,          // vkCmdDispatch*: AdjustDispatch + capture
+    kPass,              // vkCmdBeginRenderPass*/vkCmdBeginRendering*: pass entry
+    kViewport,          // vkCmdSetViewport*/vkCmdSetScissor*
+    kSlotCount,
+};
+
+bool Enabled();
+
+struct Counter {
+    std::atomic<uint64_t> ns{0};
+    std::atomic<uint64_t> calls{0};
+};
+Counter& At(Slot slot);
+
+inline uint64_t NowNs() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch())
+                                     .count());
+}
+
+/// Adds the scope's duration to `slot`; free when profiling is off.
+class Scope {
+public:
+    explicit Scope(Slot slot) : slot_(slot), start_(Enabled() ? NowNs() : 0) {}
+    ~Scope() {
+        if (start_ != 0) {
+            Counter& c = At(slot_);
+            c.ns.fetch_add(NowNs() - start_, std::memory_order_relaxed);
+            c.calls.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    Scope(const Scope&) = delete;
+    Scope& operator=(const Scope&) = delete;
+
+private:
+    Slot slot_;
+    uint64_t start_;
+};
+
+/// Called once per present: frame time and the per-frame divisor for the summary.
+void NotePresent();
+/// "layer_us/frame=... draw=.../... frame_ms=..." for the frames since the previous call; resets.
+std::string TakeSummary();
+
+/// Runtime kill switch: while `$XDG_RUNTIME_DIR/bine/drs_force_off` exists, DRS is vetoed
+/// (full-resolution frames, hooks keep tracking). Polled on present, at most every 250 ms.
+bool ForceOff();
+void PollForceOff();
+
+} // namespace BineShaderMods::DrsProfile

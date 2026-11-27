@@ -5,6 +5,7 @@
 // scaling for `scale_mode=drs_viewport`.
 
 #include "drs_viewport_internal.h"
+#include "drs_profile.h"
 
 #include <algorithm>
 #include <cmath>
@@ -676,6 +677,9 @@ void ResetDeviceFrameStateLocked(DeviceFrameState& ds, VkDevice device, bool pre
     ds.scene_display_w_in_frame = 0;
     ds.scene_display_h_in_frame = 0;
     ds.drs_scaled_images.clear();
+    ds.fullres_images.clear();
+    ds.mixed_in_frame = false;
+    ds.mixed_kind = kMixedNone;
     ds.last_drs_color = Frames::FrameImage{};
     ds.last_drs_any_color = Frames::FrameImage{};
     ds.last_drs_depth = Frames::FrameImage{};
@@ -759,7 +763,7 @@ void MaybeLogDiagStatus(uint64_t frame, uint32_t drs_passes, bool upscaled, uint
                         uint32_t display_w, uint32_t display_h, uint32_t scene_w,
                         uint32_t scene_h) {
     const uint32_t raw_interval = DiagnosticsInterval();
-    if (raw_interval == 0) {
+    if (raw_interval == 0 && !DrsProfile::Enabled()) {
         return;
     }
     const uint32_t interval = std::max<uint32_t>(raw_interval, 120u);
@@ -774,12 +778,19 @@ void MaybeLogDiagStatus(uint64_t frame, uint32_t drs_passes, bool upscaled, uint
     } else if (cam_quality == BINE_CHANNEL_ESTIMATED) {
         cam_str = "estimated";
     }
+    uint32_t mixed_frames = 0;
+    uint32_t rollovers = 0;
+    double seconds = 0.0;
+    TakeFrameDiagCounters(&mixed_frames, &rollovers, &seconds);
+    const std::string prof = DrsProfile::TakeSummary();
     Log("bine-shader-mods: drs_viewport: diag frame=%llu drs_passes=%u upscaled=%d cam=%s "
-        "spatial=%d veto=%d(%s) display=%ux%u scene=%ux%u patched=%u\n",
+        "spatial=%d veto=%d(%s) display=%ux%u scene=%ux%u patched=%u mixed=%u/%u rollovers=%u "
+        "t=%.3f%s%s\n",
         static_cast<unsigned long long>(frame), drs_passes, upscaled ? 1 : 0, cam_str,
         spatial_only ? 1 : 0, vetoed ? 1 : 0, veto_reason != nullptr ? veto_reason : "none",
         display_w, display_h, scene_w, scene_h,
-        patched_shaders.load(std::memory_order_relaxed));
+        patched_shaders.load(std::memory_order_relaxed), mixed_frames, interval, rollovers,
+        seconds, prof.empty() ? "" : " ", prof.c_str());
 }
 
 void LogPreUiMrtSkipOnce() {
@@ -874,6 +885,19 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd) {
         }
         depth_src =
             cs.last_drs_depth.image != VK_NULL_HANDLE ? cs.last_drs_depth : ds.last_drs_depth;
+        // Part of this frame's scene is full-resolution: the render-size corner the upscaler
+        // would crop is not the whole scene, so the upscaled frame would show a zoomed corner.
+        if (!already_upscaled && had_drs_scene && (cs.mixed_res || ds.mixed_in_frame)) {
+            const uint8_t kind = cs.mixed_kind != kMixedNone ? cs.mixed_kind : ds.mixed_kind;
+            TraceEvent(kTraceUpscaleSkip, cmd, eff_frame, ds.current_frame, color_src.width,
+                       color_src.height, color_src.format, 0, kind);
+            LogDiagUnresolvedLocked(ds, "mixed_resolution", ds.current_frame);
+            if (MixedGuardEnabled()) {
+                Verdict::NoteUnresolved(device, Verdict::Reason::MixedResolution,
+                                        color_src.width, color_src.height, color_src.format);
+                return;
+            }
+        }
         if (already_upscaled || !had_drs_scene || color_src.image == VK_NULL_HANDLE ||
             depth_src.image == VK_NULL_HANDLE) {
             if (!already_upscaled && had_drs_scene) {
@@ -1177,6 +1201,8 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd) {
             patched_shaders.load(std::memory_order_relaxed));
         FramePipeline::Synthesized::SetDrsPassesInFrame(drs_passes, device);
         executed = FramePipeline::Intercept(input);
+        TraceEvent(executed ? kTraceUpscale : kTraceUpscaleSkip, cmd, eff_frame, 0, render_w,
+                   render_h, color_src.format, 0, executed ? drs_passes : 100u, color_src.image);
         FramePipeline::Synthesized::SetDrsPreUiInsertion(false);
         in_pre_ui_insertion = false;
         if (executed) {
@@ -1343,6 +1369,7 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd) {
 
 void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                           const PassEntryInputs& inputs) {
+    DrsProfile::Scope prof_scope{DrsProfile::kPass};
     bool trigger_pre_ui_upscale = false;
     std::vector<Frames::FrameImage> pre_sampled;
     if (!inputs.swapchain_hit && !inputs.color_load_preserve && inputs.color_is_sdr &&
@@ -1362,8 +1389,17 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
         const VkDevice device = cs.device;
         DeviceFrameState& ds = FrameStateForLocked(state, device);
         SyncFrameNumberLocked(ds, device);
+        AdoptCurrentFrameLocked(cs, ds);
+        MergePendingPersistentLocked(cs, ds);
         cs.ds_had_drs_scene_cached = ds.had_drs_scene_in_frame;
         cs.jitter_suppressed = ds.prev_frame_spatial_only;
+        // A draw-time detection (BeforeDraw only holds the shared lock) reaches the frame here.
+        if (cs.mixed_res && (cs.recorded_frame == 0 || cs.recorded_frame == ds.current_frame)) {
+            ds.mixed_in_frame = true;
+            if (ds.mixed_kind == kMixedNone) {
+                ds.mixed_kind = cs.mixed_kind;
+            }
+        }
 
         bool bound_pipe_is_ui = false;
         bool bound_pipe_is_shadow = false;
@@ -1486,6 +1522,14 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                 pv.scene_h = ds.scene_display_h_in_frame;
                 pv.cam_quality = ds.prev_frame_cam_quality;
                 pv.spatial_only = ds.prev_frame_spatial_only;
+                pv.mixed = ds.mixed_in_frame;
+                ++ds.rollovers_since_present;
+                TraceEvent(kTraceRollover, cmd, cs.recorded_frame, ds.current_frame, target_w,
+                           target_h,
+                           !inputs.color_targets.empty() ? inputs.color_targets[0].format
+                                                         : inputs.depth_target.format,
+                           rollover_depth_prepass ? kTfFullSceneDepth : kTfFullSceneColor,
+                           ds.drs_passes_in_frame);
                 if (ds.early_prev_queue.size() >= 8) {
                     ds.early_prev_queue.pop_front();
                 }
@@ -1513,6 +1557,8 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                 cs.scene_display_h = 0;
                 cs.ds_had_drs_scene_cached = false;
                 cs.jitter_suppressed = ds.prev_frame_spatial_only;
+                cs.mixed_res = false;
+                cs.mixed_kind = kMixedNone;
             }
         }
         if (inputs.swapchain_hit) {
@@ -1529,6 +1575,8 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
         cs.pass_is_3d_scene = false;
         cs.captured_pass_uniforms = false;
         cs.current_pass_draws = 0;
+        cs.trace_samples_in_pass = 0;
+        cs.passive_checks_in_pass = 0;
         cs.current_pass_is_mrt = inputs.color_targets.size() > 1;
         cs.current_pass_uniforms.clear();
         cs.current_pass_attachments.clear();
@@ -1610,6 +1658,12 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
         cs.pass_display_h = pass_display_h;
         cs.pass_render_w = pass_render_w;
         cs.pass_render_h = pass_render_h;
+        // Only a scene-sized pass can consume the DRS scene through an untracked binding: an
+        // atlas / portrait / reflection pass (e.g. 2048x2048) renders its own content.
+        cs.pass_scene_sized =
+            is_full_scene_color || is_full_scene_depth || inputs.swapchain_hit ||
+            (eff_scene_w != 0 && target_w == eff_scene_w && target_h == eff_scene_h) ||
+            (target_w == base_display_w && target_h == base_display_h);
 
         bool samples_last_drs_color = false;
         const VkImage check_color_img =
@@ -1652,12 +1706,24 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
             !inputs.swapchain_hit &&
             ((inputs.has_depth && inputs.depth_target.image != VK_NULL_HANDLE) ||
              inputs.color_targets.size() > 1 || inputs.color_is_hdr);
+        // UI is composited into a colour image (RGBA / BGRA / RGB10A2 / packed float). A one- or
+        // two-channel target (R32_SFLOAT luminance, R16G16 velocity, ...) is still scene work:
+        // treating it as the boundary upscales mid-scene, and the scene passes after it then
+        // draw full-resolution content into DRS-scaled images (zoomed composite, giant light
+        // shafts, doubled world-space text).
+        const bool target_can_hold_ui =
+            !inputs.color_targets.empty() &&
+            (IsSdrDisplayFormat(inputs.color_targets[0].format) ||
+             IsFinalSceneColorFormat(inputs.color_targets[0].format));
         const bool is_ui_boundary =
             !pass_blocks_ui_boundary &&
-            (inputs.swapchain_hit || inputs.rp_is_ui || pass_pipe_is_ui ||
-             (had_drs_scene && !inputs.has_depth && !inputs.color_is_hdr && is_full_scene_color &&
-              (inputs.color_load_preserve ||
-               (inputs.color_is_sdr && had_hdr && may_sample_last_drs_color))));
+            (inputs.swapchain_hit ||
+             (target_can_hold_ui &&
+              (inputs.rp_is_ui || pass_pipe_is_ui ||
+               (had_drs_scene && !inputs.has_depth && !inputs.color_is_hdr &&
+                is_full_scene_color &&
+                (inputs.color_load_preserve ||
+                 (inputs.color_is_sdr && had_hdr && may_sample_last_drs_color))))));
 
         const bool depth_reentry_matches = eff_last_color.image == VK_NULL_HANDLE ||
                                            inputs.depth_target.image == eff_last_depth.image;
@@ -1666,6 +1732,19 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
             !inputs.rp_is_shadow_only && depth_reentry_matches && depth_matches_scene_color &&
             targets_within_display && IsSupportedUpscalerDepthFormat(inputs.depth_target.format) &&
             IsImageEligibleForDrsLocked(state, inputs.depth_target.image, true);
+
+        // An attachment that already holds full-resolution content of this frame (written by a
+        // non-DRS pass or unscaled dispatch) cannot be continued at render size.
+        bool attach_fullres = false;
+        if (!ds.fullres_images.empty()) {
+            for (VkImage img : cs.current_pass_attachments) {
+                if (ds.fullres_images.count(img) != 0) {
+                    attach_fullres = true;
+                    break;
+                }
+            }
+        }
+        const bool block_drs_mixed = attach_fullres && MixedGuardEnabled();
 
         if (Verdict::Vetoed(device)) {
             const bool passive_mrt_matches_extent =
@@ -1732,7 +1811,7 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
             ds.upscaled_frame = cur_frame;
             FramePipeline::Synthesized::SetDrsUpscaledInFrame(true, cur_frame, device);
         } else if (!already_upscaled && !is_ui_boundary && is_full_scene_depth &&
-                   depth_prepass_eligible && !Verdict::Vetoed(device)) {
+                   depth_prepass_eligible && !block_drs_mixed && !Verdict::Vetoed(device)) {
             cs.in_drs_pass = true;
             cs.pass_is_3d_scene = true;
             ++ds.drs_passes_in_frame;
@@ -1764,7 +1843,8 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                 }
             }
         } else if (!already_upscaled && !is_ui_boundary && !offscreen_clear_sdr_non_consumer &&
-                   is_full_scene_color && targets_eligible && !Verdict::Vetoed(device)) {
+                   is_full_scene_color && targets_eligible && !block_drs_mixed &&
+                   !Verdict::Vetoed(device)) {
             cs.in_drs_pass = true;
             cs.pass_is_3d_scene = inputs.has_depth;
             ++ds.drs_passes_in_frame;
@@ -1874,6 +1954,75 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
             DiagPassEntry& entry = ds.diag_passes[diag_entry_idx];
             entry.drs = cs.in_drs_pass;
             entry.mrt = recorded_mrt || inputs.color_targets.size() > 1;
+        }
+        // Mixed-resolution bookkeeping, before the pre-UI upscale only: afterwards the scene
+        // targets legitimately hold display-size content.
+        const VkFormat pass_fmt = !inputs.color_targets.empty() ? inputs.color_targets[0].format
+                                                                : inputs.depth_target.format;
+        if (!already_upscaled && !inputs.swapchain_hit && !is_ui_boundary) {
+            const bool would_drs =
+                !Verdict::Vetoed(device) &&
+                ((is_full_scene_depth && depth_prepass_eligible) ||
+                 (!offscreen_clear_sdr_non_consumer && is_full_scene_color && targets_eligible));
+            if (attach_fullres && would_drs) {
+                NoteMixedLocked(cs, &ds, cmd, kMixedAttach, target_w, target_h, pass_fmt);
+            }
+            if (!cs.in_drs_pass) {
+                const bool scene_extent =
+                    is_full_scene_color || is_full_scene_depth ||
+                    (eff_scene_w != 0 && target_w == eff_scene_w && target_h == eff_scene_h) ||
+                    (target_w == base_display_w && target_h == base_display_h);
+                // A command buffer kept from an older frame may still list that frame's images.
+                const bool cs_current =
+                    cs.recorded_frame == 0 || cs.recorded_frame == ds.current_frame;
+                for (VkImage img : cs.current_pass_attachments) {
+                    if ((cs_current && cs.drs_scaled_images.count(img) != 0) ||
+                        ds.drs_scaled_images.count(img) != 0) {
+                        NoteMixedLocked(cs, &ds, cmd, kMixedOverwrite, target_w, target_h,
+                                        pass_fmt);
+                        if (MixedGuardEnabled()) {
+                            // Consumers must sample it unscaled, and it is no upscale source.
+                            cs.drs_scaled_images.erase(img);
+                            ds.drs_scaled_images.erase(img);
+                            for (Frames::FrameImage* f :
+                                 {&cs.last_drs_color, &ds.last_drs_color, &cs.last_drs_any_color,
+                                  &ds.last_drs_any_color, &cs.last_drs_depth,
+                                  &ds.last_drs_depth}) {
+                                if (f->image == img) {
+                                    *f = Frames::FrameImage{};
+                                }
+                            }
+                        }
+                    }
+                    if (scene_extent) {
+                        ds.fullres_images.insert(img);
+                    }
+                }
+            }
+        }
+        cs.fullres_known = !ds.fullres_images.empty();
+        if (TraceEnabled()) {
+            uint32_t flags = 0;
+            flags |= cs.in_drs_pass ? kTfDrs : 0u;
+            flags |= inputs.has_depth ? kTfDepth : 0u;
+            flags |= inputs.swapchain_hit ? kTfSwap : 0u;
+            flags |= inputs.color_is_hdr ? kTfHdr : 0u;
+            flags |= is_ui_boundary ? kTfUiBoundary : 0u;
+            flags |= inputs.color_targets.size() > 1 ? kTfMrt : 0u;
+            flags |= already_upscaled ? kTfAlreadyUpscaled : 0u;
+            flags |= had_drs_scene ? kTfHadDrsScene : 0u;
+            flags |= Verdict::Vetoed(device) ? kTfVetoed : 0u;
+            flags |= is_full_scene_color ? kTfFullSceneColor : 0u;
+            flags |= targets_eligible ? kTfTargetsEligible : 0u;
+            flags |= is_full_scene_depth ? kTfFullSceneDepth : 0u;
+            flags |= attach_fullres ? kTfAttachFullres : 0u;
+            flags |= inputs.color_load_preserve ? kTfLoadPreserve : 0u;
+            flags |= cs.mixed_res ? kTfMixed : 0u;
+            flags |= cs.recorded_frame != ds.current_frame ? kTfOtherFrame : 0u;
+            TraceEvent(kTracePass, cmd, cs.recorded_frame, ds.current_frame, target_w, target_h,
+                       pass_fmt, flags, ds.drs_passes_in_frame,
+                       !inputs.color_targets.empty() ? inputs.color_targets[0].image
+                                                     : inputs.depth_target.image);
         }
         bool any_other_drs_image = false;
         auto is_current_att = [&](VkImage img) {

@@ -532,7 +532,8 @@ bool Requested() {
     if (Overlay::SuppressFramePlugin()) {
         return false;
     }
-    if (PluginPath() == nullptr || std::strcmp(Mode(), "off") == 0) {
+    static const bool mode_off = std::strcmp(Mode(), "off") == 0;
+    if (mode_off || PluginPath() == nullptr) {
         return false;
     }
     // A plugin that failed to load or init must not keep the frame hooks and the contract builder

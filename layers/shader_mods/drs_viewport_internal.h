@@ -206,6 +206,24 @@ struct CommandState {
     /// attachments and the depth stay at render size.
     bool last_scene_pass_mrt = false;
     uint32_t drs_passes = 0;
+    /// Full-resolution and DRS-scaled content met in this command buffer (see MixedKind); merged
+    /// into DeviceFrameState::mixed_in_frame.
+    bool mixed_res = false;
+    uint8_t mixed_kind = 0;
+    /// DeviceFrameState::fullres_images was non-empty when the current pass began, so draws of a
+    /// DRS pass check their sampled images against it.
+    bool fullres_known = false;
+    VkPipeline fullres_check_pipeline = VK_NULL_HANDLE;
+    uint32_t fullres_check_generation = UINT32_MAX;
+    uint32_t trace_samples_in_pass = 0;
+    uint32_t passive_checks_in_pass = 0;
+    /// Persistent full-resolution image found at draw time (shared lock); moved into
+    /// DeviceFrameState::persistent_images under the exclusive lock.
+    VkImage pending_persistent_image = VK_NULL_HANDLE;
+    /// Begun after the swapchain pass of its frame was recorded (see AdoptCurrentFrameLocked).
+    bool began_after_swapchain = false;
+    /// The current pass targets the scene / display extent (see EvaluateAndEnterPass).
+    bool pass_scene_sized = true;
     /// Descriptor-binding generation and the per-(pass, pipeline) DRS binding mask cache. A mask
     /// query walks descriptor state, so it happens once per bind state, not once per draw.
     uint32_t descriptor_generation = 0;
@@ -338,6 +356,7 @@ struct PendingFrameVerdict {
     uint32_t scene_h = 0;
     uint32_t cam_quality = BINE_CHANNEL_MISSING;
     bool spatial_only = true;
+    bool mixed = false;
 };
 
 struct DeviceFrameState {
@@ -369,6 +388,17 @@ struct DeviceFrameState {
     uint32_t scene_display_w_in_frame = 0;
     uint32_t scene_display_h_in_frame = 0;
     std::unordered_set<VkImage> drs_scaled_images;
+    /// Scene-sized images written at full resolution (non-DRS pass or unscaled dispatch) in this
+    /// frame before the pre-UI upscale. A DRS pass must not render into or sample them.
+    std::unordered_set<VkImage> fullres_images;
+    /// Scene-sized full-resolution images a DRS pass sampled although no pass of the frame wrote
+    /// them (see kMixedPersistent). Kept across frames; checked passively during the veto.
+    std::unordered_set<VkImage> persistent_images;
+    bool mixed_in_frame = false;
+    uint8_t mixed_kind = 0;
+    /// Diagnostics; survive ResetDeviceFrameStateLocked and are cleared on present.
+    uint32_t rollovers_since_present = 0;
+    uint32_t last_presented_drs_passes = UINT32_MAX;
     // Pre-UI log deduplication: the boundary fires on every frame, so log the first run and later
     // only when the result or one of its parameters changes.
     bool pre_ui_logged = false;
@@ -506,6 +536,92 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                           const PassEntryInputs& inputs);
 void EndPassCommonLocked(CommandState& cs);
 uint32_t DiagnosticsInterval();
+
+/// How full-resolution and DRS-scaled content met in one frame. Each makes the pre-UI upscale show
+/// a wrong picture (typically the top-left 1/scale of the scene zoomed to full screen), so such a
+/// frame is not upscaled and DRS is vetoed (Verdict::Reason::MixedResolution).
+enum MixedKind : uint8_t {
+    kMixedNone = 0,
+    /// A non-DRS pass or unscaled dispatch wrote into an image holding DRS-scaled content.
+    kMixedOverwrite = 1,
+    /// A DRS pass would render into an attachment holding full-resolution content.
+    kMixedAttach = 2,
+    /// A DRS pass or scaled dispatch sampled an image holding full-resolution content.
+    kMixedSample = 3,
+    /// A scaled dispatch wrote into a storage image holding full-resolution content.
+    kMixedStorage = 4,
+    /// A DRS pass sampled a scene-sized image not rendered in this frame: a persistent
+    /// full-resolution copy of an earlier scene that the game composites again.
+    kMixedPersistent = 5,
+};
+const char* MixedKindName(uint8_t kind);
+/// BINE_DRS_MIXED_GUARD / profile `drs_mixed_guard`: 1 (default) acts on mixed frames, 0 only
+/// detects and logs them.
+bool MixedGuardEnabled();
+void NoteMixedLocked(CommandState& cs, DeviceFrameState* ds, VkCommandBuffer cmd, uint8_t kind,
+                     uint32_t w, uint32_t h, VkFormat fmt);
+
+/// Frame event trace (recorded only with `diagnostics` on). The last frames of events are dumped
+/// on a mixed frame, on a suspicious upscale and when the DRS pass count of presented frames
+/// changes regime; dumps are rate-limited.
+enum TraceKind : uint16_t {
+    kTraceBeginCb = 1,
+    kTracePass = 2,
+    kTraceDispatch = 3,
+    kTraceRollover = 4,
+    kTraceUpscale = 5,
+    kTraceUpscaleSkip = 6,
+    kTraceSubmit = 7,
+    kTracePresent = 8,
+    kTraceMixed = 9,
+    /// A draw sampled an image (first few per pass); flags kTfTouchesDrs when it is DRS-scaled.
+    kTraceSample = 10,
+    /// A command buffer begun before the early rollover joined the current frame.
+    kTraceAdopt = 11,
+};
+enum TraceFlags : uint32_t {
+    kTfDrs = 1u << 0,
+    kTfDepth = 1u << 1,
+    kTfSwap = 1u << 2,
+    kTfHdr = 1u << 3,
+    kTfUiBoundary = 1u << 4,
+    kTfMrt = 1u << 5,
+    kTfAlreadyUpscaled = 1u << 6,
+    kTfHadDrsScene = 1u << 7,
+    kTfVetoed = 1u << 8,
+    kTfFullSceneColor = 1u << 9,
+    kTfTargetsEligible = 1u << 10,
+    kTfFullSceneDepth = 1u << 11,
+    kTfAttachFullres = 1u << 12,
+    kTfLoadPreserve = 1u << 13,
+    kTfMixed = 1u << 14,
+    kTfTouchesDrs = 1u << 15,
+    kTfOtherFrame = 1u << 16,
+};
+bool TraceEnabled();
+void TraceEvent(uint16_t kind, VkCommandBuffer cmd, uint64_t rec_frame, uint64_t cur_frame,
+                uint32_t w, uint32_t h, VkFormat fmt, uint32_t flags, uint32_t arg,
+                VkImage image = VK_NULL_HANDLE);
+void DumpTrace(const char* why, uint64_t frame);
+/// Per-presented-frame counters reported by MaybeLogDiagStatus.
+void NoteFrameDiag(bool mixed, uint32_t rollovers);
+/// Takes and resets the counters since the previous status line; seconds since layer start.
+void TakeFrameDiagCounters(uint32_t* mixed_frames, uint32_t* rollovers, double* seconds);
+/// BeforeDraw of a DRS pass: flags the frame mixed when a bound sampled image is full-resolution.
+void CheckDrsDrawSamplesFullres(VkCommandBuffer cmd);
+/// BeforeDraw during a MixedResolution veto: reports whether the draw samples a known persistent
+/// full-resolution image (Verdict::NoteMixedPersistentSeen).
+/// Draws per pass that PassivePersistentCheck may inspect during a MixedResolution veto.
+constexpr uint32_t kMaxPassiveChecksPerPass = 4;
+void PassivePersistentCheck(VkCommandBuffer cmd);
+/// Moves CommandState::pending_persistent_image into the device set (exclusive lock held).
+void MergePendingPersistentLocked(CommandState& cs, DeviceFrameState& ds);
+/// A command buffer that began before the early next-frame rollover and has recorded no scene
+/// work joins the current frame instead of keeping the previous frame number.
+void AdoptCurrentFrameLocked(CommandState& cs, DeviceFrameState& ds);
+/// OnPresent (state lock held): per-frame counters, PRESENT trace event and regime-change dumps.
+void OnPresentDiagLocked(DeviceFrameState& ds, bool upscaled, uint32_t drs_passes, bool mixed,
+                         bool early);
 void LogDiagUnresolvedLocked(DeviceFrameState& ds, const char* reason, uint64_t frame);
 void MaybeLogDiagStatus(uint64_t frame, uint32_t drs_passes, bool upscaled, uint32_t cam_quality,
                         bool spatial_only, bool vetoed, const char* veto_reason,
