@@ -6,6 +6,7 @@
 #include "drs_viewport_internal.h"
 #include "drs_heap.h"
 #include "drs_profile.h"
+#include "spirv_info.h"
 
 #include <algorithm>
 #include <cmath>
@@ -959,6 +960,55 @@ void ExtractPushAddressUbos(const std::vector<VkDescriptorSetAndBindingMappingEX
     }
 }
 
+void ExtractHeapPushUbos(const std::shared_ptr<const std::vector<uint32_t>>& code,
+                         const std::vector<VkDescriptorSetAndBindingMappingEXT>& mappings,
+                         std::vector<PushAddressUboBinding>* out) {
+    if (out == nullptr || code == nullptr || code->empty() || mappings.empty()) {
+        return;
+    }
+    bool has_heap_ubo_mapping = false;
+    for (const auto& m : mappings) {
+        if ((m.resourceMask & VK_SPIRV_RESOURCE_TYPE_UNIFORM_BUFFER_BIT_EXT) != 0 &&
+            m.source == VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_PUSH_INDEX_EXT) {
+            has_heap_ubo_mapping = true;
+            break;
+        }
+    }
+    if (!has_heap_ubo_mapping) {
+        return;
+    }
+    ModuleInfo mod_info;
+    if (!ParseSpirv(code->data(), code->size() * sizeof(uint32_t), &mod_info)) {
+        return;
+    }
+    for (const Descriptor& d : mod_info.descriptors) {
+        if (d.kind != DescriptorKind::UniformBuffer) {
+            continue;
+        }
+        for (const auto& m : mappings) {
+            if ((m.resourceMask & VK_SPIRV_RESOURCE_TYPE_UNIFORM_BUFFER_BIT_EXT) == 0 ||
+                m.source != VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_PUSH_INDEX_EXT) {
+                continue;
+            }
+            if (m.descriptorSet != d.set || d.binding < m.firstBinding ||
+                d.binding - m.firstBinding >= m.bindingCount) {
+                continue;
+            }
+            PushAddressUboBinding entry;
+            entry.set = d.set;
+            entry.binding = d.binding;
+            entry.push_offset = m.sourceData.pushIndex.pushOffset;
+            entry.heap_offset = m.sourceData.pushIndex.heapOffset +
+                                (d.binding - m.firstBinding) *
+                                    m.sourceData.pushIndex.heapArrayStride;
+            entry.heap_index_stride = m.sourceData.pushIndex.heapIndexStride;
+            entry.kind = PushAddressMappingKind::kHeapPushIndex;
+            out->push_back(entry);
+            break;
+        }
+    }
+}
+
 void DeduplicatePushAddressUbos(std::vector<PushAddressUboBinding>* list) {
     if (list == nullptr || list->size() <= 1) {
         return;
@@ -974,12 +1024,21 @@ void DeduplicatePushAddressUbos(std::vector<PushAddressUboBinding>* list) {
                   if (a.push_offset != b.push_offset) {
                       return a.push_offset < b.push_offset;
                   }
+                  if (a.heap_offset != b.heap_offset) {
+                      return a.heap_offset < b.heap_offset;
+                  }
+                  if (a.heap_index_stride != b.heap_index_stride) {
+                      return a.heap_index_stride < b.heap_index_stride;
+                  }
                   return static_cast<uint8_t>(a.kind) < static_cast<uint8_t>(b.kind);
               });
     list->erase(std::unique(list->begin(), list->end(),
                             [](const PushAddressUboBinding& a, const PushAddressUboBinding& b) {
                                 return a.set == b.set && a.binding == b.binding &&
-                                       a.push_offset == b.push_offset && a.kind == b.kind;
+                                       a.push_offset == b.push_offset &&
+                                       a.heap_offset == b.heap_offset &&
+                                       a.heap_index_stride == b.heap_index_stride &&
+                                       a.kind == b.kind;
                             }),
                 list->end());
 }
@@ -1768,9 +1827,14 @@ void NoteGraphicsPipelines(VkDevice device, uint32_t count,
         rec.stage_mappings = std::move(stage_mappings);
         if (rec.is_descriptor_heap && DrsHeap::HeapMode(device)) {
 #ifdef VK_EXT_descriptor_heap
-            for (const StageDescriptorMappings& m : rec.stage_mappings) {
-                CheckHeapMappingsSupported(device, m.mappings);
-                ExtractPushAddressUbos(m.mappings, &rec.push_address_ubos);
+            const auto& stage_codes_ref = rec.stage_code.empty() ? stage_shared : rec.stage_code;
+            for (size_t s = 0; s < rec.stage_mappings.size(); ++s) {
+                CheckHeapMappingsSupported(device, rec.stage_mappings[s].mappings);
+                ExtractPushAddressUbos(rec.stage_mappings[s].mappings, &rec.push_address_ubos);
+                if (s < stage_codes_ref.size()) {
+                    ExtractHeapPushUbos(stage_codes_ref[s], rec.stage_mappings[s].mappings,
+                                        &rec.push_address_ubos);
+                }
             }
             DeduplicatePushAddressUbos(&rec.push_address_ubos);
 #endif
@@ -1833,6 +1897,7 @@ void NoteComputePipelines(VkDevice device, uint32_t count,
 #ifdef VK_EXT_descriptor_heap
             CheckHeapMappingsSupported(device, rec.stage_mappings.mappings);
             ExtractPushAddressUbos(rec.stage_mappings.mappings, &rec.push_address_ubos);
+            ExtractHeapPushUbos(code, rec.stage_mappings.mappings, &rec.push_address_ubos);
             DeduplicatePushAddressUbos(&rec.push_address_ubos);
 #endif
         }

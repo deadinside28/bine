@@ -1719,9 +1719,12 @@ VKAPI_ATTR VkResult VKAPI_CALL BindBufferMemory(VkDevice device, VkBuffer buffer
         return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
     const VkResult result = bind(device, buffer, memory, memory_offset);
-    if (result == VK_SUCCESS && Frames::Enabled()) {
-        Descriptors::NoteBufferMemory(buffer, memory, memory_offset);
-        FramePipeline::Synthesized::NoteBufferMemory(device, buffer, memory, memory_offset);
+    if (result == VK_SUCCESS) {
+        DrsHeap::NoteBufferMemory(device, buffer, memory, memory_offset);
+        if (Frames::Enabled()) {
+            Descriptors::NoteBufferMemory(buffer, memory, memory_offset);
+            FramePipeline::Synthesized::NoteBufferMemory(device, buffer, memory, memory_offset);
+        }
     }
     return result;
 }
@@ -1733,12 +1736,17 @@ VKAPI_ATTR VkResult VKAPI_CALL BindBufferMemory2(VkDevice device, uint32_t count
         return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
     const VkResult result = bind(device, count, infos);
-    if (result == VK_SUCCESS && infos != nullptr && Frames::Enabled()) {
+    if (result == VK_SUCCESS && infos != nullptr) {
         for (uint32_t i = 0; i < count; ++i) {
-            Descriptors::NoteBufferMemory(infos[i].buffer, infos[i].memory,
-                                          infos[i].memoryOffset);
-            FramePipeline::Synthesized::NoteBufferMemory(device, infos[i].buffer, infos[i].memory,
-                                          infos[i].memoryOffset);
+            DrsHeap::NoteBufferMemory(device, infos[i].buffer, infos[i].memory,
+                                      infos[i].memoryOffset);
+            if (Frames::Enabled()) {
+                Descriptors::NoteBufferMemory(infos[i].buffer, infos[i].memory,
+                                              infos[i].memoryOffset);
+                FramePipeline::Synthesized::NoteBufferMemory(device, infos[i].buffer,
+                                                             infos[i].memory,
+                                                             infos[i].memoryOffset);
+            }
         }
     }
     return result;
@@ -1800,9 +1808,12 @@ VKAPI_ATTR VkResult VKAPI_CALL MapMemory(VkDevice device, VkDeviceMemory memory,
         return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
     const VkResult result = map(device, memory, offset, size, flags, data);
-    if (result == VK_SUCCESS && data != nullptr && *data != nullptr && Frames::Enabled()) {
-        Descriptors::NoteMemoryMap(memory, *data, offset, size);
-        FramePipeline::Synthesized::NoteMemoryMap(device, memory, *data, offset, size);
+    if (result == VK_SUCCESS && data != nullptr && *data != nullptr) {
+        DrsHeap::NoteMemoryMap(device, memory, *data, offset, size);
+        if (Frames::Enabled()) {
+            Descriptors::NoteMemoryMap(memory, *data, offset, size);
+            FramePipeline::Synthesized::NoteMemoryMap(device, memory, *data, offset, size);
+        }
     }
     return result;
 }
@@ -1814,10 +1825,12 @@ VKAPI_ATTR VkResult VKAPI_CALL MapMemory2(VkDevice device, const VkMemoryMapInfo
         return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
     const VkResult result = map(device, info, data);
-    if (result == VK_SUCCESS && info != nullptr && data != nullptr && *data != nullptr &&
-        Frames::Enabled()) {
-        Descriptors::NoteMemoryMap(info->memory, *data, info->offset, info->size);
-        FramePipeline::Synthesized::NoteMemoryMap(device, info->memory, *data, info->offset, info->size);
+    if (result == VK_SUCCESS && info != nullptr && data != nullptr && *data != nullptr) {
+        DrsHeap::NoteMemoryMap(device, info->memory, *data, info->offset, info->size);
+        if (Frames::Enabled()) {
+            Descriptors::NoteMemoryMap(info->memory, *data, info->offset, info->size);
+            FramePipeline::Synthesized::NoteMemoryMap(device, info->memory, *data, info->offset, info->size);
+        }
     }
     return result;
 }
@@ -1829,10 +1842,12 @@ VKAPI_ATTR VkResult VKAPI_CALL MapMemory2KHR(VkDevice device, const VkMemoryMapI
         return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
     const VkResult result = map(device, info, data);
-    if (result == VK_SUCCESS && info != nullptr && data != nullptr && *data != nullptr &&
-        Frames::Enabled()) {
-        Descriptors::NoteMemoryMap(info->memory, *data, info->offset, info->size);
-        FramePipeline::Synthesized::NoteMemoryMap(device, info->memory, *data, info->offset, info->size);
+    if (result == VK_SUCCESS && info != nullptr && data != nullptr && *data != nullptr) {
+        DrsHeap::NoteMemoryMap(device, info->memory, *data, info->offset, info->size);
+        if (Frames::Enabled()) {
+            Descriptors::NoteMemoryMap(info->memory, *data, info->offset, info->size);
+            FramePipeline::Synthesized::NoteMemoryMap(device, info->memory, *data, info->offset, info->size);
+        }
     }
     return result;
 }
@@ -1842,6 +1857,7 @@ VKAPI_ATTR void VKAPI_CALL UnmapMemory(VkDevice device, VkDeviceMemory memory) {
     if (unmap == nullptr) {
         return;
     }
+    DrsHeap::ForgetMemoryMap(device, memory);
     if (Frames::Enabled()) {
         Descriptors::ForgetMemoryMap(memory);
         FramePipeline::Synthesized::ForgetMemoryMap(memory);
@@ -1856,9 +1872,12 @@ VKAPI_ATTR VkResult VKAPI_CALL UnmapMemory2(VkDevice device, const VkMemoryUnmap
     }
     // Forget before the driver unmaps the pages: another thread resolving descriptor-buffer bytes
     // holds Descriptors::mutex and would otherwise read host memory that has just been released.
-    if (info != nullptr && Frames::Enabled()) {
-        Descriptors::ForgetMemoryMap(info->memory);
-        FramePipeline::Synthesized::ForgetMemoryMap(info->memory);
+    if (info != nullptr) {
+        DrsHeap::ForgetMemoryMap(device, info->memory);
+        if (Frames::Enabled()) {
+            Descriptors::ForgetMemoryMap(info->memory);
+            FramePipeline::Synthesized::ForgetMemoryMap(info->memory);
+        }
     }
     return unmap(device, info);
 }
@@ -1868,9 +1887,12 @@ VKAPI_ATTR VkResult VKAPI_CALL UnmapMemory2KHR(VkDevice device, const VkMemoryUn
     if (unmap == nullptr) {
         return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
-    if (info != nullptr && Frames::Enabled()) {
-        Descriptors::ForgetMemoryMap(info->memory);
-        FramePipeline::Synthesized::ForgetMemoryMap(info->memory);
+    if (info != nullptr) {
+        DrsHeap::ForgetMemoryMap(device, info->memory);
+        if (Frames::Enabled()) {
+            Descriptors::ForgetMemoryMap(info->memory);
+            FramePipeline::Synthesized::ForgetMemoryMap(info->memory);
+        }
     }
     return unmap(device, info);
 }
@@ -1901,6 +1923,7 @@ VKAPI_ATTR void VKAPI_CALL FreeMemory(VkDevice device, VkDeviceMemory memory,
     }
     // Vulkan implicitly unmaps a still-mapped VkDeviceMemory on vkFreeMemory; the tracked host
     // pointer would dangle afterwards.
+    DrsHeap::ForgetMemoryMap(device, memory);
     if (Frames::Enabled()) {
         Descriptors::ForgetMemoryMap(memory);
         FramePipeline::Synthesized::ForgetMemoryMap(memory);

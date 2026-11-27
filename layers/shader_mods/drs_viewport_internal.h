@@ -126,13 +126,23 @@ struct StageDescriptorMappings {
 enum class PushAddressMappingKind : uint8_t {
     kPushAddress = 0,
     kIndirectAddress = 1,
+    kHeapPushIndex = 2,
 };
 
 struct PushAddressUboBinding {
     uint32_t set = 0;
     uint32_t binding = 0;
     uint32_t push_offset = 0;
+    uint32_t heap_offset = 0;
+    uint32_t heap_index_stride = 0;
     PushAddressMappingKind kind = PushAddressMappingKind::kPushAddress;
+};
+
+struct PendingHeapUboCandidate {
+    uint32_t set = 0;
+    uint32_t binding = 0;
+    uint64_t heap_base = 0;
+    uint64_t heap_byte_offset = 0;
 };
 
 struct GraphicsPipelineRecord {
@@ -314,6 +324,10 @@ struct CommandState {
     bool current_pass_has_draws = false;
     bool current_pass_is_mrt = false;
     std::vector<Frames::FrameUniform> current_pass_uniforms;
+    std::vector<PendingHeapUboCandidate> current_pass_pending_heap_ubos;
+    std::vector<PendingHeapUboCandidate> pending_heap_ubos;
+    uint32_t pending_heap_ubos_draws = 0;
+    bool pending_heap_ubos_mrt = false;
     uint32_t best_scene_uniforms_draws = 0;
     bool best_scene_uniforms_mrt = false;
     std::vector<VkImage> current_pass_attachments;
@@ -508,6 +522,11 @@ struct DeviceFrameState {
     std::vector<Frames::FrameUniform> last_scene_uniforms;
     uint32_t best_scene_uniforms_draws = 0;
     bool best_scene_uniforms_mrt = false;
+    // Resolved at vkQueueSubmit (after DXVK's descriptor sync); survives ResetDeviceFrameStateLocked
+    // so the next frame's upscaler can read camera UBOs from HEAP_WITH_PUSH_INDEX descriptors.
+    std::vector<Frames::FrameUniform> prev_heap_scene_uniforms;
+    uint32_t best_heap_scene_uniforms_draws = 0;
+    bool best_heap_scene_uniforms_mrt = false;
     bool viewport_y_flipped_in_frame = false;
 };
 

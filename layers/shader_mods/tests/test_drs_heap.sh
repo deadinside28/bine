@@ -75,6 +75,43 @@ for pat in \
     fi
 done
 
+# Also verify HEAP_WITH_PUSH_INDEX CBV camera UBO discovery (the DXVK path).
+nix-shell -p vulkan-loader vulkan-validation-layers --run "
+    vvl_dir=\$(echo \"\$buildInputs\" | tr ' ' '\n' | grep 'vulkan-validation-layers' | head -1) &&
+    vvl_layer_dir=\"\${vvl_dir}/share/vulkan/explicit_layer.d\" &&
+    env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
+        -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATALOG \
+        -u BINE_SHADER_FRAMES -u BINE_SHADER_MODS -u BINE_DRS_HIDE_DESCRIPTOR_HEAP \
+        -u BINE_DRS_UI_FRAGMENT_SHADERS \
+        HOME='$work/home' XDG_DATA_HOME='$work/data' XDG_RUNTIME_DIR='$work/runtime' \
+        DISABLE_MANGOHUD=1 MANGOHUD=0 \
+        VK_ADD_IMPLICIT_LAYER_PATH='$work/implicit' \
+        VK_LAYER_PATH=\"\$vvl_layer_dir\" \
+        VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
+        BINE_FRAME_PIPELINE_PLUGIN='$out/libbine_upscaler.so' \
+        BINE_SCALE_MODE=drs_viewport \
+        BINE_RENDER_SCALE=0.5 \
+        BINE_DRS_HEAP_LOG=1 \
+        BINE_UPSCALER_DIAGNOSTICS=1 \
+        BINE_SHADER_MODS_LOG='$work/layer_heap_cbv.log' \
+        BINE_MODS_CONFIG_DIR='$work/conf' \
+        '$work/test_drs_heap' '$work/tri.vert.spv' '$work/plain.frag.spv' '$work/grad.frag.spv' '$work/consumer.frag.spv' '$work/ui_pattern.frag.spv' '$work/cam.vert.spv' --heap-cbv > '$work/app_heap_cbv.out' 2> '$work/vvl_heap_cbv.err' || {
+            cat '$work/app_heap_cbv.out' '$work/vvl_heap_cbv.err'
+            cat '$work/layer_heap_cbv.log' || true
+            exit 1
+        }
+"
+if grep -qiE "VUID-|Validation Error" "$work/app_heap_cbv.out" "$work/vvl_heap_cbv.err"; then
+    echo "ERROR: Validation errors detected in --heap-cbv run:"
+    cat "$work/app_heap_cbv.out" "$work/vvl_heap_cbv.err"
+    exit 1
+fi
+if ! grep -qE "diag .*cam=(estimated|exact) spatial=0" "$work/layer_heap_cbv.log"; then
+    echo "ERROR: HEAP_WITH_PUSH_INDEX camera UBO not discovered (expected cam=estimated|exact spatial=0):"
+    cat "$work/layer_heap_cbv.log"
+    exit 1
+fi
+
 # Verify PASS_END fs=<hex>:<n> histogram and extract the UI pattern fs hash.
 pass_end_line=$(grep "PASS_END .*draws=3 .*pipes=2" "$work/layer.log" | tail -1 || true)
 if [[ -z "$pass_end_line" ]]; then
