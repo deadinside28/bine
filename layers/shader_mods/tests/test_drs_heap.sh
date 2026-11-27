@@ -134,4 +134,9 @@ if grep -qiE "VUID-|Validation Error" "$work/app_split.out" "$work/vvl_split.err
     cat "$work/vvl_split.err" "$work/vvl_skip.err"
     exit 1
 fi
+if ! grep -q "UI split skipped (offscreen target" "$work/layer_split.log"; then
+    echo "ERROR: expected 'UI split skipped (offscreen target' in layer_split.log"
+    cat "$work/layer_split.log"
+    exit 1
+fi
 echo "test_drs_heap: PASS (0 VUID, hash=${expected_hash} recorded & synced, ui_split fs=${ui_fs_hash} & skip_fs OK)"
