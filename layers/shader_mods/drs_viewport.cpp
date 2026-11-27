@@ -1519,7 +1519,7 @@ void BeforeDraw(VkCommandBuffer cmd) {
         if (TraceEnabled() && cs->in_pass) {
             RecordPassDrawDiag(*cs);
         }
-        const bool maybe_ui_split = cs->in_pass && cs->in_drs_pass && cs->bound_pipe_is_ui &&
+        const bool maybe_ui_split = !DrsProfile::UiSplitOff() && cs->in_pass && cs->in_drs_pass && cs->bound_pipe_is_ui &&
                                     !cs->debug_skip && !cs->upscaled_in_cmd;
         if (maybe_ui_split) {
             if (!cs->in_dynamic_rendering) {
@@ -1675,6 +1675,7 @@ void BeforeDraw(VkCommandBuffer cmd) {
                         VkRenderingAttachmentInfo r_stencil{};
                         VkDevice dev_for_heap = VK_NULL_HANDLE;
                         std::vector<VkImage> non_drs_written;
+                        std::vector<VkImage> split_upscaled_attachments;
                         {
                             std::scoped_lock guard{state.mutex};
                             CommandState* cs_after = LockCommandState(state, cmd, &cmd_guard, false);
@@ -1710,6 +1711,13 @@ void BeforeDraw(VkCommandBuffer cmd) {
                                             continue;
                                         }
                                         non_drs_written.push_back(img);
+                                    }
+                                    // After a real split upscale the attachments (depth, MRT 1..n) were
+                                    // rendered at DRS size earlier in this frame: keep them DRS targets
+                                    // for their pre-split readers (the GPU table is frame-wide) and mark
+                                    // them upscaled so post-split readers use the POST table.
+                                    if (!split_at_clear_draw0) {
+                                        split_upscaled_attachments.swap(non_drs_written);
                                     }
                                     for (VkImage img : non_drs_written) {
                                         cs_after->drs_scaled_images.erase(img);
@@ -1789,6 +1797,11 @@ void BeforeDraw(VkCommandBuffer cmd) {
                         if (dev_for_heap != VK_NULL_HANDLE && !non_drs_written.empty() &&
                             DrsHeap::HeapMode(dev_for_heap)) {
                             DrsHeap::NoteNonDrsImageWrites(dev_for_heap, non_drs_written);
+                        }
+                        if (dev_for_heap != VK_NULL_HANDLE && DrsHeap::HeapMode(dev_for_heap)) {
+                            for (VkImage img : split_upscaled_attachments) {
+                                DrsHeap::NoteUpscaledSource(dev_for_heap, img);
+                            }
                         }
                         if (!r_colors.empty()) {
                             VkRenderingInfo ri{};
@@ -2386,6 +2399,10 @@ bool AdjustDispatch(VkCommandBuffer cmd, uint32_t* group_x, uint32_t* group_y,
                         cs.drs_scaled_images.erase(img);
                         ds.drs_scaled_images.erase(img);
                     }
+                }
+                for (VkImage img : written_storage) {
+                    TraceEvent(kTraceTableDel, cmd, cs.recorded_frame, ds.current_frame, 0, 0,
+                               VK_FORMAT_UNDEFINED, 0, 2, img);
                 }
                 DrsHeap::NoteNonDrsImageWrites(device, written_storage);
             }

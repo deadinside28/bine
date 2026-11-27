@@ -679,6 +679,8 @@ enum TraceKind : uint16_t {
     kTraceAdopt = 11,
     /// Pass-end draw statistics (emitted in EndPassCommonLocked when TraceEnabled()).
     kTracePassEnd = 12,
+    /// Debug: an image removed from the DRS heap table (arg: 1 pass write, 2 compute write, 3 split).
+    kTraceTableDel = 13,
 };
 enum TraceFlags : uint32_t {
     kTfDrs = 1u << 0,

@@ -108,6 +108,8 @@ const char* KindName(uint16_t kind) {
         return "ADOPT";
     case kTracePassEnd:
         return "PASS_END";
+    case kTraceTableDel:
+        return "TBL_DEL";
     default:
         return "?";
     }

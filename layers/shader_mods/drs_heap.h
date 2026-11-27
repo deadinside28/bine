@@ -83,6 +83,8 @@ void NoteNonDrsImageWrites(VkDevice device, const std::vector<VkImage>& images);
 /// Records an image that TryRunSynthesizedUpscalerBeforeUi upscaled in place so the POST table
 /// excludes it while keeping other DRS images scaled for the rest of the frame.
 void NoteUpscaledSource(VkDevice device, VkImage image);
+/// True when the image is a DRS target that this frame's upscale already brought to full size.
+bool IsUpscaledSource(VkDevice device, VkImage image);
 
 #ifdef VK_EXT_descriptor_heap
 void NoteBindResourceHeap(VkCommandBuffer cmd, const VkBindHeapInfoEXT* bind_info);
