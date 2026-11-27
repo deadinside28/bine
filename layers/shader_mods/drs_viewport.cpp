@@ -1510,6 +1510,7 @@ void BeforeDraw(VkCommandBuffer cmd) {
     constexpr size_t kMaxPassUniforms = 32;
     bool need_uniforms = false;
     bool need_heap_uniforms = false;
+    bool draw_heap_mode = false;
     VkDevice heap_uniform_dev = VK_NULL_HANDLE;
     VkPipeline heap_uniform_pipe = VK_NULL_HANDLE;
     bool need_sampled = false;
@@ -1851,6 +1852,7 @@ void BeforeDraw(VkCommandBuffer cmd) {
             }
         }
         const bool heap_mode = DrsHeap::HeapMode(cs->device);
+        draw_heap_mode = heap_mode;
         if (Verdict::Vetoed(cs->device)) {
             // A MixedResolution veto lasts while frames still composite a persistent
             // full-resolution scene image. Resolving bound images can be expensive (with
@@ -2236,7 +2238,9 @@ void BeforeDraw(VkCommandBuffer cmd) {
             cs->scratch_mask.keys.swap(mask.keys);
         }
     }
-    if (rebind == VK_NULL_HANDLE && mask_pipeline == VK_NULL_HANDLE) {
+    // Heap mode chooses its PRE/POST heap variants on bind; the descriptor-set fallback below
+    // (drs_viewport_only / original) would replace them for this draw.
+    if (!draw_heap_mode && rebind == VK_NULL_HANDLE && mask_pipeline == VK_NULL_HANDLE) {
         GlobalState& state = State();
         std::shared_lock guard{state.mutex};
         std::unique_lock<std::mutex> cmd_guard;
