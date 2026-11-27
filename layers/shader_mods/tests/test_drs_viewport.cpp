@@ -4723,14 +4723,15 @@ int RunDxvkGenericFixesTest(const char* vert_path, const char* scene_frag_path,
     auto push_with_tmpl_fn = reinterpret_cast<PFN_vkCmdPushDescriptorSetWithTemplateKHR>(
         vkGetDeviceProcAddr(device, "vkCmdPushDescriptorSetWithTemplateKHR"));
     if (has_push_desc && push_with_tmpl_fn != nullptr) {
-        VkDescriptorSetLayoutBinding push_b[3] = {
+        VkDescriptorSetLayoutBinding push_b[4] = {
             {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
             {1, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
             {2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr},
         };
         VkDescriptorSetLayoutCreateInfo push_dsl_ci{
             VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr,
-            VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR, 3, push_b};
+            VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR, 4, push_b};
         vkCreateDescriptorSetLayout(device, &push_dsl_ci, nullptr, &push_dsl);
         VkPipelineLayoutCreateInfo push_pl_ci{
             VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &push_dsl, 0, nullptr};
@@ -5224,21 +5225,12 @@ int RunDxvkGenericFixesTest(const char* vert_path, const char* scene_frag_path,
 
     // Optional Pass 4c: GPL + maintenance5 inline VkShaderModuleCreateInfo + separate
     // SAMPLED_IMAGE/SAMPLER + vkCmdPushDescriptorSetWithTemplateKHR (plus UBO-only push template
-    // between draws to verify UBO-only updates do not break or invalidate the image mask cache).
-    VkDescriptorSetLayout ubo_push_dsl = VK_NULL_HANDLE;
-    VkPipelineLayout ubo_push_pl = VK_NULL_HANDLE;
+    // on the same compatible layout between draws to verify UBO-only updates do not break or
+    // invalidate the image mask cache).
     VkDescriptorUpdateTemplate ubo_push_tmpl = VK_NULL_HANDLE;
-    if (has_push_desc && push_with_tmpl_fn != nullptr) {
-        VkDescriptorSetLayoutBinding ubo_b{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
-                                           VK_SHADER_STAGE_VERTEX_BIT, nullptr};
-        VkDescriptorSetLayoutCreateInfo dsl_ci{
-            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr,
-            VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR, 1, &ubo_b};
-        vkCreateDescriptorSetLayout(device, &dsl_ci, nullptr, &ubo_push_dsl);
-        VkPipelineLayoutCreateInfo pl_ci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0,
-                                         1, &ubo_push_dsl, 0, nullptr};
-        vkCreatePipelineLayout(device, &pl_ci, nullptr, &ubo_push_pl);
-        VkDescriptorUpdateTemplateEntry ubo_entry{0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0,
+    if (has_push_desc && push_with_tmpl_fn != nullptr && push_dsl != VK_NULL_HANDLE &&
+        push_pl != VK_NULL_HANDLE) {
+        VkDescriptorUpdateTemplateEntry ubo_entry{3, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0,
                                                   sizeof(VkDescriptorBufferInfo)};
         VkDescriptorUpdateTemplateCreateInfo tmpl_ci{
             VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO,
@@ -5247,9 +5239,9 @@ int RunDxvkGenericFixesTest(const char* vert_path, const char* scene_frag_path,
             1,
             &ubo_entry,
             VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS_KHR,
-            ubo_push_dsl,
+            push_dsl,
             VK_PIPELINE_BIND_POINT_GRAPHICS,
-            ubo_push_pl,
+            push_pl,
             0};
         vkCreateDescriptorUpdateTemplate(device, &tmpl_ci, nullptr, &ubo_push_tmpl);
     }
@@ -5274,15 +5266,13 @@ int RunDxvkGenericFixesTest(const char* vert_path, const char* scene_frag_path,
         vkCmdDraw(cmd, 3, 1, 0, 0);
         if (ubo_push_tmpl != VK_NULL_HANDLE) {
             VkDescriptorBufferInfo ubo_push_info{zero_ubo_buffer, 0, 256};
-            push_with_tmpl_fn(cmd, ubo_push_tmpl, ubo_push_pl, 0, &ubo_push_info);
+            push_with_tmpl_fn(cmd, ubo_push_tmpl, push_pl, 0, &ubo_push_info);
             vkCmdDraw(cmd, 3, 1, 0, 0);
         }
         vkCmdEndRendering(cmd);
     }
     if (ubo_push_tmpl != VK_NULL_HANDLE) {
         vkDestroyDescriptorUpdateTemplate(device, ubo_push_tmpl, nullptr);
-        vkDestroyPipelineLayout(device, ubo_push_pl, nullptr);
-        vkDestroyDescriptorSetLayout(device, ubo_push_dsl, nullptr);
     }
 
     Barrier(cmd, {ImageBarrier(scene_depth.image, scene_depth.format,

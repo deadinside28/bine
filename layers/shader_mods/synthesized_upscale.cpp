@@ -1873,6 +1873,20 @@ Camera CameraFor(const FrameInterceptInput& input) {
         cache.slot = CameraSlotCache{};
         cache.failed_uniforms.clear();
     }
+    if (cache.evaluated && cache.frame == input.frame) {
+        return cache.current;
+    }
+    if (GetScaleMode() == ScaleMode::kDrsViewport && !IsDrsPreUiInsertion()) {
+        // Non-upscaler passes in drs_viewport (e.g. catalog logging on Pass 1/2) use
+        // Frames::CurrentFrame() which can differ from DrsViewport's monotonic eff_frame
+        // during early next-frame recording or headless multi-submit. Never mutate temporal
+        // camera history (cache.frame / previous_vp / slot) outside the pre-UI upscaler pass.
+        Camera probe;
+        if (!input.uniforms.empty()) {
+            ReadCamera(input, &probe, nullptr, nullptr);
+        }
+        return probe;
+    }
     if (cache.frame != input.frame) {
         cache.frame = input.frame;
         cache.evaluated = false;
