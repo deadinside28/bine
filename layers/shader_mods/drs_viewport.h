@@ -112,4 +112,8 @@ void NoteSwapchain(VkDevice device, uint32_t width, uint32_t height);
 void ForgetDevice(VkDevice device);
 void Reset();
 
+/// Rebinds the application's currently chosen graphics/compute pipelines (heap variants as
+/// currently selected) and re-applies active viewport/scissor on `cmd`.
+void RestoreAppPipelinesAndViewport(VkCommandBuffer cmd);
+
 } // namespace BineShaderMods::DrsViewport

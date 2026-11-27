@@ -1367,6 +1367,9 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd) {
                 patched_shaders.load(std::memory_order_relaxed));
         }
     }
+    if (executed || blit_fallback) {
+        DrsHeap::RestoreAppHeapState(cmd);
+    }
 }
 
 void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,

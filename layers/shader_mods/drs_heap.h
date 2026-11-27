@@ -78,4 +78,22 @@ void NoteDrsRenderTargets(VkDevice device, const std::unordered_set<VkImage>& im
 /// excludes it while keeping other DRS images scaled for the rest of the frame.
 void NoteUpscaledSource(VkDevice device, VkImage image);
 
+#ifdef VK_EXT_descriptor_heap
+void NoteBindResourceHeap(VkCommandBuffer cmd, const VkBindHeapInfoEXT* bind_info);
+void NoteBindSamplerHeap(VkCommandBuffer cmd, const VkBindHeapInfoEXT* bind_info);
+void NotePushData(VkCommandBuffer cmd, const VkPushDataInfoEXT* push_data_info);
+#endif
+
+void BeginCommandBuffer(VkCommandBuffer cmd);
+void ResetCommandBuffer(VkCommandBuffer cmd);
+void NoteCommandBuffers(VkCommandPool pool, uint32_t count, const VkCommandBuffer* buffers);
+void ReleaseCommandBuffers(VkCommandPool pool, uint32_t count, const VkCommandBuffer* buffers);
+void ResetCommandPool(VkCommandPool pool);
+void ForgetCommandPool(VkCommandPool pool);
+
+/// Restores the application's descriptor-heap state (resource & sampler heaps, shadowed push data,
+/// currently chosen graphics/compute pipelines, and viewport/scissor) on `cmd` after the layer
+/// recorded its own commands (e.g. classic descriptor sets / push constants / pipelines) into `cmd`.
+void RestoreAppHeapState(VkCommandBuffer cmd);
+
 } // namespace BineShaderMods::DrsHeap

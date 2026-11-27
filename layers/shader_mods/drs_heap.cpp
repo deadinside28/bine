@@ -4,6 +4,7 @@
 #include "drs_heap.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
@@ -13,6 +14,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "drs_viewport.h"
 #include "layer_state.h"
 
 namespace BineShaderMods::DrsHeap {
@@ -62,6 +64,7 @@ struct DeviceHeapState {
     uint32_t sampled_image_words = 0;
     uint32_t storage_image_words = 0;
     uint32_t input_attachment_words = 0;
+    uint32_t max_push_data_size = 0;
 
     PFN_vkDestroyBuffer destroy_buffer = nullptr;
     PFN_vkFreeMemory free_memory = nullptr;
@@ -81,10 +84,49 @@ struct DeviceHeapState {
     uint32_t generation = 0;
 };
 
+struct CommandHeapState {
+#ifdef VK_EXT_descriptor_heap
+    bool has_resource_heap = false;
+    VkBindHeapInfoEXT resource_heap{};
+    bool has_sampler_heap = false;
+    VkBindHeapInfoEXT sampler_heap{};
+#endif
+    bool has_push_data = false;
+    uint32_t push_min = UINT32_MAX;
+    uint32_t push_max = 0;
+    std::vector<uint8_t> push_data;
+};
+
+constexpr size_t kHeapCmdShardCount = 64;
+
+struct HeapCmdShard {
+    std::mutex mutex;
+    std::unordered_map<VkCommandBuffer, CommandHeapState> commands;
+};
+
 struct GlobalHeapState {
     std::shared_mutex mutex;
     std::unordered_map<VkDevice, std::unique_ptr<DeviceHeapState>> devices;
+    std::atomic<bool> any_device{false};
+    std::array<HeapCmdShard, kHeapCmdShardCount> cmd_shards;
+    std::mutex pool_mutex;
+    std::unordered_map<VkCommandPool, std::unordered_set<VkCommandBuffer>> command_pool_buffers;
 };
+
+HeapCmdShard& CmdShardFor(GlobalHeapState& gs, VkCommandBuffer cmd) {
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(cmd);
+    const size_t idx = ((addr >> 4) ^ (addr >> 11)) & (kHeapCmdShardCount - 1);
+    return gs.cmd_shards[idx];
+}
+
+void EraseCmdHeapState(GlobalHeapState& gs, VkCommandBuffer cmd) {
+    if (cmd == VK_NULL_HANDLE) {
+        return;
+    }
+    HeapCmdShard& shard = CmdShardFor(gs, cmd);
+    std::scoped_lock guard{shard.mutex};
+    shard.commands.erase(cmd);
+}
 
 GlobalHeapState& State() {
     static GlobalHeapState state;
@@ -251,6 +293,22 @@ void NoteDevice(VkDevice device, VkPhysicalDevice physical, VkInstance instance,
     state->input_attachment_words =
         static_cast<uint32_t>(get_desc_size(physical, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) / 4);
 
+#ifdef VK_EXT_descriptor_heap
+    if (const auto get_props2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+            next_gipa(instance, "vkGetPhysicalDeviceProperties2"));
+        get_props2 != nullptr) {
+        VkPhysicalDeviceDescriptorHeapPropertiesEXT heap_props{};
+        heap_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_HEAP_PROPERTIES_EXT;
+        VkPhysicalDeviceProperties2 props2{};
+        props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        props2.pNext = &heap_props;
+        get_props2(physical, &props2);
+        if (heap_props.maxPushDataSize > 0 && heap_props.maxPushDataSize <= UINT32_MAX) {
+            state->max_push_data_size = static_cast<uint32_t>(heap_props.maxPushDataSize);
+        }
+    }
+#endif
+
     VkBufferCreateInfo bci{};
     bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bci.size = sizeof(TableBuffer) * 2;
@@ -328,6 +386,7 @@ void NoteDevice(VkDevice device, VkPhysicalDevice physical, VkInstance instance,
     GlobalHeapState& gs = State();
     std::unique_lock guard{gs.mutex};
     gs.devices[device] = std::move(state);
+    gs.any_device.store(true, std::memory_order_release);
 }
 
 void ForgetDevice(VkDevice device) {
@@ -344,6 +403,7 @@ void ForgetDevice(VkDevice device) {
         }
         state = std::move(it->second);
         gs.devices.erase(it);
+        gs.any_device.store(!gs.devices.empty(), std::memory_order_release);
     }
     if (state->mapped != nullptr && state->unmap_memory != nullptr &&
         state->table_memory != VK_NULL_HANDLE) {
@@ -515,6 +575,232 @@ void NoteUpscaledSource(VkDevice device, VkImage image) {
     if (dev->upscaled_sources.insert(image).second && dev->last_active) {
         RebuildTablesLocked(*dev, dev->last_scale_x, dev->last_scale_y, true);
     }
+}
+
+#ifdef VK_EXT_descriptor_heap
+void NoteBindResourceHeap(VkCommandBuffer cmd, const VkBindHeapInfoEXT* bind_info) {
+    GlobalHeapState& gs = State();
+    if (cmd == VK_NULL_HANDLE || bind_info == nullptr ||
+        !gs.any_device.load(std::memory_order_acquire)) {
+        return;
+    }
+    const VkDevice dev = Device(cmd).device;
+    if (!HeapMode(dev)) {
+        return;
+    }
+    HeapCmdShard& shard = CmdShardFor(gs, cmd);
+    std::scoped_lock guard{shard.mutex};
+    CommandHeapState& chs = shard.commands[cmd];
+    chs.resource_heap = *bind_info;
+    chs.resource_heap.pNext = nullptr;
+    chs.has_resource_heap = true;
+}
+
+void NoteBindSamplerHeap(VkCommandBuffer cmd, const VkBindHeapInfoEXT* bind_info) {
+    GlobalHeapState& gs = State();
+    if (cmd == VK_NULL_HANDLE || bind_info == nullptr ||
+        !gs.any_device.load(std::memory_order_acquire)) {
+        return;
+    }
+    const VkDevice dev = Device(cmd).device;
+    if (!HeapMode(dev)) {
+        return;
+    }
+    HeapCmdShard& shard = CmdShardFor(gs, cmd);
+    std::scoped_lock guard{shard.mutex};
+    CommandHeapState& chs = shard.commands[cmd];
+    chs.sampler_heap = *bind_info;
+    chs.sampler_heap.pNext = nullptr;
+    chs.has_sampler_heap = true;
+}
+
+void NotePushData(VkCommandBuffer cmd, const VkPushDataInfoEXT* push_data_info) {
+    GlobalHeapState& gs = State();
+    if (cmd == VK_NULL_HANDLE || push_data_info == nullptr ||
+        push_data_info->data.address == nullptr || push_data_info->data.size == 0 ||
+        !gs.any_device.load(std::memory_order_acquire)) {
+        return;
+    }
+    const VkDevice dev = Device(cmd).device;
+    uint32_t max_push = 0;
+    {
+        std::shared_lock guard{gs.mutex};
+        const auto it = gs.devices.find(dev);
+        if (it == gs.devices.end()) {
+            return;
+        }
+        max_push = it->second->max_push_data_size;
+    }
+    if (push_data_info->data.size > UINT32_MAX - push_data_info->offset) {
+        return;
+    }
+    uint32_t end = push_data_info->offset + static_cast<uint32_t>(push_data_info->data.size);
+    if (max_push > 0) {
+        if (push_data_info->offset >= max_push) {
+            return;
+        }
+        end = std::min(end, max_push);
+    }
+    const size_t copy_bytes = end - push_data_info->offset;
+    HeapCmdShard& shard = CmdShardFor(gs, cmd);
+    std::scoped_lock guard{shard.mutex};
+    CommandHeapState& chs = shard.commands[cmd];
+    if (chs.push_data.size() < end) {
+        chs.push_data.resize(end, 0);
+    }
+    std::memcpy(chs.push_data.data() + push_data_info->offset, push_data_info->data.address,
+                copy_bytes);
+    chs.has_push_data = true;
+    chs.push_min = std::min(chs.push_min, push_data_info->offset);
+    chs.push_max = std::max(chs.push_max, end);
+}
+#endif
+
+void BeginCommandBuffer(VkCommandBuffer cmd) {
+    GlobalHeapState& gs = State();
+    if (!gs.any_device.load(std::memory_order_acquire)) {
+        return;
+    }
+    EraseCmdHeapState(gs, cmd);
+}
+
+void ResetCommandBuffer(VkCommandBuffer cmd) {
+    GlobalHeapState& gs = State();
+    if (!gs.any_device.load(std::memory_order_acquire)) {
+        return;
+    }
+    EraseCmdHeapState(gs, cmd);
+}
+
+void NoteCommandBuffers(VkCommandPool pool, uint32_t count, const VkCommandBuffer* buffers) {
+    GlobalHeapState& gs = State();
+    if (buffers == nullptr || count == 0 || !gs.any_device.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::scoped_lock pool_guard{gs.pool_mutex};
+    std::unordered_set<VkCommandBuffer>& children = gs.command_pool_buffers[pool];
+    for (uint32_t i = 0; i < count; ++i) {
+        children.insert(buffers[i]);
+        EraseCmdHeapState(gs, buffers[i]);
+    }
+}
+
+void ReleaseCommandBuffers(VkCommandPool pool, uint32_t count, const VkCommandBuffer* buffers) {
+    GlobalHeapState& gs = State();
+    if (buffers == nullptr || count == 0 || !gs.any_device.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::scoped_lock pool_guard{gs.pool_mutex};
+    const auto it = gs.command_pool_buffers.find(pool);
+    for (uint32_t i = 0; i < count; ++i) {
+        EraseCmdHeapState(gs, buffers[i]);
+        if (it != gs.command_pool_buffers.end()) {
+            it->second.erase(buffers[i]);
+        }
+    }
+    if (it != gs.command_pool_buffers.end() && it->second.empty()) {
+        gs.command_pool_buffers.erase(it);
+    }
+}
+
+void ResetCommandPool(VkCommandPool pool) {
+    GlobalHeapState& gs = State();
+    if (!gs.any_device.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::scoped_lock pool_guard{gs.pool_mutex};
+    const auto it = gs.command_pool_buffers.find(pool);
+    if (it == gs.command_pool_buffers.end()) {
+        return;
+    }
+    for (VkCommandBuffer cmd : it->second) {
+        EraseCmdHeapState(gs, cmd);
+    }
+}
+
+void ForgetCommandPool(VkCommandPool pool) {
+    GlobalHeapState& gs = State();
+    if (!gs.any_device.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::scoped_lock pool_guard{gs.pool_mutex};
+    const auto it = gs.command_pool_buffers.find(pool);
+    if (it == gs.command_pool_buffers.end()) {
+        return;
+    }
+    for (VkCommandBuffer cmd : it->second) {
+        EraseCmdHeapState(gs, cmd);
+    }
+    gs.command_pool_buffers.erase(it);
+}
+
+void RestoreAppHeapState(VkCommandBuffer cmd) {
+    GlobalHeapState& gs = State();
+    if (cmd == VK_NULL_HANDLE || !gs.any_device.load(std::memory_order_acquire)) {
+        return;
+    }
+    const DeviceData& d = Device(cmd);
+    if (!HeapMode(d.device)) {
+        return;
+    }
+
+#ifdef VK_EXT_descriptor_heap
+    bool has_res = false;
+    VkBindHeapInfoEXT res_heap{};
+    bool has_samp = false;
+    VkBindHeapInfoEXT samp_heap{};
+    bool has_push = false;
+    uint32_t push_min = 0;
+    uint32_t push_max = 0;
+    uint8_t stack_push[512];
+    std::vector<uint8_t> heap_push;
+    const uint8_t* push_ptr = nullptr;
+
+    {
+        HeapCmdShard& shard = CmdShardFor(gs, cmd);
+        std::scoped_lock guard{shard.mutex};
+        const auto it = shard.commands.find(cmd);
+        if (it != shard.commands.end()) {
+            const CommandHeapState& chs = it->second;
+            has_res = chs.has_resource_heap;
+            res_heap = chs.resource_heap;
+            has_samp = chs.has_sampler_heap;
+            samp_heap = chs.sampler_heap;
+            if (chs.has_push_data && chs.push_max > chs.push_min &&
+                chs.push_max <= chs.push_data.size()) {
+                has_push = true;
+                push_min = chs.push_min;
+                push_max = chs.push_max;
+                const size_t bytes = push_max - push_min;
+                if (bytes <= sizeof(stack_push)) {
+                    std::memcpy(stack_push, chs.push_data.data() + push_min, bytes);
+                    push_ptr = stack_push;
+                } else {
+                    heap_push.assign(chs.push_data.data() + push_min,
+                                     chs.push_data.data() + push_max);
+                    push_ptr = heap_push.data();
+                }
+            }
+        }
+    }
+
+    if (has_res && d.cmd_bind_resource_heap_ext != nullptr) {
+        d.cmd_bind_resource_heap_ext(cmd, &res_heap);
+    }
+    if (has_samp && d.cmd_bind_sampler_heap_ext != nullptr) {
+        d.cmd_bind_sampler_heap_ext(cmd, &samp_heap);
+    }
+    if (has_push && push_ptr != nullptr && d.cmd_push_data_ext != nullptr) {
+        VkPushDataInfoEXT pdi{};
+        pdi.sType = VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT;
+        pdi.offset = push_min;
+        pdi.data.address = push_ptr;
+        pdi.data.size = push_max - push_min;
+        d.cmd_push_data_ext(cmd, &pdi);
+    }
+#endif
+
+    DrsViewport::RestoreAppPipelinesAndViewport(cmd);
 }
 
 } // namespace BineShaderMods::DrsHeap

@@ -2496,4 +2496,34 @@ void Reset() {
     patched_shaders.store(0, std::memory_order_relaxed);
 }
 
+void RestoreAppPipelinesAndViewport(VkCommandBuffer cmd) {
+    if (!Active() || cmd == VK_NULL_HANDLE) {
+        return;
+    }
+    VkPipeline gfx = VK_NULL_HANDLE;
+    VkPipeline comp = VK_NULL_HANDLE;
+    {
+        GlobalState& state = State();
+        std::shared_lock guard{state.mutex};
+        std::unique_lock<std::mutex> cmd_guard;
+        const CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false);
+        if (cs == nullptr) {
+            return;
+        }
+        gfx = cs->active_hw_graphics != VK_NULL_HANDLE ? cs->active_hw_graphics
+                                                       : cs->bound_graphics;
+        comp = cs->bound_compute;
+    }
+    const DeviceData& d = Device(cmd);
+    if (d.cmd_bind_pipeline != nullptr) {
+        if (gfx != VK_NULL_HANDLE) {
+            d.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gfx);
+        }
+        if (comp != VK_NULL_HANDLE) {
+            d.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, comp);
+        }
+    }
+    ApplyActiveViewportScissor(cmd);
+}
+
 } // namespace BineShaderMods::DrsViewport
