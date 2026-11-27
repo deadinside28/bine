@@ -189,6 +189,7 @@ struct RenderPassRecord {
 
 struct CommandState {
     VkDevice device = VK_NULL_HANDLE;
+    uint64_t recorded_frame = 0;
     bool in_pass = false;
     bool in_drs_pass = false;
     bool pass_is_3d_scene = false;
@@ -331,10 +332,12 @@ struct PendingFrameVerdict {
 };
 
 struct DeviceFrameState {
-    uint64_t current_frame = 0;
+    uint64_t current_frame = 1;
+    uint64_t presented_frames = 0;
     uint64_t upscaled_frame = UINT64_MAX;
     bool upscaled_in_current_frame = false;
     bool upscaled_submitted_in_frame = false;
+    bool had_pass_or_dispatch_in_frame = false;
     bool early_next_frame_active = false;
     std::deque<PendingFrameVerdict> early_prev_queue;
     bool saw_swapchain_pass_in_frame = false;
@@ -481,7 +484,7 @@ void ApplyActiveViewportScissor(VkCommandBuffer cmd);
 void ResetDeviceFrameStateLocked(DeviceFrameState& ds, VkDevice device,
                                  bool preserve_early_queue = false);
 void ResetAllFrameStatesLocked(GlobalState& state);
-void SyncFrameNumberLocked(DeviceFrameState& ds, VkDevice device, uint64_t cur_frame);
+void SyncFrameNumberLocked(DeviceFrameState& ds, VkDevice device);
 void LogPreUiMrtSkipOnce();
 void LogAllBindingsFallbackOnce(VkCommandBuffer cmd, size_t sampled_count, size_t drs_images_count,
                                 size_t mask_count, uint32_t stage_count, size_t lib_count,

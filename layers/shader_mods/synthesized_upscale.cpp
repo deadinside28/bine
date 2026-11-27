@@ -509,7 +509,7 @@ Extents ResolveExtents(const FrameInterceptInput& input) {
           (input.depth.width > display_w || input.depth.height > display_h)) ||
          (oversized_storage_w != 0 && oversized_storage_h != 0));
     const bool drs_post_upscale =
-        GetScaleMode() == ScaleMode::kDrsViewport &&
+        GetScaleMode() == ScaleMode::kDrsViewport && !IsDrsPreUiInsertion() &&
         (IsDrsUpscaledInFrame(input.frame, input.device.device) || drs_oversized_target ||
          drs_shadow_depth);
     if (drs_post_upscale) {
@@ -619,11 +619,11 @@ bool IsInsertionPoint(const FrameInterceptInput& input) {
     if (!Active() || !input.valid || input.is_ray_tracing) {
         return false;
     }
-    if (UpscaleExecutedInFrame(input.frame, input.owner_command_buffer)) {
-        return false;
-    }
     if (GetScaleMode() == ScaleMode::kDrsViewport) {
         return IsDrsPreUiInsertion();
+    }
+    if (UpscaleExecutedInFrame(input.frame, input.owner_command_buffer)) {
+        return false;
     }
     // Native display-resolution UI already on screen: a later post-process dispatch must not be
     // relabelled as the upscaler. With ui_bypass=0 the profile asks for the upscaler to run

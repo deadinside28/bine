@@ -279,6 +279,7 @@ uint64_t CurrentFrame();
 FrameDeviceInfo DeviceInfoOf(const void* handle);
 void SwapchainExtent(uint32_t* width, uint32_t* height);
 bool IsSwapchainView(VkImageView view);
+bool IsSwapchainImage(VkImage image);
 FrameImage LookupView(VkImageView view, uint32_t fallback_format, VkImageLayout layout);
 std::vector<VkImageView> LookupFramebuffer(VkFramebuffer framebuffer);
 void QueryBoundResources(VkCommandBuffer command_buffer, bool is_dispatch,
