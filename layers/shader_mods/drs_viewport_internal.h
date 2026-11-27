@@ -173,6 +173,8 @@ struct GraphicsPipelineRecord {
     bool has_viewport_state = false;
     bool depth_test_off = false;
     bool depth_write_off = false;
+    bool depth_compare_known = false;
+    VkCompareOp depth_compare = VK_COMPARE_OP_ALWAYS;
     bool blend0_on = false;
     uint64_t catalog_id = 0;
     uint64_t vs_hash = 0;
@@ -286,6 +288,8 @@ struct CommandState {
     bool ds_had_drs_scene_cached = false;
     bool bound_pipe_skip_non_drs = false;
     bool bound_pipe_has_sampled_images = true;
+    bool bound_pipe_is_ui = false;
+    uint64_t bound_pipe_fs_hash = 0;
     bool has_samplable_drs_images = false;
     bool jitter_suppressed = false;
     bool viewport_y_flipped = false;
@@ -295,6 +299,18 @@ struct CommandState {
     uint32_t best_scene_uniforms_draws = 0;
     bool best_scene_uniforms_mrt = false;
     std::vector<VkImage> current_pass_attachments;
+    bool in_dynamic_rendering = false;
+    bool rendering_is_khr = false;
+    bool has_saved_rendering_info = false;
+    VkRenderingFlags saved_rendering_flags = 0;
+    VkRect2D saved_render_area{};
+    uint32_t saved_layer_count = 1;
+    uint32_t saved_view_mask = 0;
+    std::vector<VkRenderingAttachmentInfo> saved_color_attachments;
+    bool saved_has_depth_attachment = false;
+    VkRenderingAttachmentInfo saved_depth_attachment{};
+    bool saved_has_stencil_attachment = false;
+    VkRenderingAttachmentInfo saved_stencil_attachment{};
     uint32_t pass_display_w = 0;
     uint32_t pass_display_h = 0;
     uint32_t pass_render_w = 0;
@@ -322,6 +338,8 @@ struct CommandState {
         uint64_t pipe_cat_id = 0;
         VkPipeline last_counted_pipeline = VK_NULL_HANDLE;
         std::vector<VkPipeline> seen_pipelines;
+        std::vector<std::pair<uint64_t, uint32_t>> fs_counts;
+        size_t last_fs_idx = SIZE_MAX;
     } pass_diag;
 };
 
@@ -601,7 +619,7 @@ void LogPreUiMrtSkipOnce();
 void LogAllBindingsFallbackOnce(VkCommandBuffer cmd, size_t sampled_count, size_t drs_images_count,
                                 size_t mask_count, uint32_t stage_count, size_t lib_count,
                                 bool has_frag_stage, bool is_dispatch = false);
-void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd);
+void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth = false);
 void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                           const PassEntryInputs& inputs);
 void EndPassCommonLocked(VkCommandBuffer cmd, CommandState& cs);

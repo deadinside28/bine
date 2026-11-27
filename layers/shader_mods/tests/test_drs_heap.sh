@@ -15,14 +15,17 @@ nix-shell -p gcc glslang vulkan-loader vulkan-validation-layers --run "
     glslangValidator -V --target-env vulkan1.3 -o '$work/plain.frag.spv' '$here/heap_proto/plain.frag' &&
     glslangValidator -V --target-env vulkan1.3 -o '$work/grad.frag.spv' '$here/shaders/drs_heap_grad.frag' &&
     glslangValidator -V --target-env vulkan1.3 -o '$work/consumer.frag.spv' '$here/shaders/drs_heap_consumer.frag' &&
+    glslangValidator -V --target-env vulkan1.3 -o '$work/ui_pattern.frag.spv' '$here/shaders/drs_heap_ui_pattern.frag' &&
     g++ -std=c++20 -O2 -Wall -Wextra -Wno-missing-field-initializers \
         -I'$DXVK_VK_INC' '$here/test_drs_heap.cpp' -lvulkan -o '$work/test_drs_heap' &&
     vvl_dir=\$(echo \"\$buildInputs\" | tr ' ' '\n' | grep 'vulkan-validation-layers' | head -1) &&
     vvl_layer_dir=\"\${vvl_dir}/share/vulkan/explicit_layer.d\" &&
+    mkdir -p '$work/runtime/bine' &&
     env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
         -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATALOG \
         -u BINE_SHADER_FRAMES -u BINE_SHADER_MODS -u BINE_DRS_HIDE_DESCRIPTOR_HEAP \
-        HOME='$work/home' XDG_DATA_HOME='$work/data' \
+        -u BINE_DRS_UI_FRAGMENT_SHADERS \
+        HOME='$work/home' XDG_DATA_HOME='$work/data' XDG_RUNTIME_DIR='$work/runtime' \
         DISABLE_MANGOHUD=1 MANGOHUD=0 \
         VK_ADD_IMPLICIT_LAYER_PATH='$work/implicit' \
         VK_LAYER_PATH=\"\$vvl_layer_dir\" \
@@ -31,9 +34,11 @@ nix-shell -p gcc glslang vulkan-loader vulkan-validation-layers --run "
         BINE_SCALE_MODE=drs_viewport \
         BINE_RENDER_SCALE=0.5 \
         BINE_DRS_HEAP_LOG=1 \
+        BINE_UPSCALER_DIAGNOSTICS=1 \
+        BINE_TEST_TRACE_DUMP_PATH='$work/runtime/bine/trace_dump' \
         BINE_SHADER_MODS_LOG='$work/layer.log' \
         BINE_MODS_CONFIG_DIR='$work/conf' \
-        '$work/test_drs_heap' '$work/tri.vert.spv' '$work/plain.frag.spv' '$work/grad.frag.spv' '$work/consumer.frag.spv' > '$work/app.out' 2> '$work/vvl.err' || {
+        '$work/test_drs_heap' '$work/tri.vert.spv' '$work/plain.frag.spv' '$work/grad.frag.spv' '$work/consumer.frag.spv' '$work/ui_pattern.frag.spv' > '$work/app.out' 2> '$work/vvl.err' || {
             cat '$work/app.out' '$work/vvl.err'
             cat '$work/layer.log' || true
             exit 1
@@ -67,4 +72,66 @@ for pat in \
         exit 1
     fi
 done
-echo "test_drs_heap: PASS (0 VUID, hash=${expected_hash} recorded & synced)"
+
+# Verify PASS_END fs=<hex>:<n> histogram and extract the UI pattern fs hash.
+pass_end_line=$(grep "PASS_END .*draws=3 .*pipes=2" "$work/layer.log" | tail -1 || true)
+if [[ -z "$pass_end_line" ]]; then
+    echo "ERROR: PASS_END for Frame 2b (draws=3 pipes=2) not found in layer.log"
+    cat "$work/layer.log"
+    exit 1
+fi
+ui_fs_hash=$(echo "$pass_end_line" | grep -oE 'fs=[0-9a-fA-F]+:1' | tail -1 | sed 's/^fs=//;s/:1$//' || true)
+if [[ -z "$ui_fs_hash" ]]; then
+    echo "ERROR: fs=<hex>:1 not found in PASS_END line: $pass_end_line"
+    exit 1
+fi
+# Both shaders in Frame 5 have 1 draw; ui_pattern_pipe is the 2nd distinct fs in PASS_END.
+# Also verify with BINE_DRS_UI_FRAGMENT_SHADERS=<ui_fs_hash> and with skip_fs.
+nix-shell -p vulkan-loader vulkan-validation-layers --run "
+    vvl_dir=\$(echo \"\$buildInputs\" | tr ' ' '\n' | grep 'vulkan-validation-layers' | head -1) &&
+    vvl_layer_dir=\"\${vvl_dir}/share/vulkan/explicit_layer.d\" &&
+    env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
+        -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATALOG \
+        -u BINE_SHADER_FRAMES -u BINE_SHADER_MODS -u BINE_DRS_HIDE_DESCRIPTOR_HEAP \
+        HOME='$work/home' XDG_DATA_HOME='$work/data' XDG_RUNTIME_DIR='$work/runtime' \
+        DISABLE_MANGOHUD=1 MANGOHUD=0 \
+        VK_ADD_IMPLICIT_LAYER_PATH='$work/implicit' \
+        VK_LAYER_PATH=\"\$vvl_layer_dir\" \
+        VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
+        BINE_FRAME_PIPELINE_PLUGIN='$out/libbine_upscaler.so' \
+        BINE_SCALE_MODE=drs_viewport \
+        BINE_RENDER_SCALE=0.5 \
+        BINE_DRS_UI_FRAGMENT_SHADERS='$ui_fs_hash' \
+        BINE_SHADER_MODS_LOG='$work/layer_split.log' \
+        BINE_MODS_CONFIG_DIR='$work/conf' \
+        '$work/test_drs_heap' '$work/tri.vert.spv' '$work/plain.frag.spv' '$work/grad.frag.spv' '$work/consumer.frag.spv' '$work/ui_pattern.frag.spv' > '$work/app_split.out' 2> '$work/vvl_split.err' &&
+    echo '$ui_fs_hash' > '$work/runtime/bine/skip_fs' &&
+    env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
+        -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATALOG \
+        -u BINE_SHADER_FRAMES -u BINE_SHADER_MODS -u BINE_DRS_HIDE_DESCRIPTOR_HEAP \
+        -u BINE_DRS_UI_FRAGMENT_SHADERS \
+        HOME='$work/home' XDG_DATA_HOME='$work/data' XDG_RUNTIME_DIR='$work/runtime' \
+        DISABLE_MANGOHUD=1 MANGOHUD=0 \
+        VK_ADD_IMPLICIT_LAYER_PATH='$work/implicit' \
+        VK_LAYER_PATH=\"\$vvl_layer_dir\" \
+        VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
+        BINE_FRAME_PIPELINE_PLUGIN='$out/libbine_upscaler.so' \
+        BINE_SCALE_MODE=drs_viewport \
+        BINE_RENDER_SCALE=0.5 \
+        BINE_TEST_EXPECT_SKIP_FS=1 \
+        BINE_SHADER_MODS_LOG='$work/layer_skip.log' \
+        BINE_MODS_CONFIG_DIR='$work/conf' \
+        '$work/test_drs_heap' '$work/tri.vert.spv' '$work/plain.frag.spv' '$work/grad.frag.spv' '$work/consumer.frag.spv' '$work/ui_pattern.frag.spv' > '$work/app_skip.out' 2> '$work/vvl_skip.err' || {
+            echo '--- app_split.out ---'; cat '$work/app_split.out' || true
+            echo '--- vvl_split.err ---'; cat '$work/vvl_split.err' || true
+            echo '--- app_skip.out ---'; cat '$work/app_skip.out' || true
+            echo '--- vvl_skip.err ---'; cat '$work/vvl_skip.err' || true
+            exit 1
+        }
+"
+if grep -qiE "VUID-|Validation Error" "$work/app_split.out" "$work/vvl_split.err" "$work/app_skip.out" "$work/vvl_skip.err"; then
+    echo "ERROR: Validation errors detected in split/skip_fs runs:"
+    cat "$work/vvl_split.err" "$work/vvl_skip.err"
+    exit 1
+fi
+echo "test_drs_heap: PASS (0 VUID, hash=${expected_hash} recorded & synced, ui_split fs=${ui_fs_hash} & skip_fs OK)"

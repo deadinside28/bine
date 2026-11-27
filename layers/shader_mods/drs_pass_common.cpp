@@ -856,7 +856,7 @@ void LogAllBindingsFallbackOnce(VkCommandBuffer cmd, size_t sampled_count, size_
     }
 }
 
-void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd) {
+void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth) {
     Frames::FrameImage color_src;
     Frames::FrameImage depth_src;
     VkImageLayout color_old_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -873,6 +873,7 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd) {
     bool viewport_y_flipped = false;
     bool can_run_plugin = false;
     bool use_staging_blit = false;
+    bool can_blit_depth = false;
     VkDevice device = VK_NULL_HANDLE;
     uint64_t eff_frame = 0;
     {
@@ -955,6 +956,8 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd) {
         }
         can_run_plugin = direct_storage_eligible || staging_blit_eligible;
         use_staging_blit = !direct_storage_eligible;
+        can_blit_depth = upscale_depth && IsImageEligibleForBlitDrsLocked(state, depth_src.image) &&
+                         FormatSupportsBlitLocked(state, device, depth_src.format, false, false);
         float raw_scale_x = 1.0f, raw_scale_y = 1.0f;
         ResolveExtentsLocked(state, color_src.width, color_src.height, &render_w, &render_h,
                              &display_w, &display_h, &scale_x, &scale_y, &raw_scale_x,
@@ -1387,6 +1390,69 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd) {
                 render_w, render_h, display_w, display_h, drs_passes,
                 patched_shaders.load(std::memory_order_relaxed));
         }
+    }
+    if ((executed || blit_fallback) && can_blit_depth && d.cmd_blit_image != nullptr &&
+        depth_src.image != VK_NULL_HANDLE && cropped.depth.image != VK_NULL_HANDLE) {
+        // Nearest-blit the render-size depth region into the full display-size depth attachment
+        // so UI draws inside a split pass test against full-resolution depth.
+        VkImageMemoryBarrier depth_pre[2]{};
+        for (int i = 0; i < 2; ++i) {
+            depth_pre[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            depth_pre[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            depth_pre[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            depth_pre[i].subresourceRange = {depth_barrier_aspect, 0, 1, 0, 1};
+        }
+        depth_pre[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        depth_pre[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        depth_pre[0].oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        depth_pre[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        depth_pre[0].image = cropped.depth.image;
+
+        depth_pre[1].srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        depth_pre[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        depth_pre[1].oldLayout = depth_old_layout;
+        depth_pre[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        depth_pre[1].image = depth_src.image;
+
+        d.cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                               VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2,
+                               depth_pre);
+
+        VkImageBlit depth_blit{};
+        depth_blit.srcSubresource = {depth_barrier_aspect, 0, 0, 1};
+        depth_blit.srcOffsets[0] = {0, 0, 0};
+        depth_blit.srcOffsets[1] = {static_cast<int32_t>(copy_depth_w),
+                                    static_cast<int32_t>(copy_depth_h), 1};
+        depth_blit.dstSubresource = {depth_barrier_aspect, 0, 0, 1};
+        depth_blit.dstOffsets[0] = {0, 0, 0};
+        depth_blit.dstOffsets[1] = {static_cast<int32_t>(display_w),
+                                    static_cast<int32_t>(display_h), 1};
+        d.cmd_blit_image(cmd, cropped.depth.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                         depth_src.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &depth_blit,
+                         VK_FILTER_NEAREST);
+
+        VkImageMemoryBarrier depth_post[2]{};
+        for (int i = 0; i < 2; ++i) {
+            depth_post[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            depth_post[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            depth_post[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            depth_post[i].subresourceRange = {depth_barrier_aspect, 0, 1, 0, 1};
+        }
+        depth_post[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        depth_post[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        depth_post[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        depth_post[0].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        depth_post[0].image = cropped.depth.image;
+
+        depth_post[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        depth_post[1].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        depth_post[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        depth_post[1].newLayout = depth_old_layout;
+        depth_post[1].image = depth_src.image;
+
+        d.cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                               VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 2,
+                               depth_post);
     }
     if (executed || blit_fallback) {
         DrsHeap::RestoreAppHeapState(cmd);
@@ -2177,6 +2243,8 @@ void ResetPassDiagCounters(CommandState& cs) {
     cs.pass_diag.first_ui_cat_id = 0;
     cs.pass_diag.last_counted_pipeline = VK_NULL_HANDLE;
     cs.pass_diag.seen_pipelines.clear();
+    cs.pass_diag.fs_counts.clear();
+    cs.pass_diag.last_fs_idx = SIZE_MAX;
 }
 
 void EndPassCommonLocked(VkCommandBuffer cmd, CommandState& cs) {
@@ -2202,6 +2270,12 @@ void EndPassCommonLocked(VkCommandBuffer cmd, CommandState& cs) {
     cs.pass_is_3d_scene = false;
     cs.graphics_bound_outside_pass = false;
     cs.current_pass_attachments.clear();
+    cs.in_dynamic_rendering = false;
+    cs.rendering_is_khr = false;
+    cs.has_saved_rendering_info = false;
+    cs.saved_color_attachments.clear();
+    cs.saved_has_depth_attachment = false;
+    cs.saved_has_stencil_attachment = false;
     cs.current_pass_uniforms.clear();
     cs.current_pass_draws = 0;
     cs.current_pass_is_mrt = false;

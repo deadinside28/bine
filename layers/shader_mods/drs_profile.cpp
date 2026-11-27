@@ -5,10 +5,13 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <sys/stat.h>
+#include <vector>
 
 #include "implicit_profile.h"
 #include "layer_state.h"
@@ -105,6 +108,71 @@ std::string TakeSummary() {
 std::atomic<int32_t> g_skip_pass{-1};
 int32_t SkipPass() { return g_skip_pass.load(std::memory_order_relaxed); }
 
+std::vector<uint64_t> ParseHexHashList(const char* text) {
+    std::vector<uint64_t> out;
+    if (text == nullptr || text[0] == '\0') {
+        return out;
+    }
+    const char* p = text;
+    while (*p != '\0') {
+        while (*p != '\0' && (std::isspace(static_cast<unsigned char>(*p)) != 0 || *p == ',' ||
+                              *p == ';')) {
+            ++p;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        char* end = nullptr;
+        const unsigned long long val = std::strtoull(p, &end, 16);
+        if (end != p && (*end == '\0' || std::isspace(static_cast<unsigned char>(*end)) != 0 ||
+                         *end == ',' || *end == ';')) {
+            if (val != 0) {
+                out.push_back(static_cast<uint64_t>(val));
+            }
+            p = end;
+        } else {
+            while (*p != '\0' && std::isspace(static_cast<unsigned char>(*p)) == 0 && *p != ',' &&
+                   *p != ';') {
+                ++p;
+            }
+        }
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+std::mutex g_skip_fs_mutex;
+std::vector<uint64_t> g_skip_fs;
+std::atomic<bool> g_has_skip_fs{false};
+
+bool HasSkipFs() { return g_has_skip_fs.load(std::memory_order_relaxed); }
+
+bool MatchesSkipFs(uint64_t fs_hash) {
+    if (fs_hash == 0 || !HasSkipFs()) {
+        return false;
+    }
+    std::scoped_lock guard{g_skip_fs_mutex};
+    return std::binary_search(g_skip_fs.begin(), g_skip_fs.end(), fs_hash);
+}
+
+bool IsUiFragmentShader(uint64_t fs_hash) {
+    if (fs_hash == 0) {
+        return false;
+    }
+    static const std::vector<uint64_t> kUiFsHashes = []() {
+        const char* val =
+            ImplicitProfile::Lookup("BINE_DRS_UI_FRAGMENT_SHADERS", "ui_fragment_shaders");
+        std::vector<uint64_t> list = ParseHexHashList(val);
+        if (!list.empty()) {
+            Log("bine-shader-mods: drs_viewport: ui_fragment_shaders loaded %zu hash(es)\n",
+                list.size());
+        }
+        return list;
+    }();
+    return std::binary_search(kUiFsHashes.begin(), kUiFsHashes.end(), fs_hash);
+}
+
 bool ForceOff() { return g_force_off.load(std::memory_order_relaxed); }
 
 void PollForceOff() {
@@ -132,6 +200,29 @@ void PollForceOff() {
     }
     if (g_skip_pass.exchange(skip, std::memory_order_relaxed) != skip) {
         Log("bine-shader-mods: drs_viewport: debug skip_pass=%d\n", skip);
+    }
+    // Debug: skip_fs holds whitespace-separated hex fragment-shader hashes whose draws are dropped.
+    static const std::string skip_fs_path = RuntimeFilePath("skip_fs");
+    std::vector<uint64_t> next_fs;
+    if (FILE* f = std::fopen(skip_fs_path.c_str(), "r"); f != nullptr) {
+        char buf[4096];
+        const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+        buf[n] = '\0';
+        std::fclose(f);
+        next_fs = ParseHexHashList(buf);
+    }
+    bool fs_changed = false;
+    {
+        std::scoped_lock guard{g_skip_fs_mutex};
+        if (g_skip_fs != next_fs) {
+            g_skip_fs = std::move(next_fs);
+            g_has_skip_fs.store(!g_skip_fs.empty(), std::memory_order_relaxed);
+            fs_changed = true;
+        }
+    }
+    if (fs_changed) {
+        Log("bine-shader-mods: drs_viewport: debug skip_fs count=%zu\n",
+            g_has_skip_fs.load(std::memory_order_relaxed) ? g_skip_fs.size() : 0);
     }
 }
 

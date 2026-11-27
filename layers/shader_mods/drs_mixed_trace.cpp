@@ -47,6 +47,9 @@ struct TraceRecord {
     uint64_t first_ui_vs_hash = 0;
     uint64_t first_ui_fs_hash = 0;
     uint64_t first_ui_cat_id = 0;
+    static constexpr size_t kMaxTopFs = 12;
+    std::array<std::pair<uint64_t, uint32_t>, kMaxTopFs> top_fs{};
+    uint8_t top_fs_count = 0;
 };
 
 constexpr size_t kTraceCapacity = 2048;
@@ -346,6 +349,20 @@ void TracePassEnd(VkCommandBuffer cmd, const CommandState& cs) {
     rec.first_ui_vs_hash = cs.pass_diag.first_ui_vs_hash;
     rec.first_ui_fs_hash = cs.pass_diag.first_ui_fs_hash;
     rec.first_ui_cat_id = cs.pass_diag.first_ui_cat_id;
+    if (!cs.pass_diag.fs_counts.empty()) {
+        std::vector<std::pair<uint64_t, uint32_t>> sorted = cs.pass_diag.fs_counts;
+        std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
+            if (a.second != b.second) {
+                return a.second > b.second;
+            }
+            return a.first < b.first;
+        });
+        const size_t n = std::min(sorted.size(), TraceRecord::kMaxTopFs);
+        rec.top_fs_count = static_cast<uint8_t>(n);
+        for (size_t i = 0; i < n; ++i) {
+            rec.top_fs[i] = sorted[i];
+        }
+    }
     TraceStore& store = Trace();
     std::scoped_lock guard{store.mutex};
     store.ring[store.count % kTraceCapacity] = rec;
@@ -409,16 +426,29 @@ void DumpTrace(const char* why, uint64_t frame, bool force) {
                               static_cast<unsigned long long>(e.first_ui_fs_hash),
                               static_cast<unsigned long long>(e.first_ui_cat_id));
             }
+            char fs_list[512];
+            size_t fs_pos = 0;
+            fs_list[0] = '\0';
+            for (uint8_t i = 0; i < e.top_fs_count; ++i) {
+                const int k = std::snprintf(fs_list + fs_pos, sizeof(fs_list) - fs_pos,
+                                            " fs=%016llx:%u",
+                                            static_cast<unsigned long long>(e.top_fs[i].first),
+                                            e.top_fs[i].second);
+                if (k <= 0 || static_cast<size_t>(k) >= sizeof(fs_list) - fs_pos) {
+                    break;
+                }
+                fs_pos += static_cast<size_t>(k);
+            }
             Log("bine-shader-mods: drs_viewport: trace +%8.3fms %-12s cb=%04llx rec=%llu "
                 "cur=%llu %ux%u fmt=%d img=%05llx [%s] draws=%u dt_off=%u dw_off=%u blend0=%u "
-                "ui=%u pipes=%u%s\n",
+                "ui=%u pipes=%u%s%s\n",
                 static_cast<double>(e.t_us - t0) / 1000.0, KindName(e.kind),
                 static_cast<unsigned long long>((e.cmd >> 4) & 0xffffu),
                 static_cast<unsigned long long>(e.rec_frame),
                 static_cast<unsigned long long>(e.cur_frame), e.w, e.h, e.fmt,
                 static_cast<unsigned long long>((e.image >> 4) & 0xfffffu), flags, e.draws,
                 e.depth_test_off, e.depth_write_off, e.blend0_on, e.ui_draws, e.distinct_pipelines,
-                first_ui);
+                first_ui, fs_list);
             continue;
         }
         const char* arg_name = "";

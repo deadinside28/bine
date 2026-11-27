@@ -207,6 +207,25 @@ void RecordPassDrawDiag(CommandState& cs) {
     if (pd.pipe_is_ui) {
         ++pd.ui_draws;
     }
+    if (pd.pipe_fs_hash != 0) {
+        if (pd.last_fs_idx < pd.fs_counts.size() && pd.fs_counts[pd.last_fs_idx].first == pd.pipe_fs_hash) {
+            ++pd.fs_counts[pd.last_fs_idx].second;
+        } else {
+            bool found = false;
+            for (size_t i = 0; i < pd.fs_counts.size(); ++i) {
+                if (pd.fs_counts[i].first == pd.pipe_fs_hash) {
+                    ++pd.fs_counts[i].second;
+                    pd.last_fs_idx = i;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                pd.last_fs_idx = pd.fs_counts.size();
+                pd.fs_counts.emplace_back(pd.pipe_fs_hash, 1u);
+            }
+        }
+    }
     if (cs.bound_graphics != VK_NULL_HANDLE && cs.bound_graphics != pd.last_counted_pipeline) {
         pd.last_counted_pipeline = cs.bound_graphics;
         if (std::find(pd.seen_pipelines.begin(), pd.seen_pipelines.end(), cs.bound_graphics) ==
@@ -810,6 +829,8 @@ void AfterBeginRenderPass(VkCommandBuffer cmd) {
                 cs->bound_pipe_skip_non_drs =
                     pit->second.is_depth_only || pit->second.is_shadow;
                 cs->bound_pipe_has_sampled_images = pit->second.has_sampled_image_bindings;
+                cs->bound_pipe_is_ui = pit->second.is_ui;
+                cs->bound_pipe_fs_hash = pit->second.fs_hash;
                 if (heap_mode && pit->second.is_descriptor_heap) {
                     to_bind = ChooseHeapGraphicsPipelineLocked(
                         state, *cs, pit->second, &need_create, &create_scaled_vp,
@@ -841,6 +862,8 @@ void AfterBeginRenderPass(VkCommandBuffer cmd) {
                 if (TraceEnabled()) {
                     SyncBoundPipelineDiag(*cs, nullptr);
                 }
+                cs->bound_pipe_is_ui = false;
+                cs->bound_pipe_fs_hash = 0;
                 cs->vp_sc_dirty = true;
             }
         }
@@ -951,6 +974,35 @@ void BeginRendering(VkCommandBuffer cmd, VkRenderingInfo* info) {
         inputs.pre_has_depth = true;
     }
 
+    {
+        GlobalState& state = State();
+        std::unique_lock<std::mutex> cmd_guard;
+        CommandState* cs = LockCommandState(state, cmd, &cmd_guard, true);
+        cs->in_dynamic_rendering = true;
+        cs->has_saved_rendering_info = true;
+        cs->saved_rendering_flags = info->flags;
+        cs->saved_render_area = info->renderArea;
+        cs->saved_layer_count = info->layerCount;
+        cs->saved_view_mask = info->viewMask;
+        cs->saved_color_attachments.assign(info->pColorAttachments,
+                                           info->pColorAttachments + info->colorAttachmentCount);
+        for (VkRenderingAttachmentInfo& att : cs->saved_color_attachments) {
+            att.pNext = nullptr;
+        }
+        cs->saved_has_depth_attachment =
+            info->pDepthAttachment != nullptr && info->pDepthAttachment->imageView != VK_NULL_HANDLE;
+        if (cs->saved_has_depth_attachment) {
+            cs->saved_depth_attachment = *info->pDepthAttachment;
+            cs->saved_depth_attachment.pNext = nullptr;
+        }
+        cs->saved_has_stencil_attachment = info->pStencilAttachment != nullptr &&
+                                           info->pStencilAttachment->imageView != VK_NULL_HANDLE;
+        if (cs->saved_has_stencil_attachment) {
+            cs->saved_stencil_attachment = *info->pStencilAttachment;
+            cs->saved_stencil_attachment.pNext = nullptr;
+        }
+    }
+
     EvaluateAndEnterPass(cmd, &info->renderArea, inputs);
 }
 
@@ -1001,6 +1053,8 @@ VkPipeline OnBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipe
                 cs->bound_pipe_skip_non_drs =
                     pit->second.is_depth_only || pit->second.is_shadow;
                 cs->bound_pipe_has_sampled_images = pit->second.has_sampled_image_bindings;
+                cs->bound_pipe_is_ui = pit->second.is_ui;
+                cs->bound_pipe_fs_hash = pit->second.fs_hash;
                 if (cs->device == VK_NULL_HANDLE) {
                     cs->device = pit->second.device;
                 }
@@ -1033,6 +1087,8 @@ VkPipeline OnBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipe
                 cs->vp_sc_dirty = true;
                 cs->bound_pipe_skip_non_drs = false;
                 cs->bound_pipe_has_sampled_images = true;
+                cs->bound_pipe_is_ui = false;
+                cs->bound_pipe_fs_hash = 0;
                 cs->active_hw_graphics = pipeline;
                 return pipeline;
             }
@@ -1457,6 +1513,152 @@ void BeforeDraw(VkCommandBuffer cmd) {
         }
         if (TraceEnabled() && cs->in_pass) {
             RecordPassDrawDiag(*cs);
+        }
+        const bool maybe_ui_split = cs->in_pass && cs->in_drs_pass && cs->bound_pipe_is_ui &&
+                                    !cs->debug_skip && !cs->upscaled_in_cmd;
+        if (maybe_ui_split) {
+            if (!cs->in_dynamic_rendering) {
+                static std::atomic<bool> logged_rp_split{false};
+                if (!logged_rp_split.exchange(true, std::memory_order_relaxed)) {
+                    Log("bine-shader-mods: drs_viewport: UI pass split skipped (classic render pass)\n");
+                }
+            } else if (cs->has_saved_rendering_info && !cs->saved_color_attachments.empty()) {
+                const bool split_has_depth =
+                    cs->saved_has_depth_attachment || cs->saved_has_stencil_attachment;
+                if (cs->pass_is_3d_scene && !cs->current_pass_uniforms.empty()) {
+                    const bool better_pass =
+                        cs->last_scene_uniforms.empty() ||
+                        (cs->current_pass_is_mrt && !cs->best_scene_uniforms_mrt &&
+                         cs->current_pass_draws >= 4) ||
+                        (cs->current_pass_is_mrt == cs->best_scene_uniforms_mrt &&
+                         cs->current_pass_draws > cs->best_scene_uniforms_draws);
+                    if (better_pass) {
+                        cs->last_scene_uniforms = cs->current_pass_uniforms;
+                        cs->best_scene_uniforms_draws = cs->current_pass_draws;
+                        cs->best_scene_uniforms_mrt = cs->current_pass_is_mrt;
+                    }
+                }
+                cmd_guard.unlock();
+                bool already_upscaled = false;
+                {
+                    std::shared_lock<std::shared_mutex> guard{state.mutex};
+                    CommandState* cs_check = LockCommandState(state, cmd, &cmd_guard, false);
+                    if (cs_check != nullptr && cs_check->device != VK_NULL_HANDLE) {
+                        const auto ds_it = state.device_frames.find(cs_check->device);
+                        if (ds_it != state.device_frames.end()) {
+                            const uint64_t eff_frame = cs_check->recorded_frame != 0
+                                                           ? cs_check->recorded_frame
+                                                           : ds_it->second.current_frame;
+                            already_upscaled = cs_check->upscaled_in_cmd ||
+                                               (ds_it->second.upscaled_in_current_frame &&
+                                                ds_it->second.upscaled_frame == eff_frame);
+                        }
+                    }
+                    if (cmd_guard.owns_lock()) {
+                        cmd_guard.unlock();
+                    }
+                }
+                if (!already_upscaled) {
+                    const DeviceData& d = Device(cmd);
+                    const PFN_vkCmdEndRendering end_fn =
+                        d.cmd_end_rendering != nullptr ? d.cmd_end_rendering
+                                                       : d.cmd_end_rendering_khr;
+                    const PFN_vkCmdBeginRendering begin_fn =
+                        d.cmd_begin_rendering != nullptr ? d.cmd_begin_rendering
+                                                         : d.cmd_begin_rendering_khr;
+                    if (end_fn != nullptr && begin_fn != nullptr) {
+                        end_fn(cmd);
+                        TryRunSynthesizedUpscalerBeforeUi(cmd, split_has_depth);
+                        bool upscaled_now = false;
+                        VkRenderingFlags r_flags = 0;
+                        VkRect2D r_area{};
+                        uint32_t r_layers = 1;
+                        uint32_t r_view_mask = 0;
+                        std::vector<VkRenderingAttachmentInfo> r_colors;
+                        bool r_has_depth = false;
+                        VkRenderingAttachmentInfo r_depth{};
+                        bool r_has_stencil = false;
+                        VkRenderingAttachmentInfo r_stencil{};
+                        {
+                            std::shared_lock<std::shared_mutex> guard{state.mutex};
+                            CommandState* cs_after = LockCommandState(state, cmd, &cmd_guard, false);
+                            if (cs_after != nullptr) {
+                                const auto ds_it = cs_after->device != VK_NULL_HANDLE
+                                                       ? state.device_frames.find(cs_after->device)
+                                                       : state.device_frames.end();
+                                const uint64_t eff_frame =
+                                    cs_after->recorded_frame != 0
+                                        ? cs_after->recorded_frame
+                                        : (ds_it != state.device_frames.end()
+                                               ? ds_it->second.current_frame
+                                               : 0);
+                                upscaled_now =
+                                    cs_after->upscaled_in_cmd ||
+                                    (ds_it != state.device_frames.end() &&
+                                     ds_it->second.upscaled_in_current_frame &&
+                                     ds_it->second.upscaled_frame == eff_frame);
+                                if (upscaled_now) {
+                                    cs_after->in_drs_pass = false;
+                                    cs_after->vp_sc_dirty = true;
+                                    cs_after->graphics_bound_outside_pass = true;
+                                }
+                                r_flags =
+                                    cs_after->saved_rendering_flags & ~VK_RENDERING_SUSPENDING_BIT;
+                                r_area = upscaled_now
+                                             ? cs_after->saved_render_area
+                                             : VkRect2D{{0, 0},
+                                                        {cs_after->pass_render_w != 0
+                                                             ? cs_after->pass_render_w
+                                                             : cs_after->saved_render_area.extent.width,
+                                                         cs_after->pass_render_h != 0
+                                                             ? cs_after->pass_render_h
+                                                             : cs_after->saved_render_area.extent.height}};
+                                r_layers = cs_after->saved_layer_count;
+                                r_view_mask = cs_after->saved_view_mask;
+                                r_colors = cs_after->saved_color_attachments;
+                                for (VkRenderingAttachmentInfo& att : r_colors) {
+                                    if (att.imageView != VK_NULL_HANDLE) {
+                                        att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                                    }
+                                }
+                                r_has_depth = cs_after->saved_has_depth_attachment;
+                                if (r_has_depth) {
+                                    r_depth = cs_after->saved_depth_attachment;
+                                    r_depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                                }
+                                r_has_stencil = cs_after->saved_has_stencil_attachment;
+                                if (r_has_stencil) {
+                                    r_stencil = cs_after->saved_stencil_attachment;
+                                    r_stencil.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                                }
+                            }
+                            if (cmd_guard.owns_lock()) {
+                                cmd_guard.unlock();
+                            }
+                        }
+                        if (!r_colors.empty()) {
+                            VkRenderingInfo ri{};
+                            ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+                            ri.flags = r_flags;
+                            ri.renderArea = r_area;
+                            ri.layerCount = r_layers;
+                            ri.viewMask = r_view_mask;
+                            ri.colorAttachmentCount = static_cast<uint32_t>(r_colors.size());
+                            ri.pColorAttachments = r_colors.data();
+                            ri.pDepthAttachment = r_has_depth ? &r_depth : nullptr;
+                            ri.pStencilAttachment = r_has_stencil ? &r_stencil : nullptr;
+                            begin_fn(cmd, &ri);
+                            if (upscaled_now) {
+                                AfterBeginRenderPass(cmd);
+                            }
+                        }
+                    }
+                }
+                cs = LockCommandState(state, cmd, &cmd_guard, false);
+                if (cs == nullptr) {
+                    return;
+                }
+            }
         }
         const bool heap_mode = DrsHeap::HeapMode(cs->device);
         if (Verdict::Vetoed(cs->device)) {
@@ -2617,13 +2819,25 @@ void RestoreAppPipelinesAndViewport(VkCommandBuffer cmd) {
 namespace BineShaderMods::DrsViewport {
 
 bool SkipDraw(VkCommandBuffer cmd) {
-    if (DrsProfile::SkipPass() <= 0) {
+    const bool check_pass = DrsProfile::SkipPass() > 0;
+    const bool check_fs = DrsProfile::HasSkipFs();
+    if (!check_pass && !check_fs) {
         return false;
     }
     GlobalState& state = State();
     std::unique_lock<std::mutex> cmd_guard;
     const CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false);
-    return cs != nullptr && cs->debug_skip;
+    if (cs == nullptr) {
+        return false;
+    }
+    if (check_pass && cs->debug_skip) {
+        return true;
+    }
+    if (check_fs && cs->bound_pipe_fs_hash != 0 &&
+        DrsProfile::MatchesSkipFs(cs->bound_pipe_fs_hash)) {
+        return true;
+    }
+    return false;
 }
 
 } // namespace BineShaderMods::DrsViewport
