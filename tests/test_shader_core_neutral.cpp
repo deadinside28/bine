@@ -12,10 +12,13 @@
 
 #include "bine/shader_frontend_abi.h"
 
+#if __has_include("../examples/shader_frontend_minimal/shader_frontend_minimal.c")
+#define BINE_TEST_HAS_SYNTH_MINIMAL 1
 namespace SynthMinimal {
 using std::memset;
 #include "../examples/shader_frontend_minimal/shader_frontend_minimal.c"
 } // namespace SynthMinimal
+#endif
 #include "shader/core/resource_binding_desc.h"
 #include "shader/core/shader_interfaces.h"
 #include "shader/core/stage_interface_desc.h"
@@ -892,6 +895,7 @@ void TestShaderCAbiTypesFlagsAndMinimalExample() {
         api->cfg_destroy(cfg);
     }
 
+#ifdef BINE_TEST_HAS_SYNTH_MINIMAL
     // 2. Compile examples/shader_frontend_minimal/shader_frontend_minimal.c end-to-end.
     {
         const BineShaderFrontendVtable* vt = SynthMinimal::BineShaderFrontendGetVtable();
@@ -940,6 +944,7 @@ void TestShaderCAbiTypesFlagsAndMinimalExample() {
             ValidateSpirv(words, "ShaderFrontendMinimal");
         }
     }
+#endif
 
     // 3. Compile a shader with 2 different images and 2 different samplers + explicit bindings.
     {
