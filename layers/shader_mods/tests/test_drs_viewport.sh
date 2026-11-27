@@ -963,4 +963,34 @@ assert int(u.get('drs_patched_shaders', 0)) >= 3, u
 print(f"drs_viewport gpl_maint5: pre_swapchain_gpl=ok maint5_flags2=ok patched={u.get('drs_patched_shaders')} and 0 VUID OK")
 PY
 
+# 14. PASS_END draw statistics + manual trace_dump trigger.
+mkdir -p "$work/runtime/bine"
+env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
+    -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATALOG \
+    -u BINE_SHADER_FRAMES -u BINE_SHADER_MODS -u SteamAppId -u SteamGameId \
+    -u XDG_CONFIG_HOME -u DISABLE_BINE_MODS -u BINE_SHADER_MODS_LAYER_DISABLE \
+    -u VK_INSTANCE_LAYERS -u VK_LOADER_DEBUG -u BINE_UPSCALER_BACKEND \
+    -u BINE_FSR4_ASSETS_DIR -u BINE_CAMERA_UBO -u BINE_UPSCALER_ROLE -u BINE_UPSCALER_JITTER_MODE \
+    -u BINE_UPSCALER_HINTS -u BINE_FRAME_SCENARIO_HINT -u BINE_SCALE_MODE -u BINE_RENDER_SCALE \
+    HOME="$work/home" XDG_DATA_HOME="$work/data" XDG_RUNTIME_DIR="$work/runtime" \
+    BINE_TEST_TRACE_DUMP_PATH="$work/runtime/bine/trace_dump" \
+    DISABLE_MANGOHUD=1 MANGOHUD=0 \
+    VK_ADD_IMPLICIT_LAYER_PATH="$work/implicit" VK_LAYER_PATH="$vvl_dir" \
+    BINE_ENABLE_VALIDATION=1 \
+    BINE_MODS_CONFIG_DIR="$work/conf" \
+    BINE_UPSCALER_DIAGNOSTICS=1 \
+    BINE_SHADER_MODS_LOG="$work/layer-pass-end-diag.log" \
+    "$client" pass_end_diag "$work/spv/drs_scene.vert.spv" "$work/spv/drs_scene.frag.spv" \
+    > "$work/pass-end-diag.out" 2> "$work/pass-end-diag.err"
+
+check_no_vuid "$work/pass-end-diag.out" "pass_end_diag stdout"
+check_no_vuid "$work/pass-end-diag.err" "pass_end_diag stderr"
+grep -q "drs_viewport pass_end_diag: ok" "$work/pass-end-diag.out"
+if [[ -e "$work/runtime/bine/trace_dump" ]]; then
+    echo "test_drs_viewport (pass_end_diag): trace_dump was not deleted" >&2
+    exit 1
+fi
+grep -q "trace begin why=manual" "$work/layer-pass-end-diag.log"
+grep -qE "PASS_END .*draws=6 dt_off=3 dw_off=3 blend0=3 ui=0 pipes=2 first_ui=2 vs=[0-9a-f]{16} fs=[0-9a-f]{16} cat=[1-9][0-9]*" "$work/layer-pass-end-diag.log"
+
 echo "test_drs_viewport: OK"

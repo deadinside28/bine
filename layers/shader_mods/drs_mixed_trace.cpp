@@ -12,11 +12,15 @@
 
 #include "drs_viewport_internal.h"
 
+#include "drs_profile.h"
+
 #include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace BineShaderMods::DrsViewport {
 namespace {
@@ -33,12 +37,23 @@ struct TraceRecord {
     uint32_t arg = 0;
     uint64_t image = 0;
     uint16_t kind = 0;
+    uint32_t draws = 0;
+    uint32_t depth_test_off = 0;
+    uint32_t depth_write_off = 0;
+    uint32_t blend0_on = 0;
+    uint32_t ui_draws = 0;
+    uint32_t distinct_pipelines = 0;
+    uint32_t first_ui_draw_idx = UINT32_MAX;
+    uint64_t first_ui_vs_hash = 0;
+    uint64_t first_ui_fs_hash = 0;
+    uint64_t first_ui_cat_id = 0;
 };
 
-constexpr size_t kTraceCapacity = 1024;
+constexpr size_t kTraceCapacity = 2048;
 constexpr uint32_t kMaxDumps = 80;
 constexpr uint64_t kMinDumpIntervalUs = 1000000;
 constexpr size_t kMaxDumpLines = 360;
+constexpr size_t kMaxManualDumpLines = 1024;
 
 struct TraceStore {
     std::mutex mutex;
@@ -87,6 +102,8 @@ const char* KindName(uint16_t kind) {
         return "SAMPLE";
     case kTraceAdopt:
         return "ADOPT";
+    case kTracePassEnd:
+        return "PASS_END";
     default:
         return "?";
     }
@@ -303,7 +320,39 @@ void TraceEvent(uint16_t kind, VkCommandBuffer cmd, uint64_t rec_frame, uint64_t
     ++store.count;
 }
 
-void DumpTrace(const char* why, uint64_t frame) {
+void TracePassEnd(VkCommandBuffer cmd, const CommandState& cs) {
+    if (!TraceEnabled()) {
+        return;
+    }
+    TraceRecord rec;
+    rec.t_us = NowUs();
+    rec.cmd = reinterpret_cast<uint64_t>(cmd);
+    rec.rec_frame = cs.recorded_frame;
+    rec.w = cs.pass_display_w;
+    rec.h = cs.pass_display_h;
+    rec.flags = (cs.in_drs_pass ? kTfDrs : 0u) | (cs.pass_is_3d_scene ? kTfHadDrsScene : 0u) |
+                (cs.current_pass_is_mrt ? kTfMrt : 0u);
+    rec.image = cs.current_pass_attachments.empty()
+                    ? 0
+                    : reinterpret_cast<uint64_t>(cs.current_pass_attachments[0]);
+    rec.kind = kTracePassEnd;
+    rec.draws = cs.pass_diag.draws;
+    rec.depth_test_off = cs.pass_diag.depth_test_off;
+    rec.depth_write_off = cs.pass_diag.depth_write_off;
+    rec.blend0_on = cs.pass_diag.blend0_on;
+    rec.ui_draws = cs.pass_diag.ui_draws;
+    rec.distinct_pipelines = static_cast<uint32_t>(cs.pass_diag.seen_pipelines.size());
+    rec.first_ui_draw_idx = cs.pass_diag.first_ui_draw_idx;
+    rec.first_ui_vs_hash = cs.pass_diag.first_ui_vs_hash;
+    rec.first_ui_fs_hash = cs.pass_diag.first_ui_fs_hash;
+    rec.first_ui_cat_id = cs.pass_diag.first_ui_cat_id;
+    TraceStore& store = Trace();
+    std::scoped_lock guard{store.mutex};
+    store.ring[store.count % kTraceCapacity] = rec;
+    ++store.count;
+}
+
+void DumpTrace(const char* why, uint64_t frame, bool force) {
     if (!TraceEnabled()) {
         return;
     }
@@ -312,12 +361,15 @@ void DumpTrace(const char* why, uint64_t frame) {
         TraceStore& store = Trace();
         std::scoped_lock guard{store.mutex};
         const uint64_t now = NowUs();
-        if (store.dumps >= kMaxDumps ||
-            (store.dumps != 0 && now - store.last_dump_us < kMinDumpIntervalUs)) {
+        if (!force &&
+            (store.dumps >= kMaxDumps ||
+             (store.dumps != 0 && now - store.last_dump_us < kMinDumpIntervalUs))) {
             return;
         }
-        ++store.dumps;
-        store.last_dump_us = now;
+        if (!force) {
+            ++store.dumps;
+            store.last_dump_us = now;
+        }
         const uint64_t available = std::min<uint64_t>(store.count, kTraceCapacity);
         // Start after the third-newest present: the dump covers the frame being recorded plus the
         // two presented before it.
@@ -329,8 +381,9 @@ void DumpTrace(const char* why, uint64_t frame) {
                 break;
             }
         }
-        if (store.count - first > kMaxDumpLines) {
-            first = store.count - kMaxDumpLines;
+        const size_t max_lines = force ? kMaxManualDumpLines : kMaxDumpLines;
+        if (store.count - first > max_lines) {
+            first = store.count - max_lines;
         }
         events.reserve(store.count - first);
         for (uint64_t i = first; i < store.count; ++i) {
@@ -346,6 +399,28 @@ void DumpTrace(const char* why, uint64_t frame) {
     for (const TraceRecord& e : events) {
         char flags[160];
         FormatFlags(e.flags, flags, sizeof(flags));
+        if (e.kind == kTracePassEnd) {
+            char first_ui[128];
+            first_ui[0] = '\0';
+            if (e.first_ui_draw_idx != UINT32_MAX) {
+                std::snprintf(first_ui, sizeof(first_ui),
+                              " first_ui=%u vs=%016llx fs=%016llx cat=%llu", e.first_ui_draw_idx,
+                              static_cast<unsigned long long>(e.first_ui_vs_hash),
+                              static_cast<unsigned long long>(e.first_ui_fs_hash),
+                              static_cast<unsigned long long>(e.first_ui_cat_id));
+            }
+            Log("bine-shader-mods: drs_viewport: trace +%8.3fms %-12s cb=%04llx rec=%llu "
+                "cur=%llu %ux%u fmt=%d img=%05llx [%s] draws=%u dt_off=%u dw_off=%u blend0=%u "
+                "ui=%u pipes=%u%s\n",
+                static_cast<double>(e.t_us - t0) / 1000.0, KindName(e.kind),
+                static_cast<unsigned long long>((e.cmd >> 4) & 0xffffu),
+                static_cast<unsigned long long>(e.rec_frame),
+                static_cast<unsigned long long>(e.cur_frame), e.w, e.h, e.fmt,
+                static_cast<unsigned long long>((e.image >> 4) & 0xfffffu), flags, e.draws,
+                e.depth_test_off, e.depth_write_off, e.blend0_on, e.ui_draws, e.distinct_pipelines,
+                first_ui);
+            continue;
+        }
         const char* arg_name = "";
         char arg_buf[32];
         arg_buf[0] = '\0';
@@ -368,6 +443,34 @@ void DumpTrace(const char* why, uint64_t frame) {
             static_cast<unsigned long long>((e.image >> 4) & 0xfffffu), flags, arg_name);
     }
     Log("bine-shader-mods: drs_viewport: trace end\n");
+}
+
+void PollTraceDump(uint64_t frame) {
+    static std::atomic<uint64_t> last_poll_ns{0};
+    static std::atomic<bool> dump_seen{false};
+    const uint64_t now = DrsProfile::NowNs();
+    const uint64_t last = last_poll_ns.load(std::memory_order_relaxed);
+    if (last != 0 && now - last < 250000000ull) {
+        return;
+    }
+    last_poll_ns.store(now, std::memory_order_relaxed);
+    static const std::string path = DrsProfile::RuntimeFilePath("trace_dump");
+    struct stat st {};
+    if (::stat(path.c_str(), &st) != 0) {
+        dump_seen.store(false, std::memory_order_relaxed);
+        return;
+    }
+    if (dump_seen.exchange(true, std::memory_order_relaxed)) {
+        return;
+    }
+    if (::unlink(path.c_str()) == 0) {
+        dump_seen.store(false, std::memory_order_relaxed);
+    }
+    if (!TraceEnabled()) {
+        Log("bine-shader-mods: drs_viewport: trace_dump ignored (diagnostics=0)\n");
+        return;
+    }
+    DumpTrace("manual", frame, true);
 }
 
 namespace {

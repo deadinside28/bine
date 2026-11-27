@@ -35,17 +35,17 @@ const char* SlotName(uint32_t slot) {
     return slot < kSlotCount ? kNames[slot] : "?";
 }
 
-std::string ForceOffPath() {
+} // namespace
+
+std::string RuntimeFilePath(const char* filename) {
     if (const char* value = std::getenv("XDG_RUNTIME_DIR"); value != nullptr && value[0] != '\0') {
-        return std::string{value} + "/bine/drs_force_off";
+        return std::string{value} + "/bine/" + filename;
     }
     if (const char* value = std::getenv("HOME"); value != nullptr && value[0] != '\0') {
-        return std::string{value} + "/.cache/bine/drs_force_off";
+        return std::string{value} + "/.cache/bine/" + filename;
     }
-    return "/tmp/bine-overlay/drs_force_off";
+    return std::string{"/tmp/bine-overlay/"} + filename;
 }
-
-} // namespace
 
 bool Enabled() {
     static const bool enabled = [] {
@@ -111,7 +111,7 @@ void PollForceOff() {
         return;
     }
     g_last_poll_ns.store(now, std::memory_order_relaxed);
-    static const std::string path = ForceOffPath();
+    static const std::string path = RuntimeFilePath("drs_force_off");
     struct stat st {};
     const bool off = ::stat(path.c_str(), &st) == 0;
     if (g_force_off.exchange(off, std::memory_order_relaxed) != off) {

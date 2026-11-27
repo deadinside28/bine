@@ -1419,6 +1419,20 @@ void NoteGraphicsPipelines(VkDevice device, uint32_t count,
         GraphicsPipelineRecord rec;
         rec.device = device;
         rec.original = pipelines[i];
+        if (known) {
+            rec.catalog_id = snapshot.id;
+            rec.depth_test_off = snapshot.facts.depth_known && !snapshot.facts.depth_test;
+            rec.depth_write_off = snapshot.facts.depth_known && !snapshot.facts.depth_write;
+            rec.blend0_on = snapshot.facts.blend_known && !snapshot.facts.blend_enabled.empty() &&
+                            snapshot.facts.blend_enabled[0];
+            for (const Catalog::StageRef& sr : snapshot.all_stages) {
+                if (sr.stage == Stage::Vertex && rec.vs_hash == 0) {
+                    rec.vs_hash = sr.hash;
+                } else if (sr.stage == Stage::Fragment && rec.fs_hash == 0) {
+                    rec.fs_hash = sr.hash;
+                }
+            }
+        }
         // Only the primary role decides UI: a tonemap/composite shader that samples a texture and
         // writes a full-screen quad often carries a weak secondary ui_2d guess, and marking such a
         // 3D/G-buffer pipeline as UI turns the first colour pass after it into a false pre-UI

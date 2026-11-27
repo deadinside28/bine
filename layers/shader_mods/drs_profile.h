@@ -73,5 +73,6 @@ std::string TakeSummary();
 /// (full-resolution frames, hooks keep tracking). Polled on present, at most every 250 ms.
 bool ForceOff();
 void PollForceOff();
+std::string RuntimeFilePath(const char* filename);
 
 } // namespace BineShaderMods::DrsProfile

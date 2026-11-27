@@ -171,6 +171,12 @@ struct GraphicsPipelineRecord {
     bool is_depth_only = false;
     bool is_shadow = false;
     bool has_viewport_state = false;
+    bool depth_test_off = false;
+    bool depth_write_off = false;
+    bool blend0_on = false;
+    uint64_t catalog_id = 0;
+    uint64_t vs_hash = 0;
+    uint64_t fs_hash = 0;
 };
 
 struct ComputePipelineRecord {
@@ -295,6 +301,26 @@ struct CommandState {
     std::vector<Frames::FrameImage> scratch_storage;
     std::vector<Frames::FrameUniform> scratch_uniforms;
     DrsBindingMask scratch_mask;
+    struct PassDrawDiag {
+        uint32_t draws = 0;
+        uint32_t depth_test_off = 0;
+        uint32_t depth_write_off = 0;
+        uint32_t blend0_on = 0;
+        uint32_t ui_draws = 0;
+        uint32_t first_ui_draw_idx = UINT32_MAX;
+        uint64_t first_ui_vs_hash = 0;
+        uint64_t first_ui_fs_hash = 0;
+        uint64_t first_ui_cat_id = 0;
+        bool pipe_depth_test_off = false;
+        bool pipe_depth_write_off = false;
+        bool pipe_blend0_on = false;
+        bool pipe_is_ui = false;
+        uint64_t pipe_vs_hash = 0;
+        uint64_t pipe_fs_hash = 0;
+        uint64_t pipe_cat_id = 0;
+        VkPipeline last_counted_pipeline = VK_NULL_HANDLE;
+        std::vector<VkPipeline> seen_pipelines;
+    } pass_diag;
 };
 
 struct DrsModuleCacheKey {
@@ -576,7 +602,7 @@ void LogAllBindingsFallbackOnce(VkCommandBuffer cmd, size_t sampled_count, size_
 void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd);
 void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                           const PassEntryInputs& inputs);
-void EndPassCommonLocked(CommandState& cs);
+void EndPassCommonLocked(VkCommandBuffer cmd, CommandState& cs);
 void SyncHeapTableLocked(const GlobalState& state, VkDevice device, const DeviceFrameState& ds,
                          float pass_sx = 0.0f, float pass_sy = 0.0f);
 uint32_t DiagnosticsInterval();
@@ -622,6 +648,8 @@ enum TraceKind : uint16_t {
     kTraceSample = 10,
     /// A command buffer begun before the early rollover joined the current frame.
     kTraceAdopt = 11,
+    /// Pass-end draw statistics (emitted in EndPassCommonLocked when TraceEnabled()).
+    kTracePassEnd = 12,
 };
 enum TraceFlags : uint32_t {
     kTfDrs = 1u << 0,
@@ -651,7 +679,10 @@ bool TraceEnabled();
 void TraceEvent(uint16_t kind, VkCommandBuffer cmd, uint64_t rec_frame, uint64_t cur_frame,
                 uint32_t w, uint32_t h, VkFormat fmt, uint32_t flags, uint32_t arg,
                 VkImage image = VK_NULL_HANDLE);
-void DumpTrace(const char* why, uint64_t frame);
+void TracePassEnd(VkCommandBuffer cmd, const CommandState& cs);
+void DumpTrace(const char* why, uint64_t frame, bool force = false);
+void PollTraceDump(uint64_t frame);
+void ResetPassDiagCounters(CommandState& cs);
 /// Per-presented-frame counters reported by MaybeLogDiagStatus.
 void NoteFrameDiag(bool mixed, uint32_t rollovers);
 /// Takes and resets the counters since the previous status line; seconds since layer start.
