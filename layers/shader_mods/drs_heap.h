@@ -1,0 +1,75 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: MIT
+//
+// bine shader mods: per-device VK_EXT_descriptor_heap state and GPU-readable DRS descriptor table.
+//
+// One-frame transition caveat:
+// The DRS table is a single HOST_VISIBLE|HOST_COHERENT buffer per VkDevice updated by the CPU on
+// command recording / submit / present when the set of DRS-scaled images or scale/veto state
+// changes. During a transition frame (e.g. DRS turning on/off or a new render target entering the
+// set), an in-flight frame N on the GPU may observe frame N+1's table update for one frame. In
+// steady state, SyncTable is a no-op and the table does not change.
+
+#pragma once
+
+#include <cstdint>
+#include <unordered_set>
+
+#include <vulkan/vulkan.h>
+
+namespace BineShaderMods::DrsHeap {
+
+constexpr uint32_t kMaxTableEntries = 64;
+
+struct TableHeader {
+    uint32_t count;
+    uint32_t generation;
+    uint32_t pad0;
+    uint32_t pad1;
+};
+
+struct TableEntry {
+    uint32_t hash;
+    float scale_x;
+    float scale_y;
+    uint32_t flags;
+};
+
+struct TableBuffer {
+    TableHeader header;
+    TableEntry entries[kMaxTableEntries];
+};
+
+static_assert(sizeof(TableHeader) == 16);
+static_assert(sizeof(TableEntry) == 16);
+static_assert(sizeof(TableBuffer) == 16 + kMaxTableEntries * 16);
+
+// Contract accessors (consumed by stage 2 SPIR-V rewrite).
+uint64_t TableAddress(VkDevice device);
+uint32_t DescriptorWords(VkDevice device, VkDescriptorType type);
+bool HeapMode(VkDevice device);
+
+/// FNV-1a over 32-bit little-endian words of descriptor bytes.
+uint32_t HashDescriptorWords(const uint32_t* words, uint32_t word_count);
+
+void NoteDevice(VkDevice device, VkPhysicalDevice physical, VkInstance instance,
+                PFN_vkGetInstanceProcAddr next_gipa,
+                PFN_vkCreateBuffer create_buffer, PFN_vkDestroyBuffer destroy_buffer,
+                PFN_vkGetBufferMemoryRequirements get_buffer_memory_requirements,
+                PFN_vkAllocateMemory allocate_memory, PFN_vkFreeMemory free_memory,
+                PFN_vkBindBufferMemory bind_buffer_memory,
+                PFN_vkMapMemory map_memory, PFN_vkUnmapMemory unmap_memory,
+                PFN_vkGetBufferDeviceAddress get_buffer_device_address);
+
+void ForgetDevice(VkDevice device);
+
+void NoteWrittenResourceDescriptors(VkDevice device, uint32_t resource_count,
+                                    const VkResourceDescriptorInfoEXT* resources,
+                                    const VkHostAddressRangeEXT* descriptors);
+
+void ForgetImage(VkDevice device, VkImage image);
+
+void SyncTable(VkDevice device, const std::unordered_set<VkImage>& drs_images,
+               float scale_x, float scale_y, bool active);
+
+} // namespace BineShaderMods::DrsHeap

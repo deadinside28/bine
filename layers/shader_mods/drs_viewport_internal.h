@@ -116,6 +116,13 @@ struct DrsBindingMaskHash {
     }
 };
 
+struct StageDescriptorMappings {
+#ifdef VK_EXT_descriptor_heap
+    std::vector<VkDescriptorSetAndBindingMappingEXT> mappings;
+    std::vector<std::shared_ptr<const VkSamplerCreateInfo>> embedded_samplers;
+#endif
+};
+
 struct GraphicsPipelineRecord {
     VkDevice device = VK_NULL_HANDLE;
     VkPipeline original = VK_NULL_HANDLE;
@@ -129,6 +136,7 @@ struct GraphicsPipelineRecord {
     /// pipeline creation can still be patched when a new descriptor mask first appears.
     std::vector<std::shared_ptr<const std::vector<uint32_t>>> stage_code;
     std::vector<bool> stage_has_code;
+    std::vector<StageDescriptorMappings> stage_mappings;
     std::unordered_map<DrsBindingMask, VkPipeline, DrsBindingMaskHash> scaled_variants;
     std::unordered_map<DrsBindingMask, VkPipeline, DrsBindingMaskHash> unscaled_variants;
     std::vector<VkShaderModule> drs_modules;
@@ -164,6 +172,7 @@ struct ComputePipelineRecord {
     std::unique_ptr<vku::safe_VkComputePipelineCreateInfo> create_info;
     std::shared_ptr<const std::vector<uint32_t>> stage_code;
     bool has_stage_code = false;
+    StageDescriptorMappings stage_mappings;
     float scale_x = 1.0f;
     float scale_y = 1.0f;
     std::unordered_map<DrsBindingMask, VkPipeline, DrsBindingMaskHash> variants;
@@ -433,6 +442,7 @@ struct GlobalState {
     std::unordered_map<VkImage, ImageExtent> images;
     std::unordered_map<VkRenderPass, RenderPassRecord> render_passes;
     std::unordered_map<VkShaderModule, std::shared_ptr<const std::vector<uint32_t>>> shader_modules;
+    std::unordered_map<VkShaderModule, StageDescriptorMappings> shader_module_mappings;
     std::unordered_map<DrsModuleCacheKey, DrsModuleCacheEntry, DrsModuleCacheKeyHash>
         drs_module_cache;
     std::unordered_map<VkPipeline, GraphicsPipelineRecord> graphics_pipelines;
@@ -535,6 +545,7 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd);
 void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                           const PassEntryInputs& inputs);
 void EndPassCommonLocked(CommandState& cs);
+void SyncHeapTableLocked(const GlobalState& state, VkDevice device, const DeviceFrameState& ds);
 uint32_t DiagnosticsInterval();
 
 /// How full-resolution and DRS-scaled content met in one frame. Each makes the pre-UI upscale show

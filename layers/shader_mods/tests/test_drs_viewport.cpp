@@ -5595,8 +5595,9 @@ int RunVerdictTest(const char* vert_path, const char* scene_frag_path, const cha
                                     &queue_family, &desc_heap_hidden, &desc_buffer_hidden)) {
         return 1;
     }
-    // M1 returns BINE_DRS_HIDE_DESCRIPTOR_BUFFER default to 0, so only assert descriptor_heap.
-    (void)desc_buffer_hidden;
+    // BINE_DRS_HIDE_DESCRIPTOR_BUFFER is still 1 by default (VK_EXT_descriptor_heap is no longer
+    // hidden by default).
+    (void)desc_heap_hidden;
 
     constexpr uint32_t kW = 640;
     constexpr uint32_t kH = 360;
@@ -6156,11 +6157,11 @@ int RunVerdictTest(const char* vert_path, const char* scene_frag_path, const cha
 
     const bool mrt_ok = expect_veto ? mrt_post_full : !mrt_post_full;
     const bool fmt_ok = !expect_veto || fmt_post_full;
-    std::printf("drs_viewport verdict: desc_heap_hidden=%s pre_swapchain=%s mrt_veto=%s "
+    std::printf("drs_viewport verdict: desc_buffer_hidden=%s pre_swapchain=%s mrt_veto=%s "
                 "fmt_veto=%s\n",
-                desc_heap_hidden ? "ok" : "bad", pre_sc_ok ? "ok" : "bad",
+                desc_buffer_hidden ? "ok" : "bad", pre_sc_ok ? "ok" : "bad",
                 mrt_ok ? "ok" : "bad", fmt_ok ? "ok" : "bad");
-    return (desc_heap_hidden && pre_sc_ok && mrt_ok && fmt_ok) ? 0 : 1;
+    return (desc_buffer_hidden && pre_sc_ok && mrt_ok && fmt_ok) ? 0 : 1;
 }
 
 int RunMetaphorFormatsTest(const char* vert_path, const char* scene_frag_path,
