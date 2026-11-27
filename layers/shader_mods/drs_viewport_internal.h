@@ -176,6 +176,8 @@ struct GraphicsPipelineRecord {
     bool depth_compare_known = false;
     VkCompareOp depth_compare = VK_COMPARE_OP_ALWAYS;
     bool blend0_on = false;
+    /// Diagnostics: primary shader role is ui_2d (>= 0.70), regardless of the depth attachment.
+    bool role_ui2d = false;
     uint64_t catalog_id = 0;
     uint64_t vs_hash = 0;
     uint64_t fs_hash = 0;
@@ -325,6 +327,8 @@ struct CommandState {
         uint32_t depth_write_off = 0;
         uint32_t blend0_on = 0;
         uint32_t ui_draws = 0;
+        uint32_t role_ui2d_draws = 0;
+        bool pipe_role_ui2d = false;
         uint32_t first_ui_draw_idx = UINT32_MAX;
         uint64_t first_ui_vs_hash = 0;
         uint64_t first_ui_fs_hash = 0;

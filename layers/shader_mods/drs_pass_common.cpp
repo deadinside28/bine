@@ -2237,6 +2237,7 @@ void ResetPassDiagCounters(CommandState& cs) {
     cs.pass_diag.depth_write_off = 0;
     cs.pass_diag.blend0_on = 0;
     cs.pass_diag.ui_draws = 0;
+    cs.pass_diag.role_ui2d_draws = 0;
     cs.pass_diag.first_ui_draw_idx = UINT32_MAX;
     cs.pass_diag.first_ui_vs_hash = 0;
     cs.pass_diag.first_ui_fs_hash = 0;

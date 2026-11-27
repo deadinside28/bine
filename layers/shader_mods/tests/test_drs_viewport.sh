@@ -991,6 +991,6 @@ if [[ -e "$work/runtime/bine/trace_dump" ]]; then
     exit 1
 fi
 grep -q "trace begin why=manual" "$work/layer-pass-end-diag.log"
-grep -qE "PASS_END .*draws=6 dt_off=3 dw_off=3 blend0=3 ui=0 pipes=2 first_ui=2 vs=[0-9a-f]{16} fs=[0-9a-f]{16} cat=[1-9][0-9]*" "$work/layer-pass-end-diag.log"
+grep -qE "PASS_END .*draws=6 dt_off=3 dw_off=3 blend0=3 ui=0 ui2d=[0-9]+ pipes=2 first_ui=2 vs=[0-9a-f]{16} fs=[0-9a-f]{16} cat=[1-9][0-9]*" "$work/layer-pass-end-diag.log"
 
 echo "test_drs_viewport: OK"

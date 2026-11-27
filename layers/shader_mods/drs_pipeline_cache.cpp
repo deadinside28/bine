@@ -1445,6 +1445,7 @@ void NoteGraphicsPipelines(VkDevice device, uint32_t count,
         // boundary (the scene is upscaled in place before lighting/tonemap ever ran).
         const bool has_depth_attachment =
             known && snapshot.facts.valid && snapshot.facts.depth_format != 0;
+        rec.role_ui2d = !roles.empty() && roles[0].role == "ui_2d" && roles[0].confidence >= 0.70f;
         if (!has_depth_attachment && !roles.empty() && roles[0].role == "ui_2d" &&
             roles[0].confidence >= 0.70f) {
             rec.is_ui = true;
