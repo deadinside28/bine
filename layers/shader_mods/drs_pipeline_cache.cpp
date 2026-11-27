@@ -4,6 +4,7 @@
 // bine shader mods: lazy DRS pipeline & SPIR-V variant cache for `scale_mode=drs_viewport`.
 
 #include "drs_viewport_internal.h"
+#include "drs_heap.h"
 
 #include <algorithm>
 #include <cmath>
@@ -78,6 +79,44 @@ void* StripInlineShaderModulePnext(const void* pnext) {
         }
     }
     return copy;
+}
+
+void* StripInlineShaderModuleAndMappingPnext(const void* pnext) {
+    if (pnext == nullptr) {
+        return nullptr;
+    }
+    void* copy = vku::SafePnextCopy(pnext);
+    auto** link = reinterpret_cast<VkBaseOutStructure**>(&copy);
+    while (*link != nullptr) {
+        VkBaseOutStructure* node = *link;
+        if (node->sType == VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO ||
+            node->sType ==
+                VK_STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT) {
+            *link = node->pNext;
+            node->pNext = nullptr;
+            vku::FreePnextChain(node);
+        } else {
+            link = &node->pNext;
+        }
+    }
+    return copy;
+}
+
+std::vector<VkDescriptorSetAndBindingMappingEXT> ExtractStageMappings(const void* pnext) {
+    std::vector<VkDescriptorSetAndBindingMappingEXT> out;
+    for (auto* node = static_cast<const VkBaseInStructure*>(pnext); node != nullptr;
+         node = node->pNext) {
+        if (node->sType ==
+            VK_STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT) {
+            const auto* info =
+                reinterpret_cast<const VkShaderDescriptorSetAndBindingMappingInfoEXT*>(node);
+            if (info->pMappings != nullptr && info->mappingCount > 0) {
+                out.assign(info->pMappings, info->pMappings + info->mappingCount);
+            }
+            break;
+        }
+    }
+    return out;
 }
 
 /// Whether a dynamic-rendering pipeline create info names colour/depth attachments. The safe
@@ -175,7 +214,8 @@ bool GetOrCreateDrsShaderWords(VkDevice device, VkShaderModule orig_module,
 bool FindFragmentLibraryLocked(
     const GlobalState& state, const std::vector<VkPipeline>& libraries, int depth,
     VkPipeline* out_lib, std::unique_ptr<vku::safe_VkGraphicsPipelineCreateInfo>* out_info,
-    std::shared_ptr<const std::vector<uint32_t>>* out_code, uint32_t* out_idx) {
+    std::shared_ptr<const std::vector<uint32_t>>* out_code, uint32_t* out_idx,
+    std::vector<VkDescriptorSetAndBindingMappingEXT>* out_mappings = nullptr) {
     if (depth > 8) {
         return false;
     }
@@ -194,11 +234,15 @@ bool FindFragmentLibraryLocked(
                 *lib_rec.create_info);
             *out_code = lib_rec.stage_code[lib_rec.fragment_stage_index];
             *out_idx = lib_rec.fragment_stage_index;
+            if (out_mappings != nullptr &&
+                lib_rec.fragment_stage_index < lib_rec.stage_mappings.size()) {
+                *out_mappings = lib_rec.stage_mappings[lib_rec.fragment_stage_index].mappings;
+            }
             return true;
         }
         if (!lib_rec.libraries.empty() &&
             FindFragmentLibraryLocked(state, lib_rec.libraries, depth + 1, out_lib, out_info,
-                                      out_code, out_idx)) {
+                                      out_code, out_idx, out_mappings)) {
             return true;
         }
     }
@@ -829,6 +873,479 @@ VkPipeline GetOrCreateMaskedComputeVariant(VkPipeline original, const DrsBinding
     return variant;
 }
 
+std::vector<uint64_t> FindEligibleHeapImageBindings(
+    const std::vector<VkDescriptorSetAndBindingMappingEXT>& mappings) {
+    static std::atomic<bool> logged_non_push_index{false};
+    static std::atomic<bool> logged_bad_stride{false};
+    std::vector<uint64_t> out;
+    for (const auto& m : mappings) {
+        if ((m.resourceMask & VK_SPIRV_RESOURCE_TYPE_SAMPLED_IMAGE_BIT_EXT) == 0) {
+            continue;
+        }
+        if (m.source != VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_PUSH_INDEX_EXT) {
+            if (!logged_non_push_index.exchange(true, std::memory_order_relaxed)) {
+                Log("drs_viewport: heap-mode skipping sampled image mapping (%u:%u) source=%u\n",
+                    m.descriptorSet, m.firstBinding, static_cast<unsigned>(m.source));
+            }
+            continue;
+        }
+        if (m.sourceData.pushIndex.heapIndexStride != 1) {
+            if (!logged_bad_stride.exchange(true, std::memory_order_relaxed)) {
+                Log("drs_viewport: heap-mode skipping sampled image mapping (%u:%u) "
+                    "heapIndexStride=%u (must be 1)\n",
+                    m.descriptorSet, m.firstBinding, m.sourceData.pushIndex.heapIndexStride);
+            }
+            continue;
+        }
+        for (uint32_t k = 0; k < m.bindingCount; ++k) {
+            out.push_back((static_cast<uint64_t>(m.descriptorSet) << 32) | (m.firstBinding + k));
+        }
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+uint32_t ChooseUnusedHeapSynthSet(
+    const std::vector<VkDescriptorSetAndBindingMappingEXT>& mappings) {
+    uint32_t max_set = 0;
+    bool any = false;
+    for (const auto& m : mappings) {
+        max_set = any ? std::max(max_set, m.descriptorSet) : m.descriptorSet;
+        any = true;
+    }
+    return any ? (max_set + 1) : 0u;
+}
+
+void* BuildHeapExtendedStagePnext(
+    const void* orig_pnext,
+    const std::vector<VkDescriptorSetAndBindingMappingEXT>& base_mappings,
+    const std::vector<DrsSpirv::HeapPatchedBinding>& patched_bindings,
+    std::vector<VkDescriptorSetAndBindingMappingEXT>* out_mappings,
+    VkShaderDescriptorSetAndBindingMappingInfoEXT* out_map_info,
+    void** out_kept_pnext_to_free) {
+    *out_mappings = base_mappings;
+    for (const auto& pb : patched_bindings) {
+        for (const auto& m : base_mappings) {
+            if (m.source != VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_PUSH_INDEX_EXT ||
+                m.sourceData.pushIndex.heapIndexStride != 1 ||
+                (m.resourceMask & VK_SPIRV_RESOURCE_TYPE_SAMPLED_IMAGE_BIT_EXT) == 0 ||
+                m.descriptorSet != pb.orig_set || pb.orig_binding < m.firstBinding ||
+                pb.orig_binding >= m.firstBinding + m.bindingCount) {
+                continue;
+            }
+            const uint32_t idx = pb.orig_binding - m.firstBinding;
+            VkDescriptorSetAndBindingMappingEXT ext{};
+            ext.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_AND_BINDING_MAPPING_EXT;
+            ext.descriptorSet = pb.synth_set;
+            ext.firstBinding = pb.synth_binding;
+            ext.bindingCount = 1;
+            ext.resourceMask = VK_SPIRV_RESOURCE_TYPE_UNIFORM_BUFFER_BIT_EXT;
+            ext.source = VK_DESCRIPTOR_MAPPING_SOURCE_RESOURCE_HEAP_DATA_EXT;
+            ext.sourceData.heapData.heapOffset =
+                m.sourceData.pushIndex.heapOffset + idx * m.sourceData.pushIndex.heapArrayStride;
+            ext.sourceData.heapData.pushOffset = m.sourceData.pushIndex.pushOffset;
+            out_mappings->push_back(ext);
+            break;
+        }
+    }
+    void* kept = StripInlineShaderModuleAndMappingPnext(orig_pnext);
+    *out_kept_pnext_to_free = kept;
+    *out_map_info = VkShaderDescriptorSetAndBindingMappingInfoEXT{};
+    out_map_info->sType = VK_STRUCTURE_TYPE_SHADER_DESCRIPTOR_SET_AND_BINDING_MAPPING_INFO_EXT;
+    out_map_info->pNext = kept;
+    out_map_info->mappingCount = static_cast<uint32_t>(out_mappings->size());
+    out_map_info->pMappings = out_mappings->data();
+    return out_map_info;
+}
+
+VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewport,
+                                          float pass_scale_x, float pass_scale_y) {
+    std::unique_ptr<vku::safe_VkGraphicsPipelineCreateInfo> info_copy;
+    std::vector<std::shared_ptr<const std::vector<uint32_t>>> stage_code;
+    std::vector<bool> stage_has_code;
+    std::vector<std::vector<VkDescriptorSetAndBindingMappingEXT>> stage_mappings;
+    VkPipeline orig_frag_lib = VK_NULL_HANDLE;
+    std::unique_ptr<vku::safe_VkGraphicsPipelineCreateInfo> lib_info_copy;
+    std::shared_ptr<const std::vector<uint32_t>> lib_frag_code;
+    std::vector<VkDescriptorSetAndBindingMappingEXT> lib_frag_mappings;
+    uint32_t lib_frag_idx = UINT32_MAX;
+    float scale_x = 1.0f;
+    float scale_y = 1.0f;
+    uint32_t render_w = 0, render_h = 0, display_w = 0, display_h = 0;
+    bool need_dynamic_scaled_vp = false;
+    bool has_dyn_vp = false, has_dyn_sc = false, has_dyn_vp_wc = false, has_dyn_sc_wc = false;
+    VkDevice device = VK_NULL_HANDLE;
+    {
+        GlobalState& state = State();
+        std::shared_lock guard{state.mutex};
+        const auto it = state.graphics_pipelines.find(original);
+        if (it == state.graphics_pipelines.end()) {
+            return VK_NULL_HANDLE;
+        }
+        const GraphicsPipelineRecord& rec = it->second;
+        if (!rec.is_descriptor_heap) {
+            return VK_NULL_HANDLE;
+        }
+        const bool attempted =
+            scaled_viewport ? rec.heap_scaled_attempted : rec.heap_unscaled_attempted;
+        if (attempted) {
+            return scaled_viewport ? rec.heap_scaled_variant : rec.heap_unscaled_variant;
+        }
+    }
+    {
+        GlobalState& state = State();
+        std::scoped_lock guard{state.mutex};
+        const auto it = state.graphics_pipelines.find(original);
+        if (it == state.graphics_pipelines.end()) {
+            return VK_NULL_HANDLE;
+        }
+        const GraphicsPipelineRecord& rec = it->second;
+        if (!rec.is_descriptor_heap) {
+            return VK_NULL_HANDLE;
+        }
+        const bool attempted =
+            scaled_viewport ? rec.heap_scaled_attempted : rec.heap_unscaled_attempted;
+        if (attempted) {
+            return scaled_viewport ? rec.heap_scaled_variant : rec.heap_unscaled_variant;
+        }
+        const vku::safe_VkGraphicsPipelineCreateInfo* src =
+            scaled_viewport && rec.scaled_create_info != nullptr ? rec.scaled_create_info.get()
+                                                                 : rec.create_info.get();
+        if (src == nullptr) {
+            return VK_NULL_HANDLE;
+        }
+        need_dynamic_scaled_vp = scaled_viewport && rec.scaled_create_info == nullptr;
+        has_dyn_vp = rec.has_dynamic_viewport;
+        has_dyn_sc = rec.has_dynamic_scissor;
+        has_dyn_vp_wc = rec.has_dynamic_viewport_with_count;
+        has_dyn_sc_wc = rec.has_dynamic_scissor_with_count;
+        info_copy = std::make_unique<vku::safe_VkGraphicsPipelineCreateInfo>(*src);
+        stage_code = rec.stage_code;
+        stage_has_code = rec.stage_has_code;
+        stage_mappings.clear();
+        for (const StageDescriptorMappings& m : rec.stage_mappings) {
+            stage_mappings.push_back(m.mappings);
+        }
+        scale_x = rec.scale_x;
+        scale_y = rec.scale_y;
+        render_w = rec.render_w;
+        render_h = rec.render_h;
+        display_w = rec.display_w;
+        display_h = rec.display_h;
+        if (pass_scale_x > 0.0f && pass_scale_x < 1.0f && pass_scale_y > 0.0f &&
+            pass_scale_y < 1.0f) {
+            scale_x = pass_scale_x;
+            scale_y = pass_scale_y;
+            if (display_w != 0 && display_h != 0) {
+                render_w = FramePipeline::Synthesized::ScaledEven(display_w, scale_x);
+                render_h = FramePipeline::Synthesized::ScaledEven(display_h, scale_y);
+            }
+        }
+        device = rec.device;
+        if (!rec.has_fragment_stage && !rec.libraries.empty()) {
+            FindFragmentLibraryLocked(state, rec.libraries, 0, &orig_frag_lib, &lib_info_copy,
+                                      &lib_frag_code, &lib_frag_idx, &lib_frag_mappings);
+        }
+    }
+
+    const uint64_t table_bda = DrsHeap::TableAddress(device);
+    const uint32_t desc_words = DrsHeap::DescriptorWords(device, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE);
+    const DeviceData& d = Device(device);
+    VkGraphicsPipelineCreateInfo info = *info_copy->ptr();
+    ScaledViewportStateStorage scaled_vp_storage;
+    if (need_dynamic_scaled_vp &&
+        (std::fabs(scale_x - 1.0f) > 1e-4f || std::fabs(scale_y - 1.0f) > 1e-4f)) {
+        ApplyScaledViewportState(*info_copy->ptr(), has_dyn_vp, has_dyn_sc, has_dyn_vp_wc,
+                                 has_dyn_sc_wc, scale_x, scale_y, render_w, render_h, display_w,
+                                 display_h, &scaled_vp_storage, &info);
+    }
+
+    std::vector<VkPipelineShaderStageCreateInfo> stages;
+    std::vector<void*> pnext_copies;
+    std::vector<VkShaderModule> owned_modules;
+    std::vector<VkPipeline> owned_libraries;
+    std::vector<std::vector<VkDescriptorSetAndBindingMappingEXT>> extended_mappings_storage;
+    std::vector<VkShaderDescriptorSetAndBindingMappingInfoEXT> extended_map_infos;
+    extended_mappings_storage.reserve(4);
+    extended_map_infos.reserve(4);
+    bool any_modified = false;
+
+    const auto patch_stage = [&](VkPipelineShaderStageCreateInfo* st,
+                                 const std::vector<uint32_t>& code,
+                                 const std::vector<VkDescriptorSetAndBindingMappingEXT>& base_maps)
+        -> bool {
+        if (table_bda == 0 || desc_words == 0 || d.create_shader_module == nullptr) {
+            return false;
+        }
+        const std::vector<uint64_t> eligible = FindEligibleHeapImageBindings(base_maps);
+        if (eligible.empty()) {
+            return false;
+        }
+        const uint32_t synth_set = ChooseUnusedHeapSynthSet(base_maps);
+        DrsSpirv::HeapRewriteResult rw = DrsSpirv::RewriteHeapTable(
+            code.data(), code.size() * 4, table_bda, desc_words, synth_set, 0, &eligible,
+            scaled_viewport);
+        if (!rw.modified || rw.words.empty()) {
+            return false;
+        }
+        DumpPatchedSpirv("heap_frag", rw.words);
+        VkShaderModuleCreateInfo module_info{};
+        module_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        module_info.codeSize = rw.words.size() * 4;
+        module_info.pCode = rw.words.data();
+        VkShaderModule mod = VK_NULL_HANDLE;
+        if (d.create_shader_module(device, &module_info, nullptr, &mod) != VK_SUCCESS ||
+            mod == VK_NULL_HANDLE) {
+            return false;
+        }
+        owned_modules.push_back(mod);
+        st->module = mod;
+        extended_mappings_storage.emplace_back();
+        extended_map_infos.emplace_back();
+        void* kept = nullptr;
+        st->pNext = BuildHeapExtendedStagePnext(
+            st->pNext, base_maps, rw.patched_bindings, &extended_mappings_storage.back(),
+            &extended_map_infos.back(), &kept);
+        if (kept != nullptr) {
+            pnext_copies.push_back(kept);
+        }
+        return true;
+    };
+
+    if (info.pStages != nullptr) {
+        stages.assign(info.pStages, info.pStages + info.stageCount);
+        for (uint32_t s = 0; s < info.stageCount; ++s) {
+            if (stages[s].stage != VK_SHADER_STAGE_FRAGMENT_BIT || s >= stage_has_code.size() ||
+                !stage_has_code[s] || stage_code[s] == nullptr) {
+                continue;
+            }
+            const std::vector<VkDescriptorSetAndBindingMappingEXT> base_maps =
+                s < stage_mappings.size() ? stage_mappings[s]
+                                          : ExtractStageMappings(stages[s].pNext);
+            if (patch_stage(&stages[s], *stage_code[s], base_maps)) {
+                any_modified = true;
+            }
+        }
+        info.pStages = stages.data();
+    }
+
+    if (orig_frag_lib != VK_NULL_HANDLE && lib_info_copy != nullptr && lib_frag_code != nullptr &&
+        d.create_graphics_pipelines != nullptr) {
+        VkGraphicsPipelineCreateInfo lib_info = *lib_info_copy->ptr();
+        if (lib_info.pStages != nullptr && lib_frag_idx < lib_info.stageCount) {
+            std::vector<VkPipelineShaderStageCreateInfo> lib_stages(
+                lib_info.pStages, lib_info.pStages + lib_info.stageCount);
+            const std::vector<VkDescriptorSetAndBindingMappingEXT> base_maps =
+                !lib_frag_mappings.empty() ? lib_frag_mappings
+                                           : ExtractStageMappings(lib_stages[lib_frag_idx].pNext);
+            if (patch_stage(&lib_stages[lib_frag_idx], *lib_frag_code, base_maps)) {
+                lib_info.pStages = lib_stages.data();
+                StripFailOnCompileRequiredFlags(&lib_info.flags,
+                                                const_cast<void*>(lib_info.pNext));
+                VkPipeline patched_lib = VK_NULL_HANDLE;
+                if (d.create_graphics_pipelines(device, VK_NULL_HANDLE, 1, &lib_info, nullptr,
+                                                &patched_lib) == VK_SUCCESS &&
+                    patched_lib != VK_NULL_HANDLE) {
+                    owned_libraries.push_back(patched_lib);
+                    for (auto* node = reinterpret_cast<VkBaseOutStructure*>(
+                             const_cast<void*>(info.pNext));
+                         node; node = node->pNext) {
+                        if (node->sType != VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR) {
+                            continue;
+                        }
+                        auto* pl_info = reinterpret_cast<VkPipelineLibraryCreateInfoKHR*>(node);
+                        auto* libs = const_cast<VkPipeline*>(pl_info->pLibraries);
+                        for (uint32_t l = 0; libs != nullptr && l < pl_info->libraryCount; ++l) {
+                            if (libs[l] == orig_frag_lib) {
+                                libs[l] = patched_lib;
+                                any_modified = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    VkPipeline variant = VK_NULL_HANDLE;
+    if (any_modified && d.create_graphics_pipelines != nullptr) {
+        StripFailOnCompileRequiredFlags(&info.flags, const_cast<void*>(info.pNext));
+        if (d.create_graphics_pipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &variant) !=
+            VK_SUCCESS) {
+            variant = VK_NULL_HANDLE;
+        }
+    }
+    for (void* chain : pnext_copies) {
+        vku::FreePnextChain(chain);
+    }
+
+    GlobalState& state = State();
+    std::scoped_lock guard{state.mutex};
+    const auto it = state.graphics_pipelines.find(original);
+    if (it == state.graphics_pipelines.end()) {
+        if (variant != VK_NULL_HANDLE && d.destroy_pipeline != nullptr) {
+            d.destroy_pipeline(device, variant, nullptr);
+        }
+        for (VkPipeline lib : owned_libraries) {
+            if (d.destroy_pipeline != nullptr) {
+                d.destroy_pipeline(device, lib, nullptr);
+            }
+        }
+        for (VkShaderModule mod : owned_modules) {
+            if (d.destroy_shader_module != nullptr) {
+                d.destroy_shader_module(device, mod, nullptr);
+            }
+        }
+        return VK_NULL_HANDLE;
+    }
+    GraphicsPipelineRecord& rec = it->second;
+    bool& attempted = scaled_viewport ? rec.heap_scaled_attempted : rec.heap_unscaled_attempted;
+    VkPipeline& slot = scaled_viewport ? rec.heap_scaled_variant : rec.heap_unscaled_variant;
+    if (attempted) {
+        if (variant != VK_NULL_HANDLE && d.destroy_pipeline != nullptr) {
+            d.destroy_pipeline(device, variant, nullptr);
+        }
+        for (VkPipeline lib : owned_libraries) {
+            if (d.destroy_pipeline != nullptr) {
+                d.destroy_pipeline(device, lib, nullptr);
+            }
+        }
+        for (VkShaderModule mod : owned_modules) {
+            if (d.destroy_shader_module != nullptr) {
+                d.destroy_shader_module(device, mod, nullptr);
+            }
+        }
+        return slot;
+    }
+    attempted = true;
+    slot = variant;
+    for (VkPipeline lib : owned_libraries) {
+        rec.owned_libraries.push_back(lib);
+    }
+    for (VkShaderModule mod : owned_modules) {
+        rec.drs_modules.push_back(mod);
+    }
+    return variant;
+}
+
+VkPipeline GetOrCreateHeapComputeVariant(VkPipeline original) {
+    std::unique_ptr<vku::safe_VkComputePipelineCreateInfo> info_copy;
+    std::shared_ptr<const std::vector<uint32_t>> code;
+    std::vector<VkDescriptorSetAndBindingMappingEXT> base_maps;
+    bool has_code = false;
+    VkDevice device = VK_NULL_HANDLE;
+    {
+        GlobalState& state = State();
+        std::shared_lock guard{state.mutex};
+        const auto it = state.compute_pipelines.find(original);
+        if (it == state.compute_pipelines.end() || !it->second.is_descriptor_heap) {
+            return VK_NULL_HANDLE;
+        }
+        if (it->second.heap_variant_attempted) {
+            return it->second.heap_variant;
+        }
+    }
+    {
+        GlobalState& state = State();
+        std::scoped_lock guard{state.mutex};
+        const auto it = state.compute_pipelines.find(original);
+        if (it == state.compute_pipelines.end() || !it->second.is_descriptor_heap) {
+            return VK_NULL_HANDLE;
+        }
+        ComputePipelineRecord& rec = it->second;
+        if (rec.heap_variant_attempted) {
+            return rec.heap_variant;
+        }
+        if (rec.create_info == nullptr) {
+            return VK_NULL_HANDLE;
+        }
+        info_copy = std::make_unique<vku::safe_VkComputePipelineCreateInfo>(*rec.create_info);
+        code = rec.stage_code;
+        has_code = rec.has_stage_code && code != nullptr;
+        base_maps = rec.stage_mappings.mappings;
+        device = rec.device;
+    }
+    const uint64_t table_bda = DrsHeap::TableAddress(device);
+    const uint32_t desc_words = DrsHeap::DescriptorWords(device, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE);
+    const DeviceData& d = Device(device);
+    VkComputePipelineCreateInfo info = *info_copy->ptr();
+    VkShaderModule module = VK_NULL_HANDLE;
+    void* kept = nullptr;
+    bool modified = false;
+    std::vector<VkDescriptorSetAndBindingMappingEXT> extended_mappings;
+    VkShaderDescriptorSetAndBindingMappingInfoEXT extended_map_info{};
+    if (has_code && table_bda != 0 && desc_words != 0 && d.create_shader_module != nullptr) {
+        if (base_maps.empty()) {
+            base_maps = ExtractStageMappings(info.stage.pNext);
+        }
+        const std::vector<uint64_t> eligible = FindEligibleHeapImageBindings(base_maps);
+        if (!eligible.empty()) {
+            const uint32_t synth_set = ChooseUnusedHeapSynthSet(base_maps);
+            DrsSpirv::HeapRewriteResult rw = DrsSpirv::RewriteHeapTable(
+                code->data(), code->size() * 4, table_bda, desc_words, synth_set, 0, &eligible,
+                true);
+            if (rw.modified && !rw.words.empty()) {
+                DumpPatchedSpirv("heap_comp", rw.words);
+                VkShaderModuleCreateInfo module_info{};
+                module_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+                module_info.codeSize = rw.words.size() * 4;
+                module_info.pCode = rw.words.data();
+                if (d.create_shader_module(device, &module_info, nullptr, &module) == VK_SUCCESS &&
+                    module != VK_NULL_HANDLE) {
+                    info.stage.module = module;
+                    info.stage.pNext = BuildHeapExtendedStagePnext(
+                        info.stage.pNext, base_maps, rw.patched_bindings, &extended_mappings,
+                        &extended_map_info, &kept);
+                    modified = true;
+                } else {
+                    module = VK_NULL_HANDLE;
+                }
+            }
+        }
+    }
+    VkPipeline variant = VK_NULL_HANDLE;
+    if (modified && d.create_compute_pipelines != nullptr) {
+        StripFailOnCompileRequiredFlags(&info.flags, const_cast<void*>(info.pNext));
+        if (d.create_compute_pipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &variant) !=
+            VK_SUCCESS) {
+            variant = VK_NULL_HANDLE;
+        }
+    }
+    if (kept != nullptr) {
+        vku::FreePnextChain(kept);
+    }
+
+    GlobalState& state = State();
+    std::scoped_lock guard{state.mutex};
+    const auto it = state.compute_pipelines.find(original);
+    if (it == state.compute_pipelines.end()) {
+        if (variant != VK_NULL_HANDLE && d.destroy_pipeline != nullptr) {
+            d.destroy_pipeline(device, variant, nullptr);
+        }
+        if (module != VK_NULL_HANDLE && d.destroy_shader_module != nullptr) {
+            d.destroy_shader_module(device, module, nullptr);
+        }
+        return VK_NULL_HANDLE;
+    }
+    ComputePipelineRecord& rec = it->second;
+    if (rec.heap_variant_attempted) {
+        if (variant != VK_NULL_HANDLE && d.destroy_pipeline != nullptr) {
+            d.destroy_pipeline(device, variant, nullptr);
+        }
+        if (module != VK_NULL_HANDLE && d.destroy_shader_module != nullptr) {
+            d.destroy_shader_module(device, module, nullptr);
+        }
+        return rec.heap_variant;
+    }
+    rec.heap_variant_attempted = true;
+    rec.heap_variant = variant;
+    if (module != VK_NULL_HANDLE) {
+        rec.drs_modules.push_back(module);
+    }
+    return variant;
+}
+
 void NoteGraphicsPipelines(VkDevice device, uint32_t count,
                            const VkGraphicsPipelineCreateInfo* infos, const VkPipeline* pipelines) {
     if (!Active() || infos == nullptr || pipelines == nullptr || count == 0) {
@@ -1045,6 +1562,10 @@ void NoteGraphicsPipelines(VkDevice device, uint32_t count,
         is_library = is_library || (effective_flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) != 0;
 #endif
         rec.is_library = is_library;
+#ifdef VK_EXT_descriptor_heap
+        rec.is_descriptor_heap =
+            (effective_flags & VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT) != 0;
+#endif
         const bool has_scale =
             std::fabs(scale_x - 1.0f) > 1e-4f || std::fabs(scale_y - 1.0f) > 1e-4f;
         if (!rec.is_ui && !rec.is_shadow) {
@@ -1167,6 +1688,12 @@ void NoteComputePipelines(VkDevice device, uint32_t count,
             rec.has_stage_code = true;
             rec.scale_x = scale_x;
             rec.scale_y = scale_y;
+            const PipelineCreateFlags2 effective_flags =
+                GetEffectivePipelineCreateFlags(infos[i].flags, infos[i].pNext);
+#ifdef VK_EXT_descriptor_heap
+            rec.is_descriptor_heap =
+                (effective_flags & VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT) != 0;
+#endif
         }
 
         GlobalState& state = State();
@@ -1217,6 +1744,14 @@ void ForgetPipeline(VkDevice device, VkPipeline pipeline) {
                 git->second.drs_viewport_only != git->second.original) {
                 pipes_to_destroy_extra.push_back(git->second.drs_viewport_only);
             }
+            if (git->second.heap_scaled_variant != VK_NULL_HANDLE &&
+                git->second.heap_scaled_variant != git->second.original) {
+                pipes_to_destroy_extra.push_back(git->second.heap_scaled_variant);
+            }
+            if (git->second.heap_unscaled_variant != VK_NULL_HANDLE &&
+                git->second.heap_unscaled_variant != git->second.original) {
+                pipes_to_destroy_extra.push_back(git->second.heap_unscaled_variant);
+            }
             for (VkPipeline lib : git->second.owned_libraries) {
                 if (lib != VK_NULL_HANDLE) {
                     pipes_to_destroy_extra.push_back(lib);
@@ -1233,6 +1768,9 @@ void ForgetPipeline(VkDevice device, VkPipeline pipeline) {
                     if (entry.second != VK_NULL_HANDLE) {
                         pipes_to_destroy_extra.push_back(entry.second);
                     }
+                }
+                if (cit->second.heap_variant != VK_NULL_HANDLE) {
+                    pipes_to_destroy_extra.push_back(cit->second.heap_variant);
                 }
                 for (VkShaderModule mod : cit->second.drs_modules) {
                     if (mod != VK_NULL_HANDLE) {

@@ -51,4 +51,32 @@ RewriteResult Rewrite(const uint32_t* code, size_t size_bytes, float scale_x, fl
 
 RewriteResult Rewrite(const uint32_t* code, size_t size_bytes, float scale_x, float scale_y);
 
+struct HeapPatchedBinding {
+    uint32_t orig_set = 0;
+    uint32_t orig_binding = 0;
+    uint32_t synth_set = 0;
+    uint32_t synth_binding = 0;
+};
+
+struct HeapRewriteResult {
+    std::vector<uint32_t> words;
+    std::vector<HeapPatchedBinding> patched_bindings;
+    uint32_t patched_samples = 0;
+    uint32_t patched_queries = 0;
+    bool modified = false;
+};
+
+/// Rewrites a fragment or compute SPIR-V module (`code`, `size_bytes`) for heap-mode DRS:
+/// for each eligible sampled 2D image binding (optionally restricted to `eligible_bindings`),
+/// adds a synthetic std140 uniform block variable at `(synth_set, synth_binding_base + i)` of
+/// `descriptor_words` uint32 words, computes its FNV-1a hash at function entry, and scans the
+/// DRS descriptor table at `table_bda` via `PhysicalStorageBuffer` to obtain the runtime `vec2`
+/// scale (falling back to `(1.0, 1.0)` if not found).
+HeapRewriteResult RewriteHeapTable(const uint32_t* code, size_t size_bytes, uint64_t table_bda,
+                                   uint32_t descriptor_words, uint32_t synth_set,
+                                   uint32_t synth_binding_base = 0,
+                                   const std::vector<uint64_t>* eligible_bindings = nullptr,
+                                   bool frag_coord_is_render_space = true,
+                                   bool scalarize_subgroup = false);
+
 } // namespace BineShaderMods::DrsSpirv
