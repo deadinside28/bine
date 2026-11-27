@@ -1355,6 +1355,7 @@ VKAPI_ATTR VkResult VKAPI_CALL BeginCommandBuffer(VkCommandBuffer cmdbuf,
         if (SwapchainUpscale::Active()) {
             SwapchainUpscale::BeginCommandBuffer(cmdbuf);
         }
+        DrsHeap::BeginCommandBuffer(cmdbuf);
     }
     return result;
 }
@@ -1372,6 +1373,7 @@ VKAPI_ATTR VkResult VKAPI_CALL ResetCommandBuffer(VkCommandBuffer cmdbuf,
         if (SwapchainUpscale::Active()) {
             SwapchainUpscale::ResetCommandBuffer(cmdbuf);
         }
+        DrsHeap::ResetCommandBuffer(cmdbuf);
     }
     return result;
 }
@@ -1391,6 +1393,7 @@ VKAPI_ATTR VkResult VKAPI_CALL AllocateCommandBuffers(VkDevice device,
             SwapchainUpscale::NoteCommandBuffers(info->commandPool, info->commandBufferCount,
                                                  buffers);
         }
+        DrsHeap::NoteCommandBuffers(info->commandPool, info->commandBufferCount, buffers);
     }
     return result;
 }
@@ -1408,6 +1411,7 @@ VKAPI_ATTR VkResult VKAPI_CALL ResetCommandPool(VkDevice device, VkCommandPool p
         if (SwapchainUpscale::Active()) {
             SwapchainUpscale::ResetCommandPool(pool);
         }
+        DrsHeap::ResetCommandPool(pool);
     }
     return result;
 }
@@ -1423,6 +1427,7 @@ VKAPI_ATTR void VKAPI_CALL DestroyCommandPool(VkDevice device, VkCommandPool poo
     if (SwapchainUpscale::Active()) {
         SwapchainUpscale::ForgetCommandPool(pool);
     }
+    DrsHeap::ForgetCommandPool(pool);
     Device(device).destroy_command_pool(device, pool, allocator);
 }
 
@@ -1436,6 +1441,9 @@ VKAPI_ATTR void VKAPI_CALL FreeCommandBuffers(VkDevice device, VkCommandPool poo
     }
     if (SwapchainUpscale::Active() && buffers != nullptr) {
         SwapchainUpscale::ReleaseCommandBuffers(pool, count, buffers);
+    }
+    if (buffers != nullptr) {
+        DrsHeap::ReleaseCommandBuffers(pool, count, buffers);
     }
     Device(device).free_command_buffers(device, pool, count, buffers);
 }
@@ -2014,6 +2022,7 @@ VKAPI_ATTR void VKAPI_CALL CmdBindResourceHeapEXT(VkCommandBuffer command_buffer
     if (bind != nullptr) {
         bind(command_buffer, bind_info);
     }
+    DrsHeap::NoteBindResourceHeap(command_buffer, bind_info);
 }
 
 VKAPI_ATTR void VKAPI_CALL CmdBindSamplerHeapEXT(VkCommandBuffer command_buffer,
@@ -2022,6 +2031,7 @@ VKAPI_ATTR void VKAPI_CALL CmdBindSamplerHeapEXT(VkCommandBuffer command_buffer,
     if (bind != nullptr) {
         bind(command_buffer, bind_info);
     }
+    DrsHeap::NoteBindSamplerHeap(command_buffer, bind_info);
 }
 
 VKAPI_ATTR void VKAPI_CALL CmdPushDataEXT(VkCommandBuffer command_buffer,
@@ -2030,6 +2040,7 @@ VKAPI_ATTR void VKAPI_CALL CmdPushDataEXT(VkCommandBuffer command_buffer,
     if (push != nullptr) {
         push(command_buffer, push_data_info);
     }
+    DrsHeap::NotePushData(command_buffer, push_data_info);
 }
 #endif
 

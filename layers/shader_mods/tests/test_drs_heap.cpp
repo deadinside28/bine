@@ -442,18 +442,21 @@ int main(int argc, char** argv) {
         return 0;
     };
     VkBuffer upload_buf = VK_NULL_HANDLE, readback_buf = VK_NULL_HANDLE,
-             post_readback_buf = VK_NULL_HANDLE;
+             post_readback_buf = VK_NULL_HANDLE, post_restore_buf = VK_NULL_HANDLE;
     VkDeviceMemory upload_mem = VK_NULL_HANDLE, readback_mem = VK_NULL_HANDLE,
-                   post_readback_mem = VK_NULL_HANDLE;
+                   post_readback_mem = VK_NULL_HANDLE, post_restore_mem = VK_NULL_HANDLE;
     void* upload_ptr = nullptr;
     void* readback_ptr = nullptr;
     void* post_readback_ptr = nullptr;
+    void* post_restore_ptr = nullptr;
     if (make_host_buf(64 * 64 * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &upload_buf, &upload_mem,
                       &upload_ptr) != 0 ||
         make_host_buf(1024 * 512 * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &readback_buf,
                       &readback_mem, &readback_ptr) != 0 ||
         make_host_buf(1024 * 512 * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &post_readback_buf,
-                      &post_readback_mem, &post_readback_ptr) != 0) {
+                      &post_readback_mem, &post_readback_ptr) != 0 ||
+        make_host_buf(1024 * 512 * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &post_restore_buf,
+                      &post_restore_mem, &post_restore_ptr) != 0) {
         return 1;
     }
     auto* up_px = static_cast<uint8_t*>(upload_ptr);
@@ -870,10 +873,36 @@ int main(int argc, char** argv) {
     vkCmdDraw(cmd, 3, 1, 0, 0);
     vkCmdEndRendering(cmd);
 
-    // Pass 4: Post-UI pass sampling A (upscaled) and B (still render-size) using POST heap variant.
-    // Rebind heaps because Pass 3's pre-UI upscaler used classic descriptor sets.
-    pfn_bind_res_heap(cmd, &res_bind);
-    pfn_bind_samp_heap(cmd, &samp_bind);
+    // Pass 4a: Post-UI pass WITHOUT manual heap rebind or push data update.
+    // Relies on the layer restoring resource/sampler heaps and shadowed push data (zero_push=0)
+    // after Pass 3's pre-UI upscaler used classic descriptor sets / push constants.
+    VkImageMemoryBarrier2 restore_att_bar{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+    restore_att_bar.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    restore_att_bar.srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+    restore_att_bar.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    restore_att_bar.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+    restore_att_bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    restore_att_bar.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    restore_att_bar.image = consumer_out;
+    restore_att_bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    dep.imageMemoryBarrierCount = 1;
+    dep.pImageMemoryBarriers = &restore_att_bar;
+    vkCmdPipelineBarrier2(cmd, &dep);
+
+    vkCmdBeginRendering(cmd, &cons_ri);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, consumer_pipe);
+    vkCmdSetViewport(cmd, 0, 1, &cons_vp);
+    vkCmdSetScissor(cmd, 0, 1, &cons_sc);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    vkCmdEndRendering(cmd);
+
+    dep.pImageMemoryBarriers = &cons_copy;
+    vkCmdPipelineBarrier2(cmd, &dep);
+    vkCmdCopyImageToBuffer(cmd, consumer_out, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           post_restore_buf, 1, &rb_region);
+
+    // Pass 4b: Post-UI pass sampling A (upscaled) and B (still render-size) using POST heap variant.
+    // Only updates push data offset; heaps remain bound via layer restore.
     uint32_t post_push = static_cast<uint32_t>(sampled_img_size * 2);
     pdi.data = {&post_push, sizeof(post_push)};
     pfn_push_data(cmd, &pdi);
@@ -995,6 +1024,30 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // Verify readback of Pass 4a (no manual heap rebind, no push data update after Pass 3):
+    // A (upscaled) -> R=x/1024, G=y/512; non_drs_tex -> B=50 left, B=200 right.
+    const auto* restore_rb = static_cast<const uint8_t*>(post_restore_ptr);
+    auto check_restore_px = [&](uint32_t x, uint32_t y, uint8_t exp_r, uint8_t exp_g,
+                                uint8_t exp_b) {
+        const size_t idx = (static_cast<size_t>(y) * 1024 + x) * 4;
+        const uint8_t r = restore_rb[idx + 0];
+        const uint8_t g = restore_rb[idx + 1];
+        const uint8_t b = restore_rb[idx + 2];
+        std::printf("post_restore(%u,%u) = (%u,%u,%u) expected ~(%u,%u,%u)\n", x, y, r, g, b,
+                    exp_r, exp_g, exp_b);
+        if (std::abs(static_cast<int>(r) - static_cast<int>(exp_r)) > 6 ||
+            std::abs(static_cast<int>(g) - static_cast<int>(exp_g)) > 6 ||
+            std::abs(static_cast<int>(b) - static_cast<int>(exp_b)) > 6) {
+            std::fprintf(stderr, "Post-restore push-data readback mismatch at (%u,%u)!\n", x, y);
+            return false;
+        }
+        return true;
+    };
+    if (!check_restore_px(256, 128, 64, 64, 50) || !check_restore_px(512, 256, 128, 128, 200) ||
+        !check_restore_px(768, 384, 191, 191, 200)) {
+        return 1;
+    }
+
     vkDestroySemaphore(dev, acq_sem, nullptr);
     vkDestroySemaphore(dev, rend_sem, nullptr);
     for (VkImageView v : sw_views) {
@@ -1008,6 +1061,8 @@ int main(int argc, char** argv) {
     vkDestroyShaderModule(dev, grad_mod, nullptr);
     vkDestroyShaderModule(dev, plain_mod, nullptr);
     vkDestroyShaderModule(dev, vert_mod, nullptr);
+    vkDestroyBuffer(dev, post_restore_buf, nullptr);
+    vkFreeMemory(dev, post_restore_mem, nullptr);
     vkDestroyBuffer(dev, post_readback_buf, nullptr);
     vkFreeMemory(dev, post_readback_mem, nullptr);
     vkDestroyBuffer(dev, readback_buf, nullptr);

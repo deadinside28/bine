@@ -16,6 +16,7 @@
 #include "implicit_profile.h"
 #include "frame_plugin_host.h"
 #include "frame_intercept.h"
+#include "drs_heap.h"
 #include "drs_viewport.h"
 #include "descriptor_buffer_tracker.h"
 #include "descriptor_bindings.h"
@@ -1176,6 +1177,9 @@ bool RunFirstDrawIntercept(VkCommandBuffer command_buffer, uint32_t vertex_count
     if (!begun) {
         input.deferred = false;
         replaced = FramePipeline::Intercept(input);
+        if (replaced) {
+            DrsHeap::RestoreAppHeapState(command_buffer);
+        }
     }
 
     std::unique_lock<std::mutex> cmd_guard;
@@ -2109,7 +2113,11 @@ bool Dispatch(VkCommandBuffer command_buffer, uint32_t group_x, uint32_t group_y
         std::shared_lock data_guard{mutex};
         input = BuildDispatchInputLocked(*record, record->dispatches.back(), command_buffer);
     }
-    return FramePipeline::Intercept(input);
+    if (FramePipeline::Intercept(input)) {
+        DrsHeap::RestoreAppHeapState(command_buffer);
+        return true;
+    }
+    return false;
 }
 
 bool DispatchIndirect(VkCommandBuffer command_buffer) {
@@ -2132,7 +2140,11 @@ bool DispatchIndirect(VkCommandBuffer command_buffer) {
         std::shared_lock data_guard{mutex};
         input = BuildDispatchInputLocked(*record, record->dispatches.back(), command_buffer);
     }
-    return FramePipeline::Intercept(input);
+    if (FramePipeline::Intercept(input)) {
+        DrsHeap::RestoreAppHeapState(command_buffer);
+        return true;
+    }
+    return false;
 }
 
 bool TraceRays(VkCommandBuffer command_buffer, uint32_t width, uint32_t height, uint32_t depth) {
@@ -2158,7 +2170,11 @@ bool TraceRays(VkCommandBuffer command_buffer, uint32_t width, uint32_t height, 
         std::shared_lock data_guard{mutex};
         input = BuildDispatchInputLocked(*record, record->dispatches.back(), command_buffer);
     }
-    return FramePipeline::Intercept(input);
+    if (FramePipeline::Intercept(input)) {
+        DrsHeap::RestoreAppHeapState(command_buffer);
+        return true;
+    }
+    return false;
 }
 
 bool TraceRaysIndirect(VkCommandBuffer command_buffer) {
@@ -2182,7 +2198,11 @@ bool TraceRaysIndirect(VkCommandBuffer command_buffer) {
         std::shared_lock data_guard{mutex};
         input = BuildDispatchInputLocked(*record, record->dispatches.back(), command_buffer);
     }
-    return FramePipeline::Intercept(input);
+    if (FramePipeline::Intercept(input)) {
+        DrsHeap::RestoreAppHeapState(command_buffer);
+        return true;
+    }
+    return false;
 }
 
 void NoteSwapchain(VkSwapchainKHR swapchain, const VkSwapchainCreateInfoKHR* info) {
