@@ -187,12 +187,10 @@ void OnPresent(VkDevice device, bool upscaled, bool had_drs_scene, uint32_t last
         if (st.veto_remaining > 0) {
             const bool menu_like_veto = st.last_veto_reason == Reason::MrtBoundary ||
                                         st.last_veto_reason == Reason::BoundaryFailed;
-            if (menu_like_veto) {
-                if (passive_3d_scene_returned) {
-                    st.veto_remaining = 0;
-                    st.veto_logged = false;
-                    log_cleared_on_scene = true;
-                }
+            if (menu_like_veto && passive_3d_scene_returned) {
+                st.veto_remaining = 0;
+                st.veto_logged = false;
+                log_cleared_on_scene = true;
             } else {
                 --st.veto_remaining;
                 if (st.veto_remaining == 0) {

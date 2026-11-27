@@ -18,6 +18,7 @@
 #include "shader_roles.h"
 #include "synthesized_upscale.h"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -298,17 +299,43 @@ struct SceneColorExtentCounts {
     uint32_t contradicting_count = 0;
 };
 
+constexpr size_t kMaxDiagPassesPerFrame = 32;
+
+struct DiagPassEntry {
+    uint32_t w = 0;
+    uint32_t h = 0;
+    uint32_t n_col = 0;
+    VkFormat fmt = VK_FORMAT_UNDEFINED;
+    bool depth = false;
+    bool swap = false;
+    bool hdr = false;
+    bool drs = false;
+    bool ui_bnd = false;
+    bool mrt = false;
+};
+
 struct DeviceFrameState {
     uint64_t current_frame = 0;
     uint64_t upscaled_frame = UINT64_MAX;
     bool upscaled_in_current_frame = false;
     bool upscaled_submitted_in_frame = false;
     bool early_next_frame_active = false;
+    bool early_prev_upscaled = false;
+    bool early_prev_had_drs_scene = false;
+    uint32_t early_prev_last_w = 0;
+    uint32_t early_prev_last_h = 0;
+    VkFormat early_prev_last_fmt = VK_FORMAT_UNDEFINED;
+    bool early_prev_passive_3d_returned = false;
     bool had_drs_scene_in_frame = false;
     bool had_hdr_in_frame = false;
     bool prev_frame_spatial_only = false;
+    uint32_t prev_frame_cam_quality = BINE_CHANNEL_MISSING;
     bool passive_saw_single_hdr_in_frame = false;
     bool passive_saw_3d_scene_in_frame = false;
+    std::array<DiagPassEntry, kMaxDiagPassesPerFrame> diag_passes{};
+    uint32_t diag_pass_count = 0;
+    uint32_t diag_pass_total = 0;
+    uint64_t diag_unresolved_logged_frame = UINT64_MAX;
     std::unordered_map<uint64_t, SceneColorExtentCounts> scene_color_extents;
     /// A command buffer with a swapchain pass was submitted in this frame: a fresh command buffer
     /// that starts a 3D pass after that is the next frame, even before vkQueuePresentKHR.
@@ -450,5 +477,10 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd);
 void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                           const PassEntryInputs& inputs);
 void EndPassCommonLocked(CommandState& cs);
+uint32_t DiagnosticsInterval();
+void LogDiagUnresolvedLocked(DeviceFrameState& ds, const char* reason, uint64_t frame);
+void MaybeLogDiagStatus(uint64_t frame, uint32_t drs_passes, bool upscaled, uint32_t cam_quality,
+                        bool spatial_only, bool vetoed, const char* veto_reason,
+                        uint32_t display_w, uint32_t display_h, uint32_t scene_w, uint32_t scene_h);
 
 } // namespace BineShaderMods::DrsViewport
