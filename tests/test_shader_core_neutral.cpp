@@ -1035,8 +1035,8 @@ void TestShaderCAbiTypesFlagsAndMinimalExample() {
                                                          BINE_SHADER_TYPE_F32, 0u, &v_sin, 1u, 0u, 0u, 4u);
             const uint32_t v_data = ctx->api->ir_add_value(ctx->ir, BINE_SHADER_TYPE_U32, 0u,
                                                            BINE_IR_VALUE_ENTRY, 0u, 1u);
-            const uint32_t v_addr = ctx->api->ir_add_value(ctx->ir, BINE_SHADER_TYPE_B32, 0u,
-                                                           BINE_IR_VALUE_CONST, 0u, 0u);
+            const uint32_t v_addr = ctx->api->ir_add_value(ctx->ir, BINE_SHADER_TYPE_U32, 0u,
+                                                           BINE_IR_VALUE_ENTRY, 16u, 0u);
             (void)v_cos;
 
             BineShaderMemInfo mem{};
