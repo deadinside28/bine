@@ -539,6 +539,7 @@ CPP
 cat > "$work/v11_ext_plugin.cpp" <<'CPP'
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <string>
 #include <vulkan/vulkan.h>
@@ -560,14 +561,20 @@ int32_t QueryVkExts(BineFramePluginVkExtensions* ext) {
         ext->abi_version != BINE_FRAME_PLUGIN_ABI_VERSION) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    ext->instance_extension_count = 0;
-    if (ext->device_extensions == nullptr || ext->device_extension_count < 1) {
-        ext->device_extension_count = 1;
-        return VK_SUCCESS;
-    }
-    ext->device_extensions[0] = "VK_KHR_create_renderpass2";
+    const bool need_inst =
+        ext->instance_extensions != nullptr && ext->instance_extension_count >= 1;
+    const bool need_dev =
+        ext->device_extensions != nullptr && ext->device_extension_count >= 1;
+    ext->instance_extension_count = 1;
     ext->device_extension_count = 1;
-    LogLine("query_required_vk_extensions");
+    if (need_inst) {
+        ext->instance_extensions[0] = "VK_KHR_get_physical_device_properties2";
+        LogLine("query_required_vk_extensions instance");
+    }
+    if (need_dev) {
+        ext->device_extensions[0] = "VK_KHR_create_renderpass2";
+        LogLine("query_required_vk_extensions device");
+    }
     return VK_SUCCESS;
 }
 int32_t QueryCaps(BineFramePluginCaps* caps) {
@@ -601,10 +608,18 @@ BineFrameEvalStatus DispUp(void* ctx, const BineUpscalerDispatchDesc* d) {
     std::snprintf(buf, sizeof(buf), "evaluate upscaler sharpness=%.2f",
                   static_cast<double>(d->inputs.sharpness));
     LogLine(buf);
+    if (const char* m = std::getenv("BINE_DUMMY_PLUGIN_MODE");
+        m != nullptr && std::strcmp(m, "fallback") == 0) {
+        return BINE_FRAME_EVAL_FALLBACK_NATIVE;
+    }
     return ClearImg(static_cast<State*>(ctx), d->command_buffer, d->output_colour, 43.0f);
 }
 BineFrameEvalStatus DispDen(void* ctx, const BineRtDenoiserDispatchDesc* d) {
     LogLine("evaluate denoiser v11_ext");
+    if (const char* m = std::getenv("BINE_DUMMY_PLUGIN_MODE");
+        m != nullptr && std::strcmp(m, "fallback") == 0) {
+        return BINE_FRAME_EVAL_FALLBACK_NATIVE;
+    }
     return ClearImg(static_cast<State*>(ctx), d->command_buffer, d->denoised_out, 42.0f);
 }
 } // namespace
@@ -636,9 +651,17 @@ nix-shell -p gcc vulkan-headers --run "
 run_client "$work/v1_72.jsonl" "$work/libv1_72_plugin.so" replace executed "" "" "" \
     "$work/v1_72.plugin" upscaler "${upscaler_shaders[@]}" > "$work/v1_72.out"
 
-BINE_SHARPNESS=0.35 BINE_TEST_CHECK_DEVICE_PROC=vkCreateRenderPass2KHR \
+BINE_OVERLAY=1 BINE_SHARPNESS=0.35 \
+    BINE_TEST_CHECK_INSTANCE_PROC=vkGetPhysicalDeviceProperties2KHR \
+    BINE_TEST_CHECK_DEVICE_PROC=vkCreateRenderPass2KHR \
+    BINE_TEST_CHECK_PRESENT_SHARPNESS=1 \
     run_client "$work/v11_ext.jsonl" "$work/libv11_ext_plugin.so" replace executed "" "" "" \
     "$work/v11_ext.plugin" upscaler "${upscaler_shaders[@]}" > "$work/v11_ext.out"
+
+BINE_OVERLAY=1 BINE_SHARPNESS=0.35 BINE_TEST_CHECK_PRESENT_SHARPNESS=1 \
+    run_client "$work/v11_fallback_sharp.jsonl" "$work/libv11_ext_plugin.so" replace fallback "" \
+    "" "" "$work/v11_fallback_sharp.plugin" upscaler "${upscaler_shaders[@]}" \
+    > "$work/v11_fallback_sharp.out"
 
 nix-shell -p python3 --run "python3 - '$work' <<'PY'
 import os
@@ -654,16 +677,23 @@ assert 'init v1_72' in v1_log and 'evaluate upscaler v1_72' in v1_log, v1_log
 print('frame_pipeline_sdk: 72-byte v1 plugin accepted OK')
 
 v11_out = open(os.path.join(work, 'v11_ext.out'), encoding='utf-8').read()
+assert 'instance_proc=vkGetPhysicalDeviceProperties2KHR present=1' in v11_out, v11_out
 assert 'device_proc=vkCreateRenderPass2KHR present=1' in v11_out, v11_out
 assert 'denoiser_output=42.0' in v11_out, v11_out
 assert 'upscaler_output=43.0' in v11_out, v11_out
+assert 'present_rcas_applied=0' in v11_out, v11_out
 v11_log = open(os.path.join(work, 'v11_ext.plugin'), encoding='utf-8').read()
 lines = v11_log.splitlines()
-assert 'query_required_vk_extensions' in lines, lines
+assert 'query_required_vk_extensions instance' in lines, lines
+assert 'query_required_vk_extensions device' in lines, lines
 assert 'init v11_ext' in lines, lines
-assert lines.index('query_required_vk_extensions') < lines.index('init v11_ext'), lines
+assert (lines.index('query_required_vk_extensions instance') <
+        lines.index('query_required_vk_extensions device') <
+        lines.index('init v11_ext')), lines
 assert 'evaluate upscaler sharpness=0.35' in lines, lines
-print('frame_pipeline_sdk: v1.1 query_required_vk_extensions pre-device + sharpness OK')
+fb_out = open(os.path.join(work, 'v11_fallback_sharp.out'), encoding='utf-8').read()
+assert 'present_rcas_applied=1' in fb_out, fb_out
+print('frame_pipeline_sdk: v1.1 instance/device ext + double-sharpness suppression OK')
 PY"
 
 echo "test_frame_pipeline_sdk: OK"
