@@ -5,15 +5,17 @@
 //
 // One-frame transition caveat:
 // The DRS table is a single HOST_VISIBLE|HOST_COHERENT buffer per VkDevice updated by the CPU on
-// command recording / submit / present when the set of DRS-scaled images or scale/veto state
-// changes. During a transition frame (e.g. DRS turning on/off or a new render target entering the
-// set), an in-flight frame N on the GPU may observe frame N+1's table update for one frame. In
-// steady state, SyncTable is a no-op and the table does not change.
+// command recording / submit / present only when the set of currently-DRS-scaled images, upscale
+// sources, or scale state changes (NoteDrsRenderTargets / NoteNonDrsImageWrites /
+// NoteUpscaledSource). During a transition frame (e.g. DRS turning on/off, a new render target
+// entering the set, or a target being rewritten at full resolution), an in-flight frame N on the
+// GPU may observe frame N+1's table update for one frame. In steady state, no rebuild occurs.
 
 #pragma once
 
 #include <cstdint>
 #include <unordered_set>
+#include <vector>
 
 #include <vulkan/vulkan.h>
 
@@ -73,6 +75,10 @@ void ForgetImage(VkDevice device, VkImage image);
 
 void NoteDrsRenderTargets(VkDevice device, const std::unordered_set<VkImage>& images,
                           float scale_x, float scale_y);
+
+/// Removes images written at full resolution by a non-DRS pass or unscaled dispatch from both
+/// PRE and POST tables (change-only: no rebuild if none of `images` is currently tracked).
+void NoteNonDrsImageWrites(VkDevice device, const std::vector<VkImage>& images);
 
 /// Records an image that TryRunSynthesizedUpscalerBeforeUi upscaled in place so the POST table
 /// excludes it while keeping other DRS images scaled for the rest of the frame.

@@ -1934,10 +1934,12 @@ bool AdjustDispatch(VkCommandBuffer cmd, uint32_t* group_x, uint32_t* group_y,
                 }
             }
         } else {
+            std::vector<VkImage> written_storage;
             for (const Frames::FrameImage& img : storage) {
                 if (img.image == VK_NULL_HANDLE) {
                     continue;
                 }
+                written_storage.push_back(img.image);
                 if (cs.drs_scaled_images.count(img.image) != 0 ||
                     ds.drs_scaled_images.count(img.image) != 0) {
                     NoteMixedLocked(cs, &ds, cmd, kMixedOverwrite, img.width, img.height,
@@ -1953,6 +1955,15 @@ bool AdjustDispatch(VkCommandBuffer cmd, uint32_t* group_x, uint32_t* group_y,
                 if (scene_sized && !IsSdrDisplayFormat(img.format)) {
                     ds.fullres_images.insert(img.image);
                 }
+            }
+            if (!written_storage.empty()) {
+                if (heap_mode) {
+                    for (VkImage img : written_storage) {
+                        cs.drs_scaled_images.erase(img);
+                        ds.drs_scaled_images.erase(img);
+                    }
+                }
+                DrsHeap::NoteNonDrsImageWrites(device, written_storage);
             }
         }
         if (!already_upscaled && should_scale) {
@@ -2327,6 +2338,13 @@ void NoteSwapchain(VkDevice device, uint32_t width, uint32_t height) {
         GlobalState& state = State();
         std::scoped_lock guard{state.mutex};
         if (width != 0 && height != 0) {
+            if (state.last_swapchain_w != width || state.last_swapchain_h != height) {
+                auto dit = state.device_frames.find(device);
+                if (dit != state.device_frames.end()) {
+                    dit->second.learned_scene_w = 0;
+                    dit->second.learned_scene_h = 0;
+                }
+            }
             state.last_swapchain_w = width;
             state.last_swapchain_h = height;
         }

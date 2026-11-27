@@ -1602,14 +1602,25 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
             cs.current_framebuffer = inputs.framebuffer;
         }
 
+        if (base_display_w != 0 && base_display_h != 0 &&
+            (ds.learned_scene_w > base_display_w || ds.learned_scene_h > base_display_h)) {
+            ds.learned_scene_w = 0;
+            ds.learned_scene_h = 0;
+        }
         const bool already_upscaled =
             cs.upscaled_in_cmd || (ds.upscaled_in_current_frame && ds.upscaled_frame == cur_frame);
         const bool had_drs_scene = cs.had_drs_scene || ds.had_drs_scene_in_frame;
         const bool had_hdr = cs.had_hdr || ds.had_hdr_in_frame;
         const uint32_t eff_scene_w =
-            cs.scene_display_w != 0 ? cs.scene_display_w : ds.scene_display_w_in_frame;
+            cs.scene_display_w != 0
+                ? cs.scene_display_w
+                : (ds.scene_display_w_in_frame != 0 ? ds.scene_display_w_in_frame
+                                                    : ds.learned_scene_w);
         const uint32_t eff_scene_h =
-            cs.scene_display_h != 0 ? cs.scene_display_h : ds.scene_display_h_in_frame;
+            cs.scene_display_h != 0
+                ? cs.scene_display_h
+                : (ds.scene_display_h_in_frame != 0 ? ds.scene_display_h_in_frame
+                                                    : ds.learned_scene_h);
         const Frames::FrameImage eff_last_color =
             cs.last_drs_color.image != VK_NULL_HANDLE ? cs.last_drs_color : ds.last_drs_color;
         const Frames::FrameImage eff_last_any_color =
@@ -1720,13 +1731,17 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
             !inputs.color_targets.empty() &&
             (IsSdrDisplayFormat(inputs.color_targets[0].format) ||
              IsFinalSceneColorFormat(inputs.color_targets[0].format));
+        const bool is_display_or_scene_color =
+            is_full_scene_color ||
+            (!inputs.color_targets.empty() && target_w == base_display_w &&
+             target_h == base_display_h);
         const bool is_ui_boundary =
             !pass_blocks_ui_boundary &&
             (inputs.swapchain_hit ||
              (target_can_hold_ui &&
               (inputs.rp_is_ui || pass_pipe_is_ui ||
                (had_drs_scene && !inputs.has_depth && !inputs.color_is_hdr &&
-                is_full_scene_color &&
+                is_display_or_scene_color &&
                 (inputs.color_load_preserve ||
                  (inputs.color_is_sdr && had_hdr && may_sample_last_drs_color))))));
 
@@ -1768,7 +1783,7 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
             } else if (ds.passive_saw_single_hdr_in_frame && !pass_blocks_ui_boundary &&
                        !offscreen_clear_sdr_non_consumer &&
                        (inputs.swapchain_hit || inputs.rp_is_ui || pass_pipe_is_ui ||
-                        (!inputs.has_depth && !inputs.color_is_hdr && is_full_scene_color &&
+                        (!inputs.has_depth && !inputs.color_is_hdr && is_display_or_scene_color &&
                          (inputs.color_load_preserve || inputs.color_is_sdr)))) {
                 ds.passive_saw_3d_scene_in_frame = true;
             }
@@ -1840,6 +1855,8 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
             cs.scene_display_h = pass_display_h;
             ds.scene_display_w_in_frame = pass_display_w;
             ds.scene_display_h_in_frame = pass_display_h;
+            ds.learned_scene_w = pass_display_w;
+            ds.learned_scene_h = pass_display_h;
             if (!inputs.bound_uniforms.empty()) {
                 cs.current_pass_uniforms = inputs.bound_uniforms;
                 if (cs.last_scene_uniforms.empty()) {
@@ -1935,6 +1952,8 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                 cs.scene_display_h = pass_display_h;
                 ds.scene_display_w_in_frame = pass_display_w;
                 ds.scene_display_h_in_frame = pass_display_h;
+                ds.learned_scene_w = pass_display_w;
+                ds.learned_scene_h = pass_display_h;
                 if (!inputs.bound_uniforms.empty()) {
                     cs.current_pass_uniforms = inputs.bound_uniforms;
                     if (cs.last_scene_uniforms.empty()) {
@@ -2006,6 +2025,31 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
             }
         }
         cs.fullres_known = !ds.fullres_images.empty();
+        if (!cs.in_drs_pass && !inputs.swapchain_hit && DrsHeap::HeapMode(device)) {
+            std::vector<VkImage> written_images;
+            written_images.reserve(inputs.color_targets.size() + 1);
+            for (const Frames::FrameImage& col : inputs.color_targets) {
+                if (col.image != VK_NULL_HANDLE) {
+                    written_images.push_back(col.image);
+                }
+            }
+            if (inputs.has_depth && inputs.depth_target.image != VK_NULL_HANDLE) {
+                const VkImageLayout dl = inputs.depth_target.layout;
+                const bool depth_read_only =
+                    dl == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ||
+                    dl == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL ||
+                    dl == VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL ||
+                    dl == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                if (!depth_read_only) {
+                    written_images.push_back(inputs.depth_target.image);
+                }
+            }
+            for (VkImage img : written_images) {
+                cs.drs_scaled_images.erase(img);
+                ds.drs_scaled_images.erase(img);
+            }
+            DrsHeap::NoteNonDrsImageWrites(device, written_images);
+        }
         if (cs.in_drs_pass) {
             const float pass_sx =
                 (cs.pass_display_w != 0 && cs.pass_render_w != 0)

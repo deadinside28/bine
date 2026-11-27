@@ -409,6 +409,10 @@ struct DeviceFrameState {
     uint32_t drs_passes_in_frame = 0;
     uint32_t scene_display_w_in_frame = 0;
     uint32_t scene_display_h_in_frame = 0;
+    /// Device-level scene extent learned from previous frames' DRS scene passes; survives
+    /// ResetDeviceFrameStateLocked and is cleared when the swapchain extent changes.
+    uint32_t learned_scene_w = 0;
+    uint32_t learned_scene_h = 0;
     std::unordered_set<VkImage> drs_scaled_images;
     /// Scene-sized images written at full resolution (non-DRS pass or unscaled dispatch) in this
     /// frame before the pre-UI upscale. A DRS pass must not render into or sample them.
