@@ -10,6 +10,7 @@
 #include <mutex>
 #include <unordered_map>
 
+#include "drs_profile.h"
 #include "layer_state.h"
 
 namespace BineShaderMods::DrsViewport::Verdict {
@@ -60,7 +61,14 @@ struct DeviceVerdictState {
     uint32_t clean_upscaled_streak = 0;
     uint32_t swapchain_w = 0;
     uint32_t swapchain_h = 0;
+    /// MixedResolution veto: a frame still sampled a persistent full-resolution scene image.
+    bool mixed_persistent_seen = false;
+    uint32_t mixed_clean_frames = 0;
 };
+
+/// Consecutive frames without a persistent full-resolution scene image that end a
+/// MixedResolution veto early (the game is rendering its full scene again).
+constexpr uint32_t kMixedCleanFramesToClear = 2;
 
 struct VerdictStore {
     std::mutex mutex;
@@ -85,8 +93,12 @@ VerdictStore& Store() {
 }
 
 bool VetoEnabled() {
-    const char* env = std::getenv("BINE_DRS_UNRESOLVED_VETO");
-    return env == nullptr || std::strcmp(env, "0") != 0;
+    // Read once: Vetoed() runs on every draw.
+    static const bool enabled = [] {
+        const char* env = std::getenv("BINE_DRS_UNRESOLVED_VETO");
+        return env == nullptr || std::strcmp(env, "0") != 0;
+    }();
+    return enabled;
 }
 
 const char* ReasonName(Reason reason) {
@@ -99,6 +111,8 @@ const char* ReasonName(Reason reason) {
         return "blind_consumer";
     case Reason::BoundaryFailed:
         return "boundary_failed";
+    case Reason::MixedResolution:
+        return "mixed_resolution";
     }
     return "unknown";
 }
@@ -133,7 +147,31 @@ void NoteUnresolved(VkDevice device, Reason reason, uint32_t w, uint32_t h, VkFo
     }
 }
 
+bool VetoedForMixed(VkDevice device) {
+    if (device == VK_NULL_HANDLE || g_vetoed_device_count.load(std::memory_order_acquire) == 0 ||
+        !VetoEnabled()) {
+        return false;
+    }
+    VerdictStore& store = Store();
+    std::scoped_lock guard{store.mutex};
+    const auto it = store.devices.find(device);
+    return it != store.devices.end() && it->second.veto_remaining > 0 &&
+           it->second.last_veto_reason == Reason::MixedResolution;
+}
+
+void NoteMixedPersistentSeen(VkDevice device) {
+    if (device == VK_NULL_HANDLE) {
+        return;
+    }
+    VerdictStore& store = Store();
+    std::scoped_lock guard{store.mutex};
+    store.devices[device].mixed_persistent_seen = true;
+}
+
 bool Vetoed(VkDevice device) {
+    if (DrsProfile::ForceOff()) {
+        return device != VK_NULL_HANDLE;
+    }
     if (device == VK_NULL_HANDLE || g_vetoed_device_count.load(std::memory_order_acquire) == 0 ||
         !VetoEnabled()) {
         return false;
@@ -184,7 +222,27 @@ void OnPresent(VkDevice device, bool upscaled, bool had_drs_scene, uint32_t last
             return;
         }
 
-        if (st.veto_remaining > 0) {
+        const bool persistent_seen = st.mixed_persistent_seen;
+        st.mixed_persistent_seen = false;
+        if (st.veto_remaining > 0 && st.last_veto_reason == Reason::MixedResolution) {
+            // Hold the veto while the game keeps compositing a persistent full-resolution scene
+            // image (re-enabling DRS there shows a zoomed corner); end it as soon as the game
+            // renders frames without it.
+            if (persistent_seen) {
+                st.mixed_clean_frames = 0;
+                st.veto_remaining = std::max(st.veto_remaining, initial_frames);
+            } else if (++st.mixed_clean_frames >= kMixedCleanFramesToClear) {
+                st.mixed_clean_frames = 0;
+                st.veto_remaining = 0;
+                st.veto_logged = false;
+                log_cleared_on_scene = true;
+            } else {
+                --st.veto_remaining;
+                if (st.veto_remaining == 0) {
+                    log_expired = true;
+                }
+            }
+        } else if (st.veto_remaining > 0) {
             const bool menu_like_veto = st.last_veto_reason == Reason::MrtBoundary ||
                                         st.last_veto_reason == Reason::BoundaryFailed;
             if (menu_like_veto && passive_3d_scene_returned) {

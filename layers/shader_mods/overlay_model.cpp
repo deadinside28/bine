@@ -71,6 +71,8 @@ std::atomic<float> g_sharpness_atomic{0.0f};
 std::atomic<float> g_render_scale_atomic{0.0f};
 std::atomic<const char*> g_plugin_atomic{nullptr};
 std::atomic<const char*> g_backend_atomic{nullptr};
+/// SuppressFramePlugin() for the hot path (every command checks DrsViewport::Active()).
+std::atomic<bool> g_suppress_plugin_atomic{false};
 void (*g_plugin_reset_hook)() = nullptr;
 
 const char* ProfileOrEnv(const char* env, const char* key) {
@@ -309,6 +311,11 @@ void PublishLocked() {
         }
     }
     StoreRuntimeString(g_plugin_atomic, runtime_plugin);
+    // "off" unloads the plugin the menu considers its upscaler. A profile that merely uses a
+    // non-upscaler frame plugin (denoiser etc.) or scale_mode without a plugin keeps it.
+    g_suppress_plugin_atomic.store(g.enabled && g.upscaler == UpscalerMode::kOff &&
+                                       g.configured_upscaler && !g.plugin_profile.empty(),
+                                   std::memory_order_release);
 
     const std::string* backend_override = nullptr;
     if (g.enabled) {
@@ -696,6 +703,7 @@ void ResetForTest() {
     g_sharpness_atomic.store(0.0f);
     g_render_scale_atomic.store(0.0f);
     g_plugin_atomic.store(nullptr);
+    g_suppress_plugin_atomic.store(false);
     g_backend_atomic.store(nullptr);
 }
 
@@ -1157,14 +1165,10 @@ const char* HostBackendPath() {
 }
 
 bool SuppressFramePlugin() {
-    std::scoped_lock guard{g_mutex};
-    InitializeLocked();
-    if (!g.enabled || g.upscaler != UpscalerMode::kOff) {
-        return false;
-    }
-    // "off" unloads the plugin the menu considers its upscaler. A profile that merely uses a
-    // non-upscaler frame plugin (denoiser etc.) or scale_mode without a plugin keeps it.
-    return g.configured_upscaler && !g.plugin_profile.empty();
+    // Lock-free: every recorded command reaches this through DrsViewport::Active(); the value is
+    // republished by PublishLocked() whenever the menu changes it.
+    Initialize();
+    return g_suppress_plugin_atomic.load(std::memory_order_acquire);
 }
 
 bool UpscalerChoiceExplicit() {

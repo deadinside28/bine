@@ -10,6 +10,7 @@
 #include "implicit_profile.h"
 #include "overlay_model.h"
 
+#include <array>
 #include <vector>
 #include <unordered_map>
 #include <string>
@@ -1101,12 +1102,29 @@ struct Registry {
     std::unordered_map<VkDeviceMemory, bool> memory_host_cached;
     std::unordered_map<VkPhysicalDevice, VkPhysicalDeviceMemoryProperties> phys_mem_props;
     std::unordered_map<VkBuffer, std::vector<UpdateBytes>> updates;
-    std::unordered_map<VkDescriptorSet, std::vector<UniformBinding>> sets;
+    /// Uniform bindings per descriptor set, sharded by set handle with their own locks: DXVK writes
+    /// sets on every draw from its recording thread while its queue thread resets whole pools
+    /// (forgetting thousands of sets), and buffers / memory maps are noted from the game's threads.
+    /// One shared lock made the recording thread wait on both (12-14 % of dxvk-cs in Metaphor).
+    using SetMap = std::unordered_map<VkDescriptorSet, std::vector<UniformBinding>>;
+    struct SetShard {
+        std::mutex mutex;
+        SetMap sets;
+    };
+    std::array<SetShard, 32> set_shards;
 };
 
 Registry& GetRegistry() {
     static Registry registry;
     return registry;
+}
+
+Registry::SetShard& ShardOf(Registry& registry, VkDescriptorSet set) {
+    uint64_t value = reinterpret_cast<uint64_t>(set);
+    value ^= value >> 29;
+    value *= 0xbf58476d1ce4e5b9ull;
+    value ^= value >> 32;
+    return registry.set_shards[value % registry.set_shards.size()];
 }
 
 bool UniformLess(const UniformBinding& left, const UniformBinding& right) {
@@ -1937,12 +1955,15 @@ void Reset() {
     cache.failed_uniforms.clear();
     Registry& registry = GetRegistry();
     std::scoped_lock registry_guard{registry.mutex};
+    for (Registry::SetShard& shard : registry.set_shards) {
+        std::scoped_lock shard_guard{shard.mutex};
+        shard.sets.clear();
+    }
     registry.buffers.clear();
     registry.maps.clear();
     registry.memory_host_cached.clear();
     registry.phys_mem_props.clear();
     registry.updates.clear();
-    registry.sets.clear();
     {
         DrsTelemetryRegistry& reg = GetDrsTelemetry();
         std::scoped_lock drs_guard{reg.mutex};
@@ -2112,11 +2133,21 @@ DescriptorKindFlags ClassifyUniformDescriptor(VkDescriptorType kind) {
     return out;
 }
 
-void ClearOrDropUniformSlot(Registry& registry, VkDescriptorSet set, uint32_t binding,
+void ClearOrDropUniformSlot(Registry::SetMap& sets, VkDescriptorSet set, uint32_t binding,
                             uint32_t first, uint32_t count) {
-    const auto it = registry.sets.find(set);
-    if (it != registry.sets.end()) {
+    const auto it = sets.find(set);
+    if (it != sets.end()) {
         RemoveUniformRange(&it->second, binding, first, count);
+    }
+}
+
+namespace {
+std::atomic<bool> g_mutable_descriptors_possible{false};
+} // namespace
+
+void SetMutableDescriptorsPossible(bool possible) {
+    if (possible) {
+        g_mutable_descriptors_possible.store(true, std::memory_order_release);
     }
 }
 
@@ -2124,20 +2155,36 @@ void NoteDescriptorWrites(VkDevice device, uint32_t count, const VkWriteDescript
     if (!Active() || writes == nullptr || count == 0) {
         return;
     }
+    // A set layout fixes each binding's descriptor type, so without mutable descriptors an image /
+    // sampler / texel write can never replace a uniform slot. Such writes (most of what a game
+    // writes per draw) skip the lock entirely.
+    const bool mutable_possible = g_mutable_descriptors_possible.load(std::memory_order_acquire);
+    bool relevant = mutable_possible;
+    for (uint32_t i = 0; i < count && !relevant; ++i) {
+        const DescriptorKindFlags flags = ClassifyUniformDescriptor(writes[i].descriptorType);
+        relevant = flags.is_uniform || flags.is_storage_dynamic;
+    }
+    if (!relevant) {
+        return;
+    }
     Registry& registry = GetRegistry();
-    std::scoped_lock guard{registry.mutex};
     for (uint32_t i = 0; i < count; ++i) {
         const VkWriteDescriptorSet& write = writes[i];
         if (write.dstSet == VK_NULL_HANDLE) {
             continue;
         }
         const DescriptorKindFlags flags = ClassifyUniformDescriptor(write.descriptorType);
-        if (!flags.is_uniform && !flags.is_storage_dynamic) {
-            ClearOrDropUniformSlot(registry, write.dstSet, write.dstBinding, write.dstArrayElement,
-                                   write.descriptorCount);
+        if (!flags.is_uniform && !flags.is_storage_dynamic && !mutable_possible) {
             continue;
         }
-        std::vector<UniformBinding>& bindings = registry.sets[write.dstSet];
+        Registry::SetShard& shard = ShardOf(registry, write.dstSet);
+        std::scoped_lock guard{shard.mutex};
+        if (!flags.is_uniform && !flags.is_storage_dynamic) {
+            ClearOrDropUniformSlot(shard.sets, write.dstSet, write.dstBinding,
+                                   write.dstArrayElement, write.descriptorCount);
+            continue;
+        }
+        std::vector<UniformBinding>& bindings = shard.sets[write.dstSet];
         RemoveUniformRange(&bindings, write.dstBinding, write.dstArrayElement,
                            write.descriptorCount);
         for (uint32_t element = 0; element < write.descriptorCount; ++element) {
@@ -2160,7 +2207,7 @@ void NoteDescriptorWrites(VkDevice device, uint32_t count, const VkWriteDescript
     }
 }
 
-void NoteUniformTemplateLocked(Registry& registry, VkDevice device, VkDescriptorSet set,
+void NoteUniformTemplateLocked(Registry::SetMap& sets, VkDevice device, VkDescriptorSet set,
                                uint32_t binding, uint32_t first, uint32_t count,
                                VkDescriptorType type, const void* data, size_t stride) {
     if (count == 0) {
@@ -2168,10 +2215,10 @@ void NoteUniformTemplateLocked(Registry& registry, VkDevice device, VkDescriptor
     }
     const DescriptorKindFlags flags = ClassifyUniformDescriptor(type);
     if (!flags.is_uniform && !flags.is_storage_dynamic) {
-        ClearOrDropUniformSlot(registry, set, binding, first, count);
+        ClearOrDropUniformSlot(sets, set, binding, first, count);
         return;
     }
-    std::vector<UniformBinding>& bindings = registry.sets[set];
+    std::vector<UniformBinding>& bindings = sets[set];
     RemoveUniformRange(&bindings, binding, first, count);
     const unsigned char* base = static_cast<const unsigned char*>(data);
     const bool storage_dynamic = flags.is_storage_dynamic;
@@ -2201,9 +2248,9 @@ void NoteUniformTemplate(VkDevice device, VkDescriptorSet set, uint32_t binding,
     if (!Active() || set == VK_NULL_HANDLE || count == 0) {
         return;
     }
-    Registry& registry = GetRegistry();
-    std::scoped_lock guard{registry.mutex};
-    NoteUniformTemplateLocked(registry, device, set, binding, first, count, type, data, stride);
+    Registry::SetShard& shard = ShardOf(GetRegistry(), set);
+    std::scoped_lock guard{shard.mutex};
+    NoteUniformTemplateLocked(shard.sets, device, set, binding, first, count, type, data, stride);
 }
 
 void NoteUniformTemplateBatch(VkDevice device, VkDescriptorSet set,
@@ -2212,13 +2259,13 @@ void NoteUniformTemplateBatch(VkDevice device, VkDescriptorSet set,
     if (!Active() || set == VK_NULL_HANDLE || entries == nullptr || entry_count == 0) {
         return;
     }
-    Registry& registry = GetRegistry();
-    std::scoped_lock guard{registry.mutex};
+    Registry::SetShard& shard = ShardOf(GetRegistry(), set);
+    std::scoped_lock guard{shard.mutex};
     const unsigned char* base = static_cast<const unsigned char*>(data);
     for (size_t i = 0; i < entry_count; ++i) {
         const Descriptors::UpdateTemplateEntry& entry = entries[i];
         const void* entry_data = base != nullptr ? base + entry.offset : nullptr;
-        NoteUniformTemplateLocked(registry, device, set, entry.binding, entry.dst_array_element,
+        NoteUniformTemplateLocked(shard.sets, device, set, entry.binding, entry.dst_array_element,
                                   entry.count, entry.type, entry_data, entry.stride);
     }
 }
@@ -2227,10 +2274,10 @@ void RemoveUniformRange(VkDescriptorSet set, uint32_t binding, uint32_t first, u
     if (!Active() || set == VK_NULL_HANDLE) {
         return;
     }
-    Registry& registry = GetRegistry();
-    std::scoped_lock guard{registry.mutex};
-    const auto it = registry.sets.find(set);
-    if (it != registry.sets.end()) {
+    Registry::SetShard& shard = ShardOf(GetRegistry(), set);
+    std::scoped_lock guard{shard.mutex};
+    const auto it = shard.sets.find(set);
+    if (it != shard.sets.end()) {
         RemoveUniformRange(&it->second, binding, first, count);
     }
 }
@@ -2240,7 +2287,6 @@ void CopyUniformSets(VkDevice device, uint32_t count, const VkCopyDescriptorSet*
         return;
     }
     Registry& registry = GetRegistry();
-    std::scoped_lock guard{registry.mutex};
     for (uint32_t i = 0; i < count; ++i) {
         const VkCopyDescriptorSet& copy = copies[i];
         if (copy.srcSet == VK_NULL_HANDLE || copy.dstSet == VK_NULL_HANDLE ||
@@ -2248,22 +2294,28 @@ void CopyUniformSets(VkDevice device, uint32_t count, const VkCopyDescriptorSet*
             continue;
         }
         std::vector<UniformBinding> source;
-        const auto source_it = registry.sets.find(copy.srcSet);
-        if (source_it != registry.sets.end()) {
-            for (const UniformBinding& entry : source_it->second) {
-                if (entry.binding != copy.srcBinding ||
-                    entry.element < copy.srcArrayElement ||
-                    entry.element - copy.srcArrayElement >= copy.descriptorCount) {
-                    continue;
+        {
+            Registry::SetShard& src_shard = ShardOf(registry, copy.srcSet);
+            std::scoped_lock src_guard{src_shard.mutex};
+            const auto source_it = src_shard.sets.find(copy.srcSet);
+            if (source_it != src_shard.sets.end()) {
+                for (const UniformBinding& entry : source_it->second) {
+                    if (entry.binding != copy.srcBinding ||
+                        entry.element < copy.srcArrayElement ||
+                        entry.element - copy.srcArrayElement >= copy.descriptorCount) {
+                        continue;
+                    }
+                    source.push_back(entry);
                 }
-                source.push_back(entry);
             }
         }
-        const auto target_it = registry.sets.find(copy.dstSet);
-        if (target_it == registry.sets.end() && source.empty()) {
+        Registry::SetShard& dst_shard = ShardOf(registry, copy.dstSet);
+        std::scoped_lock dst_guard{dst_shard.mutex};
+        const auto target_it = dst_shard.sets.find(copy.dstSet);
+        if (target_it == dst_shard.sets.end() && source.empty()) {
             continue;
         }
-        std::vector<UniformBinding>& target = registry.sets[copy.dstSet];
+        std::vector<UniformBinding>& target = dst_shard.sets[copy.dstSet];
         // The source was snapshotted above, so a self-copy with overlapping ranges is safe. The
         // destination range is replaced as a whole: copying a non-uniform (or empty) descriptor
         // over a uniform one must drop the old entry.
@@ -2282,19 +2334,19 @@ void ForgetDescriptorSet(VkDescriptorSet set) {
     if (!Active()) {
         return;
     }
-    Registry& registry = GetRegistry();
-    std::scoped_lock guard{registry.mutex};
-    registry.sets.erase(set);
+    Registry::SetShard& shard = ShardOf(GetRegistry(), set);
+    std::scoped_lock guard{shard.mutex};
+    shard.sets.erase(set);
 }
 
 uint32_t DynamicDescriptorCount(VkDescriptorSet set) {
     if (!Active()) {
         return 0;
     }
-    Registry& registry = GetRegistry();
-    std::shared_lock guard{registry.mutex};
-    const auto it = registry.sets.find(set);
-    if (it == registry.sets.end()) {
+    Registry::SetShard& shard = ShardOf(GetRegistry(), set);
+    std::scoped_lock guard{shard.mutex};
+    const auto it = shard.sets.find(set);
+    if (it == shard.sets.end()) {
         return 0;
     }
     uint32_t count = 0;
@@ -2313,10 +2365,11 @@ void CollectUniforms(VkDevice device, const std::vector<VkDescriptorSet>& sets,
         return;
     }
     Registry& registry = GetRegistry();
-    std::shared_lock guard{registry.mutex};
     for (size_t set_index = 0; set_index < sets.size(); ++set_index) {
-        const auto it = registry.sets.find(sets[set_index]);
-        if (it == registry.sets.end()) {
+        Registry::SetShard& shard = ShardOf(registry, sets[set_index]);
+        std::scoped_lock guard{shard.mutex};
+        const auto it = shard.sets.find(sets[set_index]);
+        if (it == shard.sets.end()) {
             continue;
         }
         const std::vector<uint32_t>* offsets =
@@ -2404,17 +2457,20 @@ void ForgetDevice(VkDevice device) {
             ++it;
         }
     }
-    for (auto it = registry.sets.begin(); it != registry.sets.end();) {
-        std::vector<UniformBinding>& bindings = it->second;
-        bindings.erase(std::remove_if(bindings.begin(), bindings.end(),
-                                      [device](const UniformBinding& binding) {
-                                          return binding.device == device;
-                                      }),
-                       bindings.end());
-        if (bindings.empty()) {
-            it = registry.sets.erase(it);
-        } else {
-            ++it;
+    for (Registry::SetShard& shard : registry.set_shards) {
+        std::scoped_lock shard_guard{shard.mutex};
+        for (auto it = shard.sets.begin(); it != shard.sets.end();) {
+            std::vector<UniformBinding>& bindings = it->second;
+            bindings.erase(std::remove_if(bindings.begin(), bindings.end(),
+                                          [device](const UniformBinding& binding) {
+                                              return binding.device == device;
+                                          }),
+                           bindings.end());
+            if (bindings.empty()) {
+                it = shard.sets.erase(it);
+            } else {
+                ++it;
+            }
         }
     }
 }

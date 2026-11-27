@@ -5,6 +5,7 @@
 
 #include "shader_frames.h"
 
+#include "drs_profile.h"
 #include "synthesized_upscale.h"
 #include "swapchain_upscale.h"
 #include "spirv_info.h"
@@ -3118,6 +3119,7 @@ void QueryBoundResources(VkCommandBuffer command_buffer, bool is_dispatch,
                          std::vector<FrameImage>* sampled, std::vector<FrameImage>* storage,
                          std::vector<FrameUniform>* uniforms, uint32_t* pass_count,
                          bool* had_hdr_scene) {
+    DrsProfile::Scope prof_scope{DrsProfile::kQueryBound};
     VkDevice dev = VK_NULL_HANDLE;
     std::vector<VkDescriptorSet> sets;
     std::vector<std::vector<uint32_t>> dynamic;

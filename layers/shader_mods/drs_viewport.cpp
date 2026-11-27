@@ -4,6 +4,7 @@
 // bine shader mods: `scale_mode=drs_viewport` public Vulkan hook facade (drs_viewport.h).
 
 #include "drs_viewport_internal.h"
+#include "drs_profile.h"
 #include "drs_frame_verdict.h"
 #include "overlay_render.h"
 
@@ -223,6 +224,8 @@ void ForgetImage(VkDevice /*device*/, VkImage image) {
     state.image_layouts.erase(image);
     for (auto& [dev, ds] : state.device_frames) {
         ds.drs_scaled_images.erase(image);
+        ds.fullres_images.erase(image);
+        ds.persistent_images.erase(image);
         if (ds.last_drs_color.image == image) {
             ds.last_drs_color = Frames::FrameImage{};
         }
@@ -369,6 +372,7 @@ void BeginCommandBuffer(VkCommandBuffer cmd) {
     SyncFrameNumberLocked(ds, dev);
     auto cs = std::make_unique<CommandState>();
     cs->device = dev;
+    cs->began_after_swapchain = ds.saw_swapchain_pass_in_frame || ds.swapchain_submitted_in_frame;
     // If an earlier command buffer in the same frame recorded a 3D scene pass without yet reaching
     // the pre-UI upscaler boundary, inherit its pending scene state.
     if (ds.had_drs_scene_in_frame && !ds.upscaled_in_current_frame) {
@@ -388,6 +392,8 @@ void BeginCommandBuffer(VkCommandBuffer cmd) {
         cs->viewport_y_flipped = ds.viewport_y_flipped_in_frame;
         cs->last_scene_pass_mrt = ds.last_scene_pass_mrt_in_frame;
     }
+    TraceEvent(kTraceBeginCb, cmd, 0, ds.current_frame, 0, 0, VK_FORMAT_UNDEFINED,
+               cs->had_drs_scene ? kTfHadDrsScene : 0u, ds.drs_passes_in_frame);
     {
         DrsCmdShard& shard = ShardFor(state, cmd);
         std::scoped_lock shard_guard{shard.mutex};
@@ -866,6 +872,7 @@ void OnBindDescriptorSets(VkCommandBuffer cmd, VkPipelineBindPoint point) {
 
 void CmdSetViewport(VkCommandBuffer cmd, uint32_t first, uint32_t count,
                     const VkViewport* viewports) {
+    DrsProfile::Scope prof_scope{DrsProfile::kViewport};
     const DeviceData& d = Device(cmd);
     if (!Active() || viewports == nullptr || count == 0) {
         if (d.cmd_set_viewport != nullptr) {
@@ -962,6 +969,7 @@ void CmdSetViewport(VkCommandBuffer cmd, uint32_t first, uint32_t count,
 
 void CmdSetScissor(VkCommandBuffer cmd, uint32_t first, uint32_t count,
                    const VkRect2D* scissors) {
+    DrsProfile::Scope prof_scope{DrsProfile::kViewport};
     const DeviceData& d = Device(cmd);
     if (!Active() || scissors == nullptr || count == 0) {
         if (d.cmd_set_scissor != nullptr) {
@@ -1197,9 +1205,11 @@ void BeforeDraw(VkCommandBuffer cmd) {
     if (!Active()) {
         return;
     }
+    DrsProfile::Scope prof_scope{DrsProfile::kDraw};
     bool need_uniforms = false;
     bool need_sampled = false;
     bool apply_vp_sc = false;
+    bool need_fullres_check = false;
     std::vector<Frames::FrameImage> sampled;
     std::vector<Frames::FrameImage> dummy_storage;
     std::vector<Frames::FrameUniform> bound_uniforms;
@@ -1208,7 +1218,29 @@ void BeforeDraw(VkCommandBuffer cmd) {
         GlobalState& state = State();
         std::unique_lock<std::mutex> cmd_guard;
         CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false);
-        if (cs == nullptr || Verdict::Vetoed(cs->device)) {
+        if (cs == nullptr) {
+            return;
+        }
+        if (Verdict::Vetoed(cs->device)) {
+            // A MixedResolution veto lasts while frames still composite a persistent
+            // full-resolution scene image. Resolving bound images can be expensive (with
+            // VK_EXT_descriptor_buffer it reads descriptor bytes from mapped VRAM), so only the
+            // first few draws of a scene-sized pass are checked.
+            bool passive = false;
+            if (cs->bound_graphics != VK_NULL_HANDLE && cs->bound_pipe_has_sampled_images &&
+                cs->pass_scene_sized && cs->passive_checks_in_pass < kMaxPassiveChecksPerPass &&
+                (cs->fullres_check_pipeline != cs->bound_graphics ||
+                 cs->fullres_check_generation != cs->descriptor_generation) &&
+                Verdict::VetoedForMixed(cs->device)) {
+                cs->fullres_check_pipeline = cs->bound_graphics;
+                cs->fullres_check_generation = cs->descriptor_generation;
+                ++cs->passive_checks_in_pass;
+                passive = true;
+            }
+            cmd_guard.unlock();
+            if (passive) {
+                PassivePersistentCheck(cmd);
+            }
             return;
         }
         apply_vp_sc = cs->vp_sc_dirty;
@@ -1244,6 +1276,23 @@ void BeforeDraw(VkCommandBuffer cmd) {
             bound_uniforms.swap(cs->scratch_uniforms);
             bound_uniforms.clear();
         }
+        // A DRS pass sampling a full-resolution input of this frame reads its top-left corner
+        // (pixel-coordinate fetches are scaled to the render viewport). Checked once per bind
+        // state and only while such inputs exist, so normal frames pay nothing.
+        if (cs->in_drs_pass && cs->fullres_known && !cs->mixed_res &&
+            cs->passive_checks_in_pass < kMaxPassiveChecksPerPass &&
+            cs->bound_graphics != VK_NULL_HANDLE && cs->bound_pipe_has_sampled_images &&
+            (cs->fullres_check_pipeline != cs->bound_graphics ||
+             cs->fullres_check_generation != cs->descriptor_generation)) {
+            cs->fullres_check_pipeline = cs->bound_graphics;
+            ++cs->passive_checks_in_pass;
+            cs->fullres_check_generation = cs->descriptor_generation;
+            need_fullres_check = true;
+        }
+    }
+
+    if (need_fullres_check) {
+        CheckDrsDrawSamplesFullres(cmd);
     }
 
     if (!need_uniforms && !need_sampled) {
@@ -1253,6 +1302,7 @@ void BeforeDraw(VkCommandBuffer cmd) {
         return;
     }
 
+    DrsProfile::Scope prof_slow{DrsProfile::kDrawSlow};
     Frames::QueryBoundResources(cmd, false, need_sampled ? &sampled : nullptr,
                                 need_sampled ? &dummy_storage : nullptr,
                                 need_uniforms ? &bound_uniforms : nullptr, nullptr, nullptr);
@@ -1328,7 +1378,7 @@ void BeforeDraw(VkCommandBuffer cmd) {
                             cmd, sampled.size(), drs_imgs, mask.keys.size(),
                             static_cast<uint32_t>(pit->second.stage_code.size()),
                             pit->second.libraries.size(), pit->second.has_fragment_stage);
-                        if (!cs->in_drs_pass && !already_upscaled) {
+                        if (!cs->in_drs_pass && !already_upscaled && cs->pass_scene_sized) {
                             Verdict::NoteUnresolved(cs->device, Verdict::Reason::BlindConsumer,
                                                     cs->pass_display_w, cs->pass_display_h,
                                                     VK_FORMAT_UNDEFINED);
@@ -1337,6 +1387,45 @@ void BeforeDraw(VkCommandBuffer cmd) {
                 }
                 if (all_bindings_fallback) {
                     mask.keys.assign(1, kAllBindingsMaskKey);
+                }
+                // A DRS pass sampling a scene-sized image that no pass of this frame rendered
+                // reads a persistent full-resolution scene copy: pixel-coordinate fetches land in
+                // its top-left corner and the composite shows that corner zoomed.
+                if (cs->in_drs_pass && !cs->mixed_res && ds != nullptr &&
+                    (cs->recorded_frame == 0 || cs->recorded_frame == ds->current_frame)) {
+                    const uint32_t scene_w = cs->scene_display_w != 0
+                                                 ? cs->scene_display_w
+                                                 : ds->scene_display_w_in_frame;
+                    const uint32_t scene_h = cs->scene_display_w != 0
+                                                 ? cs->scene_display_h
+                                                 : ds->scene_display_h_in_frame;
+                    for (const Frames::FrameImage& img : sampled) {
+                        if (scene_w != 0 && img.width == scene_w && img.height == scene_h &&
+                            !IsDrsImage(*cs, ds, img.image) &&
+                            ds->fullres_images.count(img.image) == 0) {
+                            cs->pending_persistent_image = img.image;
+                            NoteMixedLocked(*cs, nullptr, cmd, kMixedPersistent, img.width,
+                                            img.height, img.format);
+                            break;
+                        }
+                    }
+                }
+                if (TraceEnabled()) {
+                    for (const Frames::FrameImage& img : sampled) {
+                        if (cs->trace_samples_in_pass >= 8) {
+                            break;
+                        }
+                        ++cs->trace_samples_in_pass;
+                        const uint32_t flags =
+                            (cs->in_drs_pass ? kTfDrs : 0u) |
+                            (IsDrsImage(*cs, ds, img.image) ? kTfTouchesDrs : 0u) |
+                            (cs->upscaled_in_cmd ? kTfAlreadyUpscaled : 0u) |
+                            (all_bindings_fallback ? kTfMixed : 0u);
+                        TraceEvent(kTraceSample, cmd, cs->recorded_frame,
+                                   ds != nullptr ? ds->current_frame : 0, img.width, img.height,
+                                   img.format, flags, static_cast<uint32_t>(mask.keys.size()),
+                                   img.image);
+                    }
                 }
                 cs->mask_cache_valid = true;
                 cs->mask_cache_pipeline = cs->bound_graphics;
@@ -1467,6 +1556,7 @@ void BeforeDraw(VkCommandBuffer cmd) {
 
 bool AdjustDispatch(VkCommandBuffer cmd, uint32_t* group_x, uint32_t* group_y,
                     uint32_t* /*group_z*/) {
+    DrsProfile::Scope prof_scope{DrsProfile::kDispatch};
     if (!Active() || group_x == nullptr || group_y == nullptr) {
         return false;
     }
@@ -1501,6 +1591,8 @@ bool AdjustDispatch(VkCommandBuffer cmd, uint32_t* group_x, uint32_t* group_y,
         const VkDevice device = cs.device;
         DeviceFrameState& ds = FrameStateForLocked(state, device);
         SyncFrameNumberLocked(ds, device);
+        AdoptCurrentFrameLocked(cs, ds);
+        MergePendingPersistentLocked(cs, ds);
         if (cs.recorded_frame == 0) {
             cs.recorded_frame = ds.current_frame;
         }
@@ -1645,6 +1737,57 @@ bool AdjustDispatch(VkCommandBuffer cmd, uint32_t* group_x, uint32_t* group_y,
                 cmd, sampled.size(), cs.drs_scaled_images.size() + ds.drs_scaled_images.size(),
                 compute_mask.keys.size(), 1, 0, false, true);
         }
+        // Mixed-resolution bookkeeping for dispatches (see EvaluateAndEnterPass).
+        if (should_scale) {
+            for (const Frames::FrameImage& img : sampled) {
+                if (ds.fullres_images.count(img.image) != 0) {
+                    NoteMixedLocked(cs, &ds, cmd, kMixedSample, img.width, img.height,
+                                    img.format);
+                    break;
+                }
+            }
+            for (const Frames::FrameImage& img : storage) {
+                if (ds.fullres_images.count(img.image) != 0) {
+                    NoteMixedLocked(cs, &ds, cmd, kMixedStorage, img.width, img.height,
+                                    img.format);
+                    break;
+                }
+            }
+        } else {
+            for (const Frames::FrameImage& img : storage) {
+                if (img.image == VK_NULL_HANDLE) {
+                    continue;
+                }
+                if (cs.drs_scaled_images.count(img.image) != 0 ||
+                    ds.drs_scaled_images.count(img.image) != 0) {
+                    NoteMixedLocked(cs, &ds, cmd, kMixedOverwrite, img.width, img.height,
+                                    img.format);
+                    if (MixedGuardEnabled()) {
+                        cs.drs_scaled_images.erase(img.image);
+                        ds.drs_scaled_images.erase(img.image);
+                    }
+                }
+                const bool scene_sized =
+                    (img.width == display_w && img.height == display_h) ||
+                    (img.width == base_display_w && img.height == base_display_h);
+                if (scene_sized && !IsSdrDisplayFormat(img.format)) {
+                    ds.fullres_images.insert(img.image);
+                }
+            }
+        }
+        if (TraceEnabled()) {
+            const Frames::FrameImage* out_img = !storage.empty() ? &storage.front() : nullptr;
+            uint32_t flags = should_scale ? kTfDrs : 0u;
+            flags |= touches_drs_image ? kTfTouchesDrs : 0u;
+            flags |= had_drs_scene ? kTfHadDrsScene : 0u;
+            flags |= Verdict::Vetoed(device) ? kTfVetoed : 0u;
+            flags |= cs.mixed_res ? kTfMixed : 0u;
+            TraceEvent(kTraceDispatch, cmd, cur_frame, ds.current_frame,
+                       out_img != nullptr ? out_img->width : 0,
+                       out_img != nullptr ? out_img->height : 0,
+                       out_img != nullptr ? out_img->format : VK_FORMAT_UNDEFINED, flags,
+                       ds.drs_passes_in_frame);
+        }
     }
 
     if (should_scale && compute_mask_pipeline != VK_NULL_HANDLE) {
@@ -1698,11 +1841,25 @@ void MergeSubmittedCommandStateLocked(GlobalState& state, VkCommandBuffer cmd, b
         return;
     }
     DeviceFrameState& ds = FrameStateForLocked(state, device);
+    TraceEvent(kTraceSubmit, cmd, cs.recorded_frame, ds.current_frame, cs.scene_display_w,
+               cs.scene_display_h, VK_FORMAT_UNDEFINED,
+               (cs.upscaled_in_cmd ? kTfAlreadyUpscaled : 0u) |
+                   (cs.had_drs_scene ? kTfHadDrsScene : 0u) |
+                   (cs.saw_swapchain_pass ? kTfSwap : 0u) | (cs.mixed_res ? kTfMixed : 0u) |
+                   (cs.recorded_frame != ds.current_frame ? kTfOtherFrame : 0u),
+               cs.drs_passes);
+    if (cs.mixed_res && (cs.recorded_frame == 0 || cs.recorded_frame == ds.current_frame)) {
+        ds.mixed_in_frame = true;
+        if (ds.mixed_kind == kMixedNone) {
+            ds.mixed_kind = cs.mixed_kind;
+        }
+    }
     if (cs.recorded_frame != 0 && cs.recorded_frame != ds.current_frame) {
         if (cs.recorded_frame < ds.current_frame) {
             for (PendingFrameVerdict& pv : ds.early_prev_queue) {
                 if (pv.frame == cs.recorded_frame) {
                     pv.upscaled |= cs.upscaled_in_cmd;
+                    pv.mixed |= cs.mixed_res;
                     pv.drs_passes = std::max(pv.drs_passes, cs.drs_passes);
                     if (pv.scene_w == 0 && cs.scene_display_w != 0) {
                         pv.scene_w = cs.scene_display_w;
@@ -1775,7 +1932,7 @@ void OnQueueSubmit(uint32_t count, const VkSubmitInfo* submits) {
     if (!Active() || submits == nullptr) {
         return;
     }
-    const char* swap_env = std::getenv("BINE_SHADER_FRAMES_SWAPCHAIN");
+    static const char* const swap_env = std::getenv("BINE_SHADER_FRAMES_SWAPCHAIN");
     const bool fallback_last = swap_env != nullptr && std::strcmp(swap_env, "last") == 0;
     GlobalState& state = State();
     std::scoped_lock guard{state.mutex};
@@ -1794,7 +1951,7 @@ void OnQueueSubmit2(uint32_t count, const VkSubmitInfo2* submits) {
     if (!Active() || submits == nullptr) {
         return;
     }
-    const char* swap_env = std::getenv("BINE_SHADER_FRAMES_SWAPCHAIN");
+    static const char* const swap_env = std::getenv("BINE_SHADER_FRAMES_SWAPCHAIN");
     const bool fallback_last = swap_env != nullptr && std::strcmp(swap_env, "last") == 0;
     GlobalState& state = State();
     std::scoped_lock guard{state.mutex};
@@ -1814,6 +1971,8 @@ void OnPresent(VkDevice device) {
     if (!Active()) {
         return;
     }
+    DrsProfile::PollForceOff();
+    DrsProfile::NotePresent();
     VkDevice report_device = device;
     bool upscaled_this_frame = false;
     uint32_t drs_passes = 0;
@@ -1861,6 +2020,7 @@ void OnPresent(VkDevice device) {
                     scene_w = pv.scene_w;
                     scene_h = pv.scene_h;
                 }
+                OnPresentDiagLocked(ds, pv.upscaled, pv.drs_passes, pv.mixed, true);
                 Verdict::OnPresent(dev, pv.upscaled, pv.had_drs_scene, pv.last_w, pv.last_h,
                                    pv.last_fmt, pv.passive_3d_returned);
                 if (dev == device) {
@@ -1879,6 +2039,8 @@ void OnPresent(VkDevice device) {
             if (ds.had_drs_scene_in_frame && !ds.upscaled_in_current_frame) {
                 LogDiagUnresolvedLocked(ds, "boundary_failed", ds.current_frame);
             }
+            OnPresentDiagLocked(ds, ds.upscaled_in_current_frame, ds.drs_passes_in_frame,
+                                ds.mixed_in_frame, false);
             const Frames::FrameImage& last_buf =
                 ds.last_drs_any_color.image != VK_NULL_HANDLE ? ds.last_drs_any_color
                                                               : ds.last_drs_depth;

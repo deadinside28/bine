@@ -31,6 +31,7 @@
 #include "hot_reload.h"
 #include "hidden_extensions.h"
 #include "frame_plugin_host.h"
+#include "drs_profile.h"
 #include "drs_viewport.h"
 #include "descriptor_buffer_tracker.h"
 #include "overlay_model.h"
@@ -761,12 +762,16 @@ VKAPI_ATTR void VKAPI_CALL DestroyPipeline(VkDevice device, VkPipeline pipeline,
 
 VKAPI_ATTR void VKAPI_CALL CmdBindPipeline(VkCommandBuffer cmdbuf, VkPipelineBindPoint point,
                                            VkPipeline pipeline) {
+    VkPipeline actual = pipeline;
+    {
+    DrsProfile::Scope prof_scope{DrsProfile::kBindPipeline};
     if (Frames::Enabled()) {
         Frames::BindPipeline(cmdbuf, point, pipeline);
     }
-    VkPipeline actual = HotReload::Enabled() ? HotReload::Current(pipeline) : pipeline;
+    actual = HotReload::Enabled() ? HotReload::Current(pipeline) : pipeline;
     if (DrsViewport::Active()) {
         actual = DrsViewport::OnBindPipeline(cmdbuf, point, actual);
+    }
     }
     const PFN_vkCmdBindPipeline next = Device(cmdbuf).cmd_bind_pipeline;
     next(cmdbuf, point, actual);
@@ -2095,12 +2100,15 @@ VKAPI_ATTR void VKAPI_CALL CmdBindDescriptorSets(VkCommandBuffer cmdbuf,
                                                  uint32_t count, const VkDescriptorSet* sets,
                                                  uint32_t dynamic_count,
                                                  const uint32_t* dynamic_offsets) {
+    {
+    DrsProfile::Scope prof_scope{DrsProfile::kBindSets};
     if (Frames::Enabled()) {
         Frames::BindDescriptorSets(cmdbuf, bind_point, layout, first_set, count, sets,
                                    dynamic_count, dynamic_offsets);
     }
     if (DrsViewport::Active()) {
         DrsViewport::OnBindDescriptorSets(cmdbuf, bind_point);
+    }
     }
     Device(cmdbuf).cmd_bind_descriptor_sets(cmdbuf, bind_point, layout, first_set, count, sets,
                                             dynamic_count, dynamic_offsets);
@@ -2161,11 +2169,14 @@ VKAPI_ATTR void VKAPI_CALL CmdPushDescriptorSetKHR(VkCommandBuffer cmdbuf,
                                                    VkPipelineLayout layout, uint32_t set,
                                                    uint32_t count,
                                                    const VkWriteDescriptorSet* writes) {
+    {
+    DrsProfile::Scope prof_scope{DrsProfile::kPushSet};
     if (Frames::Enabled()) {
         Frames::PushDescriptorSet(cmdbuf, bind_point, layout, set, count, writes);
     }
     if (DrsViewport::Active()) {
         DrsViewport::OnBindDescriptorSets(cmdbuf, bind_point);
+    }
     }
     Device(cmdbuf).cmd_push_descriptor_set_khr(cmdbuf, bind_point, layout, set, count, writes);
 }
@@ -2186,6 +2197,8 @@ VKAPI_ATTR void VKAPI_CALL CmdPushDescriptorSetWithTemplateKHR(
     if (push == nullptr) {
         return;
     }
+    {
+    DrsProfile::Scope prof_scope{DrsProfile::kPushTemplate};
     const VkPipelineBindPoint bind_point = PushTemplateBindPoint(descriptor_template);
     bool image_changed = true;
     if (Frames::Enabled()) {
@@ -2194,6 +2207,7 @@ VKAPI_ATTR void VKAPI_CALL CmdPushDescriptorSetWithTemplateKHR(
     }
     if (DrsViewport::Active() && image_changed) {
         DrsViewport::OnBindDescriptorSets(cmdbuf, bind_point);
+    }
     }
     push(cmdbuf, descriptor_template, layout, set, data);
 }
@@ -2206,6 +2220,8 @@ VKAPI_ATTR void VKAPI_CALL CmdPushDescriptorSetWithTemplate(
     if (push == nullptr) {
         return;
     }
+    {
+    DrsProfile::Scope prof_scope{DrsProfile::kPushTemplate};
     const VkPipelineBindPoint bind_point = PushTemplateBindPoint(descriptor_template);
     bool image_changed = true;
     if (Frames::Enabled()) {
@@ -2214,6 +2230,7 @@ VKAPI_ATTR void VKAPI_CALL CmdPushDescriptorSetWithTemplate(
     }
     if (DrsViewport::Active() && image_changed) {
         DrsViewport::OnBindDescriptorSets(cmdbuf, bind_point);
+    }
     }
     push(cmdbuf, descriptor_template, layout, set, data);
 }
@@ -2741,6 +2758,15 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical,
                 has_ext("VK_EXT_descriptor_buffer"), has_ext("VK_EXT_descriptor_heap"),
                 has_ext("VK_EXT_graphics_pipeline_library"), has_ext("VK_KHR_maintenance5"),
                 has_ext("VK_EXT_mutable_descriptor_type"));
+        }
+    }
+    if (info != nullptr) {
+        for (uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
+            const char* name = info->ppEnabledExtensionNames[i];
+            if (name != nullptr && (std::strcmp(name, "VK_EXT_mutable_descriptor_type") == 0 ||
+                                     std::strcmp(name, "VK_VALVE_mutable_descriptor_type") == 0)) {
+                FramePipeline::Synthesized::SetMutableDescriptorsPossible(true);
+            }
         }
     }
     std::vector<const char*> extensions;
