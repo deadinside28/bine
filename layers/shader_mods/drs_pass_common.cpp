@@ -477,6 +477,9 @@ void ApplyActiveViewportScissor(VkCommandBuffer cmd) {
             return sc_spans_extra.back();
         };
         auto push_vp_item = [&](ViewportSpan& span, const VkViewport& item) {
+            if (in_drs && is_3d_scene && item.height < 0.0f) {
+                cs->viewport_y_flipped = true;
+            }
             if (span.overflow.empty() && span.count < 16) {
                 span.items[span.count++] = item;
             } else {
@@ -504,6 +507,14 @@ void ApplyActiveViewportScissor(VkCommandBuffer cmd) {
                 use_vp_count = true;
                 use_vp_count_ext = cs->viewport_with_count_ext;
                 vp_with_count_n = static_cast<uint32_t>(cs->app_viewports_with_count.size());
+                if (in_drs && is_3d_scene) {
+                    for (const VkViewport& vp : cs->app_viewports_with_count) {
+                        if (vp.height < 0.0f) {
+                            cs->viewport_y_flipped = true;
+                            break;
+                        }
+                    }
+                }
                 if (vp_with_count_n <= 16) {
                     std::memcpy(vp_with_count_stack, cs->app_viewports_with_count.data(),
                                 vp_with_count_n * sizeof(VkViewport));
@@ -669,6 +680,9 @@ void ResetDeviceFrameStateLocked(DeviceFrameState& ds, VkDevice device, bool pre
     ds.last_drs_any_color = Frames::FrameImage{};
     ds.last_drs_depth = Frames::FrameImage{};
     ds.last_scene_uniforms.clear();
+    ds.best_scene_uniforms_draws = 0;
+    ds.best_scene_uniforms_mrt = false;
+    ds.viewport_y_flipped_in_frame = false;
     FramePipeline::Synthesized::SetDrsUpscaledInFrame(false, UINT64_MAX, device);
     FramePipeline::Synthesized::SetDrsPassesInFrame(0, device);
 }
@@ -823,6 +837,7 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd) {
     std::vector<Frames::FrameUniform> scene_uniforms;
     uint32_t drs_passes = 0;
     bool had_hdr = false;
+    bool viewport_y_flipped = false;
     bool can_run_plugin = false;
     bool use_staging_blit = false;
     VkDevice device = VK_NULL_HANDLE;
@@ -843,6 +858,7 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd) {
         DeviceFrameState& ds = FrameStateForLocked(state, device);
         SyncFrameNumberLocked(ds, device);
         eff_frame = cs.recorded_frame != 0 ? cs.recorded_frame : ds.current_frame;
+        viewport_y_flipped = cs.viewport_y_flipped || ds.viewport_y_flipped_in_frame;
         const bool already_upscaled =
             cs.upscaled_in_cmd ||
             (ds.upscaled_in_current_frame && ds.upscaled_frame == eff_frame);
@@ -1110,6 +1126,7 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd) {
         input.swapchain_width = display_w;
         input.swapchain_height = display_h;
         input.had_hdr_scene = had_hdr || frame_had_hdr;
+        input.viewport_y_flipped = viewport_y_flipped;
         input.dispatch_groups[0] = (display_w + 7) / 8;
         input.dispatch_groups[1] = (display_h + 7) / 8;
         input.dispatch_groups[2] = 1;
@@ -1483,6 +1500,10 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                 cs.last_drs_any_color = Frames::FrameImage{};
                 cs.last_drs_depth = Frames::FrameImage{};
                 cs.last_scene_uniforms.clear();
+                cs.best_scene_uniforms_draws = 0;
+                cs.best_scene_uniforms_mrt = false;
+                cs.viewport_y_flipped = false;
+                cs.has_samplable_drs_images = false;
                 cs.scene_display_w = 0;
                 cs.scene_display_h = 0;
                 cs.ds_had_drs_scene_cached = false;
@@ -1502,6 +1523,18 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
         cs.in_drs_pass = false;
         cs.pass_is_3d_scene = false;
         cs.captured_pass_uniforms = false;
+        cs.current_pass_draws = 0;
+        cs.current_pass_is_mrt = inputs.color_targets.size() > 1;
+        cs.current_pass_uniforms.clear();
+        cs.current_pass_attachments.clear();
+        for (const Frames::FrameImage& col : inputs.color_targets) {
+            if (col.image != VK_NULL_HANDLE) {
+                cs.current_pass_attachments.push_back(col.image);
+            }
+        }
+        if (inputs.has_depth && inputs.depth_target.image != VK_NULL_HANDLE) {
+            cs.current_pass_attachments.push_back(inputs.depth_target.image);
+        }
         cs.had_pass_or_dispatch = true;
         cs.vp_sc_dirty = true;
         ++cs.descriptor_generation;
@@ -1719,8 +1752,11 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
             ds.scene_display_w_in_frame = pass_display_w;
             ds.scene_display_h_in_frame = pass_display_h;
             if (!inputs.bound_uniforms.empty()) {
-                cs.last_scene_uniforms = inputs.bound_uniforms;
-                ds.last_scene_uniforms = inputs.bound_uniforms;
+                cs.current_pass_uniforms = inputs.bound_uniforms;
+                if (cs.last_scene_uniforms.empty()) {
+                    cs.last_scene_uniforms = inputs.bound_uniforms;
+                    ds.last_scene_uniforms = inputs.bound_uniforms;
+                }
             }
         } else if (!already_upscaled && !is_ui_boundary && !offscreen_clear_sdr_non_consumer &&
                    is_full_scene_color && targets_eligible && !Verdict::Vetoed(device)) {
@@ -1810,8 +1846,11 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                 ds.scene_display_w_in_frame = pass_display_w;
                 ds.scene_display_h_in_frame = pass_display_h;
                 if (!inputs.bound_uniforms.empty()) {
-                    cs.last_scene_uniforms = inputs.bound_uniforms;
-                    ds.last_scene_uniforms = inputs.bound_uniforms;
+                    cs.current_pass_uniforms = inputs.bound_uniforms;
+                    if (cs.last_scene_uniforms.empty()) {
+                        cs.last_scene_uniforms = inputs.bound_uniforms;
+                        ds.last_scene_uniforms = inputs.bound_uniforms;
+                    }
                 }
             }
         } else if (!already_upscaled && !is_ui_boundary && had_drs_scene &&
@@ -1831,6 +1870,26 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
             entry.drs = cs.in_drs_pass;
             entry.mrt = recorded_mrt || inputs.color_targets.size() > 1;
         }
+        bool any_other_drs_image = false;
+        auto is_current_att = [&](VkImage img) {
+            return std::find(cs.current_pass_attachments.begin(), cs.current_pass_attachments.end(),
+                             img) != cs.current_pass_attachments.end();
+        };
+        for (VkImage img : cs.drs_scaled_images) {
+            if (!is_current_att(img)) {
+                any_other_drs_image = true;
+                break;
+            }
+        }
+        if (!any_other_drs_image) {
+            for (VkImage img : ds.drs_scaled_images) {
+                if (!is_current_att(img)) {
+                    any_other_drs_image = true;
+                    break;
+                }
+            }
+        }
+        cs.has_samplable_drs_images = any_other_drs_image;
     }
 
     if (trigger_pre_ui_upscale) {
@@ -1839,10 +1898,28 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
 }
 
 void EndPassCommonLocked(CommandState& cs) {
+    if (cs.in_drs_pass && cs.pass_is_3d_scene && !cs.current_pass_uniforms.empty()) {
+        const bool better_pass =
+            cs.last_scene_uniforms.empty() ||
+            (cs.current_pass_is_mrt && !cs.best_scene_uniforms_mrt &&
+             cs.current_pass_draws >= 4) ||
+            (cs.current_pass_is_mrt == cs.best_scene_uniforms_mrt &&
+             cs.current_pass_draws > cs.best_scene_uniforms_draws);
+        if (better_pass) {
+            cs.last_scene_uniforms = cs.current_pass_uniforms;
+            cs.best_scene_uniforms_draws = cs.current_pass_draws;
+            cs.best_scene_uniforms_mrt = cs.current_pass_is_mrt;
+        }
+    }
     cs.in_pass = false;
     cs.in_drs_pass = false;
     cs.pass_is_3d_scene = false;
     cs.graphics_bound_outside_pass = false;
+    cs.current_pass_attachments.clear();
+    cs.current_pass_uniforms.clear();
+    cs.current_pass_draws = 0;
+    cs.current_pass_is_mrt = false;
+    cs.has_samplable_drs_images = !cs.drs_scaled_images.empty() || cs.ds_had_drs_scene_cached;
     ++cs.descriptor_generation;
     cs.mask_cache_valid = false;
 }

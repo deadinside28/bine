@@ -119,8 +119,9 @@ void PushDescriptorSet(VkCommandBuffer command_buffer, VkPipelineBindPoint bind_
                        const VkWriteDescriptorSet* writes);
 /// vkCmdPushDescriptorSetWithTemplateKHR / ...2KHR: the template describes which bindings pData
 /// writes. DXVK updates its pushed sets this way, so without it the recorder sees no sampled image
-/// and the per-binding DRS rewrite has no mask to match.
-void PushDescriptorSetWithTemplate(VkCommandBuffer command_buffer,
+/// and the per-binding DRS rewrite has no mask to match. Returns true when at least one image
+/// descriptor slot may have changed (or when the template could not be inspected).
+bool PushDescriptorSetWithTemplate(VkCommandBuffer command_buffer,
                                    VkPipelineBindPoint bind_point, VkPipelineLayout layout,
                                    uint32_t set, VkDescriptorUpdateTemplate descriptor_template,
                                    const void* data);
@@ -240,6 +241,7 @@ struct FrameInterceptInput {
     /// x/y is the top-left, width/height are positive; `viewport_known` is false when neither
     /// state was observed.
     bool viewport_known = false;
+    bool viewport_y_flipped = false;
     float viewport_x = 0.0f;
     float viewport_y = 0.0f;
     float viewport_width = 0.0f;

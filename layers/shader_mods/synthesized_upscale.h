@@ -188,6 +188,12 @@ void Reset();
 void NoteBuffer(VkDevice device, VkBuffer buffer, VkDeviceSize size);
 void ForgetBuffer(VkBuffer buffer);
 void NoteBufferMemory(VkDevice device, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize offset);
+void NoteMemoryAllocation(VkDevice device, VkDeviceMemory memory, uint32_t memory_type_index,
+                          VkPhysicalDevice physical = VK_NULL_HANDLE,
+                          VkInstance instance = VK_NULL_HANDLE,
+                          PFN_vkGetInstanceProcAddr next_gipa = nullptr);
+void NoteMemoryHostCached(VkDeviceMemory memory, bool host_cached);
+void ForgetMemoryAllocation(VkDeviceMemory memory);
 void NoteMemoryMap(VkDevice device, VkDeviceMemory memory, void* pointer, VkDeviceSize offset,
                    VkDeviceSize size);
 void ForgetMemoryMap(VkDeviceMemory memory);
