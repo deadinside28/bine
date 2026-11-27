@@ -2558,7 +2558,8 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo* info,
     // A second, nested vkCreateInstance call is this same library inserted below us by the
     // loader (via the other manifest slot). Switch interception off for the process when that
     // happens; both slots keep their own dispatch tables independently.
-    if (instance_create_depth > 0) {
+    const bool outer = instance_create_depth == 0;
+    if (!outer) {
         ImplicitProfile::DisableDuplicateInsertion();
     }
     DepthGuard instance_guard{instance_create_depth};
@@ -2570,7 +2571,70 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo* info,
     const PFN_vkGetInstanceProcAddr next_gipa = link->u.pLayerInfo->pfnNextGetInstanceProcAddr;
     link->u.pLayerInfo = link->u.pLayerInfo->pNext;
     auto create = reinterpret_cast<PFN_vkCreateInstance>(next_gipa(nullptr, "vkCreateInstance"));
-    const VkResult result = create(info, allocator, instance);
+    std::vector<const char*> instance_extensions;
+    VkInstanceCreateInfo modified_info{};
+    const VkInstanceCreateInfo* create_info = info;
+    if (outer && ImplicitProfile::Active() && info != nullptr) {
+        std::vector<const char*> plugin_exts;
+        FramePipeline::QueryRequiredInstanceExtensions(&plugin_exts);
+        if (!plugin_exts.empty()) {
+            instance_extensions.reserve(info->enabledExtensionCount + plugin_exts.size());
+            for (uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
+                instance_extensions.push_back(info->ppEnabledExtensionNames[i]);
+            }
+            auto enum_inst_exts = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
+                next_gipa(nullptr, "vkEnumerateInstanceExtensionProperties"));
+            std::vector<VkExtensionProperties> available;
+            if (enum_inst_exts != nullptr) {
+                uint32_t avail_count = 0;
+                if (enum_inst_exts(nullptr, &avail_count, nullptr) == VK_SUCCESS &&
+                    avail_count > 0) {
+                    available.resize(avail_count);
+                    if (enum_inst_exts(nullptr, &avail_count, available.data()) >= 0) {
+                        available.resize(avail_count);
+                    } else {
+                        available.clear();
+                    }
+                }
+            }
+            auto has_ext = [&](const char* target) {
+                for (const char* existing : instance_extensions) {
+                    if (existing != nullptr && std::strcmp(existing, target) == 0) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            auto is_available = [&](const char* target) {
+                if (available.empty()) {
+                    return true;
+                }
+                for (const VkExtensionProperties& prop : available) {
+                    if (std::strcmp(prop.extensionName, target) == 0) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            for (const char* ext : plugin_exts) {
+                if (ext == nullptr || ext[0] == '\0' || has_ext(ext)) {
+                    continue;
+                }
+                if (!is_available(ext)) {
+                    Log("bine-shader-mods: frame plugin requested unsupported instance "
+                        "extension %s; skipping\n",
+                        ext);
+                    continue;
+                }
+                instance_extensions.push_back(ext);
+            }
+            modified_info = *info;
+            modified_info.enabledExtensionCount = static_cast<uint32_t>(instance_extensions.size());
+            modified_info.ppEnabledExtensionNames = instance_extensions.data();
+            create_info = &modified_info;
+        }
+    }
+    const VkResult result = create(create_info, allocator, instance);
     if (result != VK_SUCCESS) {
         return result;
     }
