@@ -1645,6 +1645,8 @@ void MergeSubmittedCommandStateLocked(GlobalState& state, VkCommandBuffer cmd, b
         ds.drs_scaled_images.insert(cs.drs_scaled_images.begin(), cs.drs_scaled_images.end());
         if (cs.last_drs_color.image != VK_NULL_HANDLE) {
             ds.last_drs_color = cs.last_drs_color;
+        } else if (cs.last_scene_pass_mrt) {
+            ds.last_drs_color = Frames::FrameImage{};
         }
         if (cs.last_drs_any_color.image != VK_NULL_HANDLE) {
             ds.last_drs_any_color = cs.last_drs_any_color;
@@ -1708,17 +1710,24 @@ void OnPresent(VkDevice device) {
     uint32_t drs_passes = 0;
     uint32_t display_w = 0;
     uint32_t display_h = 0;
+    uint32_t swapchain_display_w = 0;
+    uint32_t swapchain_display_h = 0;
     uint32_t scene_w = 0;
     uint32_t scene_h = 0;
     uint32_t render_w = 0;
     uint32_t render_h = 0;
+    uint64_t presented_frame = 0;
+    uint32_t cam_quality = BINE_CHANNEL_MISSING;
+    bool spatial_only = true;
     {
         GlobalState& state = State();
         std::scoped_lock guard{state.mutex};
-        const uint64_t presented_frame = Frames::CurrentFrame();
+        presented_frame = Frames::CurrentFrame();
         bool called_for_device = false;
         display_w = state.last_swapchain_w;
         display_h = state.last_swapchain_h;
+        swapchain_display_w = display_w;
+        swapchain_display_h = display_h;
         for (auto& [dev, ds] : state.device_frames) {
             // A present on one device must not clear another device's unfinished frame.
             if (device != VK_NULL_HANDLE && dev != device) {
@@ -1729,14 +1738,28 @@ void OnPresent(VkDevice device) {
             }
             // A device that already started recording frame N+1 before this present keeps its early
             // state; resetting it here would mix full-res and scaled-res targets in that frame.
+            // Process frame N's verdict using the snapshot saved when frame N+1 started early.
             if (ds.early_next_frame_active && ds.current_frame == presented_frame + 1) {
+                upscaled_this_frame |= ds.early_prev_upscaled;
+                Verdict::OnPresent(dev, ds.early_prev_upscaled, ds.early_prev_had_drs_scene,
+                                   ds.early_prev_last_w, ds.early_prev_last_h,
+                                   ds.early_prev_last_fmt, ds.early_prev_passive_3d_returned);
+                ds.early_next_frame_active = false;
+                if (dev == device) {
+                    called_for_device = true;
+                }
                 continue;
             }
             upscaled_this_frame |= ds.upscaled_in_current_frame;
             drs_passes += ds.drs_passes_in_frame;
+            cam_quality = ds.prev_frame_cam_quality;
+            spatial_only = ds.prev_frame_spatial_only;
             if (scene_w == 0 && ds.scene_display_w_in_frame != 0) {
                 scene_w = ds.scene_display_w_in_frame;
                 scene_h = ds.scene_display_h_in_frame;
+            }
+            if (ds.had_drs_scene_in_frame && !ds.upscaled_in_current_frame) {
+                LogDiagUnresolvedLocked(ds, "boundary_failed", ds.current_frame);
             }
             const Frames::FrameImage& last_buf =
                 ds.last_drs_any_color.image != VK_NULL_HANDLE ? ds.last_drs_any_color
@@ -1782,6 +1805,11 @@ void OnPresent(VkDevice device) {
     if (render_w != 0 && render_h != 0 && display_w != 0 && display_h != 0) {
         Overlay::NoteExtents(render_w, render_h, display_w, display_h);
     }
+    MaybeLogDiagStatus(presented_frame, drs_passes, upscaled_this_frame, cam_quality, spatial_only,
+                       vetoed, veto_reason,
+                       swapchain_display_w != 0 ? swapchain_display_w : display_w,
+                       swapchain_display_h != 0 ? swapchain_display_h : display_h,
+                       scene_w != 0 ? scene_w : display_w, scene_h != 0 ? scene_h : display_h);
 }
 
 void NoteSwapchain(VkDevice device, uint32_t width, uint32_t height) {

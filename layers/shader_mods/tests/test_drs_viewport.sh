@@ -858,4 +858,30 @@ check_no_vuid "$work/metaphor-p1-p2.err" "metaphor_p1_p2 stderr"
 grep -q "drs_viewport metaphor_p1_p2: offscreen_clear_native=ok ui_sec_scaled=ok menu_stays_vetoed=ok passive_3d_return=ok" "$work/metaphor-p1-p2.out"
 grep -q "drs veto cleared on 3D scene return" "$work/layer-metaphor-p1-p2.log"
 
+# 11. Metaphor MRT / multi-frame-in-flight / letterboxed swapchain & diagnostics > 0 logging.
+env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
+    -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATALOG \
+    -u BINE_SHADER_FRAMES -u BINE_SHADER_MODS -u SteamAppId -u SteamGameId \
+    -u XDG_CONFIG_HOME -u DISABLE_BINE_MODS -u BINE_SHADER_MODS_LAYER_DISABLE \
+    -u VK_INSTANCE_LAYERS -u VK_LOADER_DEBUG -u BINE_UPSCALER_BACKEND \
+    -u BINE_FSR4_ASSETS_DIR -u BINE_CAMERA_UBO -u BINE_UPSCALER_ROLE -u BINE_UPSCALER_JITTER_MODE \
+    -u BINE_UPSCALER_HINTS -u BINE_FRAME_SCENARIO_HINT -u BINE_SCALE_MODE -u BINE_RENDER_SCALE \
+    -u BINE_DRS_UNRESOLVED_VETO -u BINE_DRS_HIDE_DESCRIPTOR_HEAP \
+    HOME="$work/home" XDG_DATA_HOME="$work/data" \
+    DISABLE_MANGOHUD=1 MANGOHUD=0 \
+    VK_ADD_IMPLICIT_LAYER_PATH="$work/implicit" VK_LAYER_PATH="$vvl_dir" \
+    BINE_ENABLE_VALIDATION=1 \
+    BINE_MODS_CONFIG_DIR="$work/conf" \
+    BINE_UPSCALER_DIAGNOSTICS=1 \
+    BINE_SHADER_MODS_LOG="$work/layer-metaphor-mrt-diag.log" \
+    "$client" metaphor_mrt_diag "$work/spv/drs_scene.vert.spv" "$work/spv/drs_scene.frag.spv" \
+    "$work/spv/drs_mrt.frag.spv" "$work/spv/drs_ui.frag.spv" \
+    > "$work/metaphor-mrt-diag.out" 2> "$work/metaphor-mrt-diag.err"
+
+check_no_vuid "$work/metaphor-mrt-diag.out" "metaphor_mrt_diag stdout"
+check_no_vuid "$work/metaphor-mrt-diag.err" "metaphor_mrt_diag stderr"
+grep -q "drs_viewport metaphor_mrt_diag: aux_mrt=ok swapchain_extent_mrt=ok mff_overlap=ok menu_no_pingpong=ok" "$work/metaphor-mrt-diag.out"
+grep -q "drs_viewport: diag unresolved reason=mrt_boundary" "$work/layer-metaphor-mrt-diag.log"
+grep -q "drs_viewport: diag frame=" "$work/layer-metaphor-mrt-diag.log"
+
 echo "test_drs_viewport: OK"

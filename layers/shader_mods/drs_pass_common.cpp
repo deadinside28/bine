@@ -638,10 +638,19 @@ void ResetDeviceFrameStateLocked(DeviceFrameState& ds, VkDevice device) {
     ds.upscaled_in_current_frame = false;
     ds.upscaled_submitted_in_frame = false;
     ds.early_next_frame_active = false;
+    ds.early_prev_upscaled = false;
+    ds.early_prev_had_drs_scene = false;
+    ds.early_prev_last_w = 0;
+    ds.early_prev_last_h = 0;
+    ds.early_prev_last_fmt = VK_FORMAT_UNDEFINED;
+    ds.early_prev_passive_3d_returned = false;
     ds.swapchain_submitted_in_frame = false;
     ds.last_scene_pass_mrt_in_frame = false;
     ds.passive_saw_single_hdr_in_frame = false;
     ds.passive_saw_3d_scene_in_frame = false;
+    ds.diag_pass_count = 0;
+    ds.diag_pass_total = 0;
+    ds.diag_unresolved_logged_frame = UINT64_MAX;
     ds.upscaled_frame = UINT64_MAX;
     ds.had_drs_scene_in_frame = false;
     ds.had_hdr_in_frame = false;
@@ -673,6 +682,82 @@ void SyncFrameNumberLocked(DeviceFrameState& ds, VkDevice device, uint64_t cur_f
         ResetDeviceFrameStateLocked(ds, device);
         ds.current_frame = cur_frame;
     }
+}
+
+uint32_t DiagnosticsInterval() {
+    static const uint32_t interval = [] {
+        const char* value = ImplicitProfile::Lookup("BINE_UPSCALER_DIAGNOSTICS", "diagnostics");
+        if (value == nullptr || value[0] == '\0') {
+            return 0u;
+        }
+        return static_cast<uint32_t>(std::strtoul(value, nullptr, 10));
+    }();
+    return interval;
+}
+
+void LogDiagUnresolvedLocked(DeviceFrameState& ds, const char* reason, uint64_t frame) {
+    if (DiagnosticsInterval() == 0 || ds.diag_unresolved_logged_frame == frame) {
+        return;
+    }
+    static uint64_t logged_count = 0;
+    static uint64_t last_logged_frame = 0;
+    if (logged_count >= 5 && frame < last_logged_frame + 300) {
+        return;
+    }
+    ++logged_count;
+    last_logged_frame = frame;
+    ds.diag_unresolved_logged_frame = frame;
+
+    char buf[2048];
+    int pos = std::snprintf(
+        buf, sizeof(buf),
+        "bine-shader-mods: drs_viewport: diag unresolved reason=%s frame=%llu passes=%u/%u:",
+        reason != nullptr ? reason : "unknown", static_cast<unsigned long long>(frame),
+        ds.diag_pass_count, ds.diag_pass_total);
+    if (pos < 0) {
+        return;
+    }
+    size_t offset = static_cast<size_t>(pos);
+    for (uint32_t i = 0; i < ds.diag_pass_count && offset + 1 < sizeof(buf); ++i) {
+        const DiagPassEntry& p = ds.diag_passes[i];
+        const int n = std::snprintf(
+            buf + offset, sizeof(buf) - offset,
+            " [%u]%ux%u(c=%u,fmt=%d,d=%d,sw=%d,hdr=%d,drs=%d,ui=%d,mrt=%d)", i, p.w, p.h,
+            p.n_col, static_cast<int>(p.fmt), p.depth ? 1 : 0, p.swap ? 1 : 0, p.hdr ? 1 : 0,
+            p.drs ? 1 : 0, p.ui_bnd ? 1 : 0, p.mrt ? 1 : 0);
+        if (n <= 0) {
+            break;
+        }
+        offset = std::min(offset + static_cast<size_t>(n), sizeof(buf) - 1);
+    }
+    Log("%s\n", buf);
+}
+
+void MaybeLogDiagStatus(uint64_t frame, uint32_t drs_passes, bool upscaled, uint32_t cam_quality,
+                        bool spatial_only, bool vetoed, const char* veto_reason,
+                        uint32_t display_w, uint32_t display_h, uint32_t scene_w,
+                        uint32_t scene_h) {
+    const uint32_t raw_interval = DiagnosticsInterval();
+    if (raw_interval == 0) {
+        return;
+    }
+    const uint32_t interval = std::max<uint32_t>(raw_interval, 120u);
+    static std::atomic<uint64_t> presented_count{0};
+    const uint64_t n = presented_count.fetch_add(1, std::memory_order_relaxed);
+    if (n % interval != 0) {
+        return;
+    }
+    const char* cam_str = "missing";
+    if (cam_quality == BINE_CHANNEL_EXACT) {
+        cam_str = "exact";
+    } else if (cam_quality == BINE_CHANNEL_ESTIMATED) {
+        cam_str = "estimated";
+    }
+    Log("bine-shader-mods: drs_viewport: diag frame=%llu drs_passes=%u upscaled=%d cam=%s "
+        "spatial=%d veto=%d(%s) display=%ux%u scene=%ux%u\n",
+        static_cast<unsigned long long>(frame), drs_passes, upscaled ? 1 : 0, cam_str,
+        spatial_only ? 1 : 0, vetoed ? 1 : 0, veto_reason != nullptr ? veto_reason : "none",
+        display_w, display_h, scene_w, scene_h);
 }
 
 void LogPreUiMrtSkipOnce() {
@@ -767,6 +852,7 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd) {
         if (already_upscaled || !had_drs_scene || color_src.image == VK_NULL_HANDLE ||
             depth_src.image == VK_NULL_HANDLE) {
             if (!already_upscaled && had_drs_scene) {
+                LogDiagUnresolvedLocked(ds, "boundary_failed", ds.current_frame);
                 Verdict::NoteUnresolved(device, Verdict::Reason::BoundaryFailed, color_src.width,
                                         color_src.height, color_src.format);
             }
@@ -791,6 +877,7 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd) {
         if ((!direct_storage_eligible && !staging_blit_eligible && !color_blit_eligible) ||
             !IsSupportedUpscalerDepthFormat(depth_src.format) ||
             !IsImageEligibleForDrsLocked(state, depth_src.image, true)) {
+            LogDiagUnresolvedLocked(ds, "boundary_failed", ds.current_frame);
             Verdict::NoteUnresolved(device, Verdict::Reason::BoundaryFailed, color_src.width,
                                     color_src.height, color_src.format);
             return;
@@ -804,6 +891,7 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd) {
         if (display_w != 0 && display_h != 0 &&
             (color_src.width > display_w || color_src.height > display_h ||
              depth_src.width > display_w || depth_src.height > display_h)) {
+            LogDiagUnresolvedLocked(ds, "boundary_failed", ds.current_frame);
             Verdict::NoteUnresolved(device, Verdict::Reason::BoundaryFailed, color_src.width,
                                     color_src.height, color_src.format);
             return;
@@ -820,6 +908,7 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd) {
         }
         if (render_w == 0 || render_h == 0 || display_w == 0 || display_h == 0 ||
             (render_w >= display_w && render_h >= display_h)) {
+            LogDiagUnresolvedLocked(ds, "boundary_failed", ds.current_frame);
             Verdict::NoteUnresolved(device, Verdict::Reason::BoundaryFailed, color_src.width,
                                     color_src.height, color_src.format);
             return;
@@ -991,6 +1080,7 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd) {
     const uint64_t intercept_frame = Frames::CurrentFrame();
     bool executed = false;
     bool spatial_only = true;
+    uint32_t cam_quality = BINE_CHANNEL_MISSING;
     if (can_run_plugin) {
         std::vector<Frames::FrameImage> dummy_sampled;
         std::vector<Frames::FrameImage> dummy_storage;
@@ -1066,6 +1156,7 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd) {
         if (executed) {
             const FramePipeline::Synthesized::Camera cam =
                 FramePipeline::Synthesized::CameraFor(input);
+            cam_quality = cam.quality;
             spatial_only = cam.quality == BINE_CHANNEL_MISSING;
         }
 
@@ -1201,6 +1292,8 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd) {
         ds.had_drs_scene_in_frame = false;
         ds.last_scene_pass_mrt_in_frame = false;
         ds.prev_frame_spatial_only = executed ? spatial_only : true;
+        ds.prev_frame_cam_quality =
+            executed ? cam_quality : static_cast<uint32_t>(BINE_CHANNEL_MISSING);
         ds.drs_scaled_images.erase(color_src.image);
         FramePipeline::Synthesized::SetDrsUpscaledInFrame(true, ds.upscaled_frame, device);
         const bool log_executed = executed;
@@ -1274,10 +1367,37 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
             !cs.had_pass_or_dispatch && !cs.upscaled_in_cmd && !cs.had_drs_scene) {
             const bool pre_is_ui = inputs.swapchain_hit || pass_pipe_is_ui || inputs.rp_is_ui;
             if (inputs.pre_has_depth && !pre_is_ui) {
+                const bool prev_upscaled = ds.upscaled_in_current_frame;
+                const bool prev_had_drs = ds.had_drs_scene_in_frame;
+                const Frames::FrameImage prev_buf =
+                    ds.last_drs_any_color.image != VK_NULL_HANDLE ? ds.last_drs_any_color
+                                                                  : ds.last_drs_depth;
+                const bool prev_passive_3d = ds.passive_saw_3d_scene_in_frame;
                 ResetDeviceFrameStateLocked(ds, device);
                 ds.current_frame = submit_frame + 1;
                 ds.early_next_frame_active = true;
+                ds.early_prev_upscaled = prev_upscaled;
+                ds.early_prev_had_drs_scene = prev_had_drs;
+                ds.early_prev_last_w = prev_buf.width;
+                ds.early_prev_last_h = prev_buf.height;
+                ds.early_prev_last_fmt = prev_buf.format;
+                ds.early_prev_passive_3d_returned = prev_passive_3d;
             }
+        }
+        // If frame N+1 already started early in another command buffer, a trailing swapchain
+        // pass of frame N (in a fresh command buffer with no 3D scene of its own) must not
+        // read frame N+1's in-progress scene state and raise a false mrt_boundary.
+        if (ds.early_next_frame_active && ds.current_frame == submit_frame + 1 &&
+            inputs.swapchain_hit && !cs.had_pass_or_dispatch && !cs.had_drs_scene &&
+            !ds.upscaled_in_current_frame && ds.early_prev_upscaled) {
+            cs.in_pass = true;
+            cs.in_drs_pass = false;
+            cs.pass_is_3d_scene = false;
+            cs.had_pass_or_dispatch = true;
+            cs.vp_sc_dirty = true;
+            ++cs.descriptor_generation;
+            cs.mask_cache_valid = false;
+            return;
         }
 
         const uint64_t cur_frame = ds.current_frame;
@@ -1464,7 +1584,11 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
             IsImageEligibleForDrsLocked(state, inputs.depth_target.image, true);
 
         if (Verdict::Vetoed(device)) {
-            if (inputs.color_targets.size() > 1 && is_full_scene_color) {
+            const bool passive_mrt_matches_extent =
+                eff_scene_w == 0 || eff_scene_h == 0 ||
+                (target_w == eff_scene_w && target_h == eff_scene_h);
+            if (inputs.color_targets.size() > 1 && is_full_scene_color && inputs.has_depth &&
+                passive_mrt_matches_extent) {
                 // An MRT pass invalidates any prior single-color HDR candidate (mirrors
                 // eff_last_pass_mrt), preventing menu frames with MRT from falsely clearing veto.
                 ds.passive_saw_single_hdr_in_frame = false;
@@ -1482,12 +1606,14 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
             }
         }
 
+        bool recorded_mrt = false;
         if (is_ui_boundary && !already_upscaled && had_drs_scene &&
             pre_ui_color_available && eff_last_depth.image != VK_NULL_HANDLE) {
             trigger_pre_ui_upscale = true;
         } else if (is_ui_boundary && !already_upscaled && had_drs_scene &&
                    !pre_ui_color_available && eff_last_pass_mrt) {
             LogPreUiMrtSkipOnce();
+            LogDiagUnresolvedLocked(ds, "mrt_boundary", cur_frame);
             Verdict::NoteUnresolved(device, Verdict::Reason::MrtBoundary, target_w, target_h,
                                     eff_last_any_color.format != VK_FORMAT_UNDEFINED
                                         ? eff_last_any_color.format
@@ -1562,16 +1688,33 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
             const bool mrt_scene_target = inputs.color_targets.size() > 1;
             const bool final_scene_fmt =
                 IsFinalSceneColorFormat(inputs.color_targets[0].format);
+            const bool mrt_matches_scene_extent =
+                eff_scene_w == 0 || eff_scene_h == 0 ||
+                (target_w == eff_scene_w && target_h == eff_scene_h);
+            const bool mrt_invalidates_color =
+                inputs.has_depth ||
+                (eff_last_color.image == VK_NULL_HANDLE && cs.last_drs_color.image == VK_NULL_HANDLE);
             if (mrt_scene_target) {
-                cs.last_scene_pass_mrt = true;
-                ds.last_scene_pass_mrt_in_frame = true;
-                // The MRT attachments and the depth stay at render size. A colour captured by an
-                // earlier single-target pass must not be paired with this pass's depth at the
-                // next boundary: wait for a fresh single-target lighting/tonemap/composite.
-                cs.last_drs_color = Frames::FrameImage{};
-                ds.last_drs_color = Frames::FrameImage{};
-                cs.last_drs_any_color = inputs.color_targets[0];
-                ds.last_drs_any_color = inputs.color_targets[0];
+                recorded_mrt = true;
+                if (mrt_matches_scene_extent && mrt_invalidates_color) {
+                    cs.last_scene_pass_mrt = true;
+                    // Do not wipe ds.last_drs_color during recording of a fresh command buffer
+                    // when an earlier command buffer already captured a valid final scene color:
+                    // multi-frame-in-flight may be recording frame N+1's G-buffer before frame N's
+                    // UI/swapchain pass runs. MergeSubmittedCommandStateLocked applies cs on submit.
+                    if (cs.had_drs_scene || ds.last_drs_color.image == VK_NULL_HANDLE) {
+                        ds.last_scene_pass_mrt_in_frame = true;
+                        ds.last_drs_color = Frames::FrameImage{};
+                    }
+                    // The MRT attachments and the depth stay at render size. A colour captured by an
+                    // earlier single-target pass must not be paired with this pass's depth at the
+                    // next boundary: wait for a fresh single-target lighting/tonemap/composite.
+                    cs.last_drs_color = Frames::FrameImage{};
+                    cs.last_drs_any_color = inputs.color_targets[0];
+                    if (ds.last_drs_any_color.image == VK_NULL_HANDLE || cs.had_drs_scene) {
+                        ds.last_drs_any_color = inputs.color_targets[0];
+                    }
+                }
             } else if (final_scene_fmt) {
                 cs.last_scene_pass_mrt = false;
                 ds.last_scene_pass_mrt_in_frame = false;
@@ -1614,6 +1757,25 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                                               : VK_FORMAT_UNDEFINED;
             Verdict::NoteUnresolved(device, Verdict::Reason::IneligibleChainBreak, fmt_w, fmt_h,
                                     fmt);
+        }
+        if (DiagnosticsInterval() > 0) {
+            ++ds.diag_pass_total;
+            if (ds.diag_pass_count < kMaxDiagPassesPerFrame) {
+                DiagPassEntry& entry = ds.diag_passes[ds.diag_pass_count++];
+                entry.w = target_w;
+                entry.h = target_h;
+                entry.n_col = static_cast<uint32_t>(inputs.color_targets.size());
+                entry.fmt = !inputs.color_targets.empty()
+                                ? inputs.color_targets[0].format
+                                : (inputs.has_depth ? inputs.depth_target.format
+                                                    : VK_FORMAT_UNDEFINED);
+                entry.depth = inputs.has_depth;
+                entry.swap = inputs.swapchain_hit;
+                entry.hdr = inputs.color_is_hdr;
+                entry.drs = cs.in_drs_pass;
+                entry.ui_bnd = is_ui_boundary;
+                entry.mrt = recorded_mrt || inputs.color_targets.size() > 1;
+            }
         }
     }
 
