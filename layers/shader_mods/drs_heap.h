@@ -69,7 +69,7 @@ void NoteWrittenResourceDescriptors(VkDevice device, uint32_t resource_count,
 
 void ForgetImage(VkDevice device, VkImage image);
 
-void SyncTable(VkDevice device, const std::unordered_set<VkImage>& drs_images,
-               float scale_x, float scale_y, bool active);
+void NoteDrsRenderTargets(VkDevice device, const std::unordered_set<VkImage>& images,
+                          float scale_x, float scale_y);
 
 } // namespace BineShaderMods::DrsHeap

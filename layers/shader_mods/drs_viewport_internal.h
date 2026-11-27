@@ -261,6 +261,7 @@ struct CommandState {
     VkPipeline active_hw_graphics = VK_NULL_HANDLE;
     bool graphics_bound_outside_pass = false;
     VkPipeline bound_compute = VK_NULL_HANDLE;
+    bool compute_variant_bound = false;
     std::vector<VkViewport> app_viewports;
     std::vector<bool> app_viewport_set;
     std::vector<VkViewport> app_viewports_with_count;
@@ -567,7 +568,8 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd);
 void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                           const PassEntryInputs& inputs);
 void EndPassCommonLocked(CommandState& cs);
-void SyncHeapTableLocked(const GlobalState& state, VkDevice device, const DeviceFrameState& ds);
+void SyncHeapTableLocked(const GlobalState& state, VkDevice device, const DeviceFrameState& ds,
+                         float pass_sx = 0.0f, float pass_sy = 0.0f);
 uint32_t DiagnosticsInterval();
 
 /// How full-resolution and DRS-scaled content met in one frame. Each makes the pre-UI upscale show

@@ -13,6 +13,8 @@ DXVK_VK_INC=/home/deadinside/Games/dxvk-upstream/include/vulkan/include
 nix-shell -p gcc glslang vulkan-loader vulkan-validation-layers --run "
     glslangValidator -V --target-env vulkan1.3 -o '$work/tri.vert.spv' '$here/heap_proto/tri.vert' &&
     glslangValidator -V --target-env vulkan1.3 -o '$work/plain.frag.spv' '$here/heap_proto/plain.frag' &&
+    glslangValidator -V --target-env vulkan1.3 -o '$work/grad.frag.spv' '$here/shaders/drs_heap_grad.frag' &&
+    glslangValidator -V --target-env vulkan1.3 -o '$work/consumer.frag.spv' '$here/shaders/drs_heap_consumer.frag' &&
     g++ -std=c++20 -O2 -Wall -Wextra -Wno-missing-field-initializers \
         -I'$DXVK_VK_INC' '$here/test_drs_heap.cpp' -lvulkan -o '$work/test_drs_heap' &&
     vvl_dir=\$(echo \"\$buildInputs\" | tr ' ' '\n' | grep 'vulkan-validation-layers' | head -1) &&
@@ -31,7 +33,11 @@ nix-shell -p gcc glslang vulkan-loader vulkan-validation-layers --run "
         BINE_DRS_HEAP_LOG=1 \
         BINE_SHADER_MODS_LOG='$work/layer.log' \
         BINE_MODS_CONFIG_DIR='$work/conf' \
-        '$work/test_drs_heap' '$work/tri.vert.spv' '$work/plain.frag.spv' > '$work/app.out' 2> '$work/vvl.err'
+        '$work/test_drs_heap' '$work/tri.vert.spv' '$work/plain.frag.spv' '$work/grad.frag.spv' '$work/consumer.frag.spv' > '$work/app.out' 2> '$work/vvl.err' || {
+            cat '$work/app.out' '$work/vvl.err'
+            cat '$work/layer.log' || true
+            exit 1
+        }
 "
 
 cat "$work/app.out"
@@ -52,7 +58,8 @@ for pat in \
     "drs-heap write hash=${expected_hash}" \
     "drs-heap table update .*count=1" \
     "drs-heap table\[0\] hash=${expected_hash}" \
-    "drs-heap table update .*count=0"; do
+    "drs-heap table update .*count=0" \
+    "reason=heap_unsupported"; do
     if ! grep -q "$pat" "$work/layer.log"; then
         echo "ERROR: pattern not found in layer.log: $pat"
         cat "$work/layer.log"

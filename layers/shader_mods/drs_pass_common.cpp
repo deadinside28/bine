@@ -678,7 +678,6 @@ void ResetDeviceFrameStateLocked(DeviceFrameState& ds, VkDevice device, bool pre
     ds.scene_display_w_in_frame = 0;
     ds.scene_display_h_in_frame = 0;
     ds.drs_scaled_images.clear();
-    SyncHeapTableLocked(State(), device, ds);
     ds.fullres_images.clear();
     ds.mixed_in_frame = false;
     ds.mixed_kind = kMixedNone;
@@ -1349,7 +1348,6 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd) {
         ds.prev_frame_cam_quality =
             executed ? cam_quality : static_cast<uint32_t>(BINE_CHANNEL_MISSING);
         ds.drs_scaled_images.erase(color_src.image);
-        SyncHeapTableLocked(state, device, ds);
         FramePipeline::Synthesized::SetDrsUpscaledInFrame(true, ds.upscaled_frame, device);
         const bool log_executed = executed;
         if (!ds.pre_ui_logged || ds.pre_ui_log_executed != log_executed ||
@@ -2004,7 +2002,17 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
             }
         }
         cs.fullres_known = !ds.fullres_images.empty();
-        SyncHeapTableLocked(state, device, ds);
+        if (cs.in_drs_pass) {
+            const float pass_sx =
+                (cs.pass_display_w != 0 && cs.pass_render_w != 0)
+                    ? static_cast<float>(cs.pass_render_w) / static_cast<float>(cs.pass_display_w)
+                    : 0.0f;
+            const float pass_sy =
+                (cs.pass_display_h != 0 && cs.pass_render_h != 0)
+                    ? static_cast<float>(cs.pass_render_h) / static_cast<float>(cs.pass_display_h)
+                    : 0.0f;
+            SyncHeapTableLocked(state, device, ds, pass_sx, pass_sy);
+        }
         if (TraceEnabled()) {
             uint32_t flags = 0;
             flags |= cs.in_drs_pass ? kTfDrs : 0u;
@@ -2056,19 +2064,20 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
     }
 }
 
-void SyncHeapTableLocked(const GlobalState& state, VkDevice device, const DeviceFrameState& ds) {
-    if (!DrsHeap::HeapMode(device)) {
+void SyncHeapTableLocked(const GlobalState& state, VkDevice device, const DeviceFrameState& ds,
+                         float pass_sx, float pass_sy) {
+    if (!DrsHeap::HeapMode(device) || Verdict::Vetoed(device) || DrsProfile::ForceOff() ||
+        ds.drs_scaled_images.empty()) {
         return;
     }
-    const bool active = !Verdict::Vetoed(device) && !DrsProfile::ForceOff() &&
-                        !ds.drs_scaled_images.empty();
-    uint32_t rw = 0, rh = 0, dw = 0, dh = 0;
-    float sx = 1.0f, sy = 1.0f;
-    if (active) {
+    float sx = pass_sx;
+    float sy = pass_sy;
+    if (sx <= 0.0f || sy <= 0.0f) {
+        uint32_t rw = 0, rh = 0, dw = 0, dh = 0;
         ResolveExtentsLocked(state, ds.scene_display_w_in_frame, ds.scene_display_h_in_frame, &rw,
                              &rh, &dw, &dh, &sx, &sy);
     }
-    DrsHeap::SyncTable(device, ds.drs_scaled_images, sx, sy, active);
+    DrsHeap::NoteDrsRenderTargets(device, ds.drs_scaled_images, sx, sy);
 }
 
 void EndPassCommonLocked(CommandState& cs) {
