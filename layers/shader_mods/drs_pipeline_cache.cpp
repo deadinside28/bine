@@ -1231,7 +1231,7 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
         const uint32_t synth_set = ChooseUnusedHeapSynthSet(base_maps);
         DrsSpirv::HeapRewriteResult rw = DrsSpirv::RewriteHeapTable(
             code.data(), code.size() * 4, table_bda, desc_words, synth_set, 0, &eligible,
-            scaled_viewport);
+            scaled_viewport, false, DrsHeap::UseHash64(device));
         if (!rw.modified || rw.words.empty()) {
             return false;
         }
@@ -1449,7 +1449,7 @@ VkPipeline GetOrCreateHeapComputeVariant(VkPipeline original, bool post_upscale)
             const uint32_t synth_set = ChooseUnusedHeapSynthSet(base_maps);
             DrsSpirv::HeapRewriteResult rw = DrsSpirv::RewriteHeapTable(
                 code->data(), code->size() * 4, table_bda, desc_words, synth_set, 0, &eligible,
-                true);
+                true, false, DrsHeap::UseHash64(device));
             if (rw.modified && !rw.words.empty()) {
                 DumpPatchedSpirv("heap_comp", rw.words);
                 VkShaderModuleCreateInfo module_info{};

@@ -25,11 +25,11 @@
         }                                                                                          \
     } while (0)
 
-static uint32_t Fnv1aWords(const uint32_t* words, uint32_t n) {
-    uint32_t h = 2166136261u;
+static uint64_t Fnv1aWords64(const uint32_t* words, uint32_t n) {
+    uint64_t h = 0xcbf29ce484222325ull;
     for (uint32_t i = 0; i < n; ++i) {
-        h ^= words[i];
-        h *= 16777619u;
+        h ^= static_cast<uint64_t>(words[i]);
+        h *= 0x100000001b3ull;
     }
     return h;
 }
@@ -359,8 +359,8 @@ int main(int argc, char** argv) {
     std::vector<uint32_t> desc_bytes(sampled_words, 0);
     VkHostAddressRangeEXT host_range{desc_bytes.data(), desc_bytes.size() * 4};
     VK_CHECK(pfn_write_res(dev, 1, &res_desc_info, &host_range));
-    const uint32_t expected_hash = Fnv1aWords(desc_bytes.data(), sampled_words);
-    std::printf("expected_hash=0x%08x\n", expected_hash);
+    const uint64_t expected_hash = Fnv1aWords64(desc_bytes.data(), sampled_words);
+    std::printf("expected_hash=0x%016llx\n", static_cast<unsigned long long>(expected_hash));
 
     // Create minimal resource & sampler heaps.
     auto make_heap_buf = [&](VkDeviceSize size, VkBuffer* out_buf, VkDeviceMemory* out_mem,

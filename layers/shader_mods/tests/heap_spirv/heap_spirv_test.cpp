@@ -22,10 +22,9 @@
     } while (0)
 
 struct TableEntry {
-    uint32_t hash;
+    uint64_t hash;
     float scale_x;
     float scale_y;
-    uint32_t flags;
 };
 
 struct TableBufData {
@@ -47,6 +46,15 @@ static uint32_t fnv1a_words(const uint32_t* words, uint32_t n) {
     for (uint32_t i = 0; i < n; ++i) {
         h ^= words[i];
         h *= 16777619u;
+    }
+    return h;
+}
+
+static uint64_t fnv1a_words64(const uint32_t* words, uint32_t n) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (uint32_t i = 0; i < n; ++i) {
+        h ^= static_cast<uint64_t>(words[i]);
+        h *= 0x100000001b3ull;
     }
     return h;
 }
@@ -330,6 +338,19 @@ int main(int argc, char** argv) {
         write_spv(argv[4], rwScalar.words);
     }
 
+    BineShaderMods::DrsSpirv::HeapRewriteResult rw32 =
+        BineShaderMods::DrsSpirv::RewriteHeapTable(fragSpv.data(), fragSpv.size() * 4,
+                                                   tableBuf.bda, imgDwords, 2u, 0u, &eligible,
+                                                   false /* frag_coord_is_render_space */, false,
+                                                   false /* use_hash64 */);
+    if (!rw32.modified || rw32.patched_bindings.size() != 1) {
+        fprintf(stderr, "RewriteHeapTable(32-bit fallback) failed\n");
+        return 1;
+    }
+    printf("Instruction count delta (64-bit vs 32-bit): %zu -> %zu words (%+zd words)\n",
+           rw32.words.size(), rw.words.size(),
+           static_cast<ssize_t>(rw.words.size()) - static_cast<ssize_t>(rw32.words.size()));
+
     // Create two 64x64 gradient images (R = x/64, G = y/64, B = 0, A = 1)
     const uint32_t texW = 64, texH = 64;
     ImageAlloc imgA = create_image(
@@ -422,13 +443,35 @@ int main(int argc, char** argv) {
     memcpy(reinterpret_cast<uint8_t*>(resourceHeap.mapped) + setOffsetB + bindingHeapOffset,
            descWordsB.data(), sampledImgSize);
 
-    const uint32_t hashA = fnv1a_words(descWordsA.data(), imgDwords);
-    const uint32_t hashB = fnv1a_words(descWordsB.data(), imgDwords);
-    printf("hashA=0x%08x, hashB=0x%08x\n", hashA, hashB);
+    const uint64_t hashA = fnv1a_words64(descWordsA.data(), imgDwords);
+    const uint64_t hashB = fnv1a_words64(descWordsB.data(), imgDwords);
+    const uint32_t hashA32 = fnv1a_words(descWordsA.data(), imgDwords);
 
-    // Populate TableBuf with hashA -> (0.5, 0.5)
+    // Construct a descriptor whose 32-bit FNV-1a hash collides with descWordsA,
+    // while its 64-bit FNV-1a hash differs.
+    std::vector<uint32_t> colliderWords = descWordsA;
+    if (imgDwords >= 2) {
+        const uint32_t h0 = fnv1a_words(colliderWords.data(), imgDwords - 2);
+        const uint32_t h1_orig = (h0 ^ descWordsA[imgDwords - 2]) * 16777619u;
+        colliderWords[imgDwords - 2] ^= 1u;
+        const uint32_t h1_coll = (h0 ^ colliderWords[imgDwords - 2]) * 16777619u;
+        colliderWords[imgDwords - 1] = (h1_orig ^ descWordsA[imgDwords - 1]) ^ h1_coll;
+    }
+    const uint32_t collider32 = fnv1a_words(colliderWords.data(), imgDwords);
+    const uint64_t collider64 = fnv1a_words64(colliderWords.data(), imgDwords);
+    if (collider32 != hashA32 || collider64 == hashA) {
+        fprintf(stderr, "32-bit collision construction failed: 32=(0x%08x vs 0x%08x) 64=(0x%016llx vs 0x%016llx)\n",
+                collider32, hashA32, (unsigned long long)collider64, (unsigned long long)hashA);
+        return 1;
+    }
+    printf("hashA=0x%016llx, hashB=0x%016llx, collider64=0x%016llx (32-bit=0x%08x)\n",
+           (unsigned long long)hashA, (unsigned long long)hashB,
+           (unsigned long long)collider64, hashA32);
+
+    // First verify 32-bit collision is distinguished: table has collider64 -> (0.25, 0.25).
+    // Draw A must NOT match collider64 (must sample at scale 1.0 -> ~128,128).
     tbl->count = 1;
-    tbl->entries[0] = TableEntry{hashA, 0.5f, 0.5f, 0u};
+    tbl->entries[0] = TableEntry{collider64, 0.25f, 0.25f};
 
     auto make_shader = [&](const std::vector<uint32_t>& code) {
         VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -710,6 +753,20 @@ int main(int argc, char** argv) {
         VK_CHECK(vkQueueWaitIdle(queue));
     }
 
+    uint8_t rgbaColl[4]{};
+    draw_and_readback(setOffsetA, rgbaColl);
+    printf("Draw A vs 32-bit collider (must NOT match, scale 1.0) center=(%u,%u,%u,%u) [expected ~128,128,0,255]\n",
+           rgbaColl[0], rgbaColl[1], rgbaColl[2], rgbaColl[3]);
+    if (std::abs(static_cast<int>(rgbaColl[0]) - 129) > 6 ||
+        std::abs(static_cast<int>(rgbaColl[1]) - 129) > 6) {
+        fprintf(stderr, "32-bit collision distinction FAILED\n");
+        return 1;
+    }
+
+    // Now populate TableBuf with hashA -> (0.5, 0.5) alongside collider64 -> (0.25, 0.25).
+    tbl->count = 2;
+    tbl->entries[1] = TableEntry{hashA, 0.5f, 0.5f};
+
     uint8_t rgbaA[4]{}, rgbaB[4]{};
     draw_and_readback(setOffsetA, rgbaA);
     draw_and_readback(setOffsetB, rgbaB);
@@ -813,9 +870,9 @@ int main(int argc, char** argv) {
     // N=8: hit at index 4, miss
     tbl->count = 8;
     for (uint32_t i = 0; i < 8; ++i) {
-        tbl->entries[i] = TableEntry{0xdead0000u + i, 0.5f, 0.5f, 0u};
+        tbl->entries[i] = TableEntry{0xdead000000000000ull + i, 0.5f, 0.5f};
     }
-    tbl->entries[4] = TableEntry{hashA, 0.5f, 0.5f, 0u};
+    tbl->entries[4] = TableEntry{hashA, 0.5f, 0.5f};
     const double n8Hit = run_bench(pipePatched, setOffsetA, "base N=8 hit (idx=4)");
     const double n8Miss = run_bench(pipePatched, setOffsetB, "base N=8 miss");
     const double s8Hit = run_bench(pipeScalar, setOffsetA, "scalar N=8 hit (idx=4)");
@@ -824,9 +881,9 @@ int main(int argc, char** argv) {
     // N=32: hit at index 16, miss
     tbl->count = 32;
     for (uint32_t i = 0; i < 32; ++i) {
-        tbl->entries[i] = TableEntry{0xdead0000u + i, 0.5f, 0.5f, 0u};
+        tbl->entries[i] = TableEntry{0xdead000000000000ull + i, 0.5f, 0.5f};
     }
-    tbl->entries[16] = TableEntry{hashA, 0.5f, 0.5f, 0u};
+    tbl->entries[16] = TableEntry{hashA, 0.5f, 0.5f};
     const double n32Hit = run_bench(pipePatched, setOffsetA, "base N=32 hit (idx=16)");
     const double n32Miss = run_bench(pipePatched, setOffsetB, "base N=32 miss");
     const double s32Hit = run_bench(pipeScalar, setOffsetA, "scalar N=32 hit (idx=16)");

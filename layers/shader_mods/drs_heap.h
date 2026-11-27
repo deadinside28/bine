@@ -31,6 +31,12 @@ struct TableHeader {
 };
 
 struct TableEntry {
+    uint64_t hash;
+    float scale_x;
+    float scale_y;
+};
+
+struct TableEntry32 {
     uint32_t hash;
     float scale_x;
     float scale_y;
@@ -44,6 +50,7 @@ struct TableBuffer {
 
 static_assert(sizeof(TableHeader) == 16);
 static_assert(sizeof(TableEntry) == 16);
+static_assert(sizeof(TableEntry32) == 16);
 static_assert(sizeof(TableBuffer) == 16 + kMaxTableEntries * 16);
 
 // Contract accessors (consumed by stage 2 SPIR-V rewrite).
@@ -52,9 +59,12 @@ static_assert(sizeof(TableBuffer) == 16 + kMaxTableEntries * 16);
 uint64_t TableAddress(VkDevice device, bool post_upscale = false);
 uint32_t DescriptorWords(VkDevice device, VkDescriptorType type);
 bool HeapMode(VkDevice device);
+bool UseHash64(VkDevice device);
 
-/// FNV-1a over 32-bit little-endian words of descriptor bytes.
+/// 32-bit FNV-1a over 32-bit little-endian words of descriptor bytes (fallback when shaderInt64 is absent).
 uint32_t HashDescriptorWords(const uint32_t* words, uint32_t word_count);
+/// 64-bit FNV-1a over 32-bit little-endian words of descriptor bytes.
+uint64_t HashDescriptorWords64(const uint32_t* words, uint32_t word_count);
 
 void NoteDevice(VkDevice device, VkPhysicalDevice physical, VkInstance instance,
                 PFN_vkGetInstanceProcAddr next_gipa,
@@ -63,7 +73,8 @@ void NoteDevice(VkDevice device, VkPhysicalDevice physical, VkInstance instance,
                 PFN_vkAllocateMemory allocate_memory, PFN_vkFreeMemory free_memory,
                 PFN_vkBindBufferMemory bind_buffer_memory,
                 PFN_vkMapMemory map_memory, PFN_vkUnmapMemory unmap_memory,
-                PFN_vkGetBufferDeviceAddress get_buffer_device_address);
+                PFN_vkGetBufferDeviceAddress get_buffer_device_address,
+                bool shader_int64 = true);
 
 void ForgetDevice(VkDevice device);
 
