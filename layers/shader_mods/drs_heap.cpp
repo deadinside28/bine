@@ -543,17 +543,55 @@ void NoteDrsRenderTargets(VkDevice device, const std::unordered_set<VkImage>& im
         dev->drs_targets.clear();
         dev->upscaled_sources.clear();
     }
-    bool added = false;
+    bool changed = false;
     for (VkImage img : images) {
-        if (img != VK_NULL_HANDLE && dev->drs_targets.insert(img).second) {
-            added = true;
+        if (img == VK_NULL_HANDLE) {
+            continue;
+        }
+        if (dev->drs_targets.insert(img).second) {
+            changed = true;
+        }
+        if (dev->upscaled_sources.erase(img) > 0) {
+            changed = true;
         }
     }
-    if (!dev->last_active || scale_changed || added) {
+    if (!dev->last_active || scale_changed || changed) {
         dev->last_active = true;
         dev->last_scale_x = scale_x;
         dev->last_scale_y = scale_y;
         RebuildTablesLocked(*dev, scale_x, scale_y, true);
+    }
+}
+
+void NoteNonDrsImageWrites(VkDevice device, const std::vector<VkImage>& images) {
+    if (device == VK_NULL_HANDLE || images.empty()) {
+        return;
+    }
+    DeviceHeapState* dev = nullptr;
+    {
+        GlobalHeapState& gs = State();
+        std::shared_lock guard{gs.mutex};
+        const auto it = gs.devices.find(device);
+        if (it == gs.devices.end()) {
+            return;
+        }
+        dev = it->second.get();
+    }
+    std::scoped_lock dev_guard{dev->mutex};
+    bool erased = false;
+    for (VkImage img : images) {
+        if (img == VK_NULL_HANDLE) {
+            continue;
+        }
+        if (dev->drs_targets.erase(img) > 0) {
+            erased = true;
+        }
+        if (dev->upscaled_sources.erase(img) > 0) {
+            erased = true;
+        }
+    }
+    if (erased && dev->last_active) {
+        RebuildTablesLocked(*dev, dev->last_scale_x, dev->last_scale_y, true);
     }
 }
 

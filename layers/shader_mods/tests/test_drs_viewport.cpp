@@ -4380,6 +4380,10 @@ int RunSceneTargetUnitTest() {
     check("recorded scene extent", IsFullSceneTargetExtent(1280, 720, 1920, 1080, 1280, 720,
                                                            false, false),
           true);
+    check("display-sized target rejected when scene differs from display",
+          IsFullSceneTargetExtent(2560, 1080, 2560, 1080, 1920, 1080, false, false), false);
+    check("display-sized target with depth rejected when scene differs from display",
+          IsFullSceneTargetExtent(2560, 1080, 2560, 1080, 1920, 1080, true, false), false);
     // Post-FX pass at an unrecorded scene extent must not bootstrap the scene size.
     check("unrecorded postfx 1280x720",
           IsFullSceneTargetExtent(1280, 720, 1920, 1080, 0, 0, true, false), false);
