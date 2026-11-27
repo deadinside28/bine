@@ -31,6 +31,27 @@ bool IsSdrDisplayFormat(VkFormat format) {
     }
 }
 
+bool AllColorTargetsSdr(const std::vector<Frames::FrameImage>& color_targets) {
+    if (color_targets.empty()) {
+        return false;
+    }
+    for (const Frames::FrameImage& col : color_targets) {
+        if (!IsSdrDisplayFormat(col.format)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool UiLayersNativeEnabled() {
+    static const bool enabled = [] {
+        const char* value =
+            ImplicitProfile::Lookup("BINE_DRS_UI_LAYERS_NATIVE", "drs_ui_layers_native");
+        return value == nullptr || value[0] == '\0' || std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
+}
+
 bool SupportsStorageAugment(VkFormat format) {
     return format == VK_FORMAT_R16G16B16A16_SFLOAT || format == VK_FORMAT_R8G8B8A8_UNORM ||
            format == VK_FORMAT_R32G32B32A32_SFLOAT;
@@ -1717,6 +1738,12 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
         const bool offscreen_clear_sdr_non_consumer =
             !inputs.swapchain_hit && !inputs.color_load_preserve && inputs.color_is_sdr &&
             !inputs.has_depth && !inputs.color_is_hdr && !may_sample_last_drs_color;
+        // In heap mode, offscreen 8-bit SDR passes without depth are UI/HUD layers rather than
+        // 3D scene passes and must stay at full resolution.
+        const bool ui_layers_native_pass =
+            !inputs.swapchain_hit && !inputs.has_depth &&
+            AllColorTargetsSdr(inputs.color_targets) && DrsHeap::HeapMode(device) &&
+            UiLayersNativeEnabled();
 
         const bool pass_blocks_ui_boundary =
             !inputs.swapchain_hit &&
@@ -1865,8 +1892,8 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                 }
             }
         } else if (!already_upscaled && !is_ui_boundary && !offscreen_clear_sdr_non_consumer &&
-                   is_full_scene_color && targets_eligible && !block_drs_mixed &&
-                   !Verdict::Vetoed(device)) {
+                   !ui_layers_native_pass && is_full_scene_color && targets_eligible &&
+                   !block_drs_mixed && !Verdict::Vetoed(device)) {
             cs.in_drs_pass = true;
             cs.pass_is_3d_scene = inputs.has_depth;
             ++ds.drs_passes_in_frame;
@@ -1987,7 +2014,8 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
             const bool would_drs =
                 !Verdict::Vetoed(device) &&
                 ((is_full_scene_depth && depth_prepass_eligible) ||
-                 (!offscreen_clear_sdr_non_consumer && is_full_scene_color && targets_eligible));
+                 (!offscreen_clear_sdr_non_consumer && !ui_layers_native_pass &&
+                  is_full_scene_color && targets_eligible));
             if (attach_fullres && would_drs) {
                 NoteMixedLocked(cs, &ds, cmd, kMixedAttach, target_w, target_h, pass_fmt);
             }
@@ -2083,6 +2111,7 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
             flags |= inputs.rp_is_ui ? kTfRpUi : 0u;
             flags |= offscreen_clear_sdr_non_consumer ? kTfOffscreenSdr : 0u;
             flags |= may_sample_last_drs_color ? kTfMaySampleLastDrs : 0u;
+            flags |= ui_layers_native_pass ? kTfUiNative : 0u;
             TraceEvent(kTracePass, cmd, cs.recorded_frame, ds.current_frame, target_w, target_h,
                        pass_fmt, flags, ds.drs_passes_in_frame,
                        !inputs.color_targets.empty() ? inputs.color_targets[0].image
