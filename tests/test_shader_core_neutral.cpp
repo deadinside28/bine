@@ -1033,16 +1033,18 @@ void TestShaderCAbiTypesFlagsAndMinimalExample() {
                                                          BINE_SHADER_TYPE_F32, 0u, &r0, 1u, 0u, 0u, 0u);
             const uint32_t v_cos = ctx->api->ir_add_inst(ctx->ir, 0u, BINE_IR_OP_FCOS,
                                                          BINE_SHADER_TYPE_F32, 0u, &v_sin, 1u, 0u, 0u, 4u);
-            const uint32_t v_data = ctx->api->ir_add_inst(ctx->ir, 0u, BINE_IR_OP_F2U,
-                                                          BINE_SHADER_TYPE_B32, 0u, &v_cos, 1u, 0u, 0u, 6u);
+            const uint32_t v_data = ctx->api->ir_add_value(ctx->ir, BINE_SHADER_TYPE_U32, 0u,
+                                                           BINE_IR_VALUE_ENTRY, 0u, 1u);
             const uint32_t v_addr = ctx->api->ir_add_value(ctx->ir, BINE_SHADER_TYPE_B32, 0u,
-                                                           BINE_IR_VALUE_CONST_U32, 0u, 0u);
+                                                           BINE_IR_VALUE_CONST, 0u, 0u);
+            (void)v_cos;
 
             BineShaderMemInfo mem{};
             mem.kind = BINE_IR_MEM_BUFFER_ATOMIC;
-            mem.space = BINE_IR_MEM_SPACE_BUFFER;
+            mem.space = BINE_IR_MEM_SPACE_GLOBAL;
             mem.access = BINE_IR_MEM_ACCESS_ATOMIC;
             mem.atomic_op = BINE_SHADER_ATOMIC_ADD;
+            mem.return_old = 1u;
             mem.words = 1u;
             mem.data_words = 1u;
             mem.size = 4u;
@@ -1053,7 +1055,7 @@ void TestShaderCAbiTypesFlagsAndMinimalExample() {
             mem.index_arg = BINE_SHADER_NO_ARG;
             mem.offset_arg = BINE_SHADER_NO_ARG;
             mem.soffset_arg = BINE_SHADER_NO_ARG;
-            mem.resource_arg = BINE_SHADER_NO_ARG;
+            mem.resource_arg = 1u;
             mem.sampler_arg = BINE_SHADER_NO_ARG;
             mem.group = BINE_SHADER_NO_BLOCK;
             mem.flags = BINE_IR_MEM_OFFEN;
