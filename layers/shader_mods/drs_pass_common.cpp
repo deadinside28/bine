@@ -856,7 +856,8 @@ void LogAllBindingsFallbackOnce(VkCommandBuffer cmd, size_t sampled_count, size_
     }
 }
 
-void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth) {
+void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
+                                       const Frames::FrameImage* split_color) {
     Frames::FrameImage color_src;
     Frames::FrameImage depth_src;
     VkImageLayout color_old_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -908,6 +909,12 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth) 
         }
         depth_src =
             cs.last_drs_depth.image != VK_NULL_HANDLE ? cs.last_drs_depth : ds.last_drs_depth;
+        // A pass split at its first UI draw upscales its own target: the UI is about to be drawn
+        // into it, and "the last scene colour" may be another (e.g. cleared, unused) DRS image.
+        if (split_color != nullptr && split_color->image != VK_NULL_HANDLE &&
+            split_color->view != VK_NULL_HANDLE) {
+            color_src = *split_color;
+        }
         // Part of this frame's scene is full-resolution: the render-size corner the upscaler
         // would crop is not the whole scene, so the upscaled frame would show a zoomed corner.
         if (!already_upscaled && had_drs_scene && (cs.mixed_res || ds.mixed_in_frame)) {
@@ -1536,6 +1543,8 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
 
         uint32_t target_w = render_area->extent.width;
         uint32_t target_h = render_area->extent.height;
+        cs.current_pass_color0 =
+            inputs.color_targets.empty() ? Frames::FrameImage{} : inputs.color_targets[0];
         if (!inputs.color_targets.empty() && inputs.color_targets[0].width != 0 &&
             inputs.color_targets[0].height != 0) {
             target_w = inputs.color_targets[0].width;

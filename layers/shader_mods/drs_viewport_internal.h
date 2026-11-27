@@ -301,6 +301,9 @@ struct CommandState {
     uint32_t best_scene_uniforms_draws = 0;
     bool best_scene_uniforms_mrt = false;
     std::vector<VkImage> current_pass_attachments;
+    /// Colour attachment 0 of the current pass (set on entry): the in-place upscale source when
+    /// the pass is split at its first UI draw.
+    Frames::FrameImage current_pass_color0;
     bool in_dynamic_rendering = false;
     bool rendering_is_khr = false;
     bool has_saved_rendering_info = false;
@@ -623,7 +626,8 @@ void LogPreUiMrtSkipOnce();
 void LogAllBindingsFallbackOnce(VkCommandBuffer cmd, size_t sampled_count, size_t drs_images_count,
                                 size_t mask_count, uint32_t stage_count, size_t lib_count,
                                 bool has_frag_stage, bool is_dispatch = false);
-void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth = false);
+void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth = false,
+                                       const Frames::FrameImage* split_color = nullptr);
 void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                           const PassEntryInputs& inputs);
 void EndPassCommonLocked(VkCommandBuffer cmd, CommandState& cs);
