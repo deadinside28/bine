@@ -103,6 +103,8 @@ void FormatFlags(uint32_t flags, char* out, size_t size) {
         {kTfFullSceneColor, "fsc"}, {kTfTargetsEligible, "elig"}, {kTfFullSceneDepth, "fsd"},
         {kTfAttachFullres, "att_full"}, {kTfLoadPreserve, "load"}, {kTfMixed, "MIXED"},
         {kTfTouchesDrs, "drs_img"}, {kTfOtherFrame, "other_frame"},
+        {kTfPipeUi, "pipe_ui"}, {kTfRpUi, "rp_ui"},
+        {kTfOffscreenSdr, "off_sdr"}, {kTfMaySampleLastDrs, "may_drs"},
     };
     size_t pos = 0;
     out[0] = '\0';

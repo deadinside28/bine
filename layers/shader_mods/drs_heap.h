@@ -45,7 +45,9 @@ static_assert(sizeof(TableEntry) == 16);
 static_assert(sizeof(TableBuffer) == 16 + kMaxTableEntries * 16);
 
 // Contract accessors (consumed by stage 2 SPIR-V rewrite).
-uint64_t TableAddress(VkDevice device);
+// post_upscale=false returns the PRE table (all DRS render targets);
+// post_upscale=true returns the POST table (PRE minus pre-UI upscale sources).
+uint64_t TableAddress(VkDevice device, bool post_upscale = false);
 uint32_t DescriptorWords(VkDevice device, VkDescriptorType type);
 bool HeapMode(VkDevice device);
 
@@ -71,5 +73,9 @@ void ForgetImage(VkDevice device, VkImage image);
 
 void NoteDrsRenderTargets(VkDevice device, const std::unordered_set<VkImage>& images,
                           float scale_x, float scale_y);
+
+/// Records an image that TryRunSynthesizedUpscalerBeforeUi upscaled in place so the POST table
+/// excludes it while keeping other DRS images scaled for the rest of the frame.
+void NoteUpscaledSource(VkDevice device, VkImage image);
 
 } // namespace BineShaderMods::DrsHeap

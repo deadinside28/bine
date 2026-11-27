@@ -1348,6 +1348,7 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd) {
         ds.prev_frame_cam_quality =
             executed ? cam_quality : static_cast<uint32_t>(BINE_CHANNEL_MISSING);
         ds.drs_scaled_images.erase(color_src.image);
+        DrsHeap::NoteUpscaledSource(device, color_src.image);
         FramePipeline::Synthesized::SetDrsUpscaledInFrame(true, ds.upscaled_frame, device);
         const bool log_executed = executed;
         if (!ds.pre_ui_logged || ds.pre_ui_log_executed != log_executed ||
@@ -2031,6 +2032,10 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
             flags |= inputs.color_load_preserve ? kTfLoadPreserve : 0u;
             flags |= cs.mixed_res ? kTfMixed : 0u;
             flags |= cs.recorded_frame != ds.current_frame ? kTfOtherFrame : 0u;
+            flags |= pass_pipe_is_ui ? kTfPipeUi : 0u;
+            flags |= inputs.rp_is_ui ? kTfRpUi : 0u;
+            flags |= offscreen_clear_sdr_non_consumer ? kTfOffscreenSdr : 0u;
+            flags |= may_sample_last_drs_color ? kTfMaySampleLastDrs : 0u;
             TraceEvent(kTracePass, cmd, cs.recorded_frame, ds.current_frame, target_w, target_h,
                        pass_fmt, flags, ds.drs_passes_in_frame,
                        !inputs.color_targets.empty() ? inputs.color_targets[0].image

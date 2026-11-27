@@ -55,8 +55,10 @@ struct DeviceHeapState {
     VkDevice device = VK_NULL_HANDLE;
     VkBuffer table_buffer = VK_NULL_HANDLE;
     VkDeviceMemory table_memory = VK_NULL_HANDLE;
+    // Single buffer holding [0] = PRE table and [1] = POST table (PRE minus upscaled_sources).
     TableBuffer* mapped = nullptr;
     uint64_t table_address = 0;
+    uint64_t post_table_address = 0;
     uint32_t sampled_image_words = 0;
     uint32_t storage_image_words = 0;
     uint32_t input_attachment_words = 0;
@@ -69,9 +71,10 @@ struct DeviceHeapState {
     std::unordered_map<uint32_t, VkImage> hash_to_image;
     std::unordered_map<VkImage, std::vector<uint32_t>> image_to_hashes;
 
-    // Stable device-level set of DRS render targets; entries are removed only on ForgetImage
-    // or when the pass scale changes.
+    // Stable device-level sets of DRS render targets and pre-UI upscale sources; entries are
+    // removed only on ForgetImage or when the pass scale changes.
     std::unordered_set<VkImage> drs_targets;
+    std::unordered_set<VkImage> upscaled_sources;
     float last_scale_x = 1.0f;
     float last_scale_y = 1.0f;
     bool last_active = false;
@@ -101,14 +104,19 @@ uint32_t DescriptorWordsLocked(const DeviceHeapState& dev, VkDescriptorType type
     }
 }
 
-void RebuildTableLocked(DeviceHeapState& dev, const std::unordered_set<VkImage>& drs_images,
-                        float scale_x, float scale_y, bool active) {
-    if (dev.mapped == nullptr) {
+void WriteSingleTableLocked(DeviceHeapState& dev, TableBuffer* dst,
+                            const std::unordered_set<VkImage>& drs_images,
+                            const std::unordered_set<VkImage>* exclude_images, float scale_x,
+                            float scale_y, bool active, uint32_t gen, const char* tag) {
+    if (dst == nullptr) {
         return;
     }
     uint32_t count = 0;
     if (active && (scale_x < 1.0f || scale_y < 1.0f)) {
         for (VkImage img : drs_images) {
+            if (exclude_images != nullptr && exclude_images->count(img) != 0) {
+                continue;
+            }
             const auto it = dev.image_to_hashes.find(img);
             if (it == dev.image_to_hashes.end()) {
                 continue;
@@ -119,7 +127,7 @@ void RebuildTableLocked(DeviceHeapState& dev, const std::unordered_set<VkImage>&
                 }
                 bool duplicate = false;
                 for (uint32_t j = 0; j < count; ++j) {
-                    if (dev.mapped->entries[j].hash == h) {
+                    if (dst->entries[j].hash == h) {
                         duplicate = true;
                         break;
                     }
@@ -127,28 +135,39 @@ void RebuildTableLocked(DeviceHeapState& dev, const std::unordered_set<VkImage>&
                 if (duplicate) {
                     continue;
                 }
-                dev.mapped->entries[count++] = TableEntry{h, scale_x, scale_y, 0u};
+                dst->entries[count++] = TableEntry{h, scale_x, scale_y, 0u};
             }
             if (count >= kMaxTableEntries) {
                 break;
             }
         }
     }
-    dev.mapped->header.count = count;
-    dev.mapped->header.pad0 = 0;
-    dev.mapped->header.pad1 = 0;
+    dst->header.count = count;
+    dst->header.pad0 = 0;
+    dst->header.pad1 = 0;
     std::atomic_thread_fence(std::memory_order_release);
-    dev.mapped->header.generation = ++dev.generation;
+    dst->header.generation = gen;
 
     if (HeapLogEnabled()) {
-        Log("bine-shader-mods: drs-heap table update dev=%p count=%u gen=%u scale=(%.4f,%.4f)\n",
-            static_cast<void*>(dev.device), count, dev.generation,
-            static_cast<double>(scale_x), static_cast<double>(scale_y));
+        Log("bine-shader-mods: drs-heap %s table update dev=%p count=%u gen=%u scale=(%.4f,%.4f)\n",
+            tag, static_cast<void*>(dev.device), count, gen, static_cast<double>(scale_x),
+            static_cast<double>(scale_y));
         for (uint32_t i = 0; i < count; ++i) {
-            Log("bine-shader-mods: drs-heap table[%u] hash=0x%08x\n", i,
-                dev.mapped->entries[i].hash);
+            Log("bine-shader-mods: drs-heap %s table[%u] hash=0x%08x\n", tag, i,
+                dst->entries[i].hash);
         }
     }
+}
+
+void RebuildTablesLocked(DeviceHeapState& dev, float scale_x, float scale_y, bool active) {
+    if (dev.mapped == nullptr) {
+        return;
+    }
+    const uint32_t gen = ++dev.generation;
+    WriteSingleTableLocked(dev, &dev.mapped[0], dev.drs_targets, nullptr, scale_x, scale_y, active,
+                           gen, "pre");
+    WriteSingleTableLocked(dev, &dev.mapped[1], dev.drs_targets, &dev.upscaled_sources, scale_x,
+                           scale_y, active, gen, "post");
 }
 
 } // namespace
@@ -162,14 +181,17 @@ uint32_t HashDescriptorWords(const uint32_t* words, uint32_t word_count) {
     return h;
 }
 
-uint64_t TableAddress(VkDevice device) {
+uint64_t TableAddress(VkDevice device, bool post_upscale) {
     if (device == VK_NULL_HANDLE) {
         return 0;
     }
     GlobalHeapState& gs = State();
     std::shared_lock guard{gs.mutex};
     const auto it = gs.devices.find(device);
-    return it != gs.devices.end() ? it->second->table_address : 0;
+    if (it == gs.devices.end()) {
+        return 0;
+    }
+    return post_upscale ? it->second->post_table_address : it->second->table_address;
 }
 
 uint32_t DescriptorWords(VkDevice device, VkDescriptorType type) {
@@ -231,7 +253,7 @@ void NoteDevice(VkDevice device, VkPhysicalDevice physical, VkInstance instance,
 
     VkBufferCreateInfo bci{};
     bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bci.size = sizeof(TableBuffer);
+    bci.size = sizeof(TableBuffer) * 2;
     bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     if (create_buffer(device, &bci, nullptr, &state->table_buffer) != VK_SUCCESS) {
@@ -273,7 +295,8 @@ void NoteDevice(VkDevice device, VkPhysicalDevice physical, VkInstance instance,
     }
 
     void* mapped = nullptr;
-    if (map_memory(device, state->table_memory, 0, sizeof(TableBuffer), 0, &mapped) != VK_SUCCESS ||
+    if (map_memory(device, state->table_memory, 0, sizeof(TableBuffer) * 2, 0, &mapped) !=
+            VK_SUCCESS ||
         mapped == nullptr) {
         Log("bine-shader-mods: drs-heap: vkMapMemory failed\n");
         if (destroy_buffer != nullptr) {
@@ -285,18 +308,21 @@ void NoteDevice(VkDevice device, VkPhysicalDevice physical, VkInstance instance,
         return;
     }
     state->mapped = static_cast<TableBuffer*>(mapped);
-    std::memset(state->mapped, 0, sizeof(TableBuffer));
+    std::memset(state->mapped, 0, sizeof(TableBuffer) * 2);
 
     VkBufferDeviceAddressInfo bdai{};
     bdai.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
     bdai.buffer = state->table_buffer;
     state->table_address = get_buffer_device_address(device, &bdai);
+    state->post_table_address =
+        state->table_address != 0 ? state->table_address + sizeof(TableBuffer) : 0;
 
     if (HeapLogEnabled()) {
         Log("bine-shader-mods: drs-heap: device=%p enabled (sampled_words=%u storage_words=%u "
-            "table_bda=0x%llx)\n",
+            "pre_bda=0x%llx post_bda=0x%llx)\n",
             static_cast<void*>(device), state->sampled_image_words, state->storage_image_words,
-            static_cast<unsigned long long>(state->table_address));
+            static_cast<unsigned long long>(state->table_address),
+            static_cast<unsigned long long>(state->post_table_address));
     }
 
     GlobalHeapState& gs = State();
@@ -399,8 +425,7 @@ void NoteWrittenResourceDescriptors(VkDevice device, uint32_t resource_count,
         }
     }
     if (table_dirty) {
-        RebuildTableLocked(*dev, dev->drs_targets, dev->last_scale_x, dev->last_scale_y,
-                           dev->last_active);
+        RebuildTablesLocked(*dev, dev->last_scale_x, dev->last_scale_y, dev->last_active);
     }
 }
 
@@ -429,9 +454,10 @@ void ForgetImage(VkDevice device, VkImage image) {
         }
         dev->image_to_hashes.erase(it);
     }
-    if (dev->drs_targets.erase(image) > 0 && dev->last_active) {
-        RebuildTableLocked(*dev, dev->drs_targets, dev->last_scale_x, dev->last_scale_y,
-                           dev->last_active);
+    const bool erased_drs = dev->drs_targets.erase(image) > 0;
+    const bool erased_ups = dev->upscaled_sources.erase(image) > 0;
+    if ((erased_drs || erased_ups) && dev->last_active) {
+        RebuildTablesLocked(*dev, dev->last_scale_x, dev->last_scale_y, dev->last_active);
     }
 }
 
@@ -455,6 +481,7 @@ void NoteDrsRenderTargets(VkDevice device, const std::unordered_set<VkImage>& im
         dev->last_active && (dev->last_scale_x != scale_x || dev->last_scale_y != scale_y);
     if (scale_changed) {
         dev->drs_targets.clear();
+        dev->upscaled_sources.clear();
     }
     bool added = false;
     for (VkImage img : images) {
@@ -466,7 +493,27 @@ void NoteDrsRenderTargets(VkDevice device, const std::unordered_set<VkImage>& im
         dev->last_active = true;
         dev->last_scale_x = scale_x;
         dev->last_scale_y = scale_y;
-        RebuildTableLocked(*dev, dev->drs_targets, scale_x, scale_y, true);
+        RebuildTablesLocked(*dev, scale_x, scale_y, true);
+    }
+}
+
+void NoteUpscaledSource(VkDevice device, VkImage image) {
+    if (device == VK_NULL_HANDLE || image == VK_NULL_HANDLE) {
+        return;
+    }
+    DeviceHeapState* dev = nullptr;
+    {
+        GlobalHeapState& gs = State();
+        std::shared_lock guard{gs.mutex};
+        const auto it = gs.devices.find(device);
+        if (it == gs.devices.end()) {
+            return;
+        }
+        dev = it->second.get();
+    }
+    std::scoped_lock dev_guard{dev->mutex};
+    if (dev->upscaled_sources.insert(image).second && dev->last_active) {
+        RebuildTablesLocked(*dev, dev->last_scale_x, dev->last_scale_y, true);
     }
 }
 

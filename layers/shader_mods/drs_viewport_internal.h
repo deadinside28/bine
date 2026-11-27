@@ -141,8 +141,10 @@ struct GraphicsPipelineRecord {
     std::unordered_map<DrsBindingMask, VkPipeline, DrsBindingMaskHash> unscaled_variants;
     VkPipeline heap_scaled_variant = VK_NULL_HANDLE;
     VkPipeline heap_unscaled_variant = VK_NULL_HANDLE;
+    VkPipeline heap_post_variant = VK_NULL_HANDLE;
     bool heap_scaled_attempted = false;
     bool heap_unscaled_attempted = false;
+    bool heap_post_attempted = false;
     bool is_descriptor_heap = false;
     std::vector<VkShaderModule> drs_modules;
     std::vector<VkPipeline> libraries;
@@ -182,7 +184,9 @@ struct ComputePipelineRecord {
     float scale_y = 1.0f;
     std::unordered_map<DrsBindingMask, VkPipeline, DrsBindingMaskHash> variants;
     VkPipeline heap_variant = VK_NULL_HANDLE;
+    VkPipeline heap_post_variant = VK_NULL_HANDLE;
     bool heap_variant_attempted = false;
+    bool heap_post_attempted = false;
     bool is_descriptor_heap = false;
     std::vector<VkShaderModule> drs_modules;
     uint32_t local_size[3] = {0, 0, 0};
@@ -537,8 +541,9 @@ VkPipeline GetOrCreateMaskedGraphicsVariant(VkPipeline original, const DrsBindin
                                             float pass_scale_y = 0.0f);
 VkPipeline GetOrCreateMaskedComputeVariant(VkPipeline original, const DrsBindingMask& mask);
 VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewport,
-                                          float pass_scale_x = 0.0f, float pass_scale_y = 0.0f);
-VkPipeline GetOrCreateHeapComputeVariant(VkPipeline original);
+                                          bool post_upscale, float pass_scale_x = 0.0f,
+                                          float pass_scale_y = 0.0f);
+VkPipeline GetOrCreateHeapComputeVariant(VkPipeline original, bool post_upscale = false);
 std::vector<uint64_t> FindEligibleHeapImageBindings(
     const std::vector<VkDescriptorSetAndBindingMappingEXT>& mappings);
 uint32_t ChooseUnusedHeapSynthSet(
@@ -632,6 +637,10 @@ enum TraceFlags : uint32_t {
     kTfMixed = 1u << 14,
     kTfTouchesDrs = 1u << 15,
     kTfOtherFrame = 1u << 16,
+    kTfPipeUi = 1u << 17,
+    kTfRpUi = 1u << 18,
+    kTfOffscreenSdr = 1u << 19,
+    kTfMaySampleLastDrs = 1u << 20,
 };
 bool TraceEnabled();
 void TraceEvent(uint16_t kind, VkCommandBuffer cmd, uint64_t rec_frame, uint64_t cur_frame,
