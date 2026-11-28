@@ -32,6 +32,7 @@ struct PluginState {
     bool loaded = false;
     void* library = nullptr;
     const BineFramePluginVtable* vtable = nullptr;
+    const char* (*active_path_fn)(void*) = nullptr;
     const bine_frame_plugin_v1_t* legacy_plugin = nullptr;
     BineFramePluginCaps caps{};
     BineFrameHostInfo host{};
@@ -138,6 +139,8 @@ bool LoadLibrary(PluginState* state, const char* path) {
         }
         state->name = state->vtable->name != nullptr ? state->vtable->name : "unnamed";
         state->library_path = path;
+        state->active_path_fn = reinterpret_cast<const char* (*)(void*)>(
+            reinterpret_cast<void (*)()>(dlsym(state->library, "BineUpscalerActivePath")));
         return true;
     }
 
@@ -190,6 +193,8 @@ void UnloadLocked(PluginState* state) {
     state->loaded = false;
     state->library = nullptr;
     state->vtable = nullptr;
+    state->active_path_fn = nullptr;
+    Overlay::NoteActiveUpscalerPath(nullptr);
     state->legacy_plugin = nullptr;
     state->user_ctx = nullptr;
     state->device = VK_NULL_HANDLE;
@@ -355,20 +360,6 @@ BineFrameEvalStatus DispatchVtable(const PluginState& state, VkCommandBuffer com
         desc.inputs.flags = contract.flags;
         desc.inputs.jitter_quality = contract.jitter_quality;
         desc.inputs.camera_quality = contract.camera_quality;
-        {
-            // Debug 6/7: feed the upscaler a sign-flipped jitter (6: x and y, 7: y only) to check
-            // the jitter convention live; the shader itself runs in normal mode then.
-            const uint32_t dbg = DrsProfile::UpscalerDebug();
-            if (dbg == 6u || dbg == 7u) {
-                if (dbg == 6u) {
-                    desc.inputs.jitter_x = -desc.inputs.jitter_x;
-                    desc.inputs.prev_jitter_x = -desc.inputs.prev_jitter_x;
-                }
-                desc.inputs.jitter_y = -desc.inputs.jitter_y;
-                desc.inputs.prev_jitter_y = -desc.inputs.prev_jitter_y;
-            }
-            desc.inputs.reserved = dbg <= 5u ? dbg : 0u;
-        }
         std::memcpy(desc.inputs.camera_view, contract.camera_view, sizeof(desc.inputs.camera_view));
         std::memcpy(desc.inputs.camera_proj, contract.camera_proj, sizeof(desc.inputs.camera_proj));
         std::memcpy(desc.inputs.inv_view_proj, contract.inv_view_proj,
@@ -643,6 +634,10 @@ HostResult Evaluate(const Frames::FrameDeviceInfo& device, VkCommandBuffer comma
         state.vtable != nullptr
             ? DispatchVtable(state, command_buffer, contract)
             : state.legacy_plugin->evaluate(state.user_ctx, command_buffer, &contract);
+    if (state.vtable != nullptr && state.active_path_fn != nullptr &&
+        (contract.active_role & (BINE_FRAME_ROLE_UPSCALER | BINE_FRAME_ROLE_TAA)) != 0u) {
+        Overlay::NoteActiveUpscalerPath(state.active_path_fn(state.user_ctx));
+    }
     switch (status) {
     case BINE_FRAME_EVAL_EXECUTED:
         if (std::strcmp(Mode(), "observe") == 0) {

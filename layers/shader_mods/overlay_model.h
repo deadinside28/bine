@@ -106,9 +106,11 @@ const char* ScaleModeName(ScaleMode mode);
 /// profile's `plugin=` (off, or no bundled upscaler next to the layer). The returned pointer is
 /// stable for the process lifetime.
 const char* RuntimePluginPath();
-/// Backend override for libbine_upscaler's host struct: "" forces the built-in temporal path,
-/// a path selects the external backend, null leaves the profile/environment value alone.
+/// Backend override for libbine_upscaler's host struct: "none" forces the built-in spatial path,
+/// a path or "fsr3" selects the external backend, null leaves the profile/environment value alone.
 const char* HostBackendPath();
+void NoteActiveUpscalerPath(const char* path);
+const char* ActiveUpscalerPath();
 bool SuppressFramePlugin();    ///< the configured plugin is an upscaler and the menu says off
 /// Whether the menu's upscaler value came from overlay_upscaler= or a user action. When it did
 /// not, "off" only means "no frame plugin": a profile's scale_mode still drives the layer.

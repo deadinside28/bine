@@ -12,7 +12,7 @@
 //   3. GPU timestamp benchmarks + CPU init/resize cost at:
 //      - 960x540 -> 1920x1080
 //      - 640x400 -> 1280x800 (Deck-like)
-//   4. Fallback to built-in TAAU when upscaler_backend points to a missing library.
+//   4. Fallback to built-in spatial when upscaler_backend points to a missing library.
 
 #define BINE_FRAME_PLUGIN_INCLUDE_VULKAN
 #include "bine/frame_plugin.h"
@@ -887,7 +887,7 @@ int main(int argc, char** argv) {
         plugin->shutdown(ctx);
     }
 
-    // 4. Fallback test: missing backend library falls back to built-in TAAU.
+    // 4. Fallback test: missing backend library falls back to built-in spatial.
     {
         void* ctx = nullptr;
         if (!init_plugin("/nonexistent/libbine_missing.so", &ctx)) return 1;
@@ -933,7 +933,7 @@ int main(int argc, char** argv) {
         DestroyImage(device, &output);
         plugin->shutdown(ctx);
         if (status != BINE_FRAME_EVAL_EXECUTED) {
-            std::fprintf(stderr, "FAIL: fallback to built-in TAAU failed (%d)\n", static_cast<int>(status));
+            std::fprintf(stderr, "FAIL: fallback to built-in spatial failed (%d)\n", static_cast<int>(status));
             return 1;
         }
         std::printf("fsr3 fallback on missing backend: OK\n");

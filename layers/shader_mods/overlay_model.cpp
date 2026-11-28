@@ -51,8 +51,8 @@ struct MenuState {
     std::string key = "Insert";
     std::string plugin_profile;  // plugin= from the profile (never replaced unless explicit)
     std::string plugin_builtin; // bundled libbine_upscaler.so (or the profile's upscaler plugin)
-    std::string backend;        // upscaler_backend= from the profile
-    std::string empty_backend;  // "" forces the plugin's built-in temporal path
+    std::string backend;        // upscaler_backend= from the profile (default: fsr3 if present)
+    std::string empty_backend = "none"; // forces the plugin's built-in spatial path
     std::string ctl_path;
     std::string status_path;
     std::string status_text;
@@ -206,10 +206,11 @@ UpscalerMode UpscalerFromName(const char* name) {
         return UpscalerMode::kOff;
     }
     if (EqualsNoCase(name, "builtin") || EqualsNoCase(name, "bine") ||
-        EqualsNoCase(name, "temporal")) {
+        EqualsNoCase(name, "spatial") || EqualsNoCase(name, "temporal")) {
         return UpscalerMode::kBuiltin;
     }
-    if (EqualsNoCase(name, "external") || EqualsNoCase(name, "backend")) {
+    if (EqualsNoCase(name, "external") || EqualsNoCase(name, "backend") ||
+        EqualsNoCase(name, "fsr3") || EqualsNoCase(name, "fsr")) {
         return UpscalerMode::kExternal;
     }
     return static_cast<UpscalerMode>(-1);
@@ -237,6 +238,17 @@ std::string SiblingUpscalerPath() {
     }
     const std::string directory = DirName(info.dli_fname);
     const std::string candidate = directory + "/libbine_upscaler.so";
+    return access(candidate.c_str(), R_OK) == 0 ? candidate : std::string{};
+}
+
+std::string SiblingFsr3BackendPath() {
+    Dl_info info{};
+    if (dladdr(reinterpret_cast<void*>(&SiblingFsr3BackendPath), &info) == 0 ||
+        info.dli_fname == nullptr) {
+        return {};
+    }
+    const std::string directory = DirName(info.dli_fname);
+    const std::string candidate = directory + "/libbine_upscaler_fsr3.so";
     return access(candidate.c_str(), R_OK) == 0 ? candidate : std::string{};
 }
 
@@ -359,8 +371,14 @@ void InitializeLocked() {
     }
 
     const char* backend = ProfileOrEnv("BINE_UPSCALER_BACKEND", "upscaler_backend");
-    if (backend != nullptr && backend[0] != '\0') {
+    const bool backend_forced_none =
+        backend != nullptr &&
+        (backend[0] == '\0' || EqualsNoCase(backend, "none") ||
+         EqualsNoCase(backend, "off") || EqualsNoCase(backend, "spatial"));
+    if (backend != nullptr && !backend_forced_none) {
         g.backend = backend;
+    } else if (backend == nullptr && !SiblingFsr3BackendPath().empty()) {
+        g.backend = "fsr3";
     }
     const char* plugin = ProfileOrEnv("BINE_FRAME_PIPELINE_PLUGIN", "plugin");
     const std::string configured_plugin = plugin != nullptr ? plugin : std::string{};
@@ -390,7 +408,11 @@ void InitializeLocked() {
         g.upscaler = parsed_upscaler;
         g.explicit_upscaler = true;
     } else if (g.configured_upscaler) {
-        g.upscaler = g.external_available ? UpscalerMode::kExternal : UpscalerMode::kBuiltin;
+        if (backend_forced_none) {
+            g.upscaler = UpscalerMode::kBuiltin;
+        } else {
+            g.upscaler = g.external_available ? UpscalerMode::kExternal : UpscalerMode::kBuiltin;
+        }
     } else {
         g.upscaler = UpscalerMode::kOff;
     }
@@ -1097,9 +1119,12 @@ MenuSnapshot Snapshot() {
 
     const char* upscaler_value = "off";
     if (g.upscaler == UpscalerMode::kBuiltin) {
-        upscaler_value = "bine temporal";
+        upscaler_value = "spatial";
     } else if (g.upscaler == UpscalerMode::kExternal) {
-        upscaler_value = "external backend";
+        upscaler_value = (EqualsNoCase(g.backend.c_str(), "fsr3") ||
+                          ContainsNoCase(g.backend, "fsr3"))
+                             ? "FSR 3.1"
+                             : "external backend";
     }
     set_item(0, "Upscaler", upscaler_value, true, false);
     set_item(1, "Scale mode", std::string{ScaleModeName(g.scale_mode)} + " (after restart)",
@@ -1162,6 +1187,30 @@ const char* RuntimePluginPath() {
 const char* HostBackendPath() {
     Initialize();
     return g_backend_atomic.load(std::memory_order_acquire);
+}
+
+namespace {
+std::mutex g_active_path_mutex;
+char g_active_path[96]{};
+} // namespace
+
+void NoteActiveUpscalerPath(const char* path) {
+    std::scoped_lock guard{g_active_path_mutex};
+    if (path == nullptr || path[0] == '\0') {
+        g_active_path[0] = '\0';
+        return;
+    }
+    std::snprintf(g_active_path, sizeof(g_active_path), "%s", path);
+}
+
+const char* ActiveUpscalerPath() {
+    thread_local char copy[96];
+    std::scoped_lock guard{g_active_path_mutex};
+    if (g_active_path[0] == '\0') {
+        return nullptr;
+    }
+    std::snprintf(copy, sizeof(copy), "%s", g_active_path);
+    return copy;
 }
 
 bool SuppressFramePlugin() {
