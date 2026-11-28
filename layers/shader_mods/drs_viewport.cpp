@@ -3821,6 +3821,7 @@ void OnPresent(VkDevice device) {
     VkImage depth_src_image = VK_NULL_HANDLE;
     uint32_t depth_src_writes = 0;
     uint64_t dup_frames = 0;
+    const char* gate_reason = "none";
     {
         GlobalState& state = State();
         std::scoped_lock guard{state.mutex};
@@ -3874,6 +3875,10 @@ void OnPresent(VkDevice device) {
             spatial_only = ds.prev_frame_spatial_only;
             depth_src_image = ds.prev_frame_depth_src_image;
             depth_src_writes = ds.prev_frame_depth_src_writes;
+            gate_reason = ds.diag_gate_reason != nullptr ? ds.diag_gate_reason : "none";
+            if (ds.upscaled_in_current_frame) {
+                gate_reason = "ok";
+            }
             bool frame_scene_rendered = ds.prev_frame_depth_src_writes > 0;
             VkImage best_depth_img = VK_NULL_HANDLE;
             uint32_t best_depth_writes = 0;
@@ -3987,7 +3992,7 @@ void OnPresent(VkDevice device) {
                        swapchain_display_w != 0 ? swapchain_display_w : display_w,
                        swapchain_display_h != 0 ? swapchain_display_h : display_h,
                        scene_w != 0 ? scene_w : display_w, scene_h != 0 ? scene_h : display_h,
-                       depth_src_image, depth_src_writes, dup_frames);
+                       depth_src_image, depth_src_writes, dup_frames, gate_reason);
 }
 
 void NoteSwapchain(VkDevice device, uint32_t width, uint32_t height) {

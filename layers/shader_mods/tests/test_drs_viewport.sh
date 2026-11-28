@@ -1100,4 +1100,56 @@ assert all(c.get('drs_active') is True and c.get('plugin_status') == 'executed' 
 print("drs_viewport offscreen_ui_clear: 3D upscaled, offscreen UI native & clear unmapped, 0 VUID OK")
 PY
 
+# 16. Metaphor city shape + menu->scene transition:
+#     6 menu frames (no depth writes) -> 10 city frames ([4] HDR d=0 -> [5] MRT d=1 -> [7] MRT d=1
+#     reusing hdr_a & depth -> [16] HDR d=0 -> [29] HDR d=1 -> UI). All 5 scene passes must be
+#     shrunk and upscaled=1 across >= 8 city frames, with 0 boundary_failed / 0 veto.
+: > "$work/metaphor-city.jsonl"
+cat > "$work/conf/exe_test_drs_viewport.conf" <<CONF
+enabled=1
+plugin=$plugin
+plugin_mode=replace
+intercept_roles=upscaler
+scenario=synthesized
+upscaler_role=synthesized
+scale_mode=drs_viewport
+render_scale=0.5
+shader_frames=1:20
+shader_catalog=$work/metaphor-city.jsonl
+CONF
+
+env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
+    -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATALOG \
+    -u BINE_SHADER_FRAMES -u BINE_SHADER_MODS -u SteamAppId -u SteamGameId \
+    -u XDG_CONFIG_HOME -u DISABLE_BINE_MODS -u BINE_SHADER_MODS_LAYER_DISABLE \
+    -u VK_INSTANCE_LAYERS -u VK_LOADER_DEBUG -u BINE_UPSCALER_BACKEND \
+    -u BINE_FSR4_ASSETS_DIR -u BINE_CAMERA_UBO -u BINE_UPSCALER_ROLE -u BINE_UPSCALER_JITTER_MODE \
+    -u BINE_UPSCALER_HINTS -u BINE_FRAME_SCENARIO_HINT -u BINE_SCALE_MODE -u BINE_RENDER_SCALE \
+    HOME="$work/home" XDG_DATA_HOME="$work/data" \
+    DISABLE_MANGOHUD=1 MANGOHUD=0 \
+    VK_ADD_IMPLICIT_LAYER_PATH="$work/implicit" VK_LAYER_PATH="$vvl_dir" \
+    BINE_ENABLE_VALIDATION=1 \
+    BINE_MODS_CONFIG_DIR="$work/conf" \
+    BINE_UPSCALER_DIAGNOSTICS=1 \
+    BINE_SHADER_MODS_LOG="$work/layer-metaphor-city.log" \
+    "$client" metaphor_city_transition "$work/spv/drs_scene.vert.spv" "$work/spv/drs_scene.frag.spv" \
+    "$work/spv/drs_mrt.frag.spv" "$work/spv/drs_ui.frag.spv" \
+    > "$work/metaphor-city.out" 2> "$work/metaphor-city.err"
+
+check_no_vuid "$work/metaphor-city.out" "metaphor_city_transition stdout"
+check_no_vuid "$work/metaphor-city.err" "metaphor_city_transition stderr"
+grep -q "drs_viewport metaphor_city_transition: ok" "$work/metaphor-city.out"
+! grep -q "reason=boundary_failed" "$work/layer-metaphor-city.log"
+! grep -q "drs veto enabled" "$work/layer-metaphor-city.log"
+grep -q "drs_gate=" "$work/layer-metaphor-city.log"
+python3 - "$work/metaphor-city.jsonl" <<'PY'
+import json, sys
+contracts = [json.loads(line) for line in open(sys.argv[1]) if line.strip()]
+pre_ui = [c for c in contracts if c.get('type') == 'frame_contract' and c.get('drs_insertion') == 'before_ui_2d']
+assert len(pre_ui) >= 9, f'expected >= 9 upscaled city frames after menu, got {len(pre_ui)}: {pre_ui}'
+assert all(c.get('drs_active') is True and c.get('plugin_status') == 'executed' for c in pre_ui), pre_ui
+assert all(c.get('drs_passes') == 5 for c in pre_ui), pre_ui
+print(f"drs_viewport metaphor_city_transition: {len(pre_ui)} city frames upscaled=1 drs_passes=5, 0 VUID OK")
+PY
+
 echo "test_drs_viewport: OK"
