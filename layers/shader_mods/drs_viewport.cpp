@@ -3367,7 +3367,8 @@ void MergeSubmittedCommandStateLocked(GlobalState& state, VkCommandBuffer cmd, b
     }
     DeviceFrameState& ds = FrameStateForLocked(state, device);
     if (!cs.proj_jitter_refs.empty() && !DrsProfile::ForceOff()) {
-        const bool apply_patch = FramePipeline::Synthesized::ProjectionJitterInjection();
+        const bool apply_patch = FramePipeline::Synthesized::ProjectionJitterInjection() &&
+                                 !DrsProfile::JitterCbvOff();
         const bool shared_only =
             FramePipeline::Synthesized::ProjectionVsJitterInjection() || !apply_patch;
         DrsProjJitter::SharedCameraSnapshot shared_cam;
