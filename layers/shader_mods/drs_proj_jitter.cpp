@@ -48,6 +48,7 @@ enum class SlotKind : uint8_t {
 struct MatrixSlot {
     uint32_t byte_offset = 0;
     SlotKind kind = SlotKind::kViewProj;
+    bool transposed = false;
 };
 
 struct CachedBindingLayout {
@@ -284,10 +285,20 @@ bool ScanSliceForPerspectiveMatrices(const uint8_t* data, size_t bytes,
         }
         float row[16];
         Transpose4x4(raw, row);
+        bool is_inv_of_found = false;
+        for (const FoundProj& fp : projs) {
+            if (IsApproxInverse(row, fp.cm.data()) || IsApproxInverse(raw, fp.cm.data())) {
+                is_inv_of_found = true;
+                break;
+            }
+        }
+        if (is_inv_of_found) {
+            continue;
+        }
         if (LooksProjection(row)) {
             const uint32_t uoff = static_cast<uint32_t>(off);
             claimed.push_back(uoff);
-            out_slots->push_back(MatrixSlot{uoff, SlotKind::kProj});
+            out_slots->push_back(MatrixSlot{uoff, SlotKind::kProj, true});
             FoundProj fp;
             fp.off = uoff;
             std::memcpy(fp.cm.data(), row, 64);
@@ -295,7 +306,7 @@ bool ScanSliceForPerspectiveMatrices(const uint8_t* data, size_t bytes,
         } else if (LooksProjection(raw)) {
             const uint32_t uoff = static_cast<uint32_t>(off);
             claimed.push_back(uoff);
-            out_slots->push_back(MatrixSlot{uoff, SlotKind::kProj});
+            out_slots->push_back(MatrixSlot{uoff, SlotKind::kProj, false});
             FoundProj fp;
             fp.off = uoff;
             std::memcpy(fp.cm.data(), raw, 64);
@@ -316,9 +327,12 @@ bool ScanSliceForPerspectiveMatrices(const uint8_t* data, size_t bytes,
         }
         float row[16];
         Transpose4x4(raw, row);
-        if ((LooksView(row) && !IsIdentity4x4(row)) || (LooksView(raw) && !IsIdentity4x4(raw))) {
+        if (LooksView(row) && !IsIdentity4x4(row)) {
             claimed.push_back(uoff);
-            out_slots->push_back(MatrixSlot{uoff, SlotKind::kView});
+            out_slots->push_back(MatrixSlot{uoff, SlotKind::kView, true});
+        } else if (LooksView(raw) && !IsIdentity4x4(raw)) {
+            claimed.push_back(uoff);
+            out_slots->push_back(MatrixSlot{uoff, SlotKind::kView, false});
         }
     }
 
@@ -337,15 +351,22 @@ bool ScanSliceForPerspectiveMatrices(const uint8_t* data, size_t bytes,
             float row[16];
             Transpose4x4(raw, row);
             bool is_inv = false;
+            bool inv_transposed = false;
             for (const FoundProj& fp : projs) {
-                if (IsApproxInverse(row, fp.cm.data()) || IsApproxInverse(raw, fp.cm.data())) {
+                if (IsApproxInverse(row, fp.cm.data())) {
                     is_inv = true;
+                    inv_transposed = true;
+                    break;
+                }
+                if (IsApproxInverse(raw, fp.cm.data())) {
+                    is_inv = true;
+                    inv_transposed = false;
                     break;
                 }
             }
             if (is_inv) {
                 claimed.push_back(uoff);
-                out_slots->push_back(MatrixSlot{uoff, SlotKind::kInvProj});
+                out_slots->push_back(MatrixSlot{uoff, SlotKind::kInvProj, inv_transposed});
             }
         }
     }
@@ -363,9 +384,12 @@ bool ScanSliceForPerspectiveMatrices(const uint8_t* data, size_t bytes,
         }
         float row[16];
         Transpose4x4(raw, row);
-        if (LooksViewProj(row) || LooksViewProj(raw)) {
+        if (LooksViewProj(row)) {
             claimed.push_back(uoff);
-            out_slots->push_back(MatrixSlot{uoff, SlotKind::kViewProj});
+            out_slots->push_back(MatrixSlot{uoff, SlotKind::kViewProj, true});
+        } else if (LooksViewProj(raw)) {
+            claimed.push_back(uoff);
+            out_slots->push_back(MatrixSlot{uoff, SlotKind::kViewProj, false});
         }
     }
 
@@ -657,13 +681,23 @@ void SubmitAndPatch(VkDevice device, uint64_t frame, const std::vector<DrawUboRe
                 } else {
                     continue;
                 }
+            } else if (slot.transposed) {
+                alignas(16) float cm[16];
+                Transpose4x4(local_m, cm);
+                if (!RevalidatePerspectiveSlot(cm, slot.kind == SlotKind::kProj)) {
+                    continue;
+                }
+                for (int col = 0; col < 4; ++col) {
+                    const float w = local_m[12 + col];
+                    if (w != 0.0f) {
+                        out_m[0 + col] = local_m[0 + col] + w * cached_jx_ndc;
+                        out_m[4 + col] = local_m[4 + col] + w * cached_jy_ndc;
+                    }
+                }
             } else {
                 if (!RevalidatePerspectiveSlot(local_m, slot.kind == SlotKind::kProj)) {
                     continue;
                 }
-                // Identical in memory for row-major (M'[i][0..1] += M[i][3]*j) and column-major
-                // (M'[0..1][c] += M[3][c]*j): m[i*4+3] is the clip.w contribution in both
-                // conventions.
                 for (int row = 0; row < 4; ++row) {
                     const float w = local_m[row * 4 + 3];
                     if (w != 0.0f) {
