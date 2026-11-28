@@ -323,9 +323,11 @@ struct CommandState {
     DrsBindingMask mask_cache;
     std::unordered_set<VkImage> drs_scaled_images;
     Frames::FrameImage last_drs_color;
+    Frames::FrameImage prev_last_drs_color;
     Frames::FrameImage last_drs_any_color;
     Frames::FrameImage last_drs_depth;
     Frames::FrameImage current_pass_depth;
+    bool current_pass_depth_eligible = false;
     uint32_t current_pass_depth_writes = 0;
     uint32_t current_pass_scene_color_writes = 0;
     uint32_t scene_color_writes = 0;
@@ -561,6 +563,8 @@ struct DeviceFrameState {
     /// ResetDeviceFrameStateLocked and is cleared when the swapchain extent changes.
     uint32_t learned_scene_w = 0;
     uint32_t learned_scene_h = 0;
+    VkImage learned_scene_depth_image = VK_NULL_HANDLE;
+    std::unordered_set<VkImage> offscreen_ui_images;
     std::unordered_set<VkImage> drs_scaled_images;
     /// Scene-sized images written at full resolution (non-DRS pass or unscaled dispatch) in this
     /// frame before the pre-UI upscale. A DRS pass must not render into or sample them.
@@ -582,6 +586,7 @@ struct DeviceFrameState {
     uint32_t pre_ui_log_display_w = 0;
     uint32_t pre_ui_log_display_h = 0;
     Frames::FrameImage last_drs_color;
+    Frames::FrameImage prev_last_drs_color;
     Frames::FrameImage last_drs_any_color;
     Frames::FrameImage last_drs_depth;
     std::vector<DepthCandidate> drs_depth_candidates;
@@ -597,6 +602,7 @@ struct DeviceFrameState {
     uint32_t prev_frame_depth_src_writes = 0;
     uint64_t duplicate_frames_count = 0;
     uint32_t consecutive_no_scene_frames = 0;
+    const char* diag_gate_reason = "none";
     std::unordered_set<VkImage> cleared_no_draw_images;
     Frames::FrameImage saved_scene_depth_img{};
     VkImage saved_scene_depth_source = VK_NULL_HANDLE;
@@ -923,6 +929,6 @@ void MaybeLogDiagStatus(uint64_t frame, uint32_t drs_passes, bool upscaled, uint
                         bool spatial_only, bool vetoed, const char* veto_reason,
                         uint32_t display_w, uint32_t display_h, uint32_t scene_w, uint32_t scene_h,
                         VkImage depth_src_image = VK_NULL_HANDLE, uint32_t depth_src_writes = 0,
-                        uint64_t dup_frames = 0);
+                        uint64_t dup_frames = 0, const char* gate_reason = nullptr);
 
 } // namespace BineShaderMods::DrsViewport

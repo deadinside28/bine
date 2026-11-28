@@ -707,6 +707,7 @@ void ResetDeviceFrameStateLocked(DeviceFrameState& ds, VkDevice device, bool pre
     ds.diag_pass_count = 0;
     ds.diag_pass_total = 0;
     ds.diag_unresolved_logged_frame = UINT64_MAX;
+    ds.diag_gate_reason = "none";
     ds.upscaled_frame = UINT64_MAX;
     ds.had_drs_scene_in_frame = false;
     ds.had_hdr_in_frame = false;
@@ -816,7 +817,7 @@ void MaybeLogDiagStatus(uint64_t frame, uint32_t drs_passes, bool upscaled, uint
                         bool spatial_only, bool vetoed, const char* veto_reason,
                         uint32_t display_w, uint32_t display_h, uint32_t scene_w,
                         uint32_t scene_h, VkImage depth_src_image, uint32_t depth_src_writes,
-                        uint64_t dup_frames) {
+                        uint64_t dup_frames, const char* gate_reason) {
     const uint32_t raw_interval = DiagnosticsInterval();
     if (raw_interval == 0 && !DrsProfile::Enabled()) {
         return;
@@ -862,10 +863,11 @@ void MaybeLogDiagStatus(uint64_t frame, uint32_t drs_passes, bool upscaled, uint
                                               0xfffffu)
             : 0ull;
     Log("bine-shader-mods: drs_viewport: diag frame=%llu drs_passes=%u upscaled=%d cam=%s "
-        "spatial=%d veto=%d(%s) display=%ux%u scene=%ux%u depth_src=%05llx(w=%u) dup=%llu "
+        "spatial=%d veto=%d(%s) drs_gate=%s display=%ux%u scene=%ux%u depth_src=%05llx(w=%u) dup=%llu "
         "patched=%u mixed=%u/%u rollovers=%u t=%.3f%s%s%s\n",
         static_cast<unsigned long long>(frame), drs_passes, upscaled ? 1 : 0, cam_str,
         spatial_only ? 1 : 0, vetoed ? 1 : 0, veto_reason != nullptr ? veto_reason : "none",
+        gate_reason != nullptr ? gate_reason : "none",
         display_w, display_h, scene_w, scene_h, depth_img_id, depth_src_writes,
         static_cast<unsigned long long>(dup_frames),
         patched_shaders.load(std::memory_order_relaxed), mixed_frames, interval, rollovers,
@@ -1498,7 +1500,20 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
         }
         if (already_upscaled || !had_drs_scene || color_src.image == VK_NULL_HANDLE ||
             depth_src.image == VK_NULL_HANDLE) {
-            if (!already_upscaled && had_drs_scene) {
+            if (!already_upscaled && had_drs_scene && depth_src_writes > 0) {
+                ds.diag_gate_reason = "boundary_missing";
+                LogDiagUnresolvedLocked(ds, "boundary_failed", ds.current_frame);
+                Verdict::NoteUnresolved(device, Verdict::Reason::BoundaryFailed, color_src.width,
+                                        color_src.height, color_src.format);
+            }
+            return;
+        }
+        const bool color_was_shrunk =
+            cs.drs_scaled_images.count(color_src.image) != 0 ||
+            ds.drs_scaled_images.count(color_src.image) != 0;
+        if (!color_was_shrunk) {
+            if (!already_upscaled && had_drs_scene && depth_src_writes > 0) {
+                ds.diag_gate_reason = "color_not_shrunk";
                 LogDiagUnresolvedLocked(ds, "boundary_failed", ds.current_frame);
                 Verdict::NoteUnresolved(device, Verdict::Reason::BoundaryFailed, color_src.width,
                                         color_src.height, color_src.format);
@@ -1507,16 +1522,21 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
         }
         ds.prev_frame_depth_src_image = depth_src.image;
         ds.prev_frame_depth_src_writes = depth_src_writes;
-        const uint32_t scene_color_writes =
-            std::max(ds.submitted_scene_color_writes,
-                     std::max(ds.recorded_scene_color_writes, cs.scene_color_writes)) +
-            (cs.in_drs_pass ? cs.current_pass_scene_color_writes : 0u);
-        const bool scene_rendered_so_far = (depth_src_writes > 0) || (scene_color_writes > 0);
+        const bool scene_rendered_so_far = (depth_src_writes > 0);
+        if (split_color != nullptr && !scene_rendered_so_far) {
+            ds.diag_gate_reason = "no_depth_writes";
+            return;
+        }
         if (!scene_rendered_so_far &&
             ds.cleared_no_draw_images.count(color_src.image) != 0) {
+            ds.diag_gate_reason = "cleared_no_draw";
             return;
         }
         is_duplicate_frame = (!scene_rendered_so_far && ds.ever_saw_scene_rendered);
+        if (!scene_rendered_so_far && !is_duplicate_frame) {
+            ds.diag_gate_reason = "no_depth_writes";
+            return;
+        }
         if (is_duplicate_frame) {
             jitter_frame = ds.last_scene_jitter_index;
         } else {
@@ -2544,19 +2564,24 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                 pv.mixed = ds.mixed_in_frame;
                 pv.depth_src_image = ds.prev_frame_depth_src_image;
                 pv.depth_src_writes = ds.prev_frame_depth_src_writes;
-                bool had_writes =
-                    ds.submitted_scene_color_writes > 0 || ds.recorded_scene_color_writes > 0;
+                bool had_writes = ds.prev_frame_depth_src_writes > 0;
+                VkImage best_depth_img = VK_NULL_HANDLE;
+                uint32_t best_depth_writes = 0;
                 for (const DepthCandidate& dc : ds.drs_depth_candidates) {
                     if (dc.depth_writes > 0) {
                         had_writes = true;
-                        break;
+                        if (dc.depth_writes >= best_depth_writes) {
+                            best_depth_writes = dc.depth_writes;
+                            best_depth_img = dc.image.image;
+                        }
                     }
                 }
-                if (!had_writes) {
-                    for (const DepthCandidate& dc : ds.recorded_drs_depth_candidates) {
-                        if (dc.depth_writes > 0) {
-                            had_writes = true;
-                            break;
+                for (const DepthCandidate& dc : ds.recorded_drs_depth_candidates) {
+                    if (dc.depth_writes > 0) {
+                        had_writes = true;
+                        if (dc.depth_writes >= best_depth_writes) {
+                            best_depth_writes = dc.depth_writes;
+                            best_depth_img = dc.image.image;
                         }
                     }
                 }
@@ -2564,6 +2589,19 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                 if (had_writes) {
                     ds.ever_saw_depth_writes = true;
                     ds.ever_saw_scene_rendered = true;
+                    ds.consecutive_no_scene_frames = 0;
+                    if (best_depth_img != VK_NULL_HANDLE) {
+                        ds.learned_scene_depth_image = best_depth_img;
+                    }
+                } else {
+                    ++ds.consecutive_no_scene_frames;
+                    if (ds.consecutive_no_scene_frames >= 4) {
+                        ds.learned_scene_depth_image = VK_NULL_HANDLE;
+                    }
+                    if (ds.consecutive_no_scene_frames >= 8) {
+                        ds.ever_saw_scene_rendered = false;
+                        ds.ever_saw_depth_writes = false;
+                    }
                 }
                 if (!ds.jitter_advanced_in_frame && had_writes) {
                     ds.last_scene_jitter_index = ds.scene_jitter_index;
@@ -2669,6 +2707,7 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
             (ds.learned_scene_w > base_display_w || ds.learned_scene_h > base_display_h)) {
             ds.learned_scene_w = 0;
             ds.learned_scene_h = 0;
+            ds.learned_scene_depth_image = VK_NULL_HANDLE;
         }
         const bool already_upscaled =
             cs.upscaled_in_cmd || (ds.upscaled_in_current_frame && ds.upscaled_frame == cur_frame);
@@ -2746,6 +2785,15 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
             is_full_scene_color || is_full_scene_depth || inputs.swapchain_hit ||
             (eff_scene_w != 0 && target_w == eff_scene_w && target_h == eff_scene_h) ||
             (target_w == base_display_w && target_h == base_display_h);
+        cs.current_pass_depth = (inputs.has_depth && inputs.depth_target.image != VK_NULL_HANDLE)
+                                    ? inputs.depth_target
+                                    : Frames::FrameImage{};
+        cs.current_pass_depth_writes = 0;
+        cs.current_pass_depth_eligible =
+            inputs.has_depth && inputs.depth_target.image != VK_NULL_HANDLE &&
+            !depth_target_square_pot && !pass_pipe_is_shadow && !inputs.rp_is_shadow_only &&
+            IsSupportedUpscalerDepthFormat(inputs.depth_target.format) && targets_within_display &&
+            (is_full_scene_depth || is_full_scene_color);
 
         bool samples_last_drs_color = false;
         const VkImage check_color_img =
@@ -2789,6 +2837,24 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
             !inputs.swapchain_hit && !inputs.has_depth &&
             AllColorTargetsSdr(inputs.color_targets) && DrsHeap::HeapMode(device) &&
             UiLayersNativeEnabled();
+        bool is_learned_offscreen_ui = false;
+        if (!inputs.swapchain_hit && !inputs.has_depth) {
+            for (const Frames::FrameImage& col : inputs.color_targets) {
+                if (col.image != VK_NULL_HANDLE && ds.offscreen_ui_images.count(col.image) != 0) {
+                    is_learned_offscreen_ui = true;
+                    break;
+                }
+            }
+        } else if (inputs.has_depth) {
+            for (const Frames::FrameImage& col : inputs.color_targets) {
+                if (col.image != VK_NULL_HANDLE) {
+                    ds.offscreen_ui_images.erase(col.image);
+                }
+            }
+        }
+        const bool is_offscreen_ui_pass =
+            !inputs.swapchain_hit && !inputs.has_depth &&
+            (inputs.rp_is_ui || pass_pipe_is_ui || is_learned_offscreen_ui);
 
         const bool pass_blocks_ui_boundary =
             !inputs.swapchain_hit &&
@@ -2810,20 +2876,26 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
         const bool is_ui_boundary =
             !pass_blocks_ui_boundary &&
             (inputs.swapchain_hit ||
-             (target_can_hold_ui &&
+             (!(is_learned_offscreen_ui && !inputs.color_load_preserve) && target_can_hold_ui &&
               (inputs.rp_is_ui || pass_pipe_is_ui ||
                (had_drs_scene && !inputs.has_depth && !inputs.color_is_hdr &&
                 is_display_or_scene_color &&
                 (inputs.color_load_preserve ||
                  (inputs.color_is_sdr && had_hdr && may_sample_last_drs_color))))));
 
+        const bool depth_is_learned =
+            inputs.has_depth && ds.learned_scene_depth_image != VK_NULL_HANDLE &&
+            inputs.depth_target.image == ds.learned_scene_depth_image;
+        const bool no_scene_suppressed =
+            ds.consecutive_no_scene_frames >= 4 && !depth_is_learned;
         const bool depth_reentry_matches = eff_last_color.image == VK_NULL_HANDLE ||
                                            inputs.depth_target.image == eff_last_depth.image;
         const bool depth_prepass_eligible =
             is_depth_only_prepass && !depth_target_square_pot && !pass_pipe_is_shadow &&
             !inputs.rp_is_shadow_only && depth_reentry_matches && depth_matches_scene_color &&
             targets_within_display && IsSupportedUpscalerDepthFormat(inputs.depth_target.format) &&
-            IsImageEligibleForDrsLocked(state, inputs.depth_target.image, true);
+            IsImageEligibleForDrsLocked(state, inputs.depth_target.image, true) &&
+            !no_scene_suppressed;
 
         // An attachment that already holds full-resolution content of this frame (written by a
         // non-DRS pass or unscaled dispatch) cannot be continued at render size.
@@ -2974,7 +3046,10 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                 }
             }
         } else if (!already_upscaled && !is_ui_boundary && !offscreen_clear_sdr_non_consumer &&
-                   !ui_layers_native_pass && is_full_scene_color && targets_eligible &&
+                   !ui_layers_native_pass && !is_offscreen_ui_pass && !no_scene_suppressed &&
+                   (inputs.has_depth || had_drs_scene ||
+                    (inputs.color_is_hdr && ds.ever_saw_depth_writes)) &&
+                   is_full_scene_color && targets_eligible &&
                    !block_drs_mixed && !Verdict::Vetoed(device)) {
             cs.in_drs_pass = true;
             cs.pass_is_3d_scene = inputs.has_depth;
@@ -3087,6 +3162,14 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                 if (IsSupportedUpscalerColorFormat(inputs.color_targets[0].format) &&
                     IsImageEligibleForStorageOutputLocked(state,
                                                           inputs.color_targets[0].image)) {
+                    if (cs.last_drs_color.image != inputs.color_targets[0].image &&
+                        cs.last_drs_color.image != VK_NULL_HANDLE) {
+                        cs.prev_last_drs_color = cs.last_drs_color;
+                    }
+                    if (ds.last_drs_color.image != inputs.color_targets[0].image &&
+                        ds.last_drs_color.image != VK_NULL_HANDLE) {
+                        ds.prev_last_drs_color = ds.last_drs_color;
+                    }
                     cs.last_drs_color = inputs.color_targets[0];
                     ds.last_drs_color = inputs.color_targets[0];
                 } else {
@@ -3148,7 +3231,19 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                 !Verdict::Vetoed(device) &&
                 ((is_full_scene_depth && depth_prepass_eligible) ||
                  (!offscreen_clear_sdr_non_consumer && !ui_layers_native_pass &&
+                  !is_offscreen_ui_pass && !no_scene_suppressed &&
+                  (inputs.has_depth || had_drs_scene ||
+                   (inputs.color_is_hdr && ds.ever_saw_depth_writes)) &&
                   is_full_scene_color && targets_eligible));
+            if (Verdict::Vetoed(device)) {
+                ds.diag_gate_reason = "veto";
+            } else if (no_scene_suppressed && (is_full_scene_depth || is_full_scene_color)) {
+                ds.diag_gate_reason = "no_scene_depth_writes";
+            } else if (attach_fullres && would_drs) {
+                ds.diag_gate_reason = "mixed_attach";
+            } else if (is_offscreen_ui_pass && is_full_scene_color) {
+                ds.diag_gate_reason = "offscreen_ui";
+            }
             if (attach_fullres && would_drs) {
                 NoteMixedLocked(cs, &ds, cmd, kMixedAttach, target_w, target_h, pass_fmt);
             }
@@ -3426,6 +3521,7 @@ void EndPassCommonLocked(VkCommandBuffer cmd, CommandState& cs) {
             }
         }
         cs.current_pass_depth = Frames::FrameImage{};
+        cs.current_pass_depth_eligible = false;
         cs.current_pass_depth_writes = 0;
         if (cs.in_drs_pass && cs.current_pass_scene_color_writes > 0) {
             cs.scene_color_writes += cs.current_pass_scene_color_writes;
