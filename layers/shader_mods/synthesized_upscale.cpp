@@ -1000,7 +1000,9 @@ uint32_t HintFlags() {
     return flags;
 }
 
-JitterMode ActiveJitterMode() {
+namespace {
+
+JitterMode ConfiguredJitterMode() {
     static const JitterMode mode = [] {
         const char* value = ProfileOrEnv("BINE_UPSCALER_JITTER_MODE", "jitter_mode");
         if (value == nullptr) {
@@ -1012,16 +1014,34 @@ JitterMode ActiveJitterMode() {
         if (Equals(value, "projection")) {
             return JitterMode::kProjection;
         }
+        if (Equals(value, "projection_cpu")) {
+            return JitterMode::kProjectionCpu;
+        }
         return JitterMode::kNone;
     }();
-    return DrsProfile::JitterOff() ? JitterMode::kNone : mode;
+    return mode;
+}
+
+} // namespace
+
+JitterMode ActiveJitterMode() {
+    return DrsProfile::JitterOff() ? JitterMode::kNone : ConfiguredJitterMode();
 }
 
 bool JitterInjection() { return ActiveJitterMode() != JitterMode::kNone; }
 
 bool ViewportJitterInjection() { return ActiveJitterMode() == JitterMode::kViewport; }
 
-bool ProjectionJitterInjection() { return ActiveJitterMode() == JitterMode::kProjection; }
+bool ProjectionJitterInjection() {
+    const JitterMode m = ActiveJitterMode();
+    return m == JitterMode::kProjection || m == JitterMode::kProjectionCpu;
+}
+
+bool ProjectionVsJitterInjection() { return ActiveJitterMode() == JitterMode::kProjection; }
+
+bool ConfiguredProjectionVsJitter() { return ConfiguredJitterMode() == JitterMode::kProjection; }
+
+bool ProjectionCpuJitterInjection() { return ActiveJitterMode() == JitterMode::kProjectionCpu; }
 
 namespace {
 

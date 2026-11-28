@@ -1113,6 +1113,7 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
     uint32_t render_w = 0, render_h = 0, display_w = 0, display_h = 0;
     bool need_dynamic_scaled_vp = false;
     bool has_dyn_vp = false, has_dyn_sc = false, has_dyn_vp_wc = false, has_dyn_sc_wc = false;
+    bool depth_test_off = false;
     VkDevice device = VK_NULL_HANDLE;
     {
         GlobalState& state = State();
@@ -1166,6 +1167,7 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
         has_dyn_sc = rec.has_dynamic_scissor;
         has_dyn_vp_wc = rec.has_dynamic_viewport_with_count;
         has_dyn_sc_wc = rec.has_dynamic_scissor_with_count;
+        depth_test_off = rec.depth_test_off;
         info_copy = std::make_unique<vku::safe_VkGraphicsPipelineCreateInfo>(*src);
         stage_code = rec.stage_code;
         stage_has_code = rec.stage_has_code;
@@ -1271,6 +1273,54 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
                                           : ExtractStageMappings(stages[s].pNext);
             if (patch_stage(&stages[s], *stage_code[s], base_maps)) {
                 any_modified = true;
+            }
+        }
+        if (scaled_viewport && !post_upscale && !depth_test_off &&
+            FramePipeline::Synthesized::ConfiguredProjectionVsJitter() &&
+            DrsHeap::SupportsLayerJitterPush(device) && d.create_shader_module != nullptr) {
+            constexpr VkShaderStageFlagBits kPreRastStages[] = {
+                VK_SHADER_STAGE_GEOMETRY_BIT,
+                VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
+                VK_SHADER_STAGE_VERTEX_BIT,
+            };
+            uint32_t pre_rast_idx = UINT32_MAX;
+            for (VkShaderStageFlagBits target_stage : kPreRastStages) {
+                for (uint32_t s = 0; s < info.stageCount; ++s) {
+                    if (stages[s].stage == target_stage) {
+                        pre_rast_idx = s;
+                        break;
+                    }
+                }
+                if (pre_rast_idx != UINT32_MAX) {
+                    break;
+                }
+            }
+            if (pre_rast_idx != UINT32_MAX && pre_rast_idx < stage_has_code.size() &&
+                stage_has_code[pre_rast_idx] && stage_code[pre_rast_idx] != nullptr) {
+                DrsSpirv::VertexJitterRewriteResult jrw = DrsSpirv::RewritePreRastPositionJitter(
+                    stage_code[pre_rast_idx]->data(), stage_code[pre_rast_idx]->size() * 4,
+                    DrsHeap::kLayerJitterPushOffset);
+                if (jrw.modified && !jrw.words.empty()) {
+                    DumpPatchedSpirv("heap_vs_jitter", jrw.words);
+                    VkShaderModuleCreateInfo module_info{};
+                    module_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+                    module_info.codeSize = jrw.words.size() * 4;
+                    module_info.pCode = jrw.words.data();
+                    VkShaderModule mod = VK_NULL_HANDLE;
+                    if (d.create_shader_module(device, &module_info, nullptr, &mod) == VK_SUCCESS &&
+                        mod != VK_NULL_HANDLE) {
+                        owned_modules.push_back(mod);
+                        stages[pre_rast_idx].module = mod;
+                        any_modified = true;
+                    }
+                } else if (jrw.skipped_existing_push_overlap) {
+                    static std::atomic<bool> logged_overlap{false};
+                    if (!logged_overlap.exchange(true, std::memory_order_relaxed)) {
+                        Log("drs_viewport: skipped VS jitter patch due to existing PushConstant "
+                            "overlap at offset %u\n",
+                            DrsHeap::kLayerJitterPushOffset);
+                    }
+                }
             }
         }
         info.pStages = stages.data();

@@ -154,21 +154,33 @@ enum class JitterMode : uint8_t {
     kNone = 0,
     kViewport,
     kProjection,
+    kProjectionCpu,
 };
 
-/// Active jitter mode from `BINE_UPSCALER_JITTER_MODE` / `jitter_mode` (`viewport` or
-/// `projection`), returning `kNone` when disabled or suppressed by runtime `jitter_off`.
+/// Active jitter mode from `BINE_UPSCALER_JITTER_MODE` / `jitter_mode` (`viewport`, `projection`,
+/// or `projection_cpu`), returning `kNone` when disabled or suppressed by runtime `jitter_off`.
 JitterMode ActiveJitterMode();
 
-/// True when any jitter mode (`viewport` or `projection`) is active and not suppressed by
-/// `jitter_off`. Used by the upscaler contract to pass the Halton sequence to the upscaler.
+/// True when any jitter mode (`viewport`, `projection`, or `projection_cpu`) is active and not
+/// suppressed by `jitter_off`. Used by the upscaler contract to pass the Halton sequence.
 bool JitterInjection();
 
-/// True only when `jitter_mode=viewport` is active (not `projection` or `off`).
+/// True only when `jitter_mode=viewport` is active (not `projection`, `projection_cpu`, or `off`).
 bool ViewportJitterInjection();
 
-/// True only when `jitter_mode=projection` is active (not `viewport` or `off`).
+/// True when `jitter_mode=projection` (VS + shared CBV) or `jitter_mode=projection_cpu` (6b) is
+/// active and not suppressed by `jitter_off`.
 bool ProjectionJitterInjection();
+
+/// True when `jitter_mode=projection` (stage 6c: VS push-data jitter + shared camera CBV) is
+/// active and not suppressed by `jitter_off`.
+bool ProjectionVsJitterInjection();
+
+/// True when `jitter_mode=projection` is configured (ignoring runtime `jitter_off`).
+bool ConfiguredProjectionVsJitter();
+
+/// True when `jitter_mode=projection_cpu` (stage 6b fallback: all-UBO CPU patching) is active.
+bool ProjectionCpuJitterInjection();
 
 /// Halton(2,3) phase count for a resolution split: clamp(ceil(8*(display_w/render_w)^2), 8, 32).
 uint32_t JitterPhases(uint32_t render_width, uint32_t display_width);

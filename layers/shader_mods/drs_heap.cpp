@@ -127,6 +127,9 @@ struct CommandHeapState {
     uint32_t push_min = UINT32_MAX;
     uint32_t push_max = 0;
     std::vector<uint8_t> push_data;
+    bool layer_jitter_pushed = false;
+    bool layer_jitter_active = false;
+    float layer_jitter_ndc[2] = {0.0f, 0.0f};
 };
 
 constexpr size_t kHeapCmdShardCount = 64;
@@ -827,17 +830,39 @@ void NotePushData(VkCommandBuffer cmd, const VkPushDataInfoEXT* push_data_info) 
         end = std::min(end, max_push);
     }
     const size_t copy_bytes = end - push_data_info->offset;
-    HeapCmdShard& shard = CmdShardFor(gs, cmd);
-    std::scoped_lock guard{shard.mutex};
-    CommandHeapState& chs = shard.commands[cmd];
-    if (chs.push_data.size() < end) {
-        chs.push_data.resize(end, 0);
+    bool repush_layer_jitter = false;
+    float repush_ndc[2] = {0.0f, 0.0f};
+    {
+        HeapCmdShard& shard = CmdShardFor(gs, cmd);
+        std::scoped_lock guard{shard.mutex};
+        CommandHeapState& chs = shard.commands[cmd];
+        if (chs.push_data.size() < end) {
+            chs.push_data.resize(end, 0);
+        }
+        std::memcpy(chs.push_data.data() + push_data_info->offset, push_data_info->data.address,
+                    copy_bytes);
+        chs.has_push_data = true;
+        chs.push_min = std::min(chs.push_min, push_data_info->offset);
+        chs.push_max = std::max(chs.push_max, end);
+        if (chs.layer_jitter_pushed &&
+            push_data_info->offset < kLayerJitterPushOffset + 8u &&
+            end > kLayerJitterPushOffset) {
+            repush_layer_jitter = true;
+            repush_ndc[0] = chs.layer_jitter_ndc[0];
+            repush_ndc[1] = chs.layer_jitter_ndc[1];
+        }
     }
-    std::memcpy(chs.push_data.data() + push_data_info->offset, push_data_info->data.address,
-                copy_bytes);
-    chs.has_push_data = true;
-    chs.push_min = std::min(chs.push_min, push_data_info->offset);
-    chs.push_max = std::max(chs.push_max, end);
+    if (repush_layer_jitter) {
+        const DeviceData& d = Device(cmd);
+        if (d.cmd_push_data_ext != nullptr) {
+            VkPushDataInfoEXT pdi{};
+            pdi.sType = VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT;
+            pdi.offset = kLayerJitterPushOffset;
+            pdi.data.address = repush_ndc;
+            pdi.data.size = sizeof(repush_ndc);
+            d.cmd_push_data_ext(cmd, &pdi);
+        }
+    }
 }
 #endif
 
@@ -940,6 +965,8 @@ void RestoreAppHeapState(VkCommandBuffer cmd) {
     uint8_t stack_push[512];
     std::vector<uint8_t> heap_push;
     const uint8_t* push_ptr = nullptr;
+    bool has_layer_jitter = false;
+    float layer_jitter_ndc[2] = {0.0f, 0.0f};
 
     {
         HeapCmdShard& shard = CmdShardFor(gs, cmd);
@@ -951,6 +978,9 @@ void RestoreAppHeapState(VkCommandBuffer cmd) {
             res_heap = chs.resource_heap;
             has_samp = chs.has_sampler_heap;
             samp_heap = chs.sampler_heap;
+            has_layer_jitter = chs.layer_jitter_pushed;
+            layer_jitter_ndc[0] = chs.layer_jitter_ndc[0];
+            layer_jitter_ndc[1] = chs.layer_jitter_ndc[1];
             if (chs.has_push_data && chs.push_max > chs.push_min &&
                 chs.push_max <= chs.push_data.size()) {
                 has_push = true;
@@ -983,9 +1013,71 @@ void RestoreAppHeapState(VkCommandBuffer cmd) {
         pdi.data.size = push_max - push_min;
         d.cmd_push_data_ext(cmd, &pdi);
     }
+    if (has_layer_jitter && d.cmd_push_data_ext != nullptr) {
+        VkPushDataInfoEXT pdi{};
+        pdi.sType = VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT;
+        pdi.offset = kLayerJitterPushOffset;
+        pdi.data.address = layer_jitter_ndc;
+        pdi.data.size = sizeof(layer_jitter_ndc);
+        d.cmd_push_data_ext(cmd, &pdi);
+    }
 #endif
 
     DrsViewport::RestoreAppPipelinesAndViewport(cmd);
+}
+
+bool SupportsLayerJitterPush(VkDevice device) {
+    GlobalHeapState& gs = State();
+    if (!HeapMode(device)) {
+        return false;
+    }
+    std::shared_lock guard{gs.mutex};
+    const auto it = gs.devices.find(device);
+    if (it == gs.devices.end()) {
+        return false;
+    }
+    return it->second->max_push_data_size >= kLayerJitterPushOffset + 8u;
+}
+
+void SetLayerJitterPush(VkCommandBuffer cmd, bool active, float jx_ndc, float jy_ndc,
+                        bool ensure_valid) {
+    GlobalHeapState& gs = State();
+    if (cmd == VK_NULL_HANDLE || !gs.any_device.load(std::memory_order_acquire)) {
+        return;
+    }
+    const DeviceData& d = Device(cmd);
+    if (!SupportsLayerJitterPush(d.device) || d.cmd_push_data_ext == nullptr) {
+        return;
+    }
+#ifdef VK_EXT_descriptor_heap
+    const float target[2] = {active ? jx_ndc : 0.0f, active ? jy_ndc : 0.0f};
+    {
+        HeapCmdShard& shard = CmdShardFor(gs, cmd);
+        std::scoped_lock guard{shard.mutex};
+        CommandHeapState& chs = shard.commands[cmd];
+        if (!chs.layer_jitter_pushed && !active && !ensure_valid) {
+            return;
+        }
+        if (chs.layer_jitter_pushed && chs.layer_jitter_ndc[0] == target[0] &&
+            chs.layer_jitter_ndc[1] == target[1]) {
+            return;
+        }
+        chs.layer_jitter_pushed = true;
+        chs.layer_jitter_active = active;
+        chs.layer_jitter_ndc[0] = target[0];
+        chs.layer_jitter_ndc[1] = target[1];
+    }
+    VkPushDataInfoEXT pdi{};
+    pdi.sType = VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT;
+    pdi.offset = kLayerJitterPushOffset;
+    pdi.data.address = target;
+    pdi.data.size = sizeof(target);
+    d.cmd_push_data_ext(cmd, &pdi);
+#else
+    (void)active;
+    (void)jx_ndc;
+    (void)jy_ndc;
+#endif
 }
 
 } // namespace BineShaderMods::DrsHeap

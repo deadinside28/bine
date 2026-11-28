@@ -859,10 +859,15 @@ int main(int argc, char** argv) {
         const uint16_t* recon_h =
             reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(rb_ptr) + rb_plane) +
             (sy * rw + sx) * 4;
-        std::printf("readback scene_px=(%.6f,%.6f,%.6f,%.6f) recon_px=(%.6f,%.6f,%.6f,%.6f)\n",
+        const uint16_t* recon_corner =
+            reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(rb_ptr) + rb_plane);
+        std::printf("readback scene_px=(%.6f,%.6f,%.6f,%.6f) recon_px=(%.6f,%.6f,%.6f,%.6f) "
+                    "recon_corner=(%.6f,%.6f,%.6f,%.6f)\n",
                     half_to_float(scene_h[0]), half_to_float(scene_h[1]), half_to_float(scene_h[2]),
                     half_to_float(scene_h[3]), half_to_float(recon_h[0]), half_to_float(recon_h[1]),
-                    half_to_float(recon_h[2]), half_to_float(recon_h[3]));
+                    half_to_float(recon_h[2]), half_to_float(recon_h[3]),
+                    half_to_float(recon_corner[0]), half_to_float(recon_corner[1]),
+                    half_to_float(recon_corner[2]), half_to_float(recon_corner[3]));
     }
 
     VK_CHECK(vkDeviceWaitIdle(dev));

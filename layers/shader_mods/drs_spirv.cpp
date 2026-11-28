@@ -162,6 +162,9 @@ enum : uint32_t {
 };
 
 enum : uint32_t {
+    ExecutionModelVertex = 0,
+    ExecutionModelTessellationEvaluation = 2,
+    ExecutionModelGeometry = 3,
     ExecutionModelFragment = 4,
     ExecutionModelGLCompute = 5,
 };
@@ -169,7 +172,9 @@ enum : uint32_t {
 enum : uint32_t {
     StorageClassUniformConstant = 0,
     StorageClassUniform = 2,
+    StorageClassOutput = 3,
     StorageClassFunction = 7,
+    StorageClassPushConstant = 9,
     StorageClassPhysicalStorageBuffer = 5349,
     DecorationBlock = 2,
     DecorationArrayStride = 6,
@@ -178,6 +183,7 @@ enum : uint32_t {
     DecorationBinding = 33,
     DecorationDescriptorSet = 34,
     DecorationOffset = 35,
+    BuiltInPosition = 0,
     BuiltInFragCoord = 15,
     CapabilityInt64 = 11,
     CapabilityGroupNonUniform = 61,
@@ -2901,6 +2907,557 @@ HeapRewriteResult RewriteHeapTable(const uint32_t* code, size_t size_bytes, uint
     if (!result.modified) {
         result.words.clear();
         result.patched_bindings.clear();
+        return result;
+    }
+    result.words[3] = next_id;
+    return result;
+}
+
+VertexJitterRewriteResult RewritePreRastPositionJitter(const uint32_t* code, size_t size_bytes,
+                                                       uint32_t push_offset) {
+    VertexJitterRewriteResult result;
+    if (code == nullptr || size_bytes < 20 || (size_bytes % 4) != 0) {
+        return result;
+    }
+    if (code[0] != kSpirvMagic || code[3] == 0) {
+        return result;
+    }
+
+    const size_t word_count = size_bytes / 4;
+    const uint32_t spv_version = code[1];
+
+    struct StructInfo {
+        size_t inst_at = 0;
+        std::vector<uint32_t> members;
+        std::unordered_map<uint32_t, uint32_t> member_offsets;
+        uint32_t builtin_pos_member = UINT32_MAX;
+    };
+    struct TypeInfo {
+        uint32_t opcode = 0;
+        uint32_t elem = 0;
+        uint32_t count = 0;
+        uint32_t width = 0;
+        uint32_t storage = 0;
+    };
+    struct GlobalVar {
+        uint32_t var_id = 0;
+        uint32_t ptr_type = 0;
+        uint32_t storage = 0;
+    };
+
+    std::unordered_map<uint32_t, TypeInfo> types;
+    std::unordered_map<uint32_t, StructInfo> structs;
+    std::unordered_map<uint32_t, uint32_t> uint_consts; // value -> id
+    std::unordered_set<uint32_t> builtin_pos_vars;
+    std::vector<GlobalVar> global_vars;
+    std::unordered_map<uint32_t, uint32_t> entry_models; // func_id -> ExecutionModel
+    bool has_geometry = false;
+
+    uint32_t float32_type = 0;
+    uint32_t vec2_type = 0;
+    uint32_t vec4_type = 0;
+    uint32_t uint32_type = 0;
+    uint32_t ptr_out_vec4 = 0;
+    uint32_t ptr_pc_vec2 = 0;
+
+    size_t last_anno_end = 0;
+    size_t first_type_at = 0;
+    size_t first_function_at = 0;
+    size_t pending_line_at = 0;
+
+    for (size_t at = 5; at < word_count;) {
+        const uint32_t head = code[at];
+        const uint32_t length = head >> 16;
+        const uint32_t opcode = head & 0xffffu;
+        if (length == 0 || at + length > word_count) {
+            return result;
+        }
+        const uint32_t* w = &code[at];
+
+        if (first_function_at == 0) {
+            if (opcode == OpLine) {
+                if (pending_line_at == 0) {
+                    pending_line_at = at;
+                }
+            } else if (opcode == OpFunction) {
+                first_function_at = pending_line_at != 0 ? pending_line_at : at;
+            } else {
+                pending_line_at = 0;
+            }
+        }
+
+        if (first_type_at == 0 &&
+            ((opcode >= OpTypeVoid && opcode <= OpTypeFunction) ||
+             opcode == OpTypeForwardPointer || opcode == OpConstant ||
+             opcode == OpConstantComposite || opcode == OpVariable)) {
+            first_type_at = at;
+        }
+
+        if (opcode == OpEntryPoint && length >= 4) {
+            const uint32_t model = w[1];
+            if (model == ExecutionModelVertex ||
+                model == ExecutionModelTessellationEvaluation ||
+                model == ExecutionModelGeometry) {
+                entry_models[w[2]] = model;
+                if (model == ExecutionModelGeometry) {
+                    has_geometry = true;
+                }
+            }
+        } else if (opcode == OpDecorate || opcode == OpMemberDecorate ||
+                   opcode == OpDecorationGroup || opcode == OpGroupDecorate ||
+                   opcode == OpGroupMemberDecorate || opcode == OpDecorateId ||
+                   opcode == OpDecorateString || opcode == OpMemberDecorateString) {
+            last_anno_end = at + length;
+            if (opcode == OpDecorate && length >= 4 && w[2] == DecorationBuiltIn &&
+                w[3] == BuiltInPosition) {
+                builtin_pos_vars.insert(w[1]);
+            } else if (opcode == OpMemberDecorate && length >= 5 && w[3] == DecorationBuiltIn &&
+                       w[4] == BuiltInPosition) {
+                structs[w[1]].builtin_pos_member = w[2];
+            } else if (opcode == OpMemberDecorate && length >= 5 && w[3] == DecorationOffset) {
+                structs[w[1]].member_offsets[w[2]] = w[4];
+            }
+        } else if (opcode == OpTypeFloat && length >= 3) {
+            TypeInfo ti;
+            ti.opcode = opcode;
+            ti.width = w[2];
+            types[w[1]] = ti;
+            if (w[2] == 32 && float32_type == 0) {
+                float32_type = w[1];
+            }
+        } else if (opcode == OpTypeInt && length >= 4) {
+            TypeInfo ti;
+            ti.opcode = opcode;
+            ti.width = w[2];
+            types[w[1]] = ti;
+            if (w[2] == 32 && w[3] == 0 && uint32_type == 0) {
+                uint32_type = w[1];
+            }
+        } else if (opcode == OpTypeVector && length >= 4) {
+            TypeInfo ti;
+            ti.opcode = opcode;
+            ti.elem = w[2];
+            ti.count = w[3];
+            types[w[1]] = ti;
+            if (w[2] == float32_type && w[3] == 2 && vec2_type == 0) {
+                vec2_type = w[1];
+            } else if (w[2] == float32_type && w[3] == 4 && vec4_type == 0) {
+                vec4_type = w[1];
+            }
+        } else if (opcode == OpTypeMatrix && length >= 4) {
+            TypeInfo ti;
+            ti.opcode = opcode;
+            ti.elem = w[2];
+            ti.count = w[3];
+            types[w[1]] = ti;
+        } else if (opcode == OpTypeStruct && length >= 2) {
+            StructInfo& si = structs[w[1]];
+            si.inst_at = at;
+            si.members.assign(w + 2, w + length);
+        } else if (opcode == OpTypePointer && length >= 4) {
+            TypeInfo ti;
+            ti.opcode = opcode;
+            ti.storage = w[2];
+            ti.elem = w[3];
+            types[w[1]] = ti;
+            if (w[2] == StorageClassOutput && w[3] == vec4_type && ptr_out_vec4 == 0) {
+                ptr_out_vec4 = w[1];
+            } else if (w[2] == StorageClassPushConstant && w[3] == vec2_type &&
+                       ptr_pc_vec2 == 0) {
+                ptr_pc_vec2 = w[1];
+            }
+        } else if (opcode == OpConstant && length >= 4) {
+            if (w[1] == uint32_type) {
+                uint_consts.try_emplace(w[3], w[2]);
+            }
+        } else if (opcode == OpVariable && first_function_at == 0 && length >= 4) {
+            global_vars.push_back(GlobalVar{w[2], w[1], w[3]});
+        }
+
+        at += length;
+    }
+
+    if (entry_models.empty() || first_function_at == 0) {
+        return result;
+    }
+    if (last_anno_end == 0) {
+        last_anno_end = first_type_at != 0 ? first_type_at : first_function_at;
+    }
+
+    // Locate the Output Position variable (direct vec4 or gl_PerVertex struct member).
+    uint32_t pos_var = 0;
+    bool pos_is_member = false;
+    uint32_t pos_member_idx = 0;
+    for (const GlobalVar& gv : global_vars) {
+        if (gv.storage != StorageClassOutput) {
+            continue;
+        }
+        if (builtin_pos_vars.count(gv.var_id) != 0) {
+            pos_var = gv.var_id;
+            pos_is_member = false;
+            break;
+        }
+        const auto pt_it = types.find(gv.ptr_type);
+        if (pt_it == types.end()) {
+            continue;
+        }
+        const auto st_it = structs.find(pt_it->second.elem);
+        if (st_it != structs.end() && st_it->second.builtin_pos_member != UINT32_MAX) {
+            pos_var = gv.var_id;
+            pos_is_member = true;
+            pos_member_idx = st_it->second.builtin_pos_member;
+            break;
+        }
+    }
+    if (pos_var == 0) {
+        return result;
+    }
+
+    const auto type_byte_size = [&](uint32_t tid) -> uint32_t {
+        const auto it = types.find(tid);
+        if (it == types.end()) {
+            return 16u;
+        }
+        const TypeInfo& ti = it->second;
+        if (ti.opcode == OpTypeFloat || ti.opcode == OpTypeInt) {
+            return std::max<uint32_t>(4u, ti.width / 8u);
+        }
+        if (ti.opcode == OpTypeVector) {
+            const auto eit = types.find(ti.elem);
+            const uint32_t eb = (eit != types.end() && eit->second.width != 0)
+                                    ? std::max<uint32_t>(4u, eit->second.width / 8u)
+                                    : 4u;
+            return eb * ti.count;
+        }
+        if (ti.opcode == OpTypeMatrix) {
+            const auto cit = types.find(ti.elem);
+            const uint32_t cb = (cit != types.end() && cit->second.count != 0)
+                                    ? 4u * cit->second.count
+                                    : 16u;
+            return cb * ti.count;
+        }
+        return 16u;
+    };
+
+    // Check existing PushConstant variable (Vulkan allows at most one per entry point).
+    uint32_t existing_pc_var = 0;
+    uint32_t existing_pc_struct = 0;
+    uint32_t pc_member_idx = 0;
+    for (const GlobalVar& gv : global_vars) {
+        if (gv.storage != StorageClassPushConstant) {
+            continue;
+        }
+        if (existing_pc_var != 0) {
+            return result; // Multiple PushConstant variables: unsupported.
+        }
+        existing_pc_var = gv.var_id;
+        const auto pt_it = types.find(gv.ptr_type);
+        if (pt_it == types.end()) {
+            return result;
+        }
+        existing_pc_struct = pt_it->second.elem;
+    }
+
+    if (existing_pc_var != 0) {
+        const auto st_it = structs.find(existing_pc_struct);
+        if (st_it == structs.end() || st_it->second.inst_at == 0) {
+            return result;
+        }
+        const StructInfo& si = st_it->second;
+        for (size_t i = 0; i < si.members.size(); ++i) {
+            const auto off_it = si.member_offsets.find(static_cast<uint32_t>(i));
+            if (off_it == si.member_offsets.end()) {
+                continue;
+            }
+            const uint32_t moff = off_it->second;
+            const uint32_t msz = type_byte_size(si.members[i]);
+            if (moff < push_offset + 8u && moff + msz > push_offset) {
+                result.skipped_existing_push_overlap = true;
+                return result;
+            }
+        }
+        for (const auto& [tid, ti] : types) {
+            if (ti.opcode == OpTypePointer && ti.elem == existing_pc_struct &&
+                ti.storage != StorageClassPushConstant) {
+                return result;
+            }
+        }
+        pc_member_idx = static_cast<uint32_t>(si.members.size());
+    }
+
+    // Allocate/reuse IDs for types, constants, and PushConstant variable.
+    uint32_t next_id = code[3];
+    const bool need_float32 = (float32_type == 0);
+    if (need_float32) {
+        float32_type = next_id++;
+    }
+    const bool need_vec2 = (vec2_type == 0);
+    if (need_vec2) {
+        vec2_type = next_id++;
+    }
+    const bool need_vec4 = (vec4_type == 0);
+    if (need_vec4) {
+        vec4_type = next_id++;
+    }
+    const bool need_uint32 = (uint32_type == 0);
+    if (need_uint32) {
+        uint32_type = next_id++;
+    }
+    const bool need_ptr_out_vec4 = pos_is_member && (ptr_out_vec4 == 0);
+    if (need_ptr_out_vec4) {
+        ptr_out_vec4 = next_id++;
+    }
+    const bool need_ptr_pc_vec2 = (ptr_pc_vec2 == 0);
+    if (need_ptr_pc_vec2) {
+        ptr_pc_vec2 = next_id++;
+    }
+
+    uint32_t const_pos_member_id = 0;
+    bool need_const_pos_member = false;
+    if (pos_is_member) {
+        const auto it = uint_consts.find(pos_member_idx);
+        if (it != uint_consts.end()) {
+            const_pos_member_id = it->second;
+        } else {
+            const_pos_member_id = next_id++;
+            uint_consts.emplace(pos_member_idx, const_pos_member_id);
+            need_const_pos_member = true;
+        }
+    }
+
+    uint32_t const_pc_member_id = 0;
+    bool need_const_pc_member = false;
+    {
+        const auto it = uint_consts.find(pc_member_idx);
+        if (it != uint_consts.end()) {
+            const_pc_member_id = it->second;
+        } else {
+            const_pc_member_id = next_id++;
+            uint_consts.emplace(pc_member_idx, const_pc_member_id);
+            need_const_pc_member = true;
+        }
+    }
+
+    uint32_t pc_struct_id = existing_pc_struct;
+    uint32_t ptr_pc_struct_id = 0;
+    uint32_t pc_var_id = existing_pc_var;
+    const bool need_new_pc_var = (existing_pc_var == 0);
+    if (need_new_pc_var) {
+        pc_struct_id = next_id++;
+        ptr_pc_struct_id = next_id++;
+        pc_var_id = next_id++;
+    }
+
+    result.words.reserve(word_count + 128);
+    result.words.insert(result.words.end(), code, code + 5);
+
+    uint32_t cur_func_id = 0;
+    bool cur_func_is_vs_or_tes = false;
+
+    const auto emit_jitter_store = [&]() {
+        uint32_t pos_ptr_id = pos_var;
+        if (pos_is_member) {
+            pos_ptr_id = next_id++;
+            result.words.push_back((5u << 16) | OpAccessChain);
+            result.words.push_back(ptr_out_vec4);
+            result.words.push_back(pos_ptr_id);
+            result.words.push_back(pos_var);
+            result.words.push_back(const_pos_member_id);
+        }
+
+        const uint32_t pos_id = next_id++;
+        result.words.push_back((4u << 16) | OpLoad);
+        result.words.push_back(vec4_type);
+        result.words.push_back(pos_id);
+        result.words.push_back(pos_ptr_id);
+
+        const uint32_t j_ptr_id = next_id++;
+        result.words.push_back((5u << 16) | OpAccessChain);
+        result.words.push_back(ptr_pc_vec2);
+        result.words.push_back(j_ptr_id);
+        result.words.push_back(pc_var_id);
+        result.words.push_back(const_pc_member_id);
+
+        const uint32_t jitter_id = next_id++;
+        result.words.push_back((4u << 16) | OpLoad);
+        result.words.push_back(vec2_type);
+        result.words.push_back(jitter_id);
+        result.words.push_back(j_ptr_id);
+
+        const uint32_t w_id = next_id++;
+        result.words.push_back((5u << 16) | OpCompositeExtract);
+        result.words.push_back(float32_type);
+        result.words.push_back(w_id);
+        result.words.push_back(pos_id);
+        result.words.push_back(3u);
+
+        const uint32_t j_scaled_id = next_id++;
+        result.words.push_back((5u << 16) | OpVectorTimesScalar);
+        result.words.push_back(vec2_type);
+        result.words.push_back(j_scaled_id);
+        result.words.push_back(jitter_id);
+        result.words.push_back(w_id);
+
+        const uint32_t pos_xy_id = next_id++;
+        result.words.push_back((7u << 16) | OpVectorShuffle);
+        result.words.push_back(vec2_type);
+        result.words.push_back(pos_xy_id);
+        result.words.push_back(pos_id);
+        result.words.push_back(pos_id);
+        result.words.push_back(0u);
+        result.words.push_back(1u);
+
+        const uint32_t new_xy_id = next_id++;
+        result.words.push_back((5u << 16) | OpFAdd);
+        result.words.push_back(vec2_type);
+        result.words.push_back(new_xy_id);
+        result.words.push_back(pos_xy_id);
+        result.words.push_back(j_scaled_id);
+
+        const uint32_t new_pos_id = next_id++;
+        result.words.push_back((9u << 16) | OpVectorShuffle);
+        result.words.push_back(vec4_type);
+        result.words.push_back(new_pos_id);
+        result.words.push_back(new_xy_id);
+        result.words.push_back(pos_id);
+        result.words.push_back(0u);
+        result.words.push_back(1u);
+        result.words.push_back(4u);
+        result.words.push_back(5u);
+
+        result.words.push_back((3u << 16) | OpStore);
+        result.words.push_back(pos_ptr_id);
+        result.words.push_back(new_pos_id);
+
+        result.modified = true;
+    };
+
+    for (size_t at = 5; at < word_count;) {
+        if (at == last_anno_end) {
+            if (need_new_pc_var) {
+                result.words.push_back((3u << 16) | OpDecorate);
+                result.words.push_back(pc_struct_id);
+                result.words.push_back(DecorationBlock);
+            }
+            result.words.push_back((5u << 16) | OpMemberDecorate);
+            result.words.push_back(pc_struct_id);
+            result.words.push_back(pc_member_idx);
+            result.words.push_back(DecorationOffset);
+            result.words.push_back(push_offset);
+        }
+        if (at == first_function_at) {
+            if (need_float32) {
+                result.words.push_back((3u << 16) | OpTypeFloat);
+                result.words.push_back(float32_type);
+                result.words.push_back(32u);
+            }
+            if (need_vec2) {
+                result.words.push_back((4u << 16) | OpTypeVector);
+                result.words.push_back(vec2_type);
+                result.words.push_back(float32_type);
+                result.words.push_back(2u);
+            }
+            if (need_vec4) {
+                result.words.push_back((4u << 16) | OpTypeVector);
+                result.words.push_back(vec4_type);
+                result.words.push_back(float32_type);
+                result.words.push_back(4u);
+            }
+            if (need_uint32) {
+                result.words.push_back((4u << 16) | OpTypeInt);
+                result.words.push_back(uint32_type);
+                result.words.push_back(32u);
+                result.words.push_back(0u);
+            }
+            if (need_const_pos_member) {
+                result.words.push_back((4u << 16) | OpConstant);
+                result.words.push_back(uint32_type);
+                result.words.push_back(const_pos_member_id);
+                result.words.push_back(pos_member_idx);
+            }
+            if (need_const_pc_member) {
+                result.words.push_back((4u << 16) | OpConstant);
+                result.words.push_back(uint32_type);
+                result.words.push_back(const_pc_member_id);
+                result.words.push_back(pc_member_idx);
+            }
+            if (need_ptr_out_vec4) {
+                result.words.push_back((4u << 16) | OpTypePointer);
+                result.words.push_back(ptr_out_vec4);
+                result.words.push_back(StorageClassOutput);
+                result.words.push_back(vec4_type);
+            }
+            if (need_ptr_pc_vec2) {
+                result.words.push_back((4u << 16) | OpTypePointer);
+                result.words.push_back(ptr_pc_vec2);
+                result.words.push_back(StorageClassPushConstant);
+                result.words.push_back(vec2_type);
+            }
+            if (need_new_pc_var) {
+                result.words.push_back((3u << 16) | OpTypeStruct);
+                result.words.push_back(pc_struct_id);
+                result.words.push_back(vec2_type);
+
+                result.words.push_back((4u << 16) | OpTypePointer);
+                result.words.push_back(ptr_pc_struct_id);
+                result.words.push_back(StorageClassPushConstant);
+                result.words.push_back(pc_struct_id);
+
+                result.words.push_back((4u << 16) | OpVariable);
+                result.words.push_back(ptr_pc_struct_id);
+                result.words.push_back(pc_var_id);
+                result.words.push_back(StorageClassPushConstant);
+            }
+        }
+
+        const uint32_t head = code[at];
+        const uint32_t length = head >> 16;
+        const uint32_t opcode = head & 0xffffu;
+        const uint32_t* w = &code[at];
+
+        if (need_new_pc_var && spv_version >= 0x00010400u && opcode == OpEntryPoint &&
+            length >= 4 && entry_models.count(w[2]) != 0) {
+            const size_t ep_pos = result.words.size();
+            result.words.insert(result.words.end(), w, w + length);
+            result.words.push_back(pc_var_id);
+            result.words[ep_pos] = ((length + 1u) << 16) | OpEntryPoint;
+            at += length;
+            continue;
+        }
+
+        if (!need_new_pc_var && opcode == OpTypeStruct && length >= 2 &&
+            w[1] == existing_pc_struct) {
+            const size_t st_pos = result.words.size();
+            result.words.insert(result.words.end(), w, w + length);
+            result.words.push_back(vec2_type);
+            result.words[st_pos] = ((length + 1u) << 16) | OpTypeStruct;
+            at += length;
+            continue;
+        }
+
+        if (opcode == OpFunction && length >= 3) {
+            cur_func_id = w[2];
+            const auto em_it = entry_models.find(cur_func_id);
+            cur_func_is_vs_or_tes =
+                (em_it != entry_models.end() &&
+                 (em_it->second == ExecutionModelVertex ||
+                  em_it->second == ExecutionModelTessellationEvaluation));
+        } else if (opcode == OpFunctionEnd) {
+            cur_func_id = 0;
+            cur_func_is_vs_or_tes = false;
+        } else if (cur_func_is_vs_or_tes && opcode == OpReturn) {
+            emit_jitter_store();
+        } else if (has_geometry &&
+                   (opcode == OpEmitVertex || opcode == OpEmitStreamVertex)) {
+            emit_jitter_store();
+        }
+
+        result.words.insert(result.words.end(), w, w + length);
+        at += length;
+    }
+
+    if (!result.modified) {
+        result.words.clear();
         return result;
     }
     result.words[3] = next_id;

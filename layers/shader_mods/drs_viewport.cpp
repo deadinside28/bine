@@ -795,6 +795,40 @@ VkPipeline ChooseHeapGraphicsPipelineLocked(const GlobalState& state, const Comm
     return rec.original;
 }
 
+void ComputeLayerJitterPushLocked(const GlobalState& state, VkDevice dev, const CommandState& cs,
+                                  bool* out_should_sync, bool* out_active, float* out_jx_ndc,
+                                  float* out_jy_ndc) {
+    *out_should_sync = false;
+    *out_active = false;
+    *out_jx_ndc = 0.0f;
+    *out_jy_ndc = 0.0f;
+    if (dev == VK_NULL_HANDLE || !DrsHeap::HeapMode(dev) ||
+        !FramePipeline::Synthesized::ConfiguredProjectionVsJitter()) {
+        return;
+    }
+    *out_should_sync = true;
+    if (DrsProfile::ForceOff() || !FramePipeline::Synthesized::ProjectionVsJitterInjection() ||
+        !cs.in_drs_pass || !cs.pass_is_3d_scene || cs.jitter_suppressed ||
+        cs.pass_render_w == 0 || cs.pass_render_h == 0 || cs.pass_display_w == 0) {
+        return;
+    }
+    const auto ds_it = state.device_frames.find(dev);
+    const DeviceFrameState* ds = ds_it != state.device_frames.end() ? &ds_it->second : nullptr;
+    const uint64_t frame =
+        cs.recorded_frame != 0 ? cs.recorded_frame : (ds != nullptr ? ds->current_frame : 0);
+    const bool y_flipped =
+        cs.viewport_y_flipped || (ds != nullptr && ds->viewport_y_flipped_in_frame);
+    const uint32_t phases =
+        FramePipeline::Synthesized::JitterPhases(cs.pass_render_w, cs.pass_display_w);
+    float jitter[2] = {0.0f, 0.0f};
+    float prev_jitter[2] = {0.0f, 0.0f};
+    FramePipeline::Synthesized::JitterPixels(frame, phases, jitter, prev_jitter);
+    *out_active = true;
+    *out_jx_ndc = 2.0f * jitter[0] / static_cast<float>(cs.pass_render_w);
+    *out_jy_ndc =
+        (y_flipped ? -2.0f : 2.0f) * jitter[1] / static_cast<float>(cs.pass_render_h);
+}
+
 } // namespace
 
 void AfterBeginRenderPass(VkCommandBuffer cmd) {
@@ -809,6 +843,10 @@ void AfterBeginRenderPass(VkCommandBuffer cmd) {
     float create_sx = 0.0f;
     float create_sy = 0.0f;
     bool had_outside_bind = false;
+    bool sync_layer_jitter = false;
+    bool layer_jitter_active = false;
+    float layer_jx_ndc = 0.0f;
+    float layer_jy_ndc = 0.0f;
     {
         GlobalState& state = State();
         std::shared_lock guard{state.mutex};
@@ -817,7 +855,10 @@ void AfterBeginRenderPass(VkCommandBuffer cmd) {
         if (cs == nullptr) {
             return;
         }
-        const bool heap_mode = DrsHeap::HeapMode(cs->device);
+        const VkDevice dev = cs->device != VK_NULL_HANDLE ? cs->device : Device(cmd).device;
+        ComputeLayerJitterPushLocked(state, dev, *cs, &sync_layer_jitter, &layer_jitter_active,
+                                     &layer_jx_ndc, &layer_jy_ndc);
+        const bool heap_mode = DrsHeap::HeapMode(dev);
         if ((cs->graphics_bound_outside_pass || heap_mode) && cs->bound_graphics != VK_NULL_HANDLE) {
             had_outside_bind = cs->graphics_bound_outside_pass;
             cs->graphics_bound_outside_pass = false;
@@ -882,6 +923,10 @@ void AfterBeginRenderPass(VkCommandBuffer cmd) {
                 cs->vp_sc_dirty = true;
             }
         }
+    }
+    if (sync_layer_jitter) {
+        DrsHeap::SetLayerJitterPush(cmd, layer_jitter_active, layer_jx_ndc, layer_jy_ndc,
+                                    !DrsProfile::ForceOff());
     }
     if (need_create && create_app_pipe != VK_NULL_HANDLE) {
         const VkPipeline variant = GetOrCreateHeapGraphicsVariant(
@@ -1204,6 +1249,10 @@ void CmdSetViewport(VkCommandBuffer cmd, uint32_t first, uint32_t count,
     VkDevice device = VK_NULL_HANDLE;
     uint32_t render_w = 0, render_h = 0, display_w = 0, display_h = 0;
     float scale_x = 1.0f, scale_y = 1.0f;
+    bool sync_layer_jitter = false;
+    bool layer_jitter_active = false;
+    float layer_jx_ndc = 0.0f;
+    float layer_jy_ndc = 0.0f;
     {
         GlobalState& state = State();
         std::unique_lock<std::mutex> cmd_guard;
@@ -1212,12 +1261,21 @@ void CmdSetViewport(VkCommandBuffer cmd, uint32_t first, uint32_t count,
             cs->app_viewports.resize(first + count);
             cs->app_viewport_set.resize(first + count, false);
         }
+        bool y_flipped_changed = false;
         for (uint32_t i = 0; i < count; ++i) {
             cs->app_viewports[first + i] = viewports[i];
             cs->app_viewport_set[first + i] = true;
             if (cs->in_drs_pass && cs->pass_is_3d_scene && viewports[i].height < 0.0f) {
+                if (!cs->viewport_y_flipped) {
+                    y_flipped_changed = true;
+                }
                 cs->viewport_y_flipped = true;
             }
+        }
+        if (y_flipped_changed) {
+            const VkDevice dev = cs->device != VK_NULL_HANDLE ? cs->device : Device(cmd).device;
+            ComputeLayerJitterPushLocked(state, dev, *cs, &sync_layer_jitter, &layer_jitter_active,
+                                         &layer_jx_ndc, &layer_jy_ndc);
         }
         cs->vp_sc_dirty = false;
         in_drs = cs->in_drs_pass;
@@ -1252,6 +1310,10 @@ void CmdSetViewport(VkCommandBuffer cmd, uint32_t first, uint32_t count,
             d.cmd_set_viewport(cmd, first, count, viewports);
         }
         return;
+    }
+    if (sync_layer_jitter) {
+        DrsHeap::SetLayerJitterPush(cmd, layer_jitter_active, layer_jx_ndc, layer_jy_ndc,
+                                    !DrsProfile::ForceOff());
     }
     if (need_resolve) {
         GlobalState& state = State();
@@ -1386,19 +1448,32 @@ void CmdSetViewportWithCount(VkCommandBuffer cmd, uint32_t count, const VkViewpo
     VkDevice device = VK_NULL_HANDLE;
     uint32_t render_w = 0, render_h = 0, display_w = 0, display_h = 0;
     float scale_x = 1.0f, scale_y = 1.0f;
+    bool sync_layer_jitter = false;
+    bool layer_jitter_active = false;
+    float layer_jx_ndc = 0.0f;
+    float layer_jy_ndc = 0.0f;
     {
         GlobalState& state = State();
         std::unique_lock<std::mutex> cmd_guard;
         CommandState* cs = LockCommandState(state, cmd, &cmd_guard, true);
         cs->app_viewports_with_count.assign(viewports, viewports + count);
         cs->viewport_with_count_ext = ext;
+        bool y_flipped_changed = false;
         if (cs->in_drs_pass && cs->pass_is_3d_scene) {
             for (uint32_t i = 0; i < count; ++i) {
                 if (viewports[i].height < 0.0f) {
+                    if (!cs->viewport_y_flipped) {
+                        y_flipped_changed = true;
+                    }
                     cs->viewport_y_flipped = true;
                     break;
                 }
             }
+        }
+        if (y_flipped_changed) {
+            const VkDevice dev = cs->device != VK_NULL_HANDLE ? cs->device : Device(cmd).device;
+            ComputeLayerJitterPushLocked(state, dev, *cs, &sync_layer_jitter, &layer_jitter_active,
+                                         &layer_jx_ndc, &layer_jy_ndc);
         }
         cs->vp_sc_dirty = false;
         in_drs = cs->in_drs_pass;
@@ -1433,6 +1508,10 @@ void CmdSetViewportWithCount(VkCommandBuffer cmd, uint32_t count, const VkViewpo
             fn(cmd, count, viewports);
         }
         return;
+    }
+    if (sync_layer_jitter) {
+        DrsHeap::SetLayerJitterPush(cmd, layer_jitter_active, layer_jx_ndc, layer_jy_ndc,
+                                    !DrsProfile::ForceOff());
     }
     if (need_resolve) {
         GlobalState& state = State();
@@ -1960,7 +2039,11 @@ void BeforeDraw(VkCommandBuffer cmd) {
             heap_uniform_dev = cs->device;
             heap_uniform_pipe = cs->bound_graphics;
         }
-        if (heap_mode && FramePipeline::Synthesized::ProjectionJitterInjection() &&
+        const bool record_proj_ubos =
+            FramePipeline::Synthesized::ProjectionCpuJitterInjection() ||
+            (FramePipeline::Synthesized::ProjectionVsJitterInjection() &&
+             (!cs->pass_is_3d_scene || cs->bound_pipe_depth_test_off));
+        if (heap_mode && record_proj_ubos &&
             !DrsProfile::ForceOff() && cs->in_drs_pass &&
             cs->bound_graphics != VK_NULL_HANDLE && !cs->bound_pipe_push_ubos.empty() &&
             cs->pass_render_w != 0 && cs->pass_render_h != 0 && cs->pass_display_w != 0) {
@@ -2888,8 +2971,9 @@ void MergeSubmittedCommandStateLocked(GlobalState& state, VkCommandBuffer cmd, b
         DrsProfile::Scope prof_proj{DrsProfile::kProjJitter};
         const uint64_t patch_frame = cs.recorded_frame != 0 ? cs.recorded_frame : ds.current_frame;
         const bool cmd_y_flipped = cs.viewport_y_flipped || ds.viewport_y_flipped_in_frame;
-        DrsProjJitter::SubmitAndPatch(device, patch_frame, cs.proj_jitter_refs, cmd_y_flipped,
-                                      &ds.proj_jitter_state);
+        DrsProjJitter::SubmitAndPatch(
+            device, patch_frame, cs.proj_jitter_refs, cmd_y_flipped, &ds.proj_jitter_state,
+            FramePipeline::Synthesized::ProjectionVsJitterInjection());
     }
     TraceEvent(kTraceSubmit, cmd, cs.recorded_frame, ds.current_frame, cs.scene_display_w,
                cs.scene_display_h, VK_FORMAT_UNDEFINED,
