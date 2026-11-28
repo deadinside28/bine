@@ -247,6 +247,10 @@ bine_upscaler_result_t Dispatch(void* user_ctx, const bine_upscaler_dispatch_t* 
     if ((backend_flags & BINE_UPSCALER_BACKEND_FLAG_AUTO_EXPOSURE) != 0u) {
         ffx_flags |= FFX_VK_PORTABLE_CONTEXT_AUTO_EXPOSURE;
     }
+    if (std::getenv("BINE_FSR3_DEBUG_CHECKING") != nullptr &&
+        std::getenv("BINE_FSR3_DEBUG_CHECKING")[0] == '1') {
+        ffx_flags |= FFX_VK_PORTABLE_CONTEXT_DEBUG_CHECKING;
+    }
 
     const bool need_new_ctx =
         state.context == nullptr || state.create_info.flags != ffx_flags ||

@@ -153,6 +153,7 @@ int main(int argc, char** argv) {
     bool split_cb_cam = false;
     bool scene_only = false;
     bool fs_depth_test = false;
+    bool fs_depth_att_matrix = false;
     uint32_t frame_count = 3;
     for (int i = 5; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) {
@@ -164,6 +165,8 @@ int main(int argc, char** argv) {
             scene_only = true;
         } else if (std::strcmp(argv[i], "--fs-depth-test") == 0) {
             fs_depth_test = true;
+        } else if (std::strcmp(argv[i], "--fs-depth-att-matrix") == 0) {
+            fs_depth_att_matrix = true;
         } else if (std::strcmp(argv[i], "--vary-obj") == 0) {
             vary_obj = true;
         } else if (std::strcmp(argv[i], "--transposed-pinvp") == 0) {
@@ -613,10 +616,12 @@ int main(int argc, char** argv) {
     // --fs-depth-test regression).
     stages[0].module = fs_vs;
     stages[1].module = fs_fs;
-    ds_state.depthTestEnable = fs_depth_test ? VK_TRUE : VK_FALSE;
+    ds_state.depthTestEnable = (fs_depth_test || fs_depth_att_matrix) ? VK_TRUE : VK_FALSE;
     ds_state.depthWriteEnable = VK_FALSE;
-    ds_state.depthCompareOp = VK_COMPARE_OP_ALWAYS;
-    prci.depthAttachmentFormat = VK_FORMAT_UNDEFINED;
+    ds_state.depthCompareOp =
+        fs_depth_att_matrix ? VK_COMPARE_OP_NOT_EQUAL : VK_COMPARE_OP_ALWAYS;
+    prci.depthAttachmentFormat =
+        fs_depth_att_matrix ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_UNDEFINED;
     VkPipeline fs_pipe = VK_NULL_HANDLE;
     VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &fs_pipe));
 
@@ -782,7 +787,13 @@ int main(int argc, char** argv) {
         // Pass 2: Full-screen DRS pass (depth_test_off) reconstructing using shared cam P.
         if (!scene_only) {
             col_att.imageView = recon_col_view;
-            ri.pDepthAttachment = nullptr;
+            if (fs_depth_att_matrix) {
+                dep_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                dep_att.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+                ri.pDepthAttachment = &dep_att;
+            } else {
+                ri.pDepthAttachment = nullptr;
+            }
             vkCmdBeginRendering(cmd, &ri);
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, fs_pipe);
             vkCmdSetViewport(cmd, 0, 1, &vp);
