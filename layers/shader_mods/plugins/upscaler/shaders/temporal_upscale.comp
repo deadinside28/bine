@@ -155,57 +155,144 @@ vec3 ClipAABB(vec3 aabb_min, vec3 aabb_max, vec3 center, vec3 hist) {
 
 shared vec3 s_tile[10][10];
 
-vec3 ComputeUpscaled(ivec2 local_coord, ivec2 offset, ivec2 extent, ivec2 full) {
+vec4 ComputeUpscaled(ivec2 local_coord, ivec2 offset, ivec2 extent, ivec2 full) {
     const ivec2 clamped_local = clamp(local_coord, ivec2(0), extent - 1);
     // The scene covers only the region, so the low-res/UV inputs map to it; the history is
     // display-sized and addressed in the full output frame.
-    const vec2 uv = (vec2(clamped_local) + vec2(0.5)) / vec2(extent);
+    const vec2 disp_px = vec2(clamped_local) + vec2(0.5);
+    const vec2 uv = disp_px / vec2(extent);
     // Viewport jitter shifted the 3D scene by pc.p1.xy render pixels inside every render-sized
     // input. Unjitter when sampling them; the display-sized history already lives in unjittered
     // display space. pc.p2.w reports NDC offsets, which are not in render pixels.
     const vec2 render_size = vec2(pc.p0.z, pc.p0.w);
+    const ivec2 render_size_i = ivec2(pc.p0.z, pc.p0.w);
     const bool jitter_in_ndc = pc.p2.w > 0.5;
-    const vec2 jitter_uv = jitter_in_ndc ? vec2(0.0) : pc.p1.xy / render_size;
+    const vec2 jitter = jitter_in_ndc ? vec2(0.0) : pc.p1.xy;
+    const vec2 prev_jitter = jitter_in_ndc ? vec2(0.0) : pc.p3.zw;
+    const bool has_jitter = dot(jitter, jitter) > 1e-8 || dot(prev_jitter, prev_jitter) > 1e-8;
+    const vec2 jitter_uv = jitter / render_size;
     const vec2 sample_uv = uv + jitter_uv;
-    const vec3 current = Reconstruct(sample_uv);
     const float depth = texture(in_depth, sample_uv).r;
     const float reactive = clamp(texture(in_reactive, sample_uv).r * pc.p1.w, 0.0, 1.0);
 
-    vec3 result = current;
     const bool motion = (int(pc.p2.x) & 1) != 0;
     const bool reset = pc.p1.z > 0.5;
+
+    if (!has_jitter) {
+        // No viewport jitter: preserve the Catmull-Rom + fixed-weight history path unchanged.
+        const vec3 current = Reconstruct(sample_uv);
+        vec3 result = current;
+        if (!reset) {
+            const vec2 motion_texels = texture(in_motion, sample_uv).xy * pc.p3.xy;
+            const vec2 previous_uv = motion ? uv - motion_texels / render_size : uv;
+            const bool inside = all(greaterThanEqual(previous_uv, vec2(0.0))) &&
+                                all(lessThanEqual(previous_uv, vec2(1.0)));
+            if (inside) {
+                const float previous_depth =
+                    texture(in_prev_depth, clamp(previous_uv, vec2(0.0), vec2(1.0))).r;
+                const float depth_weight = DepthWeight(depth, previous_depth);
+                const ivec2 center_tap =
+                    clamp(ivec2(floor(sample_uv * render_size)), ivec2(0), render_size_i - 1);
+                vec3 m1 = vec3(0.0);
+                vec3 m2 = vec3(0.0);
+                vec3 n_min = vec3(1e9);
+                vec3 n_max = vec3(-1e9);
+                for (int y = -1; y <= 1; ++y) {
+                    for (int x = -1; x <= 1; ++x) {
+                        const ivec2 tap =
+                            clamp(center_tap + ivec2(x, y), ivec2(0), render_size_i - 1);
+                        const vec3 c_rgb = max(texelFetch(in_color, tap, 0).rgb, vec3(0.0));
+                        const vec3 c_tone = c_rgb / (1.0 + Luminance(c_rgb));
+                        const vec3 c_ycocg = RgbToYCoCg(c_tone);
+                        m1 += c_ycocg;
+                        m2 += c_ycocg * c_ycocg;
+                        n_min = min(n_min, c_ycocg);
+                        n_max = max(n_max, c_ycocg);
+                    }
+                }
+                const vec3 mu = m1 / 9.0;
+                const vec3 sigma = sqrt(max(m2 / 9.0 - mu * mu, vec3(0.0)));
+                const bool cel_shading = (int(pc.p2.x) & 8) != 0;
+                const float gamma = cel_shading ? 1.0 : 1.25;
+                const vec3 box_min = max(n_min, mu - gamma * sigma);
+                const vec3 box_max = min(n_max, mu + gamma * sigma);
+
+                const vec2 previous_full =
+                    (vec2(offset) + previous_uv * vec2(extent)) / vec2(full);
+                const vec3 history_rgb = SampleHistoryCatmullRom(previous_full, full);
+                const vec3 hist_tone = history_rgb / (1.0 + Luminance(history_rgb));
+                const vec3 hist_ycocg = RgbToYCoCg(hist_tone);
+                const vec3 clipped_hist =
+                    ClipAABB(box_min, box_max, clamp(mu, box_min, box_max), hist_ycocg);
+
+                const float clip_dist = distance(hist_ycocg, clipped_hist);
+                const float rel_clip = clip_dist / max(length(sigma), 0.02);
+                const float anti_ghost = 1.0 - smoothstep(0.5, 2.0, rel_clip);
+                const float ghost_factor = mix(0.08, 1.0, anti_ghost);
+
+                const float history_weight =
+                    clamp(pc.p2.y * (1.0 - reactive) * depth_weight * ghost_factor, 0.0, 1.0);
+                const vec3 cur_tone = current / (1.0 + Luminance(current));
+                const vec3 cur_ycocg = RgbToYCoCg(cur_tone);
+                const vec3 blended_ycocg = mix(cur_ycocg, clipped_hist, history_weight);
+                const vec3 blended_tone = max(YCoCgToRgb(blended_ycocg), vec3(0.0));
+                result = blended_tone / max(1.0 - Luminance(blended_tone), 1e-4);
+            }
+        }
+        return vec4(max(result, vec3(0.0)), 1.0);
+    }
+
+    // TAAU sample accumulation: gather the 3x3 low-res samples around the pixel in jittered
+    // low-res space, place each sample at its true (unjittered) display-pixel position, and
+    // accumulate Σ(w*c) and Σw with a Gaussian kernel scaled to cover every pixel at >= 2x.
+    const vec2 scale = vec2(extent) / render_size;
+    const float ratio_max = max(scale.x, scale.y);
+    const float sigma_px = 0.52 * max(1.0, ratio_max * 0.5);
+    const float inv_2sigma2 = 0.5 / (sigma_px * sigma_px);
+    const ivec2 center_tap =
+        clamp(ivec2(floor(sample_uv * render_size)), ivec2(0), render_size_i - 1);
+
+    vec3 sum_wc = vec3(0.0);
+    float sum_w = 0.0;
+    vec3 m1 = vec3(0.0);
+    vec3 m2 = vec3(0.0);
+    vec3 n_min = vec3(1e9);
+    vec3 n_max = vec3(-1e9);
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            const ivec2 tap = clamp(center_tap + ivec2(x, y), ivec2(0), render_size_i - 1);
+            const vec3 c_rgb = max(texelFetch(in_color, tap, 0).rgb, vec3(0.0));
+            const vec2 sample_disp = (vec2(tap) + vec2(0.5) - jitter) * scale;
+            const vec2 delta = sample_disp - disp_px;
+            const float w = exp(-dot(delta, delta) * inv_2sigma2);
+            sum_wc += c_rgb * w;
+            sum_w += w;
+
+            const vec3 c_tone = c_rgb / (1.0 + Luminance(c_rgb));
+            const vec3 c_ycocg = RgbToYCoCg(c_tone);
+            m1 += c_ycocg;
+            m2 += c_ycocg * c_ycocg;
+            n_min = min(n_min, c_ycocg);
+            n_max = max(n_max, c_ycocg);
+        }
+    }
+
+    vec3 result = sum_w > 1e-6 ? (sum_wc / sum_w)
+                               : max(texture(in_color, sample_uv).rgb, vec3(0.0));
+    sum_w = max(sum_w, 1e-4);
+    float out_w = sum_w;
+
     if (!reset) {
         const vec2 motion_texels = texture(in_motion, sample_uv).xy * pc.p3.xy;
-        const vec2 previous_uv =
-            motion ? uv - motion_texels / vec2(pc.p0.z, pc.p0.w) : uv;
+        const vec2 previous_uv = motion ? uv - motion_texels / render_size : uv;
         const bool inside = all(greaterThanEqual(previous_uv, vec2(0.0))) &&
                             all(lessThanEqual(previous_uv, vec2(1.0)));
         if (inside) {
-            const vec2 prev_jitter_uv = jitter_in_ndc ? vec2(0.0) : pc.p3.zw / render_size;
+            const vec2 prev_jitter_uv = prev_jitter / render_size;
             const float previous_depth =
                 texture(in_prev_depth, clamp(previous_uv + prev_jitter_uv, vec2(0.0), vec2(1.0))).r;
             const float depth_weight = DepthWeight(depth, previous_depth);
-            // 3x3 neighbourhood in Karis tone-weighted YCoCg for Variance Clipping so static
-            // sharp edges retain subpixel history while bright pixels do not bloat the box.
-            const ivec2 render_size_i = ivec2(pc.p0.z, pc.p0.w);
-            const ivec2 center_tap =
-                clamp(ivec2(floor(sample_uv * vec2(render_size_i))), ivec2(0), render_size_i - 1);
-            vec3 m1 = vec3(0.0);
-            vec3 m2 = vec3(0.0);
-            vec3 n_min = vec3(1e9);
-            vec3 n_max = vec3(-1e9);
-            for (int y = -1; y <= 1; ++y) {
-                for (int x = -1; x <= 1; ++x) {
-                    const ivec2 tap = clamp(center_tap + ivec2(x, y), ivec2(0), render_size_i - 1);
-                    const vec3 c_rgb = max(texelFetch(in_color, tap, 0).rgb, vec3(0.0));
-                    const vec3 c_tone = c_rgb / (1.0 + Luminance(c_rgb));
-                    const vec3 c_ycocg = RgbToYCoCg(c_tone);
-                    m1 += c_ycocg;
-                    m2 += c_ycocg * c_ycocg;
-                    n_min = min(n_min, c_ycocg);
-                    n_max = max(n_max, c_ycocg);
-                }
-            }
+
             const vec3 mu = m1 / 9.0;
             const vec3 sigma = sqrt(max(m2 / 9.0 - mu * mu, vec3(0.0)));
             const bool cel_shading = (int(pc.p2.x) & 8) != 0;
@@ -216,28 +303,33 @@ vec3 ComputeUpscaled(ivec2 local_coord, ivec2 offset, ivec2 extent, ivec2 full) 
             const vec2 previous_full =
                 (vec2(offset) + previous_uv * vec2(extent)) / vec2(full);
             const vec3 history_rgb = SampleHistoryCatmullRom(previous_full, full);
+            const float hist_w = clamp(texture(in_history, previous_full).a, 0.0, 32.0);
             const vec3 hist_tone = history_rgb / (1.0 + Luminance(history_rgb));
             const vec3 hist_ycocg = RgbToYCoCg(hist_tone);
             const vec3 clipped_hist =
                 ClipAABB(box_min, box_max, clamp(mu, box_min, box_max), hist_ycocg);
 
-            // Color-discrepancy anti-ghosting: suppress history only when the raw reprojected
-            // history disagrees with the current neighbourhood (e.g. moving objects without MVs).
             const float clip_dist = distance(hist_ycocg, clipped_hist);
             const float rel_clip = clip_dist / max(length(sigma), 0.02);
             const float anti_ghost = 1.0 - smoothstep(0.5, 2.0, rel_clip);
             const float ghost_factor = mix(0.08, 1.0, anti_ghost);
 
-            const float history_weight =
-                clamp(pc.p2.y * (1.0 - reactive) * depth_weight * ghost_factor, 0.0, 1.0);
-            const vec3 cur_tone = current / (1.0 + Luminance(current));
-            const vec3 cur_ycocg = RgbToYCoCg(cur_tone);
-            const vec3 blended_ycocg = mix(cur_ycocg, clipped_hist, history_weight);
-            const vec3 blended_tone = max(YCoCgToRgb(blended_ycocg), vec3(0.0));
-            result = blended_tone / max(1.0 - Luminance(blended_tone), 1e-4);
+            const vec3 clipped_tone = max(YCoCgToRgb(clipped_hist), vec3(0.0));
+            const vec3 clipped_rgb = clipped_tone / max(1.0 - Luminance(clipped_tone), 1e-4);
+
+            const float phases = clamp(ceil(8.0 * ratio_max * ratio_max), 8.0, 32.0);
+            const float avg_w_per_frame =
+                (6.2831853 * sigma_px * sigma_px) / max(scale.x * scale.y, 1.0);
+            const float max_hist_w = max(phases * avg_w_per_frame, 1.0);
+            const float decay = 0.94;
+            const float hist_w_eff =
+                hist_w * decay * (1.0 - reactive) * depth_weight * ghost_factor;
+            const float total_w = hist_w_eff + sum_w;
+            result = (clipped_rgb * hist_w_eff + sum_wc) / max(total_w, 1e-5);
+            out_w = min(total_w, max_hist_w);
         }
     }
-    return max(result, vec3(0.0));
+    return vec4(max(result, vec3(0.0)), out_w);
 }
 
 vec3 ApplyRcas(vec3 c, vec3 n, vec3 s, vec3 w, vec3 r, float strength) {
@@ -264,10 +356,12 @@ void main() {
     const bool valid_pixel = local.x < extent.x && local.y < extent.y &&
                              (offset.x + local.x) < full.x && (offset.y + local.y) < full.y;
 
-    vec3 center = valid_pixel ? ComputeUpscaled(local, offset, extent, full) : vec3(0.0);
+    const vec4 center_w =
+        valid_pixel ? ComputeUpscaled(local, offset, extent, full) : vec4(0.0, 0.0, 0.0, 1.0);
+    vec3 center = center_w.rgb;
     // Keep temporal history unsharpened so RCAS never feedback-amplifies across frames.
     if (valid_pixel) {
-        imageStore(out_history, offset + local, vec4(center, 1.0));
+        imageStore(out_history, offset + local, center_w);
     }
     const ivec2 render_size_i = ivec2(pc.p0.z, pc.p0.w);
     if (local.x < render_size_i.x && local.y < render_size_i.y) {
@@ -295,7 +389,8 @@ void main() {
                 b_off = ivec2(8, int(lidx - 24u));
                 t_idx = ivec2(9, int(lidx - 24u) + 1);
             }
-            s_tile[t_idx.y][t_idx.x] = ComputeUpscaled(wg_base + b_off, offset, extent, full);
+            s_tile[t_idx.y][t_idx.x] =
+                ComputeUpscaled(wg_base + b_off, offset, extent, full).rgb;
         }
         barrier();
         if (valid_pixel) {
