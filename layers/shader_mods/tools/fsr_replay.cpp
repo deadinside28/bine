@@ -421,12 +421,15 @@ struct CapturedFrame {
     VkFormat reactive_fmt = VK_FORMAT_R8_UNORM;
     VkFormat trans_fmt = VK_FORMAT_R8_UNORM;
     VkFormat out_fmt = VK_FORMAT_R16G16B16A16_SFLOAT;
+    bool has_reactive = false;
     bool has_transparency = false;
     float vs_jitter_px[2]{};
     float contract_jitter_px[2]{};
     float contract_prev_jitter_px[2]{};
+    float fsr_jitter_offset[2]{};
     float mv_scale[2]{1.0f, 1.0f};
     bool mv_is_pixel_space = true;
+    bool use_game_motion = true;
     bool jitter_in_ndc = false;
     bool reversed_z = false;
     bool hdr = true;
@@ -482,8 +485,10 @@ bool LoadCapture(const std::string& root, std::vector<CapturedFrame>* out_frames
         JsonFloatArray(json, "vs_jitter_px", f.vs_jitter_px, 2);
         JsonFloatArray(json, "contract_jitter_px", f.contract_jitter_px, 2);
         JsonFloatArray(json, "contract_prev_jitter_px", f.contract_prev_jitter_px, 2);
+        JsonFloatArray(json, "fsr_jitter_offset", f.fsr_jitter_offset, 2);
         JsonFloatArray(json, "mv_scale", f.mv_scale, 2);
         f.mv_is_pixel_space = JsonBool(json, "mv_is_pixel_space", true);
+        f.use_game_motion = JsonBool(json, "use_game_motion", true);
         f.jitter_in_ndc = JsonBool(json, "jitter_in_ndc", false);
         f.reversed_z = JsonBool(json, "reversed_z", false);
         f.hdr = JsonBool(json, "hdr", true);
@@ -501,10 +506,10 @@ bool LoadCapture(const std::string& root, std::vector<CapturedFrame>* out_frames
 
         if (!ReadFileBytes(dir + "/color.raw", &f.color) ||
             !ReadFileBytes(dir + "/depth.raw", &f.depth) ||
-            !ReadFileBytes(dir + "/motion.raw", &f.motion) ||
-            !ReadFileBytes(dir + "/reactive.raw", &f.reactive)) {
+            !ReadFileBytes(dir + "/motion.raw", &f.motion)) {
             continue;
         }
+        f.has_reactive = ReadFileBytes(dir + "/reactive.raw", &f.reactive);
         f.has_transparency = ReadFileBytes(dir + "/transparency.raw", &f.transparency);
         out_frames->push_back(std::move(f));
     }
@@ -519,7 +524,7 @@ bool LoadCapture(const std::string& root, std::vector<CapturedFrame>* out_frames
 
 void RunShiftAnalysis(const std::vector<CapturedFrame>& frames, const Region* shift_region,
                       float mv_thresh, bool compensate_mv, float mv_comp_sign,
-                      const std::string& jitter_source, bool quiet) {
+                      const std::string& jitter_source, int jitter_frame_offset, bool quiet) {
     if (frames.size() < 2) {
         std::printf("shift_analysis: need at least 2 frames (got %zu)\n", frames.size());
         return;
@@ -643,9 +648,13 @@ void RunShiftAnalysis(const std::vector<CapturedFrame>& frames, const Region* sh
         double dx = 0.0, dy = 0.0;
         PhaseCorrelateSubpixel(patch_prev, patch_curr, patch_n, &dx, &dy);
 
+        auto idx_off = [&](size_t idx) -> size_t {
+            const long s = static_cast<long>(idx) + jitter_frame_offset;
+            return static_cast<size_t>(std::clamp<long>(s, 0, static_cast<long>(frames.size() - 1)));
+        };
         float j0x = 0.0f, j0y = 0.0f, j1x = 0.0f, j1y = 0.0f;
-        get_jitter(prev, &j0x, &j0y);
-        get_jitter(curr, &j1x, &j1y);
+        get_jitter(frames[idx_off(k - 1)], &j0x, &j0y);
+        get_jitter(frames[idx_off(k)], &j1x, &j1y);
         const double djx = static_cast<double>(j1x - j0x);
         const double djy = static_cast<double>(j1y - j0y);
 
@@ -1064,9 +1073,11 @@ int main(int argc, char** argv) {
     float mv_comp_sign = -1.0f;
     bool compensate_mv = true;
     bool ignore_mv = false;
+    bool use_captured_mv = false;
     bool no_reactive = false;
     bool reset_per_frame = false;
     bool quiet = false;
+    int jitter_frame_offset = 0;
     bool has_shift_region = false;
     Region shift_region{};
     std::vector<Region> regions;
@@ -1094,6 +1105,8 @@ int main(int argc, char** argv) {
         else if (a == "--mv-comp-sign") mv_comp_sign = std::strtof(next(), nullptr) < 0 ? -1.0f : 1.0f;
         else if (a == "--no-compensate-mv") compensate_mv = false;
         else if (a == "--ignore-mv") ignore_mv = true;
+        else if (a == "--use-captured-mv") use_captured_mv = true;
+        else if (a == "--jitter-frame-offset") jitter_frame_offset = std::atoi(next());
         else if (a == "--no-reactive") no_reactive = true;
         else if (a == "--reset-per-frame") reset_per_frame = true;
         else if (a == "--write-pngs") write_pngs = next();
@@ -1131,7 +1144,7 @@ int main(int argc, char** argv) {
 
     if (mode == "shift" || mode == "all") {
         RunShiftAnalysis(frames, has_shift_region ? &shift_region : nullptr, mv_thresh,
-                         compensate_mv, mv_comp_sign, jitter_source, quiet);
+                         compensate_mv, mv_comp_sign, jitter_source, jitter_frame_offset, quiet);
         if (mode == "shift") return 0;
     }
 
@@ -1161,6 +1174,9 @@ int main(int argc, char** argv) {
         return 1;
     }
     const BineFramePluginVtable* vtable = get_vtable();
+    using ActivePathFn = const char* (*)(void*);
+    auto active_path_fn =
+        reinterpret_cast<ActivePathFn>(dlsym(lib, "BineUpscalerActivePath"));
 
     VkCtx vk{};
     if (!InitVulkan(&vk)) {
@@ -1234,8 +1250,10 @@ int main(int argc, char** argv) {
     }
 
     std::vector<float> prev_out_luma;
-    double sharp_sum = 0.0, cons_sum = 0.0;
+    std::vector<float> prev_out_srgb;
+    double sharp_sum = 0.0, srgb_sharp_sum = 0.0, cons_sum = 0.0;
     size_t sharp_cnt = 0, cons_cnt = 0;
+    std::string last_active_path;
 
     for (size_t k = 0; k < frames.size(); ++k) {
         const CapturedFrame& f = frames[k];
@@ -1247,10 +1265,11 @@ int main(int argc, char** argv) {
             std::memcpy(stg_mv.mapped, f.motion.data(),
                         std::min(f.motion.size(), size_t(stg_mv.size)));
         }
-        std::memcpy(stg_react.mapped, f.reactive.data(),
-                    std::min(f.reactive.size(), size_t(stg_react.size)));
-        if (no_reactive) {
+        if (!f.has_reactive || no_reactive) {
             std::memset(stg_react.mapped, 0, size_t(stg_react.size));
+        } else {
+            std::memcpy(stg_react.mapped, f.reactive.data(),
+                        std::min(f.reactive.size(), size_t(stg_react.size)));
         }
         if (f.has_transparency) {
             std::memcpy(stg_trans.mapped, f.transparency.data(),
@@ -1312,7 +1331,9 @@ int main(int argc, char** argv) {
         desc.far_plane = f.far_plane;
         desc.inputs.colour = Slot(img_col, BINE_FRAME_IMAGE_READ);
         desc.inputs.depth = Slot(img_dep, BINE_FRAME_IMAGE_READ | BINE_FRAME_IMAGE_DEPTH);
-        desc.inputs.motion_vectors = Slot(img_mv, BINE_FRAME_IMAGE_READ);
+        if (f.use_game_motion || use_captured_mv || ignore_mv) {
+            desc.inputs.motion_vectors = Slot(img_mv, BINE_FRAME_IMAGE_READ);
+        }
         desc.inputs.reactive_mask = Slot(img_react, BINE_FRAME_IMAGE_READ);
         if (f.has_transparency) {
             desc.transparency_compose_mask = Slot(img_trans, BINE_FRAME_IMAGE_READ);
@@ -1329,9 +1350,14 @@ int main(int argc, char** argv) {
                 *y = cf.contract_jitter_px[1] * jitter_scale * jitter_sign_y;
             }
         };
-        pick_j(f, &desc.inputs.jitter_x, &desc.inputs.jitter_y);
+        auto idx_off = [&](long idx) -> size_t {
+            const long s = idx + jitter_frame_offset;
+            return static_cast<size_t>(std::clamp<long>(s, 0, static_cast<long>(frames.size() - 1)));
+        };
+        pick_j(frames[idx_off(static_cast<long>(k))], &desc.inputs.jitter_x, &desc.inputs.jitter_y);
         if (k > 0) {
-            pick_j(frames[k - 1], &desc.inputs.prev_jitter_x, &desc.inputs.prev_jitter_y);
+            pick_j(frames[idx_off(static_cast<long>(k) - 1)], &desc.inputs.prev_jitter_x,
+                   &desc.inputs.prev_jitter_y);
         } else {
             desc.inputs.prev_jitter_x = desc.inputs.jitter_x;
             desc.inputs.prev_jitter_y = desc.inputs.jitter_y;
@@ -1362,6 +1388,14 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "dispatch_upscaler failed at frame %zu\n", k);
             return 1;
         }
+        const char* active_path = active_path_fn ? active_path_fn(user_ctx) : nullptr;
+        if (active_path == nullptr || std::strcmp(active_path, "FSR 3.1") != 0) {
+            std::fprintf(stderr,
+                         "ASSERT FAILED at frame %zu: active_path='%s' (expected 'FSR 3.1')\n",
+                         k, active_path ? active_path : "(null)");
+            return 1;
+        }
+        last_active_path = active_path;
 
         barrier(img_out.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL,
                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT,
@@ -1382,6 +1416,7 @@ int main(int argc, char** argv) {
         vk.queue_wait_idle(vk.queue);
 
         std::vector<float> curr_luma(static_cast<size_t>(dw) * dh, 0.0f);
+        std::vector<float> curr_srgb(static_cast<size_t>(dw) * dh, 0.0f);
         std::vector<uint8_t> rgba8(static_cast<size_t>(dw) * dh * 4, 255);
         const uint32_t out_bpp = FormatBpp(out_fmt);
         const auto* out_ptr = static_cast<const uint8_t*>(stg_out.mapped);
@@ -1403,14 +1438,26 @@ int main(int argc, char** argv) {
                             static_cast<uint8_t>(std::round(std::clamp(rgb[c], 0.0f, 1.0f) * 255.0f));
                     }
                 }
+                curr_srgb[idx] = 0.2126f * rgba8[idx * 4 + 0] + 0.7152f * rgba8[idx * 4 + 1] +
+                                 0.0722f * rgba8[idx * 4 + 2];
             }
         }
 
-        double sharp = 0.0, cons = 0.0;
+        double sharp = 0.0, srgb_sharp = 0.0, cons = 0.0, srgb_cons = 0.0;
         ComputeRegionMetrics(curr_luma, prev_out_luma, !prev_out_luma.empty(), dw, dh, regions,
                              &sharp, &cons);
+        ComputeRegionMetrics(curr_srgb, prev_out_srgb, !prev_out_srgb.empty(), dw, dh, regions,
+                             &srgb_sharp, &srgb_cons);
+        if (!quiet) {
+            std::printf("  frame[%02zu] f=%llu rst=%u path=\"%s\" jitter=(%+.5f,%+.5f) "
+                        "sharp_lin=%.6f sharp_srgb=%.2f\n",
+                        k, static_cast<unsigned long long>(f.frame_index), desc.inputs.reset,
+                        active_path, desc.inputs.jitter_x, desc.inputs.jitter_y, sharp,
+                        srgb_sharp);
+        }
         if (k >= frames.size() / 2) {
             sharp_sum += sharp;
+            srgb_sharp_sum += srgb_sharp;
             ++sharp_cnt;
             if (!prev_out_luma.empty()) {
                 cons_sum += cons;
@@ -1418,6 +1465,7 @@ int main(int argc, char** argv) {
             }
         }
         prev_out_luma = std::move(curr_luma);
+        prev_out_srgb = std::move(curr_srgb);
 
         const bool should_write =
             (write_pngs == "all") ||
@@ -1432,11 +1480,15 @@ int main(int argc, char** argv) {
     }
 
     std::printf("replay_metrics: frames=%zu settled_sharpness=%.6f settled_consistency_rmse=%.6f "
-                "(jitter_src=%s jsign=(%.0f,%.0f) jscale=%.2f mvsign=(%.0f,%.0f) ignore_mv=%d reset=%d)\n",
+                "settled_srgb_sharpness=%.2f active_path=\"%s\" "
+                "(jitter_src=%s jsign=(%.0f,%.0f) jscale=%.2f joff=%d mvsign=(%.0f,%.0f) "
+                "ignore_mv=%d use_cap_mv=%d reset=%d)\n",
                 frames.size(), sharp_cnt > 0 ? sharp_sum / sharp_cnt : 0.0,
-                cons_cnt > 0 ? cons_sum / cons_cnt : 0.0, jitter_source.c_str(), jitter_sign_x,
-                jitter_sign_y, jitter_scale, mv_sign_x, mv_sign_y, ignore_mv ? 1 : 0,
-                reset_per_frame ? 1 : 0);
+                cons_cnt > 0 ? cons_sum / cons_cnt : 0.0,
+                sharp_cnt > 0 ? srgb_sharp_sum / sharp_cnt : 0.0, last_active_path.c_str(),
+                jitter_source.c_str(), jitter_sign_x, jitter_sign_y, jitter_scale,
+                jitter_frame_offset, mv_sign_x, mv_sign_y, ignore_mv ? 1 : 0,
+                use_captured_mv ? 1 : 0, reset_per_frame ? 1 : 0);
 
     vtable->shutdown(user_ctx);
     FreeImage(vk, &img_col);

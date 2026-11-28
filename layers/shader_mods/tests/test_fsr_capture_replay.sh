@@ -68,7 +68,7 @@ test "$cap_count" = "4" || {
     echo "FAIL: expected 4 live captured frames, got $cap_count" >&2
     exit 1
 }
-for f in color.raw depth.raw motion.raw reactive.raw output.raw meta.json; do
+for f in color.raw depth.raw motion.raw output.raw meta.json; do
     test -s "$cache_dir/bine/captures/fsr_000000/$f" || {
         echo "FAIL: missing $f in live capture" >&2
         exit 1
