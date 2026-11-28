@@ -1514,7 +1514,16 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
         dispatch.color = ToBackendImage(*color, BINE_UPSCALER_IMAGE_READ);
         dispatch.depth = ToBackendImage(*depth, BINE_UPSCALER_IMAGE_READ | BINE_UPSCALER_IMAGE_DEPTH);
         dispatch.motion = ToBackendImage(*motion, BINE_UPSCALER_IMAGE_READ);
-        dispatch.reactive = ToBackendImage(*reactive, BINE_UPSCALER_IMAGE_READ);
+        // The built-in reactive heuristic marks geometric edges too (live Metaphor: >50 % of a
+        // static facade), so the backend drops history exactly where jitter should add detail.
+        // Off by default; BINE_UPSCALER_REACTIVE=1 opts in (the transparency mask is always passed).
+        static const bool reactive_enabled = [] {
+            const char* v = std::getenv("BINE_UPSCALER_REACTIVE");
+            return v != nullptr && v[0] == '1';
+        }();
+        if (reactive_enabled) {
+            dispatch.reactive = ToBackendImage(*reactive, BINE_UPSCALER_IMAGE_READ);
+        }
         if (has_exposure) {
             dispatch.exposure = ToBackendImage(*exposure, BINE_UPSCALER_IMAGE_READ);
         }
