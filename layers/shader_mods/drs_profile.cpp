@@ -106,6 +106,8 @@ std::string TakeSummary() {
 }
 
 std::atomic<bool> g_ui_split_off{false};
+std::atomic<bool> g_jitter_off{false};
+bool JitterOff() { return g_jitter_off.load(std::memory_order_relaxed); }
 bool UiSplitOff() { return g_ui_split_off.load(std::memory_order_relaxed); }
 std::atomic<int32_t> g_skip_pass{-1};
 int32_t SkipPass() { return g_skip_pass.load(std::memory_order_relaxed); }
@@ -192,6 +194,14 @@ void PollForceOff() {
             path.c_str());
     }
     {
+        {
+            static const std::string jitter_off_path = RuntimeFilePath("jitter_off");
+            struct stat jst {};
+            const bool jo = ::stat(jitter_off_path.c_str(), &jst) == 0;
+            if (g_jitter_off.exchange(jo, std::memory_order_relaxed) != jo) {
+                Log("bine-shader-mods: drs_viewport: debug jitter_off=%d\n", jo ? 1 : 0);
+            }
+        }
         static const std::string split_off_path = RuntimeFilePath("ui_split_off");
         struct stat sst {};
         const bool so = ::stat(split_off_path.c_str(), &sst) == 0;

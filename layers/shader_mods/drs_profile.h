@@ -76,6 +76,8 @@ bool ForceOff();
 int32_t SkipPass();
 /// Debug: file ui_split_off disables the UI pass split at runtime.
 bool UiSplitOff();
+/// Debug: file jitter_off disables viewport jitter injection at runtime.
+bool JitterOff();
 /// Debug: true when `$XDG_RUNTIME_DIR/bine/skip_fs` contains at least one fragment-shader hash.
 bool HasSkipFs();
 /// Debug: true when `fs_hash` is listed in `skip_fs`.
