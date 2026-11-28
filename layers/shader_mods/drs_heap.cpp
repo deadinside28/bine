@@ -4,6 +4,7 @@
 #include "drs_heap.h"
 
 #include <algorithm>
+#include <cmath>
 #include <array>
 #include <atomic>
 #include <cstdlib>
@@ -867,8 +868,19 @@ void NoteDrsRenderTargets(VkDevice device, const std::unordered_set<VkImage>& im
         dev = it->second.get();
     }
     std::scoped_lock dev_guard{dev->mutex};
+    // Callers pass either a pass's own scale or the frame's resolved scale; with a non-exact preset
+    // (0.67) their rounding differs by ~0.001. Treating that as a scale change cleared and rebuilt
+    // the frame-wide table several times per frame while the GPU was still reading it (2x-zoom
+    // flicker on "Balanced"). Only a real change (preset switch) counts; otherwise keep the
+    // table's scale.
+    constexpr float kScaleEpsilon = 0.01f;
     const bool scale_changed =
-        dev->last_active && (dev->last_scale_x != scale_x || dev->last_scale_y != scale_y);
+        dev->last_active && (std::fabs(dev->last_scale_x - scale_x) > kScaleEpsilon ||
+                             std::fabs(dev->last_scale_y - scale_y) > kScaleEpsilon);
+    if (dev->last_active && !scale_changed) {
+        scale_x = dev->last_scale_x;
+        scale_y = dev->last_scale_y;
+    }
     if (scale_changed) {
         dev->drs_targets.clear();
         dev->upscaled_sources.clear();
