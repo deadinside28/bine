@@ -391,6 +391,9 @@ struct CommandState {
     bool has_saved_rendering_info = false;
     VkRenderingFlags saved_rendering_flags = 0;
     VkRect2D saved_render_area{};
+    // Render area actually begun after EvaluateAndEnterPass (scaled when the layer shrank the pass).
+    VkRect2D entered_render_area{};
+    VkRect2D app_render_area{};
     uint32_t saved_layer_count = 1;
     uint32_t saved_view_mask = 0;
     std::vector<VkRenderingAttachmentInfo> saved_color_attachments;

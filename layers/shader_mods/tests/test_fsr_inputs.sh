@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end test for stage 7c FSR inputs (object MV discovery, transparent mask, camera params).
+export BINE_CLEAR_RECT_MAP=1  # synthetic DRS passes: map clear rects into the shrunk render area
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 out=${1:-$here/../../../out/layers}

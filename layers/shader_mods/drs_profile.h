@@ -98,6 +98,7 @@ bool UiSplitOff();
 bool JitterOff();
 bool DepthSnapOff();
 bool JitterCbvOff();
+bool ClearPassthrough();
 /// Debug: jitter_debug file (-1 none, 0..99 fixed Halton phase, 100 zero offset).
 int32_t JitterDebug();
 /// Debug: true when `$XDG_RUNTIME_DIR/bine/skip_fs` contains at least one fragment-shader hash.

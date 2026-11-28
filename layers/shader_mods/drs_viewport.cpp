@@ -773,7 +773,16 @@ void BeginRenderPass(VkCommandBuffer cmd, VkRenderPassBeginInfo* info) {
         }
     }
 
+    const VkRect2D app_area = info->renderArea;
     EvaluateAndEnterPass(cmd, &info->renderArea, inputs);
+    {
+        GlobalState& state = State();
+        std::unique_lock<std::mutex> cmd_guard;
+        if (CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false); cs != nullptr) {
+            cs->app_render_area = app_area;
+            cs->entered_render_area = info->renderArea;
+        }
+    }
 }
 
 namespace {
@@ -1224,7 +1233,16 @@ void BeginRendering(VkCommandBuffer cmd, VkRenderingInfo* info) {
         }
     }
 
+    const VkRect2D app_area = info->renderArea;
     EvaluateAndEnterPass(cmd, &info->renderArea, inputs);
+    {
+        GlobalState& state = State();
+        std::unique_lock<std::mutex> cmd_guard;
+        if (CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false); cs != nullptr) {
+            cs->app_render_area = app_area;
+            cs->entered_render_area = info->renderArea;
+        }
+    }
 }
 
 void AfterBeginRendering(VkCommandBuffer cmd) { AfterBeginRenderPass(cmd); }
@@ -1393,6 +1411,13 @@ void OnClearAttachments(VkCommandBuffer cmd, uint32_t attachment_count,
                 }
             }
         }
+        // Only a pass the layer really shrank needs its clear rects mapped; HUD/post passes that are
+        // DRS-tracked but begun at full size must keep the game's rects (Metaphor HUD garbage).
+        const bool layer_shrank_pass =
+            cs->entered_render_area.extent.width != 0 &&
+            (cs->entered_render_area.extent.width < cs->app_render_area.extent.width ||
+             cs->entered_render_area.extent.height < cs->app_render_area.extent.height);
+        has_drs_attachment = has_drs_attachment && layer_shrank_pass;
         bool exceeds_render = false;
         if (has_drs_attachment) {
             for (uint32_t i = 0; i < rect_count; ++i) {
