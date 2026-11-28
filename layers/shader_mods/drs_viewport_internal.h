@@ -321,9 +321,11 @@ struct CommandState {
     DrsBindingMask mask_cache;
     std::unordered_set<VkImage> drs_scaled_images;
     Frames::FrameImage last_drs_color;
+    Frames::FrameImage prev_last_drs_color;
     Frames::FrameImage last_drs_any_color;
     Frames::FrameImage last_drs_depth;
     Frames::FrameImage current_pass_depth;
+    bool current_pass_depth_eligible = false;
     uint32_t current_pass_depth_writes = 0;
     uint32_t current_pass_scene_color_writes = 0;
     uint32_t scene_color_writes = 0;
@@ -554,6 +556,8 @@ struct DeviceFrameState {
     /// ResetDeviceFrameStateLocked and is cleared when the swapchain extent changes.
     uint32_t learned_scene_w = 0;
     uint32_t learned_scene_h = 0;
+    VkImage learned_scene_depth_image = VK_NULL_HANDLE;
+    std::unordered_set<VkImage> offscreen_ui_images;
     std::unordered_set<VkImage> drs_scaled_images;
     /// Scene-sized images written at full resolution (non-DRS pass or unscaled dispatch) in this
     /// frame before the pre-UI upscale. A DRS pass must not render into or sample them.
@@ -575,6 +579,7 @@ struct DeviceFrameState {
     uint32_t pre_ui_log_display_w = 0;
     uint32_t pre_ui_log_display_h = 0;
     Frames::FrameImage last_drs_color;
+    Frames::FrameImage prev_last_drs_color;
     Frames::FrameImage last_drs_any_color;
     Frames::FrameImage last_drs_depth;
     std::vector<DepthCandidate> drs_depth_candidates;

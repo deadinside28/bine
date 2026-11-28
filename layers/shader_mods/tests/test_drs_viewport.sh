@@ -1003,4 +1003,101 @@ fi
 grep -q "trace begin why=manual" "$work/layer-pass-end-diag.log"
 grep -qE "PASS_END .*draws=6 dt_off=3 dw_off=3 blend0=3 ui=0 ui2d=[0-9]+ pipes=2 first_ui=2 vs=[0-9a-f]{16} fs=[0-9a-f]{16} cat=[1-9][0-9]*" "$work/layer-pass-end-diag.log"
 
+# 15. UI-only frame (no depth -> no shrink, no upscale, identical to layer-off) and
+#     3D frame + offscreen UI-element pass with partial clear (not shrunk, clear not mapped, 3D upscaled).
+: > "$work/ui-only.jsonl"
+cat > "$work/conf/exe_test_drs_viewport.conf" <<CONF
+enabled=1
+plugin=$plugin
+plugin_mode=replace
+intercept_roles=upscaler
+scenario=synthesized
+upscaler_role=synthesized
+scale_mode=drs_viewport
+render_scale=0.5
+shader_frames=1:10
+shader_catalog=$work/ui-only.jsonl
+CONF
+
+env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
+    -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATALOG \
+    -u BINE_SHADER_FRAMES -u BINE_SHADER_MODS -u SteamAppId -u SteamGameId \
+    -u XDG_CONFIG_HOME -u DISABLE_BINE_MODS -u BINE_SHADER_MODS_LAYER_DISABLE \
+    -u VK_INSTANCE_LAYERS -u VK_LOADER_DEBUG -u BINE_UPSCALER_BACKEND \
+    -u BINE_FSR4_ASSETS_DIR -u BINE_CAMERA_UBO -u BINE_UPSCALER_ROLE -u BINE_UPSCALER_JITTER_MODE \
+    -u BINE_UPSCALER_HINTS -u BINE_FRAME_SCENARIO_HINT -u BINE_SCALE_MODE -u BINE_RENDER_SCALE \
+    HOME="$work/home" XDG_DATA_HOME="$work/data" \
+    DISABLE_MANGOHUD=1 MANGOHUD=0 \
+    VK_ADD_IMPLICIT_LAYER_PATH="$work/implicit" VK_LAYER_PATH="$vvl_dir" \
+    BINE_ENABLE_VALIDATION=1 \
+    BINE_MODS_CONFIG_DIR="$work/conf" \
+    BINE_UPSCALER_DIAGNOSTICS=1 \
+    BINE_SHADER_MODS_LOG="$work/layer-ui-only.log" \
+    "$client" ui_only "$work/spv/drs_scene.vert.spv" "$work/spv/drs_scene.frag.spv" \
+    "$work/spv/drs_ui.frag.spv" \
+    > "$work/ui-only.out" 2> "$work/ui-only.err"
+
+check_no_vuid "$work/ui-only.out" "ui_only stdout"
+check_no_vuid "$work/ui-only.err" "ui_only stderr"
+grep -q "drs_viewport ui_only: ok" "$work/ui-only.out"
+! grep -q '"drs_insertion":"before_ui_2d"' "$work/ui-only.jsonl"
+
+env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
+    -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATALOG \
+    -u BINE_SHADER_FRAMES -u BINE_SHADER_MODS -u SteamAppId -u SteamGameId \
+    -u XDG_CONFIG_HOME -u DISABLE_BINE_MODS -u BINE_SHADER_MODS_LAYER_DISABLE \
+    -u VK_INSTANCE_LAYERS -u VK_LOADER_DEBUG -u BINE_UPSCALER_BACKEND \
+    -u BINE_FSR4_ASSETS_DIR -u BINE_CAMERA_UBO -u BINE_UPSCALER_ROLE -u BINE_UPSCALER_JITTER_MODE \
+    -u BINE_UPSCALER_HINTS -u BINE_FRAME_SCENARIO_HINT -u BINE_SCALE_MODE -u BINE_RENDER_SCALE \
+    HOME="$work/home" XDG_DATA_HOME="$work/data" \
+    DISABLE_MANGOHUD=1 MANGOHUD=0 \
+    BINE_SHADER_MODS_LAYER_DISABLE=1 \
+    "$client" ui_only "$work/spv/drs_scene.vert.spv" "$work/spv/drs_scene.frag.spv" \
+    "$work/spv/drs_ui.frag.spv" \
+    > "$work/ui-only-off.out" 2> "$work/ui-only-off.err"
+diff -u "$work/ui-only-off.out" "$work/ui-only.out"
+
+: > "$work/offscreen-ui-clear.jsonl"
+cat > "$work/conf/exe_test_drs_viewport.conf" <<CONF
+enabled=1
+plugin=$plugin
+plugin_mode=replace
+intercept_roles=upscaler
+scenario=synthesized
+upscaler_role=synthesized
+scale_mode=drs_viewport
+render_scale=0.5
+shader_frames=1:10
+shader_catalog=$work/offscreen-ui-clear.jsonl
+CONF
+
+env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
+    -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATALOG \
+    -u BINE_SHADER_FRAMES -u BINE_SHADER_MODS -u SteamAppId -u SteamGameId \
+    -u XDG_CONFIG_HOME -u DISABLE_BINE_MODS -u BINE_SHADER_MODS_LAYER_DISABLE \
+    -u VK_INSTANCE_LAYERS -u VK_LOADER_DEBUG -u BINE_UPSCALER_BACKEND \
+    -u BINE_FSR4_ASSETS_DIR -u BINE_CAMERA_UBO -u BINE_UPSCALER_ROLE -u BINE_UPSCALER_JITTER_MODE \
+    -u BINE_UPSCALER_HINTS -u BINE_FRAME_SCENARIO_HINT -u BINE_SCALE_MODE -u BINE_RENDER_SCALE \
+    HOME="$work/home" XDG_DATA_HOME="$work/data" \
+    DISABLE_MANGOHUD=1 MANGOHUD=0 \
+    VK_ADD_IMPLICIT_LAYER_PATH="$work/implicit" VK_LAYER_PATH="$vvl_dir" \
+    BINE_ENABLE_VALIDATION=1 \
+    BINE_MODS_CONFIG_DIR="$work/conf" \
+    BINE_SHADER_MODS_LOG="$work/layer-offscreen-ui-clear.log" \
+    "$client" offscreen_ui_clear "$work/spv/drs_scene.vert.spv" "$work/spv/drs_scene.frag.spv" \
+    "$work/spv/drs_ui.frag.spv" \
+    > "$work/offscreen-ui-clear.out" 2> "$work/offscreen-ui-clear.err"
+
+check_no_vuid "$work/offscreen-ui-clear.out" "offscreen_ui_clear stdout"
+check_no_vuid "$work/offscreen-ui-clear.err" "offscreen_ui_clear stderr"
+grep -q "drs_viewport offscreen_ui_clear: ok" "$work/offscreen-ui-clear.out"
+python3 - "$work/offscreen-ui-clear.jsonl" <<'PY'
+import json, sys
+contracts = [json.loads(line) for line in open(sys.argv[1]) if line.strip()]
+pre_ui = [c for c in contracts if c.get('type') == 'frame_contract' and c.get('drs_insertion') == 'before_ui_2d']
+assert len(pre_ui) == 2, contracts
+assert all(c.get('drs_active') is True and c.get('plugin_status') == 'executed' for c in pre_ui), pre_ui
+print("drs_viewport offscreen_ui_clear: 3D upscaled, offscreen UI native & clear unmapped, 0 VUID OK")
+PY
+
 echo "test_drs_viewport: OK"
