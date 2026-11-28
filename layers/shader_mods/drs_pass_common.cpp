@@ -815,14 +815,27 @@ void MaybeLogDiagStatus(uint64_t frame, uint32_t drs_passes, bool upscaled, uint
     double seconds = 0.0;
     TakeFrameDiagCounters(&mixed_frames, &rollovers, &seconds);
     const std::string prof = DrsProfile::TakeSummary();
+    char cam_buf[192] = "";
+    if (cam_quality != BINE_CHANNEL_MISSING) {
+        const FramePipeline::Synthesized::CameraSanity s =
+            FramePipeline::Synthesized::LastCameraSanity();
+        if (s.valid) {
+            std::snprintf(cam_buf, sizeof(cam_buf),
+                          " cam_ubo=s%u:b%u:+0x%llx@0x%llx vp_d=%.4g stuck=%d pos_d=%.4g",
+                          s.set, s.binding, static_cast<unsigned long long>(s.offset),
+                          static_cast<unsigned long long>(s.buffer),
+                          static_cast<double>(s.vp_max_delta), s.vp_stuck ? 1 : 0,
+                          static_cast<double>(s.pos_delta));
+        }
+    }
     Log("bine-shader-mods: drs_viewport: diag frame=%llu drs_passes=%u upscaled=%d cam=%s "
         "spatial=%d veto=%d(%s) display=%ux%u scene=%ux%u patched=%u mixed=%u/%u rollovers=%u "
-        "t=%.3f%s%s\n",
+        "t=%.3f%s%s%s\n",
         static_cast<unsigned long long>(frame), drs_passes, upscaled ? 1 : 0, cam_str,
         spatial_only ? 1 : 0, vetoed ? 1 : 0, veto_reason != nullptr ? veto_reason : "none",
         display_w, display_h, scene_w, scene_h,
         patched_shaders.load(std::memory_order_relaxed), mixed_frames, interval, rollovers,
-        seconds, prof.empty() ? "" : " ", prof.c_str());
+        seconds, cam_buf, prof.empty() ? "" : " ", prof.c_str());
 }
 
 void LogPreUiMrtSkipOnce() {

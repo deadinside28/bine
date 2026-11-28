@@ -78,6 +78,8 @@ int32_t SkipPass();
 bool UiSplitOff();
 /// Debug: file jitter_off disables viewport jitter injection at runtime.
 bool JitterOff();
+/// Debug: integer 0..5 from `$XDG_RUNTIME_DIR/bine/upscaler_debug` (0/absent = normal).
+uint32_t UpscalerDebug();
 /// Debug: true when `$XDG_RUNTIME_DIR/bine/skip_fs` contains at least one fragment-shader hash.
 bool HasSkipFs();
 /// Debug: true when `fs_hash` is listed in `skip_fs`.
