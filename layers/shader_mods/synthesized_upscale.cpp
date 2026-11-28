@@ -354,7 +354,7 @@ bool ExplicitDisplayResolution(uint32_t* width, uint32_t* height) {
                            height);
 }
 
-bool Active() {
+bool ConfiguredByProfile() {
     static const bool configured = [] {
         if (GetScaleMode() != ScaleMode::kNativeSplit) {
             return true;
@@ -369,18 +369,6 @@ bool Active() {
         return scenario != nullptr && (Equals(scenario, "synthesized") ||
                                        Equals(scenario, "synthesized_layer"));
     }();
-    // The Insert menu can turn the upscaler off/on without a restart. With the menu disabled the
-    // profile stays authoritative, and an untouched menu starts in the profile's mode (off when
-    // the profile configured no upscaler), so existing launches keep their behaviour.
-    if (Overlay::Enabled()) {
-        if (Overlay::Upscaler() != Overlay::UpscalerMode::kOff) {
-            return true;
-        }
-        // The menu starts in "off" for a profile that configured no frame-plugin upscaler. Its
-        // scale_mode (drs_viewport/swapchain_upscale) is a layer-owned upscaler and must keep
-        // working; only an explicit menu "off" turns the synthesized path off.
-        return !Overlay::UpscalerChoiceExplicit() && configured;
-    }
     return configured;
 }
 
