@@ -608,9 +608,86 @@ void DestroyDevicePoolResources(DeviceInternalPool& pool) {
         DestroyInternalImage(fns, &pair.transparency);
         DestroyInternalImage(fns, &pair.display_staging);
     }
+    for (InternalImage& img : pool.saved_scene_depth) {
+        DestroyInternalImage(fns, &img);
+    }
     for (RetiredImage& entry : pool.retired) {
         DestroyInternalImage(fns, &entry.image);
     }
+}
+
+bool AcquireSavedSceneDepth(VkDevice device, uint32_t width, uint32_t height, VkFormat depth_format,
+                            InternalImage* out_img) {
+    if (device == VK_NULL_HANDLE || width == 0 || height == 0 ||
+        depth_format == VK_FORMAT_UNDEFINED || out_img == nullptr) {
+        return false;
+    }
+    DeviceCleanupFns fns;
+    uint32_t slot = 0;
+    bool need_create = false;
+    std::vector<InternalImage> matured_retired;
+    {
+        GlobalState& state = State();
+        std::scoped_lock guard{state.mutex};
+        EnsureDevicePoolLocked(state, device);
+        DeviceInternalPool& pool = state.devices[device];
+        fns = pool.fns;
+        const uint64_t gen = ++pool.generation;
+        slot = pool.saved_depth_cursor++ % kInternalSlots;
+        InternalImage& img = pool.saved_scene_depth[slot];
+        if (img.image != VK_NULL_HANDLE &&
+            (img.width != width || img.height != height || img.format != depth_format)) {
+            pool.retired.push_back(RetiredImage{img, gen});
+            img = InternalImage{};
+        }
+        for (auto it = pool.retired.begin(); it != pool.retired.end();) {
+            if (gen >= it->retire_generation + kInternalSlots) {
+                matured_retired.push_back(it->image);
+                it = pool.retired.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        need_create = img.image == VK_NULL_HANDLE;
+        if (!need_create) {
+            *out_img = img;
+        }
+    }
+    for (InternalImage& img : matured_retired) {
+        DestroyInternalImage(fns, &img);
+    }
+    if (!need_create) {
+        return true;
+    }
+    InternalImage new_img;
+    if (!CreateInternalImage(fns, depth_format, width, height, true, false, &new_img)) {
+        return false;
+    }
+    InternalImage orphan;
+    bool ok = false;
+    {
+        GlobalState& state = State();
+        std::scoped_lock guard{state.mutex};
+        const auto dit = state.devices.find(device);
+        if (dit == state.devices.end()) {
+            orphan = new_img;
+        } else {
+            InternalImage& img = dit->second.saved_scene_depth[slot];
+            if (img.image == VK_NULL_HANDLE) {
+                img = new_img;
+                *out_img = img;
+                ok = true;
+            } else {
+                orphan = new_img;
+                *out_img = img;
+                ok = true;
+            }
+        }
+    }
+    if (orphan.image != VK_NULL_HANDLE) {
+        DestroyInternalImage(fns, &orphan);
+    }
+    return ok;
 }
 
 } // namespace BineShaderMods::DrsViewport

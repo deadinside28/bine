@@ -436,6 +436,7 @@ void ApplyActiveViewportScissor(VkCommandBuffer cmd) {
     uint32_t display_h = 0;
     float scale_x = 1.0f;
     float scale_y = 1.0f;
+    bool y_flipped_changed = false;
     {
         GlobalState& state = State();
         std::shared_lock guard{state.mutex};
@@ -507,6 +508,9 @@ void ApplyActiveViewportScissor(VkCommandBuffer cmd) {
         };
         auto push_vp_item = [&](ViewportSpan& span, const VkViewport& item) {
             if (in_drs && is_3d_scene && item.height < 0.0f) {
+                if (!cs->viewport_y_flipped) {
+                    y_flipped_changed = true;
+                }
                 cs->viewport_y_flipped = true;
             }
             if (span.overflow.empty() && span.count < 16) {
@@ -539,6 +543,9 @@ void ApplyActiveViewportScissor(VkCommandBuffer cmd) {
                 if (in_drs && is_3d_scene) {
                     for (const VkViewport& vp : cs->app_viewports_with_count) {
                         if (vp.height < 0.0f) {
+                            if (!cs->viewport_y_flipped) {
+                                y_flipped_changed = true;
+                            }
                             cs->viewport_y_flipped = true;
                             break;
                         }
@@ -679,6 +686,9 @@ void ApplyActiveViewportScissor(VkCommandBuffer cmd) {
             }
         }
     }
+    if (y_flipped_changed) {
+        SyncLayerJitterPush(cmd);
+    }
 }
 
 void ResetDeviceFrameStateLocked(DeviceFrameState& ds, VkDevice device, bool preserve_early_queue) {
@@ -723,6 +733,11 @@ void ResetDeviceFrameStateLocked(DeviceFrameState& ds, VkDevice device, bool pre
     ds.best_heap_scene_uniforms_draws = 0;
     ds.best_heap_scene_uniforms_mrt = false;
     ds.viewport_y_flipped_in_frame = false;
+    ds.cleared_no_draw_images.clear();
+    ds.saved_scene_depth_img = Frames::FrameImage{};
+    ds.saved_scene_depth_source = VK_NULL_HANDLE;
+    ds.saved_scene_depth_writes = 0;
+    ds.recorded_proj_jitter_refs.clear();
     FramePipeline::Synthesized::SetDrsUpscaledInFrame(false, UINT64_MAX, device);
     FramePipeline::Synthesized::SetDrsPassesInFrame(0, device);
 }
@@ -1228,6 +1243,7 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
     float scale_x = 1.0f;
     float scale_y = 1.0f;
     std::vector<Frames::FrameUniform> scene_uniforms;
+    std::vector<DrsProjJitter::DrawUboRef> record_cam_refs;
     DrsProjJitter::SharedCameraSnapshot shared_heap_camera;
     uint32_t drs_passes = 0;
     bool had_hdr = false;
@@ -1237,6 +1253,7 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
     bool can_blit_depth = false;
     bool has_transparent_draws = false;
     bool is_duplicate_frame = false;
+    bool using_saved_depth = false;
     VkDevice device = VK_NULL_HANDLE;
     uint64_t eff_frame = 0;
     uint64_t jitter_frame = 0;
@@ -1272,6 +1289,14 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
         }
         uint32_t depth_src_writes = 0;
         depth_src = SelectSceneDepthLocked(ds, cs, eff_frame, &depth_src_writes);
+        if (depth_src.image != VK_NULL_HANDLE &&
+            ds.saved_scene_depth_source == depth_src.image &&
+            ds.saved_scene_depth_img.image != VK_NULL_HANDLE &&
+            ds.saved_scene_depth_writes >= depth_src_writes) {
+            using_saved_depth = true;
+            depth_src = ds.saved_scene_depth_img;
+            depth_src_writes = ds.saved_scene_depth_writes;
+        }
         // A pass split at its first UI draw upscales its own target: the UI is about to be drawn
         // into it, and "the last scene colour" may be another (e.g. cleared, unused) DRS image.
         if (split_color != nullptr && split_color->image != VK_NULL_HANDLE &&
@@ -1307,6 +1332,10 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
                      std::max(ds.recorded_scene_color_writes, cs.scene_color_writes)) +
             (cs.in_drs_pass ? cs.current_pass_scene_color_writes : 0u);
         const bool scene_rendered_so_far = (depth_src_writes > 0) || (scene_color_writes > 0);
+        if (!scene_rendered_so_far &&
+            ds.cleared_no_draw_images.count(color_src.image) != 0) {
+            return;
+        }
         is_duplicate_frame = (!scene_rendered_so_far && ds.ever_saw_scene_rendered);
         if (is_duplicate_frame) {
             jitter_frame = ds.last_scene_jitter_index;
@@ -1343,7 +1372,7 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
             (direct_storage_eligible || blit_formats_ok);
         if ((!direct_storage_eligible && !staging_blit_eligible && !color_blit_eligible) ||
             !IsSupportedUpscalerDepthFormat(depth_src.format) ||
-            !IsImageEligibleForDrsLocked(state, depth_src.image, true)) {
+            (!using_saved_depth && !IsImageEligibleForDrsLocked(state, depth_src.image, true))) {
             LogDiagUnresolvedLocked(ds, "boundary_failed", ds.current_frame);
             Verdict::NoteUnresolved(device, Verdict::Reason::BoundaryFailed, color_src.width,
                                     color_src.height, color_src.format);
@@ -1351,7 +1380,8 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
         }
         can_run_plugin = direct_storage_eligible || staging_blit_eligible;
         use_staging_blit = !direct_storage_eligible;
-        can_blit_depth = upscale_depth && IsImageEligibleForBlitDrsLocked(state, depth_src.image) &&
+        can_blit_depth = upscale_depth &&
+                         (using_saved_depth || IsImageEligibleForBlitDrsLocked(state, depth_src.image)) &&
                          FormatSupportsBlitLocked(state, device, depth_src.format, false, false);
         float raw_scale_x = 1.0f, raw_scale_y = 1.0f;
         ResolveExtentsLocked(state, color_src.width, color_src.height, &render_w, &render_h,
@@ -1388,7 +1418,9 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
         } else if (color_src.layout != VK_IMAGE_LAYOUT_UNDEFINED) {
             color_old_layout = color_src.layout;
         }
-        if (const auto it = state.image_layouts.find(depth_src.image);
+        if (using_saved_depth) {
+            depth_old_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        } else if (const auto it = state.image_layouts.find(depth_src.image);
             it != state.image_layouts.end() && it->second != VK_IMAGE_LAYOUT_UNDEFINED) {
             depth_old_layout = it->second;
         } else if (depth_src.layout != VK_IMAGE_LAYOUT_UNDEFINED) {
@@ -1412,9 +1444,24 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
             scene_uniforms = ds.prev_heap_scene_uniforms;
         }
         shared_heap_camera = ds.shared_heap_camera;
+        record_cam_refs = ds.recorded_proj_jitter_refs;
+        for (const DrsProjJitter::DrawUboRef& r : cs.proj_jitter_refs) {
+            if (record_cam_refs.size() >= 64) {
+                break;
+            }
+            record_cam_refs.push_back(r);
+        }
         drs_passes = std::max(cs.drs_passes, ds.drs_passes_in_frame);
         had_hdr = cs.had_hdr || ds.had_hdr_in_frame;
         has_transparent_draws = cs.saw_transparent_drs_draws || ds.saw_transparent_drs_draws;
+    }
+    if (!record_cam_refs.empty()) {
+        DrsProjJitter::SharedCameraSnapshot record_cam;
+        DrsProjJitter::SubmitAndPatch(device, 0, record_cam_refs, false, nullptr, false, false,
+                                      &record_cam);
+        if (record_cam.valid) {
+            shared_heap_camera = record_cam;
+        }
     }
 
     const uint32_t copy_color_w =
@@ -2016,6 +2063,138 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
         Frames::QueryBoundResources(cmd, false, &pre_sampled, &dummy_storage, nullptr, nullptr,
                                     nullptr);
     }
+    bool pre_clear_copy_needed = false;
+    VkDevice pre_clear_dev = VK_NULL_HANDLE;
+    Frames::FrameImage pre_clear_src{};
+    VkImageLayout pre_clear_old_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    uint32_t pre_clear_w = 0;
+    uint32_t pre_clear_h = 0;
+    uint32_t pre_clear_writes = 0;
+    if (!inputs.swapchain_hit && inputs.has_depth && inputs.depth_load_clear &&
+        inputs.depth_target.image != VK_NULL_HANDLE &&
+        IsSupportedUpscalerDepthFormat(inputs.depth_target.format)) {
+        GlobalState& state = State();
+        std::shared_lock guard{state.mutex};
+        std::unique_lock<std::mutex> cmd_guard;
+        if (CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false); cs != nullptr) {
+            const VkDevice dev = cs->device != VK_NULL_HANDLE ? cs->device : Device(cmd).device;
+            if (dev != VK_NULL_HANDLE) {
+                const auto ds_it = state.device_frames.find(dev);
+                if (ds_it != state.device_frames.end()) {
+                    const DeviceFrameState& ds = ds_it->second;
+                    if (cs->recorded_frame == 0 || cs->recorded_frame == ds.current_frame) {
+                        uint32_t cand_writes = 0;
+                        for (const DepthCandidate& c : ds.drs_depth_candidates) {
+                            if (c.image.image == inputs.depth_target.image) {
+                                cand_writes = std::max(cand_writes, c.depth_writes);
+                            }
+                        }
+                        for (const DepthCandidate& c : ds.recorded_drs_depth_candidates) {
+                            if (c.image.image == inputs.depth_target.image) {
+                                cand_writes = std::max(cand_writes, c.depth_writes);
+                            }
+                        }
+                        for (const DepthCandidate& c : cs->drs_depth_candidates) {
+                            if (c.image.image == inputs.depth_target.image) {
+                                cand_writes = std::max(cand_writes, c.depth_writes);
+                            }
+                        }
+                        if (cand_writes > 0 &&
+                            (ds.saved_scene_depth_source != inputs.depth_target.image ||
+                             cand_writes > ds.saved_scene_depth_writes)) {
+                            uint32_t rw = 0, rh = 0, dw = 0, dh = 0;
+                            float sx = 1.0f, sy = 1.0f;
+                            ResolveExtentsLocked(state, inputs.depth_target.width,
+                                                 inputs.depth_target.height, &rw, &rh, &dw, &dh,
+                                                 &sx, &sy);
+                            pre_clear_w = (rw > 0 && rw < inputs.depth_target.width)
+                                              ? rw
+                                              : inputs.depth_target.width;
+                            pre_clear_h = (rh > 0 && rh < inputs.depth_target.height)
+                                              ? rh
+                                              : inputs.depth_target.height;
+                            if (pre_clear_w > 0 && pre_clear_h > 0) {
+                                pre_clear_copy_needed = true;
+                                pre_clear_dev = dev;
+                                pre_clear_src = inputs.depth_target;
+                                pre_clear_writes = cand_writes;
+                                if (const auto lit = state.image_layouts.find(pre_clear_src.image);
+                                    lit != state.image_layouts.end() &&
+                                    lit->second != VK_IMAGE_LAYOUT_UNDEFINED) {
+                                    pre_clear_old_layout = lit->second;
+                                } else if (pre_clear_src.layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+                                    pre_clear_old_layout = pre_clear_src.layout;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (pre_clear_copy_needed) {
+        InternalImage saved_img;
+        const DeviceData& d = Device(cmd);
+        if (d.cmd_pipeline_barrier != nullptr && d.cmd_copy_image != nullptr &&
+            AcquireSavedSceneDepth(pre_clear_dev, pre_clear_w, pre_clear_h, pre_clear_src.format,
+                                   &saved_img)) {
+            const VkImageAspectFlags aspect = AspectMaskForBarrier(pre_clear_src.format);
+            VkImageMemoryBarrier pre_b[2]{};
+            for (int i = 0; i < 2; ++i) {
+                pre_b[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                pre_b[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                pre_b[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                pre_b[i].subresourceRange = {aspect, 0, 1, 0, 1};
+            }
+            pre_b[0].srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
+            pre_b[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            pre_b[0].oldLayout = pre_clear_old_layout;
+            pre_b[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            pre_b[0].image = pre_clear_src.image;
+            pre_b[1].srcAccessMask = 0;
+            pre_b[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            pre_b[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            pre_b[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            pre_b[1].image = saved_img.image;
+            d.cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                   VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2,
+                                   pre_b);
+            VkImageCopy region{};
+            region.srcSubresource = {aspect, 0, 0, 1};
+            region.dstSubresource = {aspect, 0, 0, 1};
+            region.extent = {pre_clear_w, pre_clear_h, 1};
+            d.cmd_copy_image(cmd, pre_clear_src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                             saved_img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+            VkImageMemoryBarrier post_b[2]{};
+            for (int i = 0; i < 2; ++i) {
+                post_b[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                post_b[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                post_b[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                post_b[i].subresourceRange = {aspect, 0, 1, 0, 1};
+            }
+            post_b[0].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            post_b[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            post_b[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            post_b[0].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            post_b[0].image = saved_img.image;
+            post_b[1].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            post_b[1].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+            post_b[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            post_b[1].newLayout = pre_clear_old_layout;
+            post_b[1].image = pre_clear_src.image;
+            d.cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 2,
+                                   post_b);
+            GlobalState& state = State();
+            std::scoped_lock guard{state.mutex};
+            DeviceFrameState& ds = FrameStateForLocked(state, pre_clear_dev);
+            ds.saved_scene_depth_img = Frames::FrameImage{
+                saved_img.image, saved_img.view, pre_clear_src.format, pre_clear_w, pre_clear_h,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            ds.saved_scene_depth_source = pre_clear_src.image;
+            ds.saved_scene_depth_writes = pre_clear_writes;
+        }
+    }
     {
         GlobalState& state = State();
         std::scoped_lock guard{state.mutex};
@@ -2264,6 +2443,7 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
         cs.passive_checks_in_pass = 0;
         ResetPassDiagCounters(cs);
         cs.current_pass_is_mrt = inputs.color_targets.size() > 1;
+        cs.current_pass_color_load_clear = inputs.color_load_clear;
         cs.current_pass_uniforms.clear();
         cs.current_pass_pending_heap_ubos.clear();
         cs.current_pass_attachments.clear();
