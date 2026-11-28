@@ -1064,6 +1064,7 @@ int main(int argc, char** argv) {
     float mv_comp_sign = -1.0f;
     bool compensate_mv = true;
     bool ignore_mv = false;
+    bool no_reactive = false;
     bool reset_per_frame = false;
     bool quiet = false;
     bool has_shift_region = false;
@@ -1093,6 +1094,7 @@ int main(int argc, char** argv) {
         else if (a == "--mv-comp-sign") mv_comp_sign = std::strtof(next(), nullptr) < 0 ? -1.0f : 1.0f;
         else if (a == "--no-compensate-mv") compensate_mv = false;
         else if (a == "--ignore-mv") ignore_mv = true;
+        else if (a == "--no-reactive") no_reactive = true;
         else if (a == "--reset-per-frame") reset_per_frame = true;
         else if (a == "--write-pngs") write_pngs = next();
         else if (a == "--quiet") quiet = true;
@@ -1247,6 +1249,9 @@ int main(int argc, char** argv) {
         }
         std::memcpy(stg_react.mapped, f.reactive.data(),
                     std::min(f.reactive.size(), size_t(stg_react.size)));
+        if (no_reactive) {
+            std::memset(stg_react.mapped, 0, size_t(stg_react.size));
+        }
         if (f.has_transparency) {
             std::memcpy(stg_trans.mapped, f.transparency.data(),
                         std::min(f.transparency.size(), size_t(stg_trans.size)));
