@@ -575,10 +575,11 @@ bool CreateDescriptorPool(State* state) {
 }
 
 bool CreateDescriptors(State* state) {
-    const VkDescriptorType camera_types[3] = {
+    const VkDescriptorType camera_types[4] = {
         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
         VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
     };
     const VkDescriptorType reactive_types[4] = {
         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
@@ -590,7 +591,7 @@ bool CreateDescriptors(State* state) {
         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
     };
-    if (!CreateDescriptorLayout(state, 3, camera_types, &state->camera_layout) ||
+    if (!CreateDescriptorLayout(state, 4, camera_types, &state->camera_layout) ||
         !CreateDescriptorLayout(state, 4, reactive_types, &state->reactive_layout) ||
         !CreateDescriptorLayout(state, 2, spatial_types, &state->spatial_layout) ||
         !CreateDescriptorPool(state)) {
@@ -1205,7 +1206,9 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
                             motion->width == render_width && motion->height == render_height;
     const bool motion_3d =
         has_motion && (inputs.flags & BINE_FRAME_DISPATCH_MV_IS_3D) != 0u;
-    const bool use_game_motion = has_motion && !motion_3d;
+    const bool motion_object_override =
+        has_motion && (inputs.flags & BINE_FRAME_DISPATCH_MV_OBJECT_OVERRIDE) != 0u;
+    const bool use_game_motion = has_motion && !motion_3d && !motion_object_override;
     const bool has_camera = inputs.camera_quality != static_cast<uint32_t>(BINE_CHANNEL_QUALITY_MISSING);
     const bool spatial_only = !use_game_motion && !has_camera;
     const bool has_resolution_split =
@@ -1293,7 +1296,7 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
         camera_params[0] = static_cast<float>(render_width);
         camera_params[1] = static_cast<float>(render_height);
         camera_params[2] = (inputs.flags & BINE_FRAME_DISPATCH_REVERSED_Z) != 0u ? 1.0f : 0.0f;
-        camera_params[3] = 0.0f;
+        camera_params[3] = motion_object_override ? 1.0f : 0.0f;
         camera_params[4] = jitter_in_ndc ? 0.0f : inputs.jitter_x;
         camera_params[5] = jitter_in_ndc ? 0.0f : inputs.jitter_y;
         camera_params[6] = jitter_in_ndc ? 0.0f : inputs.prev_jitter_x;
@@ -1304,7 +1307,11 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
             const VkDescriptorBufferInfo camera_info{state.cameras[slot].buffer, 0, VK_WHOLE_SIZE};
             const VkDescriptorImageInfo motion_info{VK_NULL_HANDLE, frame.motion.view,
                                                     VK_IMAGE_LAYOUT_GENERAL};
-            VkWriteDescriptorSet writes[3]{};
+            const VkDescriptorImageInfo obj_mv_info{
+                state.sampler_nearest,
+                motion_object_override ? inputs.motion_vectors.view : depth->view,
+                VK_IMAGE_LAYOUT_GENERAL};
+            VkWriteDescriptorSet writes[4]{};
             writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[0].dstSet = state.camera_sets[slot];
             writes[0].dstBinding = 0;
@@ -1323,7 +1330,13 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
             writes[2].descriptorCount = 1;
             writes[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
             writes[2].pImageInfo = &motion_info;
-            state.update_descriptor_sets(state.device, 3, writes, 0, nullptr);
+            writes[3].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[3].dstSet = state.camera_sets[slot];
+            writes[3].dstBinding = 3;
+            writes[3].descriptorCount = 1;
+            writes[3].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            writes[3].pImageInfo = &obj_mv_info;
+            state.update_descriptor_sets(state.device, 4, writes, 0, nullptr);
         }
         if (!has_reactive &&
             !UpdateReactiveSet(&state, slot, *color, *depth,
@@ -1357,6 +1370,10 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
         if (use_game_motion) {
             add_restore(motion->image, AspectOf(static_cast<VkFormat>(motion->format)),
                         static_cast<VkImageLayout>(motion->layout_after));
+        } else if (motion_object_override) {
+            add_restore(inputs.motion_vectors.image,
+                        AspectOf(static_cast<VkFormat>(inputs.motion_vectors.format)),
+                        static_cast<VkImageLayout>(inputs.motion_vectors.layout_after));
         }
         if (has_reactive) {
             add_restore(reactive->image, AspectOf(static_cast<VkFormat>(reactive->format)),
@@ -1399,6 +1416,16 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
     if (use_game_motion && static_cast<VkImageLayout>(motion->layout_before) != VK_IMAGE_LAYOUT_GENERAL) {
         const VkImageLayout motion_before = static_cast<VkImageLayout>(motion->layout_before);
         add(motion->image, AspectOf(static_cast<VkFormat>(motion->format)), motion_before,
+            VK_IMAGE_LAYOUT_GENERAL,
+            motion_before == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_SHADER_READ_BIT,
+            VK_ACCESS_SHADER_READ_BIT);
+    } else if (motion_object_override &&
+               static_cast<VkImageLayout>(inputs.motion_vectors.layout_before) !=
+                   VK_IMAGE_LAYOUT_GENERAL) {
+        const VkImageLayout motion_before =
+            static_cast<VkImageLayout>(inputs.motion_vectors.layout_before);
+        add(inputs.motion_vectors.image,
+            AspectOf(static_cast<VkFormat>(inputs.motion_vectors.format)), motion_before,
             VK_IMAGE_LAYOUT_GENERAL,
             motion_before == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_SHADER_READ_BIT,
             VK_ACCESS_SHADER_READ_BIT);

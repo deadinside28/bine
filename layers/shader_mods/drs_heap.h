@@ -183,4 +183,12 @@ VkBuffer TransparentMaskBuffer(VkDevice device);
 VkDeviceSize TransparentMaskSize(VkDevice device);
 void SetTransparentMaskStride(VkDevice device, uint32_t stride_px);
 
+/// Per-device packed RG16F (`uint32_t` via `packHalf2x16`) per-object motion vector buffer
+/// (lazy-allocated when an object-MV pipeline variant is compiled).
+constexpr uint32_t kObjectMvMaxPixels = 4u * 1024u * 1024u;
+uint64_t ObjectMvAddress(VkDevice device);
+VkBuffer ObjectMvBuffer(VkDevice device);
+VkDeviceSize ObjectMvSize(VkDevice device);
+void SetObjectMvInfo(VkDevice device, uint32_t render_w, uint32_t render_h, bool y_flipped);
+
 } // namespace BineShaderMods::DrsHeap

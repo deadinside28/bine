@@ -1152,7 +1152,7 @@ void* BuildHeapExtendedStagePnext(
 
 VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewport,
                                           bool post_upscale, float pass_scale_x,
-                                          float pass_scale_y) {
+                                          float pass_scale_y, bool with_object_mv) {
     std::unique_ptr<vku::safe_VkGraphicsPipelineCreateInfo> info_copy;
     std::vector<std::shared_ptr<const std::vector<uint32_t>>> stage_code;
     std::vector<bool> stage_has_code;
@@ -1184,12 +1184,14 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
             return VK_NULL_HANDLE;
         }
         const bool attempted = scaled_viewport
-                                   ? rec.heap_scaled_attempted
+                                   ? (with_object_mv ? rec.heap_scaled_obj_mv_attempted
+                                                     : rec.heap_scaled_attempted)
                                    : (post_upscale ? rec.heap_post_attempted
                                                    : rec.heap_unscaled_attempted);
         if (attempted) {
             return scaled_viewport
-                       ? rec.heap_scaled_variant
+                       ? (with_object_mv ? rec.heap_scaled_obj_mv_variant
+                                         : rec.heap_scaled_variant)
                        : (post_upscale ? rec.heap_post_variant : rec.heap_unscaled_variant);
         }
     }
@@ -1205,12 +1207,14 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
             return VK_NULL_HANDLE;
         }
         const bool attempted = scaled_viewport
-                                   ? rec.heap_scaled_attempted
+                                   ? (with_object_mv ? rec.heap_scaled_obj_mv_attempted
+                                                     : rec.heap_scaled_attempted)
                                    : (post_upscale ? rec.heap_post_attempted
                                                    : rec.heap_unscaled_attempted);
         if (attempted) {
             return scaled_viewport
-                       ? rec.heap_scaled_variant
+                       ? (with_object_mv ? rec.heap_scaled_obj_mv_variant
+                                         : rec.heap_scaled_variant)
                        : (post_upscale ? rec.heap_post_variant : rec.heap_unscaled_variant);
         }
         const vku::safe_VkGraphicsPipelineCreateInfo* src =
@@ -1352,6 +1356,54 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
 
     if (info.pStages != nullptr) {
         stages.assign(info.pStages, info.pStages + info.stageCount);
+        DrsProjJitter::ObjectMvLayout obj_mv_layout{};
+        uint64_t obj_mv_bda = 0;
+        uint64_t obj_mv_info_bda = 0;
+        DrsSpirv::PreRastObjectMvRewriteResult omv_vs{};
+        uint32_t omv_vs_stage_idx = UINT32_MAX;
+        if (with_object_mv && scaled_viewport && !post_upscale && d.fragment_stores_and_atomics &&
+            DrsHeap::UseHash64(device) && d.create_shader_module != nullptr &&
+            DrsProjJitter::GetObjectMvLayout(device, original, &obj_mv_layout)) {
+            obj_mv_bda = DrsHeap::ObjectMvAddress(device);
+            obj_mv_info_bda = DrsHeap::TableAddress(device, false);
+            if (obj_mv_bda != 0 && obj_mv_info_bda != 0) {
+                for (uint32_t s = 0; s < info.stageCount; ++s) {
+                    if (stages[s].stage == VK_SHADER_STAGE_VERTEX_BIT &&
+                        s < stage_has_code.size() && stage_has_code[s] &&
+                        stage_code[s] != nullptr) {
+                        omv_vs = DrsSpirv::RewritePreRastObjectMv(
+                            stage_code[s]->data(), stage_code[s]->size() * 4, obj_mv_layout.set,
+                            obj_mv_layout.binding, obj_mv_layout.cur_byte_offset,
+                            obj_mv_layout.prev_byte_offset, obj_mv_layout.transposed);
+                        if (omv_vs.modified && !omv_vs.words.empty()) {
+                            omv_vs_stage_idx = s;
+                            DumpPatchedSpirv("heap_vs_obj_mv", omv_vs.words);
+                        }
+                        break;
+                    }
+                }
+            }
+            if (!omv_vs.modified) {
+                GlobalState& state = State();
+                std::scoped_lock guard{state.mutex};
+                if (const auto it = state.graphics_pipelines.find(original);
+                    it != state.graphics_pipelines.end()) {
+                    it->second.heap_scaled_obj_mv_attempted = true;
+                    it->second.heap_scaled_obj_mv_variant = VK_NULL_HANDLE;
+                }
+                return VK_NULL_HANDLE;
+            }
+        }
+        if (with_object_mv && !omv_vs.modified) {
+            GlobalState& state = State();
+            std::scoped_lock guard{state.mutex};
+            if (const auto it = state.graphics_pipelines.find(original);
+                it != state.graphics_pipelines.end()) {
+                it->second.heap_scaled_obj_mv_attempted = true;
+                it->second.heap_scaled_obj_mv_variant = VK_NULL_HANDLE;
+            }
+            return VK_NULL_HANDLE;
+        }
         for (uint32_t s = 0; s < info.stageCount; ++s) {
             if (stages[s].stage != VK_SHADER_STAGE_FRAGMENT_BIT || s >= stage_has_code.size() ||
                 !stage_has_code[s] || stage_code[s] == nullptr) {
@@ -1366,6 +1418,32 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
             if (heap_patched) {
                 any_modified = true;
             }
+            if (omv_vs.modified && obj_mv_bda != 0 && obj_mv_info_bda != 0 &&
+                d.create_shader_module != nullptr) {
+                const std::vector<uint32_t>& src_words =
+                    heap_patched && !frag_words.empty() ? frag_words : *stage_code[s];
+                DrsSpirv::FragObjectMvRewriteResult omv_fs = DrsSpirv::RewriteFragObjectMv(
+                    src_words.data(), src_words.size() * 4, omv_vs.loc_cur_clip,
+                    omv_vs.loc_prev_clip, obj_mv_bda, obj_mv_info_bda,
+                    DrsHeap::kObjectMvMaxPixels);
+                if (omv_fs.modified && !omv_fs.words.empty()) {
+                    DumpPatchedSpirv("heap_frag_obj_mv", omv_fs.words);
+                    VkShaderModuleCreateInfo module_info{};
+                    module_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+                    module_info.codeSize = omv_fs.words.size() * 4;
+                    module_info.pCode = omv_fs.words.data();
+                    VkShaderModule mod = VK_NULL_HANDLE;
+                    if (d.create_shader_module(device, &module_info, nullptr, &mod) == VK_SUCCESS &&
+                        mod != VK_NULL_HANDLE) {
+                        owned_modules.push_back(mod);
+                        stages[s].module = mod;
+                        frag_words = std::move(omv_fs.words);
+                        any_modified = true;
+                    }
+                } else {
+                    omv_vs.modified = false;
+                }
+            }
             if (is_transparent_scene && scaled_viewport && !post_upscale &&
                 d.fragment_stores_and_atomics && DrsHeap::UseHash64(device) &&
                 d.create_shader_module != nullptr) {
@@ -1373,7 +1451,7 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
                 const uint64_t pre_table_bda = DrsHeap::TableAddress(device, false);
                 if (mask_bda != 0 && pre_table_bda != 0) {
                     const std::vector<uint32_t>& src_words =
-                        heap_patched && !frag_words.empty() ? frag_words : *stage_code[s];
+                        !frag_words.empty() ? frag_words : *stage_code[s];
                     DrsSpirv::FragTransparentMaskRewriteResult trw =
                         DrsSpirv::RewriteFragTransparentMask(
                             src_words.data(), src_words.size() * 4, mask_bda, pre_table_bda + 8u);
@@ -1463,11 +1541,18 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
             }
             if (pre_rast_idx != UINT32_MAX && pre_rast_idx < stage_has_code.size() &&
                 stage_has_code[pre_rast_idx] && stage_code[pre_rast_idx] != nullptr) {
+                const std::vector<uint32_t>& vs_src =
+                    (omv_vs.modified && pre_rast_idx == omv_vs_stage_idx) ? omv_vs.words
+                                                                          : *stage_code[pre_rast_idx];
                 DrsSpirv::VertexJitterRewriteResult jrw = DrsSpirv::RewritePreRastPositionJitter(
-                    stage_code[pre_rast_idx]->data(), stage_code[pre_rast_idx]->size() * 4,
+                    vs_src.data(), vs_src.size() * 4,
                     DrsHeap::kLayerJitterPushOffset);
                 if (jrw.modified && !jrw.words.empty()) {
-                    DumpPatchedSpirv("heap_vs_jitter", jrw.words);
+                    DumpPatchedSpirv(
+                        (omv_vs.modified && pre_rast_idx == omv_vs_stage_idx)
+                            ? "heap_vs_obj_mv_jitter"
+                            : "heap_vs_jitter",
+                        jrw.words);
                     VkShaderModuleCreateInfo module_info{};
                     module_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
                     module_info.codeSize = jrw.words.size() * 4;
@@ -1487,6 +1572,23 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
                             DrsHeap::kLayerJitterPushOffset);
                     }
                 }
+            }
+        }
+        if (omv_vs.modified && omv_vs_stage_idx != UINT32_MAX &&
+            (skip_vs_jitter || !scaled_viewport || post_upscale ||
+             !FramePipeline::Synthesized::ConfiguredProjectionVsJitter() ||
+             !DrsHeap::SupportsLayerJitterPush(device)) &&
+            d.create_shader_module != nullptr) {
+            VkShaderModuleCreateInfo module_info{};
+            module_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+            module_info.codeSize = omv_vs.words.size() * 4;
+            module_info.pCode = omv_vs.words.data();
+            VkShaderModule mod = VK_NULL_HANDLE;
+            if (d.create_shader_module(device, &module_info, nullptr, &mod) == VK_SUCCESS &&
+                mod != VK_NULL_HANDLE) {
+                owned_modules.push_back(mod);
+                stages[omv_vs_stage_idx].module = mod;
+                any_modified = true;
             }
         }
         info.pStages = stages.data();
@@ -1570,10 +1672,12 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
     }
     GraphicsPipelineRecord& rec = it->second;
     bool& attempted = scaled_viewport
-                          ? rec.heap_scaled_attempted
+                          ? (with_object_mv ? rec.heap_scaled_obj_mv_attempted
+                                            : rec.heap_scaled_attempted)
                           : (post_upscale ? rec.heap_post_attempted : rec.heap_unscaled_attempted);
     VkPipeline& slot = scaled_viewport
-                           ? rec.heap_scaled_variant
+                           ? (with_object_mv ? rec.heap_scaled_obj_mv_variant
+                                             : rec.heap_scaled_variant)
                            : (post_upscale ? rec.heap_post_variant : rec.heap_unscaled_variant);
     if (attempted) {
         if (variant != VK_NULL_HANDLE && d.destroy_pipeline != nullptr) {
@@ -2226,6 +2330,10 @@ void ForgetPipeline(VkDevice device, VkPipeline pipeline) {
             if (git->second.heap_scaled_variant != VK_NULL_HANDLE &&
                 git->second.heap_scaled_variant != git->second.original) {
                 pipes_to_destroy_extra.push_back(git->second.heap_scaled_variant);
+            }
+            if (git->second.heap_scaled_obj_mv_variant != VK_NULL_HANDLE &&
+                git->second.heap_scaled_obj_mv_variant != git->second.original) {
+                pipes_to_destroy_extra.push_back(git->second.heap_scaled_obj_mv_variant);
             }
             if (git->second.heap_unscaled_variant != VK_NULL_HANDLE &&
                 git->second.heap_unscaled_variant != git->second.original) {

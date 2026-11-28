@@ -182,6 +182,7 @@ struct DeviceData {
     PFN_vkCmdUpdateBuffer cmd_update_buffer = nullptr;
     PFN_vkCmdFillBuffer cmd_fill_buffer = nullptr;
     PFN_vkCmdCopyImage cmd_copy_image = nullptr;
+    PFN_vkCmdCopyBufferToImage cmd_copy_buffer_to_image = nullptr;
     PFN_vkCmdBlitImage cmd_blit_image = nullptr;
     PFN_vkCmdClearAttachments cmd_clear_attachments = nullptr;
     PFN_vkCmdClearDepthStencilImage cmd_clear_depth_stencil_image = nullptr;

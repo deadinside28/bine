@@ -12,6 +12,7 @@
 
 #include "drs_heap.h"
 #include "drs_profile.h"
+#include "layer_state.h"
 #include "synthesized_upscale.h"
 
 namespace BineShaderMods::DrsProjJitter {
@@ -68,6 +69,8 @@ struct DeviceCache {
     std::mutex mutex;
     std::unordered_map<PipeBindingKey, CachedBindingLayout, PipeBindingKeyHash> layouts;
     std::unordered_map<uint64_t, SavedSlot> saved;
+    std::unordered_map<uint64_t, ObjectMvLayout> obj_mv_layouts;
+    std::unordered_map<uint64_t, uint32_t> obj_mv_probe_counts;
 };
 
 uint64_t SavedSlotKey(VkBuffer buffer, VkDeviceSize offset, uint32_t byte_offset) {
@@ -610,7 +613,7 @@ void SubmitAndPatch(VkDevice device, uint64_t frame, const std::vector<DrawUboRe
     std::vector<uint64_t> push_addrs;
 
     for (size_t i = 0; i < refs.size(); ++i) {
-        if (camera_probe && resolve[i] == 0) {
+        if (camera_probe && resolve[i] == 0 && !refs[i].for_object_mv_probe) {
             continue;
         }
         if (refs[i].is_heap_push) {
@@ -694,15 +697,56 @@ void SubmitAndPatch(VkDevice device, uint64_t frame, const std::vector<DrawUboRe
             continue;
         }
         bool has_proj = false;
+        bool has_inv_proj = false;
         for (const MatrixSlot& slot : layout.slots) {
             if (slot.kind == SlotKind::kProj) {
                 has_proj = true;
-                break;
+            } else if (slot.kind == SlotKind::kInvProj) {
+                has_inv_proj = true;
             }
         }
         if (out_shared_cam != nullptr && !out_shared_cam->valid && has_proj) {
             ExtractSharedCameraSnapshot(*cache, ref, ubo, layout.slots, avail_bytes,
                                         out_shared_cam);
+        }
+        if (ref.for_object_mv_probe) {
+            const uint64_t phandle = reinterpret_cast<uint64_t>(ref.pipeline);
+            auto oit = cache->obj_mv_layouts.find(phandle);
+            if (oit == cache->obj_mv_layouts.end() || !oit->second.valid) {
+                ++cache->obj_mv_probe_counts[phandle];
+                const MatrixSlot* vp0 = nullptr;
+                const MatrixSlot* vp1 = nullptr;
+                for (const MatrixSlot& slot : layout.slots) {
+                    const bool is_vp = slot.kind == SlotKind::kViewProj ||
+                                       (!has_inv_proj && slot.kind == SlotKind::kProj);
+                    if (!is_vp ||
+                        static_cast<VkDeviceSize>(slot.byte_offset) + 64 > avail_bytes) {
+                        continue;
+                    }
+                    if (vp0 == nullptr) {
+                        vp0 = &slot;
+                    } else if (slot.transposed == vp0->transposed) {
+                        vp1 = &slot;
+                        break;
+                    }
+                }
+                if (vp0 != nullptr && vp1 != nullptr) {
+                    ObjectMvLayout omv;
+                    omv.valid = true;
+                    omv.set = ref.set;
+                    omv.binding = ref.binding;
+                    omv.cur_byte_offset = vp0->byte_offset;
+                    omv.prev_byte_offset = vp1->byte_offset;
+                    omv.transposed = vp0->transposed;
+                    cache->obj_mv_layouts[phandle] = omv;
+                    Log("bine-shader-mods: obj_mv: learned pipe=0x%llx s%u:b%u cur=0x%x prev=0x%x trans=%d\n",
+                        static_cast<unsigned long long>(phandle), omv.set, omv.binding,
+                        omv.cur_byte_offset, omv.prev_byte_offset, omv.transposed ? 1 : 0);
+                }
+            }
+            if (!apply_patch || (shared_camera_only && !has_proj)) {
+                continue;
+            }
         }
         if (!apply_patch) {
             if (out_shared_cam != nullptr && out_shared_cam->valid) {
@@ -803,6 +847,41 @@ void SubmitAndPatch(VkDevice device, uint64_t frame, const std::vector<DrawUboRe
     }
 }
 
+bool GetObjectMvLayout(VkDevice device, VkPipeline pipeline, ObjectMvLayout* out) {
+    if (pipeline == VK_NULL_HANDLE || out == nullptr) {
+        return false;
+    }
+    DeviceCache* cache = CacheFor(device, false);
+    if (cache == nullptr) {
+        return false;
+    }
+    std::scoped_lock guard{cache->mutex};
+    const auto it = cache->obj_mv_layouts.find(reinterpret_cast<uint64_t>(pipeline));
+    if (it == cache->obj_mv_layouts.end() || !it->second.valid) {
+        return false;
+    }
+    *out = it->second;
+    return true;
+}
+
+bool IsObjectMvProbed(VkDevice device, VkPipeline pipeline) {
+    if (pipeline == VK_NULL_HANDLE) {
+        return true;
+    }
+    DeviceCache* cache = CacheFor(device, false);
+    if (cache == nullptr) {
+        return false;
+    }
+    const uint64_t handle = reinterpret_cast<uint64_t>(pipeline);
+    std::scoped_lock guard{cache->mutex};
+    const auto it = cache->obj_mv_layouts.find(handle);
+    if (it != cache->obj_mv_layouts.end() && it->second.valid) {
+        return true;
+    }
+    const auto cit = cache->obj_mv_probe_counts.find(handle);
+    return cit != cache->obj_mv_probe_counts.end() && cit->second >= 4u;
+}
+
 void ForgetPipeline(VkDevice device, VkPipeline pipeline) {
     if (pipeline == VK_NULL_HANDLE) {
         return;
@@ -820,6 +899,8 @@ void ForgetPipeline(VkDevice device, VkPipeline pipeline) {
             ++it;
         }
     }
+    cache->obj_mv_layouts.erase(handle);
+    cache->obj_mv_probe_counts.erase(handle);
 }
 
 void ForgetDevice(VkDevice device) {

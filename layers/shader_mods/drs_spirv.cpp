@@ -28,6 +28,7 @@ enum : uint32_t {
     OpLine = 8,
     OpExtension = 10,
     OpExtInstImport = 11,
+    OpExtInst = 12,
     OpMemoryModel = 14,
     OpEntryPoint = 15,
     OpExecutionMode = 16,
@@ -73,6 +74,7 @@ enum : uint32_t {
     OpCompositeExtract = 81,
     OpCompositeInsert = 82,
     OpCopyObject = 83,
+    OpTranspose = 84,
     OpSampledImage = 86,
     OpImageSampleImplicitLod = 87,
     OpImageSampleExplicitLod = 88,
@@ -102,14 +104,18 @@ enum : uint32_t {
     OpFNegate = 127,
     OpIAdd = 128,
     OpFAdd = 129,
-    OpFSub = 130,
+    OpFSub = 131,
     OpIMul = 132,
     OpFMul = 133,
     OpFDiv = 136,
     OpVectorTimesScalar = 142,
+    OpMatrixTimesVector = 145,
+    OpLogicalAnd = 167,
     OpSelect = 169,
     OpIEqual = 170,
+    OpUGreaterThan = 172,
     OpULessThan = 176,
+    OpFOrdGreaterThan = 186,
     OpShiftRightLogical = 194,
     OpShiftLeftLogical = 196,
     OpBitwiseXor = 198,
@@ -185,11 +191,18 @@ enum : uint32_t {
     DecorationArrayStride = 6,
     DecorationBuiltIn = 11,
     DecorationNonWritable = 24,
+    DecorationLocation = 30,
     DecorationBinding = 33,
     DecorationDescriptorSet = 34,
     DecorationOffset = 35,
     BuiltInPosition = 0,
     BuiltInFragCoord = 15,
+    BuiltInFragDepth = 22,
+    ExecutionModeEarlyFragmentTests = 9,
+    GlslExtFAbs = 4,
+    GlslExtDeterminant = 33,
+    GlslExtMatrixInverse = 34,
+    GlslExtPackHalf2x16 = 58,
     CapabilityInt64 = 11,
     CapabilityGroupNonUniform = 61,
     CapabilityGroupNonUniformBallot = 64,
@@ -3874,6 +3887,1283 @@ FragTransparentMaskRewriteResult RewriteFragTransparentMask(const uint32_t* code
             emit_mask_atomic();
         }
 
+        result.words.insert(result.words.end(), w, w + length);
+        at += length;
+    }
+
+    if (!result.modified) {
+        result.words.clear();
+        return result;
+    }
+    result.words[3] = next_id;
+    return result;
+}
+
+PreRastObjectMvRewriteResult RewritePreRastObjectMv(const uint32_t* code, size_t size_bytes,
+                                                    uint32_t ubo_set, uint32_t ubo_binding,
+                                                    uint32_t cur_byte_offset,
+                                                    uint32_t prev_byte_offset, bool transposed) {
+    PreRastObjectMvRewriteResult result;
+    if (code == nullptr || size_bytes < 20 || (size_bytes % 4) != 0 ||
+        (cur_byte_offset % 16) != 0 || (prev_byte_offset % 16) != 0 ||
+        cur_byte_offset == prev_byte_offset) {
+        return result;
+    }
+    if (code[0] != kSpirvMagic || code[3] == 0) {
+        return result;
+    }
+
+    const size_t word_count = size_bytes / 4;
+    const uint32_t spv_version = code[1];
+
+    struct TypeInfo {
+        uint32_t opcode = 0;
+        uint32_t elem = 0;
+        uint32_t count = 0;
+        uint32_t width = 0;
+        uint32_t storage = 0;
+    };
+    struct StructInfo {
+        std::vector<uint32_t> members;
+        std::unordered_map<uint32_t, uint32_t> member_offsets;
+        std::unordered_map<uint32_t, uint32_t> member_locs;
+        uint32_t builtin_pos_member = UINT32_MAX;
+    };
+    struct GlobalVar {
+        uint32_t var_id = 0;
+        uint32_t ptr_type = 0;
+        uint32_t storage = 0;
+    };
+
+    std::unordered_map<uint32_t, TypeInfo> types;
+    std::unordered_map<uint32_t, StructInfo> structs;
+    std::unordered_map<uint32_t, uint32_t> uint_consts;
+    std::unordered_map<uint32_t, uint32_t> var_sets;
+    std::unordered_map<uint32_t, uint32_t> var_bindings;
+    std::unordered_map<uint32_t, uint32_t> var_locs;
+    std::unordered_set<uint32_t> builtin_pos_vars;
+    std::unordered_set<uint32_t> vert_entries;
+    std::vector<GlobalVar> global_vars;
+
+    uint32_t glsl_ext_id = 0;
+    uint32_t float32_type = 0;
+    uint32_t uint32_type = 0;
+    uint32_t bool_type = 0;
+    uint32_t vec4_type = 0;
+    uint32_t bvec4_type = 0;
+    uint32_t mat4_type = 0;
+    uint32_t ptr_out_vec4 = 0;
+    uint32_t ptr_uniform_vec4 = 0;
+    uint32_t ptr_uniform_mat4 = 0;
+
+    size_t last_ext_end = 5;
+    size_t last_anno_end = 0;
+    size_t first_type_at = 0;
+    size_t first_function_at = 0;
+    size_t pending_line_at = 0;
+
+    for (size_t at = 5; at < word_count;) {
+        const uint32_t head = code[at];
+        const uint32_t length = head >> 16;
+        const uint32_t opcode = head & 0xffffu;
+        if (length == 0 || at + length > word_count) {
+            return result;
+        }
+        const uint32_t* w = &code[at];
+
+        if (first_function_at == 0) {
+            if (opcode == OpLine) {
+                if (pending_line_at == 0) {
+                    pending_line_at = at;
+                }
+            } else if (opcode == OpFunction) {
+                first_function_at = pending_line_at != 0 ? pending_line_at : at;
+            } else {
+                pending_line_at = 0;
+            }
+        }
+        if (first_type_at == 0 &&
+            ((opcode >= OpTypeVoid && opcode <= OpTypeFunction) ||
+             opcode == OpTypeForwardPointer || opcode == OpConstant ||
+             opcode == OpConstantComposite || opcode == OpVariable)) {
+            first_type_at = at;
+        }
+
+        if (opcode == OpCapability || opcode == OpExtension) {
+            last_ext_end = at + length;
+        } else if (opcode == OpExtInstImport && length >= 3) {
+            if (std::strcmp(reinterpret_cast<const char*>(&w[2]), "GLSL.std.450") == 0) {
+                glsl_ext_id = w[1];
+            }
+            last_ext_end = at + length;
+        } else if (opcode == OpEntryPoint && length >= 4 && w[1] == ExecutionModelVertex) {
+            vert_entries.insert(w[2]);
+        } else if (opcode == OpDecorate || opcode == OpMemberDecorate ||
+                   opcode == OpDecorationGroup || opcode == OpGroupDecorate ||
+                   opcode == OpGroupMemberDecorate || opcode == OpDecorateId ||
+                   opcode == OpDecorateString || opcode == OpMemberDecorateString) {
+            last_anno_end = at + length;
+            if (opcode == OpDecorate && length >= 4) {
+                if (w[2] == DecorationDescriptorSet) {
+                    var_sets[w[1]] = w[3];
+                } else if (w[2] == DecorationBinding) {
+                    var_bindings[w[1]] = w[3];
+                } else if (w[2] == DecorationLocation) {
+                    var_locs[w[1]] = w[3];
+                } else if (w[2] == DecorationBuiltIn && w[3] == BuiltInPosition) {
+                    builtin_pos_vars.insert(w[1]);
+                }
+            } else if (opcode == OpMemberDecorate && length >= 5) {
+                if (w[3] == DecorationOffset) {
+                    structs[w[1]].member_offsets[w[2]] = w[4];
+                } else if (w[3] == DecorationLocation) {
+                    structs[w[1]].member_locs[w[2]] = w[4];
+                } else if (w[3] == DecorationBuiltIn && w[4] == BuiltInPosition) {
+                    structs[w[1]].builtin_pos_member = w[2];
+                }
+            }
+        } else if (opcode == OpTypeBool && length >= 2) {
+            bool_type = w[1];
+            types[w[1]] = {OpTypeBool, 0, 0, 0, 0};
+        } else if (opcode == OpTypeFloat && length >= 3) {
+            types[w[1]] = {OpTypeFloat, 0, 0, w[2], 0};
+            if (w[2] == 32 && float32_type == 0) {
+                float32_type = w[1];
+            }
+        } else if (opcode == OpTypeInt && length >= 4) {
+            types[w[1]] = {OpTypeInt, 0, 0, w[2], 0};
+            if (w[2] == 32 && w[3] == 0 && uint32_type == 0) {
+                uint32_type = w[1];
+            }
+        } else if (opcode == OpTypeVector && length >= 4) {
+            types[w[1]] = {OpTypeVector, w[2], w[3], 0, 0};
+            if (w[2] == float32_type && w[3] == 4 && vec4_type == 0) {
+                vec4_type = w[1];
+            } else if (w[2] == bool_type && w[3] == 4 && bvec4_type == 0) {
+                bvec4_type = w[1];
+            }
+        } else if (opcode == OpTypeMatrix && length >= 4) {
+            types[w[1]] = {OpTypeMatrix, w[2], w[3], 0, 0};
+            if (w[2] == vec4_type && w[3] == 4 && mat4_type == 0) {
+                mat4_type = w[1];
+            }
+        } else if (opcode == OpTypeArray && length >= 4) {
+            types[w[1]] = {OpTypeArray, w[2], w[3], 0, 0};
+        } else if (opcode == OpTypeStruct && length >= 2) {
+            structs[w[1]].members.assign(w + 2, w + length);
+        } else if (opcode == OpTypePointer && length >= 4) {
+            types[w[1]] = {OpTypePointer, w[3], 0, 0, w[2]};
+            if (w[2] == StorageClassOutput && w[3] == vec4_type && ptr_out_vec4 == 0) {
+                ptr_out_vec4 = w[1];
+            } else if (w[2] == StorageClassUniform && w[3] == vec4_type && ptr_uniform_vec4 == 0) {
+                ptr_uniform_vec4 = w[1];
+            } else if (w[2] == StorageClassUniform && w[3] == mat4_type && ptr_uniform_mat4 == 0) {
+                ptr_uniform_mat4 = w[1];
+            }
+        } else if (opcode == OpConstant && length >= 4) {
+            if (w[1] == uint32_type) {
+                uint_consts.try_emplace(w[3], w[2]);
+            }
+        } else if (opcode == OpVariable && first_function_at == 0 && length >= 4) {
+            global_vars.push_back(GlobalVar{w[2], w[1], w[3]});
+        }
+        at += length;
+    }
+
+    if (vert_entries.empty() || first_function_at == 0) {
+        return result;
+    }
+    if (last_anno_end == 0) {
+        last_anno_end = first_type_at != 0 ? first_type_at : first_function_at;
+    }
+
+    // Locate gl_Position.
+    uint32_t pos_var = 0;
+    bool pos_is_member = false;
+    uint32_t pos_member_idx = 0;
+    for (const GlobalVar& gv : global_vars) {
+        if (gv.storage != StorageClassOutput) {
+            continue;
+        }
+        if (builtin_pos_vars.count(gv.var_id) != 0) {
+            pos_var = gv.var_id;
+            pos_is_member = false;
+            break;
+        }
+        const auto pt_it = types.find(gv.ptr_type);
+        if (pt_it == types.end()) {
+            continue;
+        }
+        const auto st_it = structs.find(pt_it->second.elem);
+        if (st_it != structs.end() && st_it->second.builtin_pos_member != UINT32_MAX) {
+            pos_var = gv.var_id;
+            pos_is_member = true;
+            pos_member_idx = st_it->second.builtin_pos_member;
+            break;
+        }
+    }
+    if (pos_var == 0) {
+        return result;
+    }
+
+    // Locate the target UBO OpVariable at (ubo_set, ubo_binding).
+    uint32_t ubo_var = 0;
+    uint32_t ubo_struct_type = 0;
+    for (const GlobalVar& gv : global_vars) {
+        if (gv.storage != StorageClassUniform) {
+            continue;
+        }
+        const auto sit = var_sets.find(gv.var_id);
+        const auto bit = var_bindings.find(gv.var_id);
+        const uint32_t s = sit != var_sets.end() ? sit->second : 0;
+        const uint32_t b = bit != var_bindings.end() ? bit->second : 0;
+        if (s == ubo_set && b == ubo_binding) {
+            const auto pt_it = types.find(gv.ptr_type);
+            if (pt_it != types.end() && structs.count(pt_it->second.elem) != 0) {
+                ubo_var = gv.var_id;
+                ubo_struct_type = pt_it->second.elem;
+                break;
+            }
+        }
+    }
+    if (ubo_var == 0) {
+        return result;
+    }
+
+    // Determine how cur_byte_offset & prev_byte_offset are addressed in ubo_struct_type.
+    const StructInfo& ubo_st = structs[ubo_struct_type];
+    bool ubo_is_vec4_array = false;
+    uint32_t ubo_array_len = 0;
+    uint32_t cur_mat_member = UINT32_MAX;
+    uint32_t prev_mat_member = UINT32_MAX;
+    if (!ubo_st.members.empty()) {
+        const auto m0_it = types.find(ubo_st.members[0]);
+        const auto off0_it = ubo_st.member_offsets.find(0);
+        if (m0_it != types.end() && m0_it->second.opcode == OpTypeArray &&
+            m0_it->second.elem == vec4_type &&
+            (off0_it == ubo_st.member_offsets.end() || off0_it->second == 0)) {
+            ubo_is_vec4_array = true;
+            for (const auto& [val, cid] : uint_consts) {
+                if (cid == m0_it->second.count) {
+                    ubo_array_len = val;
+                    break;
+                }
+            }
+        }
+    }
+    if (!ubo_is_vec4_array) {
+        for (uint32_t m = 0; m < ubo_st.members.size(); ++m) {
+            const auto oit = ubo_st.member_offsets.find(m);
+            const auto tit = types.find(ubo_st.members[m]);
+            if (oit == ubo_st.member_offsets.end() || tit == types.end() ||
+                tit->second.opcode != OpTypeMatrix || tit->second.count != 4) {
+                continue;
+            }
+            if (oit->second == cur_byte_offset) {
+                cur_mat_member = m;
+            } else if (oit->second == prev_byte_offset) {
+                prev_mat_member = m;
+            }
+        }
+        if (cur_mat_member == UINT32_MAX || prev_mat_member == UINT32_MAX) {
+            return result;
+        }
+    }
+
+    // Find max output Location so our two new vec4 outputs don't collide.
+    int32_t max_loc = -1;
+    auto type_loc_span = [&](uint32_t tid) -> int32_t {
+        const auto it = types.find(tid);
+        if (it == types.end()) {
+            return 1;
+        }
+        if (it->second.opcode == OpTypeMatrix) {
+            return static_cast<int32_t>(it->second.count);
+        }
+        if (it->second.opcode == OpTypeArray) {
+            for (const auto& [val, cid] : uint_consts) {
+                if (cid == it->second.count) {
+                    return static_cast<int32_t>(val);
+                }
+            }
+            return 4;
+        }
+        return 1;
+    };
+    for (const GlobalVar& gv : global_vars) {
+        if (gv.storage != StorageClassOutput) {
+            continue;
+        }
+        const auto pt_it = types.find(gv.ptr_type);
+        const uint32_t elem_t = pt_it != types.end() ? pt_it->second.elem : 0;
+        const auto lit = var_locs.find(gv.var_id);
+        if (lit != var_locs.end()) {
+            const int32_t end_loc = static_cast<int32_t>(lit->second) + type_loc_span(elem_t) - 1;
+            max_loc = std::max(max_loc, end_loc);
+        }
+        const auto st_it = structs.find(elem_t);
+        if (st_it != structs.end()) {
+            for (const auto& [m, loc] : st_it->second.member_locs) {
+                const uint32_t mt = m < st_it->second.members.size() ? st_it->second.members[m] : 0;
+                const int32_t end_loc = static_cast<int32_t>(loc) + type_loc_span(mt) - 1;
+                max_loc = std::max(max_loc, end_loc);
+            }
+        }
+    }
+    const uint32_t loc_cur = static_cast<uint32_t>(max_loc + 1);
+    const uint32_t loc_prev = static_cast<uint32_t>(max_loc + 2);
+    if (loc_prev >= 30u) {
+        return result;
+    }
+
+    uint32_t next_id = code[3];
+    auto alloc_id = [&]() { return next_id++; };
+
+    std::vector<uint32_t> extra_exts;
+    if (glsl_ext_id == 0) {
+        glsl_ext_id = alloc_id();
+        // "GLSL.std.450" = 12 chars + NUL = 13 bytes = 4 words.
+        extra_exts.push_back((6u << 16) | OpExtInstImport);
+        extra_exts.push_back(glsl_ext_id);
+        uint32_t name_words[4]{};
+        std::memcpy(name_words, "GLSL.std.450", 13);
+        for (uint32_t nw : name_words) {
+            extra_exts.push_back(nw);
+        }
+    }
+
+    std::vector<uint32_t> extra_annos;
+    std::vector<uint32_t> extra_types;
+
+    auto ensure_f32 = [&]() -> uint32_t {
+        if (float32_type == 0) {
+            float32_type = alloc_id();
+            extra_types.push_back((3u << 16) | OpTypeFloat);
+            extra_types.push_back(float32_type);
+            extra_types.push_back(32);
+        }
+        return float32_type;
+    };
+    auto ensure_u32 = [&]() -> uint32_t {
+        if (uint32_type == 0) {
+            uint32_type = alloc_id();
+            extra_types.push_back((4u << 16) | OpTypeInt);
+            extra_types.push_back(uint32_type);
+            extra_types.push_back(32);
+            extra_types.push_back(0);
+        }
+        return uint32_type;
+    };
+    auto ensure_bool = [&]() -> uint32_t {
+        if (bool_type == 0) {
+            bool_type = alloc_id();
+            extra_types.push_back((2u << 16) | OpTypeBool);
+            extra_types.push_back(bool_type);
+        }
+        return bool_type;
+    };
+    auto ensure_vec4 = [&]() -> uint32_t {
+        const uint32_t f32 = ensure_f32();
+        if (vec4_type == 0) {
+            vec4_type = alloc_id();
+            extra_types.push_back((4u << 16) | OpTypeVector);
+            extra_types.push_back(vec4_type);
+            extra_types.push_back(f32);
+            extra_types.push_back(4);
+        }
+        return vec4_type;
+    };
+    auto ensure_bvec4 = [&]() -> uint32_t {
+        const uint32_t bt = ensure_bool();
+        if (bvec4_type == 0) {
+            bvec4_type = alloc_id();
+            extra_types.push_back((4u << 16) | OpTypeVector);
+            extra_types.push_back(bvec4_type);
+            extra_types.push_back(bt);
+            extra_types.push_back(4);
+        }
+        return bvec4_type;
+    };
+    auto ensure_mat4 = [&]() -> uint32_t {
+        const uint32_t v4 = ensure_vec4();
+        if (mat4_type == 0) {
+            mat4_type = alloc_id();
+            extra_types.push_back((4u << 16) | OpTypeMatrix);
+            extra_types.push_back(mat4_type);
+            extra_types.push_back(v4);
+            extra_types.push_back(4);
+        }
+        return mat4_type;
+    };
+    auto ensure_u32_const = [&](uint32_t val) -> uint32_t {
+        const auto it = uint_consts.find(val);
+        if (it != uint_consts.end()) {
+            return it->second;
+        }
+        const uint32_t u32 = ensure_u32();
+        const uint32_t id = alloc_id();
+        extra_types.push_back((4u << 16) | OpConstant);
+        extra_types.push_back(u32);
+        extra_types.push_back(id);
+        extra_types.push_back(val);
+        uint_consts[val] = id;
+        return id;
+    };
+
+    const uint32_t f32_t = ensure_f32();
+    const uint32_t u32_t = ensure_u32();
+    const uint32_t bool_t = ensure_bool();
+    const uint32_t v4_t = ensure_vec4();
+    const uint32_t bv4_t = ensure_bvec4();
+    const uint32_t m4_t = ensure_mat4();
+
+    if (ptr_out_vec4 == 0) {
+        ptr_out_vec4 = alloc_id();
+        extra_types.push_back((4u << 16) | OpTypePointer);
+        extra_types.push_back(ptr_out_vec4);
+        extra_types.push_back(StorageClassOutput);
+        extra_types.push_back(v4_t);
+    }
+    if (ubo_is_vec4_array && ptr_uniform_vec4 == 0) {
+        ptr_uniform_vec4 = alloc_id();
+        extra_types.push_back((4u << 16) | OpTypePointer);
+        extra_types.push_back(ptr_uniform_vec4);
+        extra_types.push_back(StorageClassUniform);
+        extra_types.push_back(v4_t);
+    }
+    if (!ubo_is_vec4_array && ptr_uniform_mat4 == 0) {
+        ptr_uniform_mat4 = alloc_id();
+        extra_types.push_back((4u << 16) | OpTypePointer);
+        extra_types.push_back(ptr_uniform_mat4);
+        extra_types.push_back(StorageClassUniform);
+        extra_types.push_back(m4_t);
+    }
+
+    const uint32_t cur_vec4_base = cur_byte_offset / 16u;
+    const uint32_t prev_vec4_base = prev_byte_offset / 16u;
+    const uint32_t needed_vec4s = std::max(cur_vec4_base, prev_vec4_base) + 4u;
+    uint32_t replace_ubo_ptr_type = 0;
+    if (ubo_is_vec4_array && ubo_array_len < needed_vec4s) {
+        const uint32_t c_len = ensure_u32_const(needed_vec4s);
+        const uint32_t new_arr_t = alloc_id();
+        extra_types.push_back((4u << 16) | OpTypeArray);
+        extra_types.push_back(new_arr_t);
+        extra_types.push_back(v4_t);
+        extra_types.push_back(c_len);
+        extra_annos.push_back((4u << 16) | OpDecorate);
+        extra_annos.push_back(new_arr_t);
+        extra_annos.push_back(DecorationArrayStride);
+        extra_annos.push_back(16);
+
+        const uint32_t new_st_t = alloc_id();
+        extra_types.push_back((3u << 16) | OpTypeStruct);
+        extra_types.push_back(new_st_t);
+        extra_types.push_back(new_arr_t);
+        extra_annos.push_back((3u << 16) | OpDecorate);
+        extra_annos.push_back(new_st_t);
+        extra_annos.push_back(DecorationBlock);
+        extra_annos.push_back((5u << 16) | OpMemberDecorate);
+        extra_annos.push_back(new_st_t);
+        extra_annos.push_back(0);
+        extra_annos.push_back(DecorationOffset);
+        extra_annos.push_back(0);
+
+        replace_ubo_ptr_type = alloc_id();
+        extra_types.push_back((4u << 16) | OpTypePointer);
+        extra_types.push_back(replace_ubo_ptr_type);
+        extra_types.push_back(StorageClassUniform);
+        extra_types.push_back(new_st_t);
+    }
+
+    const uint32_t c_0 = ensure_u32_const(0u);
+    const uint32_t c_pos_idx = pos_is_member ? ensure_u32_const(pos_member_idx) : 0u;
+    uint32_t c_cur_idx[4]{};
+    uint32_t c_prev_idx[4]{};
+    if (ubo_is_vec4_array) {
+        for (uint32_t k = 0; k < 4; ++k) {
+            c_cur_idx[k] = ensure_u32_const(cur_vec4_base + k);
+            c_prev_idx[k] = ensure_u32_const(prev_vec4_base + k);
+        }
+    } else {
+        c_cur_idx[0] = ensure_u32_const(cur_mat_member);
+        c_prev_idx[0] = ensure_u32_const(prev_mat_member);
+    }
+    const uint32_t c_eps = alloc_id();
+    {
+        uint32_t eps_bits = 0;
+        const float eps = 1e-12f;
+        std::memcpy(&eps_bits, &eps, 4);
+        extra_types.push_back((4u << 16) | OpConstant);
+        extra_types.push_back(f32_t);
+        extra_types.push_back(c_eps);
+        extra_types.push_back(eps_bits);
+    }
+    const uint32_t c_fzero = alloc_id();
+    extra_types.push_back((4u << 16) | OpConstant);
+    extra_types.push_back(f32_t);
+    extra_types.push_back(c_fzero);
+    extra_types.push_back(0u);
+    const uint32_t c_zero_v4 = alloc_id();
+    extra_types.push_back((7u << 16) | OpConstantComposite);
+    extra_types.push_back(v4_t);
+    extra_types.push_back(c_zero_v4);
+    extra_types.push_back(c_fzero);
+    extra_types.push_back(c_fzero);
+    extra_types.push_back(c_fzero);
+    extra_types.push_back(c_fzero);
+
+    const uint32_t out_cur_var = alloc_id();
+    extra_types.push_back((4u << 16) | OpVariable);
+    extra_types.push_back(ptr_out_vec4);
+    extra_types.push_back(out_cur_var);
+    extra_types.push_back(StorageClassOutput);
+    extra_annos.push_back((4u << 16) | OpDecorate);
+    extra_annos.push_back(out_cur_var);
+    extra_annos.push_back(DecorationLocation);
+    extra_annos.push_back(loc_cur);
+
+    const uint32_t out_prev_var = alloc_id();
+    extra_types.push_back((4u << 16) | OpVariable);
+    extra_types.push_back(ptr_out_vec4);
+    extra_types.push_back(out_prev_var);
+    extra_types.push_back(StorageClassOutput);
+    extra_annos.push_back((4u << 16) | OpDecorate);
+    extra_annos.push_back(out_prev_var);
+    extra_annos.push_back(DecorationLocation);
+    extra_annos.push_back(loc_prev);
+
+    result.words.reserve(word_count + 160);
+    result.words.insert(result.words.end(), code, code + 5);
+
+    uint32_t cur_func_id = 0;
+    bool cur_func_is_vert = false;
+    bool inserted_exts = false;
+    bool inserted_annos = false;
+    bool inserted_types = false;
+
+    auto emit_obj_mv = [&]() {
+        auto push = [&](std::initializer_list<uint32_t> inst) {
+            result.words.insert(result.words.end(), inst.begin(), inst.end());
+        };
+        uint32_t pos_ptr = pos_var;
+        if (pos_is_member) {
+            pos_ptr = alloc_id();
+            push({(5u << 16) | OpAccessChain, ptr_out_vec4, pos_ptr, pos_var, c_pos_idx});
+        }
+        const uint32_t cur_clip = alloc_id();
+        push({(4u << 16) | OpLoad, v4_t, cur_clip, pos_ptr});
+
+        auto load_mat = [&](const uint32_t idx[4]) -> uint32_t {
+            uint32_t raw_m = 0;
+            if (ubo_is_vec4_array) {
+                uint32_t cols[4]{};
+                for (uint32_t k = 0; k < 4; ++k) {
+                    const uint32_t p = alloc_id();
+                    cols[k] = alloc_id();
+                    push({(6u << 16) | OpAccessChain, ptr_uniform_vec4, p, ubo_var, c_0, idx[k]});
+                    push({(4u << 16) | OpLoad, v4_t, cols[k], p});
+                }
+                raw_m = alloc_id();
+                push({(7u << 16) | OpCompositeConstruct, m4_t, raw_m, cols[0], cols[1], cols[2],
+                      cols[3]});
+            } else {
+                const uint32_t p = alloc_id();
+                raw_m = alloc_id();
+                push({(5u << 16) | OpAccessChain, ptr_uniform_mat4, p, ubo_var, idx[0]});
+                push({(4u << 16) | OpLoad, m4_t, raw_m, p});
+            }
+            if (transposed) {
+                const uint32_t tm = alloc_id();
+                push({(4u << 16) | OpTranspose, m4_t, tm, raw_m});
+                return tm;
+            }
+            return raw_m;
+        };
+
+        const uint32_t m_cur = load_mat(c_cur_idx);
+        const uint32_t m_prev = load_mat(c_prev_idx);
+        const uint32_t det = alloc_id();
+        push({(6u << 16) | OpExtInst, f32_t, det, glsl_ext_id, GlslExtDeterminant, m_cur});
+        const uint32_t abs_det = alloc_id();
+        push({(6u << 16) | OpExtInst, f32_t, abs_det, glsl_ext_id, GlslExtFAbs, det});
+        const uint32_t valid = alloc_id();
+        push({(5u << 16) | OpFOrdGreaterThan, bool_t, valid, abs_det, c_eps});
+        const uint32_t inv_cur = alloc_id();
+        push({(6u << 16) | OpExtInst, m4_t, inv_cur, glsl_ext_id, GlslExtMatrixInverse, m_cur});
+        const uint32_t obj_pos = alloc_id();
+        push({(5u << 16) | OpMatrixTimesVector, v4_t, obj_pos, inv_cur, cur_clip});
+        const uint32_t raw_prev = alloc_id();
+        push({(5u << 16) | OpMatrixTimesVector, v4_t, raw_prev, m_prev, obj_pos});
+        const uint32_t bmask = alloc_id();
+        push({(7u << 16) | OpCompositeConstruct, bv4_t, bmask, valid, valid, valid, valid});
+        const uint32_t prev_clip = alloc_id();
+        push({(6u << 16) | OpSelect, v4_t, prev_clip, bmask, raw_prev, c_zero_v4});
+        push({(3u << 16) | OpStore, out_cur_var, cur_clip});
+        push({(3u << 16) | OpStore, out_prev_var, prev_clip});
+        result.modified = true;
+    };
+
+    for (size_t at = 5; at < word_count;) {
+        if (!inserted_exts && at >= last_ext_end) {
+            result.words.insert(result.words.end(), extra_exts.begin(), extra_exts.end());
+            inserted_exts = true;
+        }
+        if (!inserted_annos && at >= last_anno_end) {
+            result.words.insert(result.words.end(), extra_annos.begin(), extra_annos.end());
+            inserted_annos = true;
+        }
+        if (!inserted_types && at >= first_function_at) {
+            result.words.insert(result.words.end(), extra_types.begin(), extra_types.end());
+            inserted_types = true;
+        }
+
+        const uint32_t head = code[at];
+        const uint32_t length = head >> 16;
+        const uint32_t opcode = head & 0xffffu;
+        const uint32_t* w = &code[at];
+
+        if (opcode == OpEntryPoint && length >= 4 && vert_entries.count(w[2]) != 0) {
+            const size_t ep_pos = result.words.size();
+            result.words.insert(result.words.end(), w, w + length);
+            result.words.push_back(out_cur_var);
+            result.words.push_back(out_prev_var);
+            result.words[ep_pos] = ((length + 2u) << 16) | OpEntryPoint;
+            at += length;
+            continue;
+        }
+        if (replace_ubo_ptr_type != 0 && opcode == OpVariable && first_function_at != 0 &&
+            at < first_function_at && length >= 4 && w[2] == ubo_var) {
+            result.words.push_back(head);
+            result.words.push_back(replace_ubo_ptr_type);
+            result.words.insert(result.words.end(), w + 2, w + length);
+            at += length;
+            continue;
+        }
+        if (opcode == OpFunction && length >= 3) {
+            cur_func_id = w[2];
+            cur_func_is_vert = vert_entries.count(cur_func_id) != 0;
+        } else if (opcode == OpFunctionEnd) {
+            cur_func_id = 0;
+            cur_func_is_vert = false;
+        } else if (cur_func_is_vert && opcode == OpReturn) {
+            emit_obj_mv();
+        }
+        result.words.insert(result.words.end(), w, w + length);
+        at += length;
+    }
+
+    if (!result.modified) {
+        result.words.clear();
+        return result;
+    }
+    (void)spv_version;
+    (void)u32_t;
+    result.loc_cur_clip = loc_cur;
+    result.loc_prev_clip = loc_prev;
+    result.words[3] = next_id;
+    return result;
+}
+
+FragObjectMvRewriteResult RewriteFragObjectMv(const uint32_t* code, size_t size_bytes,
+                                              uint32_t loc_cur_clip, uint32_t loc_prev_clip,
+                                              uint64_t obj_mv_bda, uint64_t info_bda,
+                                              uint32_t max_pixels) {
+    FragObjectMvRewriteResult result;
+    if (code == nullptr || size_bytes < 20 || (size_bytes % 4) != 0 || obj_mv_bda == 0 ||
+        info_bda == 0 || max_pixels == 0) {
+        return result;
+    }
+    if (code[0] != kSpirvMagic || code[3] == 0) {
+        return result;
+    }
+
+    const size_t word_count = size_bytes / 4;
+    struct TypeInfo {
+        uint32_t opcode = 0;
+        uint32_t elem = 0;
+        uint32_t count = 0;
+        uint32_t width = 0;
+        uint32_t storage = 0;
+    };
+    std::unordered_map<uint32_t, TypeInfo> types;
+    std::unordered_map<uint32_t, uint32_t> uint_consts;
+    std::unordered_map<uint64_t, uint32_t> ulong_consts;
+    std::unordered_set<uint32_t> frag_entries;
+    std::unordered_set<uint32_t> fragcoord_vars;
+
+    bool has_cap_int64 = false;
+    bool has_cap_psb = false;
+    bool has_ext_psb = false;
+    bool has_early_z = false;
+    bool has_kill_or_frag_depth = false;
+    uint32_t glsl_ext_id = 0;
+    uint32_t bool_type = 0;
+    uint32_t float32_type = 0;
+    uint32_t vec2_type = 0;
+    uint32_t vec4_type = 0;
+    uint32_t uint32_type = 0;
+    uint32_t uint64_type = 0;
+    uint32_t ptr_in_vec4 = 0;
+    uint32_t ptr_psb_uint = 0;
+    uint32_t fragcoord_var = 0;
+
+    size_t last_cap_end = 5;
+    size_t last_ext_end = 5;
+    size_t last_ext_import_end = 5;
+    size_t last_exec_end = 5;
+    size_t last_anno_end = 5;
+    size_t first_type_at = 0;
+    size_t first_function_at = 0;
+    size_t pending_line_at = 0;
+
+    for (size_t at = 5; at < word_count;) {
+        const uint32_t head = code[at];
+        const uint32_t length = head >> 16;
+        const uint32_t opcode = head & 0xffffu;
+        if (length == 0 || at + length > word_count) {
+            return result;
+        }
+        const uint32_t* w = &code[at];
+
+        if (first_function_at == 0) {
+            if (opcode == OpLine) {
+                if (pending_line_at == 0) {
+                    pending_line_at = at;
+                }
+            } else if (opcode == OpFunction) {
+                first_function_at = pending_line_at != 0 ? pending_line_at : at;
+            } else {
+                pending_line_at = 0;
+            }
+        }
+        if (opcode == OpKill || opcode == OpTerminateInvocation ||
+            opcode == OpDemoteToHelperInvocation) {
+            has_kill_or_frag_depth = true;
+        } else if (opcode == OpCapability && length >= 2) {
+            if (w[1] == CapabilityInt64) {
+                has_cap_int64 = true;
+            } else if (w[1] == CapabilityPhysicalStorageBufferAddresses) {
+                has_cap_psb = true;
+            }
+            last_cap_end = at + length;
+            last_ext_end = std::max(last_ext_end, last_cap_end);
+        } else if (opcode == OpExtension && length >= 2) {
+            if (std::strcmp(reinterpret_cast<const char*>(&w[1]),
+                            "SPV_KHR_physical_storage_buffer") == 0) {
+                has_ext_psb = true;
+            }
+            last_ext_end = at + length;
+        } else if (opcode == OpExtInstImport && length >= 3) {
+            if (std::strcmp(reinterpret_cast<const char*>(&w[2]), "GLSL.std.450") == 0) {
+                glsl_ext_id = w[1];
+            }
+            last_ext_import_end = at + length;
+        } else if (opcode == OpEntryPoint && length >= 3 && w[1] == ExecutionModelFragment) {
+            frag_entries.insert(w[2]);
+            last_exec_end = at + length;
+        } else if ((opcode == OpExecutionMode || opcode == OpExecutionModeId) && length >= 3) {
+            if (w[2] == ExecutionModeEarlyFragmentTests) {
+                has_early_z = true;
+            }
+            last_exec_end = at + length;
+        } else if (opcode == OpDecorate && length >= 4 && w[2] == DecorationBuiltIn) {
+            if (w[3] == BuiltInFragCoord) {
+                fragcoord_vars.insert(w[1]);
+            } else if (w[3] == BuiltInFragDepth) {
+                has_kill_or_frag_depth = true;
+            }
+            last_anno_end = at + length;
+        } else if (opcode == OpDecorate || opcode == OpMemberDecorate ||
+                   opcode == OpDecorateId || opcode == OpDecorateString ||
+                   opcode == OpMemberDecorateString) {
+            last_anno_end = at + length;
+        } else if (opcode == OpTypeBool && length >= 2) {
+            if (first_type_at == 0) {
+                first_type_at = at;
+            }
+            bool_type = w[1];
+            types[w[1]] = {OpTypeBool, 0, 0, 0, 0};
+        } else if (opcode == OpTypeFloat && length >= 3) {
+            if (first_type_at == 0) {
+                first_type_at = at;
+            }
+            types[w[1]] = {OpTypeFloat, 0, 0, w[2], 0};
+            if (w[2] == 32 && float32_type == 0) {
+                float32_type = w[1];
+            }
+        } else if (opcode == OpTypeInt && length >= 4) {
+            if (first_type_at == 0) {
+                first_type_at = at;
+            }
+            types[w[1]] = {OpTypeInt, 0, 0, w[2], 0};
+            if (w[2] == 32 && w[3] == 0 && uint32_type == 0) {
+                uint32_type = w[1];
+            } else if (w[2] == 64 && w[3] == 0 && uint64_type == 0) {
+                uint64_type = w[1];
+            }
+        } else if (opcode == OpTypeVector && length >= 4) {
+            if (first_type_at == 0) {
+                first_type_at = at;
+            }
+            types[w[1]] = {OpTypeVector, w[2], w[3], 0, 0};
+            if (w[2] == float32_type && w[3] == 2 && vec2_type == 0) {
+                vec2_type = w[1];
+            } else if (w[2] == float32_type && w[3] == 4 && vec4_type == 0) {
+                vec4_type = w[1];
+            }
+        } else if (opcode == OpTypePointer && length >= 4) {
+            if (first_type_at == 0) {
+                first_type_at = at;
+            }
+            types[w[1]] = {OpTypePointer, w[3], 0, 0, w[2]};
+            if (w[2] == StorageClassInput && w[3] == vec4_type && ptr_in_vec4 == 0) {
+                ptr_in_vec4 = w[1];
+            } else if (w[2] == StorageClassPhysicalStorageBuffer && w[3] == uint32_type &&
+                       ptr_psb_uint == 0) {
+                ptr_psb_uint = w[1];
+            }
+        } else if (opcode == OpConstant && length >= 4) {
+            if (w[1] == uint32_type) {
+                uint_consts.try_emplace(w[3], w[2]);
+            } else if (w[1] == uint64_type && length >= 5) {
+                const uint64_t val = static_cast<uint64_t>(w[3]) |
+                                     (static_cast<uint64_t>(w[4]) << 32);
+                ulong_consts.try_emplace(val, w[2]);
+            }
+        } else if (opcode == OpVariable && first_function_at == 0 && length >= 4) {
+            if (w[3] == StorageClassInput && fragcoord_vars.count(w[2]) != 0) {
+                fragcoord_var = w[2];
+            }
+        }
+        at += length;
+    }
+
+    if (frag_entries.empty() || first_function_at == 0) {
+        return result;
+    }
+    const size_t anno_insert_at =
+        last_anno_end > 5 ? last_anno_end : (first_type_at != 0 ? first_type_at : first_function_at);
+
+    uint32_t next_id = code[3];
+    auto alloc_id = [&]() { return next_id++; };
+
+    std::vector<uint32_t> extra_caps;
+    if (!has_cap_int64) {
+        extra_caps.push_back((2u << 16) | OpCapability);
+        extra_caps.push_back(CapabilityInt64);
+    }
+    if (!has_cap_psb) {
+        extra_caps.push_back((2u << 16) | OpCapability);
+        extra_caps.push_back(CapabilityPhysicalStorageBufferAddresses);
+    }
+    std::vector<uint32_t> extra_exts;
+    if (!has_ext_psb) {
+        // "SPV_KHR_physical_storage_buffer" = 31 chars + NUL = 32 bytes = 8 words.
+        extra_exts.push_back((9u << 16) | OpExtension);
+        uint32_t ext_words[8]{};
+        std::memcpy(ext_words, "SPV_KHR_physical_storage_buffer", 32);
+        for (uint32_t ew : ext_words) {
+            extra_exts.push_back(ew);
+        }
+    }
+    std::vector<uint32_t> extra_ext_imports;
+    if (glsl_ext_id == 0) {
+        glsl_ext_id = alloc_id();
+        extra_ext_imports.push_back((6u << 16) | OpExtInstImport);
+        extra_ext_imports.push_back(glsl_ext_id);
+        uint32_t name_words[4]{};
+        std::memcpy(name_words, "GLSL.std.450", 13);
+        for (uint32_t nw : name_words) {
+            extra_ext_imports.push_back(nw);
+        }
+    }
+    last_ext_import_end = std::max(last_ext_import_end, last_ext_end);
+
+    std::vector<uint32_t> extra_execs;
+    if (!has_early_z && !has_kill_or_frag_depth) {
+        for (uint32_t eid : frag_entries) {
+            extra_execs.push_back((3u << 16) | OpExecutionMode);
+            extra_execs.push_back(eid);
+            extra_execs.push_back(ExecutionModeEarlyFragmentTests);
+        }
+    }
+
+    std::vector<uint32_t> extra_annos;
+    std::vector<uint32_t> extra_types;
+
+    auto ensure_bool = [&]() -> uint32_t {
+        if (bool_type == 0) {
+            bool_type = alloc_id();
+            extra_types.push_back((2u << 16) | OpTypeBool);
+            extra_types.push_back(bool_type);
+        }
+        return bool_type;
+    };
+    auto ensure_f32 = [&]() -> uint32_t {
+        if (float32_type == 0) {
+            float32_type = alloc_id();
+            extra_types.push_back((3u << 16) | OpTypeFloat);
+            extra_types.push_back(float32_type);
+            extra_types.push_back(32);
+        }
+        return float32_type;
+    };
+    auto ensure_v2 = [&]() -> uint32_t {
+        const uint32_t f32 = ensure_f32();
+        if (vec2_type == 0) {
+            vec2_type = alloc_id();
+            extra_types.push_back((4u << 16) | OpTypeVector);
+            extra_types.push_back(vec2_type);
+            extra_types.push_back(f32);
+            extra_types.push_back(2);
+        }
+        return vec2_type;
+    };
+    auto ensure_v4 = [&]() -> uint32_t {
+        const uint32_t f32 = ensure_f32();
+        if (vec4_type == 0) {
+            vec4_type = alloc_id();
+            extra_types.push_back((4u << 16) | OpTypeVector);
+            extra_types.push_back(vec4_type);
+            extra_types.push_back(f32);
+            extra_types.push_back(4);
+        }
+        return vec4_type;
+    };
+    auto ensure_u32 = [&]() -> uint32_t {
+        if (uint32_type == 0) {
+            uint32_type = alloc_id();
+            extra_types.push_back((4u << 16) | OpTypeInt);
+            extra_types.push_back(uint32_type);
+            extra_types.push_back(32);
+            extra_types.push_back(0);
+        }
+        return uint32_type;
+    };
+    auto ensure_u64 = [&]() -> uint32_t {
+        if (uint64_type == 0) {
+            uint64_type = alloc_id();
+            extra_types.push_back((4u << 16) | OpTypeInt);
+            extra_types.push_back(uint64_type);
+            extra_types.push_back(64);
+            extra_types.push_back(0);
+        }
+        return uint64_type;
+    };
+    auto ensure_uint_const = [&](uint32_t val) -> uint32_t {
+        const auto it = uint_consts.find(val);
+        if (it != uint_consts.end()) {
+            return it->second;
+        }
+        const uint32_t u32 = ensure_u32();
+        const uint32_t id = alloc_id();
+        extra_types.push_back((4u << 16) | OpConstant);
+        extra_types.push_back(u32);
+        extra_types.push_back(id);
+        extra_types.push_back(val);
+        uint_consts[val] = id;
+        return id;
+    };
+    auto ensure_ulong_const = [&](uint64_t val) -> uint32_t {
+        const auto it = ulong_consts.find(val);
+        if (it != ulong_consts.end()) {
+            return it->second;
+        }
+        const uint32_t u64 = ensure_u64();
+        const uint32_t id = alloc_id();
+        extra_types.push_back((5u << 16) | OpConstant);
+        extra_types.push_back(u64);
+        extra_types.push_back(id);
+        extra_types.push_back(static_cast<uint32_t>(val & 0xffffffffull));
+        extra_types.push_back(static_cast<uint32_t>(val >> 32));
+        ulong_consts[val] = id;
+        return id;
+    };
+    auto make_f32_const = [&](float val) -> uint32_t {
+        const uint32_t id = alloc_id();
+        uint32_t bits = 0;
+        std::memcpy(&bits, &val, 4);
+        extra_types.push_back((4u << 16) | OpConstant);
+        extra_types.push_back(ensure_f32());
+        extra_types.push_back(id);
+        extra_types.push_back(bits);
+        return id;
+    };
+
+    const uint32_t bool_t = ensure_bool();
+    const uint32_t f32_t = ensure_f32();
+    const uint32_t v2_t = ensure_v2();
+    const uint32_t v4_t = ensure_v4();
+    const uint32_t u32_t = ensure_u32();
+    const uint32_t u64_t = ensure_u64();
+
+    if (ptr_in_vec4 == 0) {
+        ptr_in_vec4 = alloc_id();
+        extra_types.push_back((4u << 16) | OpTypePointer);
+        extra_types.push_back(ptr_in_vec4);
+        extra_types.push_back(StorageClassInput);
+        extra_types.push_back(v4_t);
+    }
+    if (ptr_psb_uint == 0) {
+        ptr_psb_uint = alloc_id();
+        extra_types.push_back((4u << 16) | OpTypePointer);
+        extra_types.push_back(ptr_psb_uint);
+        extra_types.push_back(StorageClassPhysicalStorageBuffer);
+        extra_types.push_back(u32_t);
+    }
+
+    const bool need_new_fc = (fragcoord_var == 0);
+    if (need_new_fc) {
+        fragcoord_var = alloc_id();
+        extra_types.push_back((4u << 16) | OpVariable);
+        extra_types.push_back(ptr_in_vec4);
+        extra_types.push_back(fragcoord_var);
+        extra_types.push_back(StorageClassInput);
+        extra_annos.push_back((4u << 16) | OpDecorate);
+        extra_annos.push_back(fragcoord_var);
+        extra_annos.push_back(DecorationBuiltIn);
+        extra_annos.push_back(BuiltInFragCoord);
+    }
+
+    const uint32_t in_cur_var = alloc_id();
+    extra_types.push_back((4u << 16) | OpVariable);
+    extra_types.push_back(ptr_in_vec4);
+    extra_types.push_back(in_cur_var);
+    extra_types.push_back(StorageClassInput);
+    extra_annos.push_back((4u << 16) | OpDecorate);
+    extra_annos.push_back(in_cur_var);
+    extra_annos.push_back(DecorationLocation);
+    extra_annos.push_back(loc_cur_clip);
+
+    const uint32_t in_prev_var = alloc_id();
+    extra_types.push_back((4u << 16) | OpVariable);
+    extra_types.push_back(ptr_in_vec4);
+    extra_types.push_back(in_prev_var);
+    extra_types.push_back(StorageClassInput);
+    extra_annos.push_back((4u << 16) | OpDecorate);
+    extra_annos.push_back(in_prev_var);
+    extra_annos.push_back(DecorationLocation);
+    extra_annos.push_back(loc_prev_clip);
+
+    const uint32_t c_stride_bda = ensure_ulong_const(info_bda + 8u);
+    const uint32_t c_info_bda = ensure_ulong_const(info_bda + 12u);
+    const uint32_t c_mv_bda = ensure_ulong_const(obj_mv_bda);
+    const uint32_t c_shift_2_u64 = ensure_ulong_const(2ull);
+    const uint32_t c_0_u32 = ensure_uint_const(0u);
+    const uint32_t c_hmask = ensure_uint_const(0x7FFFu);
+    const uint32_t c_ybit = ensure_uint_const(0x80000000u);
+    const uint32_t c_max_px = ensure_uint_const(max_pixels);
+    const uint32_t c_eps = make_f32_const(1e-6f);
+    const uint32_t c_half = make_f32_const(0.5f);
+    const uint32_t c_pos1 = make_f32_const(1.0f);
+    const uint32_t c_neg1 = make_f32_const(-1.0f);
+
+    result.words.reserve(word_count + 240);
+    result.words.insert(result.words.end(), code, code + 5);
+
+    uint32_t cur_func_id = 0;
+    bool cur_func_is_frag = false;
+    bool inserted_caps = false;
+    bool inserted_exts = false;
+    bool inserted_ext_imports = false;
+    bool inserted_execs = false;
+    bool inserted_annos = false;
+    bool inserted_types = false;
+
+    auto emit_obj_mv_store = [&]() {
+        auto push = [&](std::initializer_list<uint32_t> inst) {
+            result.words.insert(result.words.end(), inst.begin(), inst.end());
+        };
+        const uint32_t cur_c = alloc_id();
+        const uint32_t prev_c = alloc_id();
+        const uint32_t cur_w = alloc_id();
+        const uint32_t prev_w = alloc_id();
+        const uint32_t abs_cw = alloc_id();
+        const uint32_t abs_pw = alloc_id();
+        const uint32_t ok_cw = alloc_id();
+        const uint32_t ok_pw = alloc_id();
+        const uint32_t ok_w = alloc_id();
+        push({(4u << 16) | OpLoad, v4_t, cur_c, in_cur_var});
+        push({(4u << 16) | OpLoad, v4_t, prev_c, in_prev_var});
+        push({(5u << 16) | OpCompositeExtract, f32_t, cur_w, cur_c, 3});
+        push({(5u << 16) | OpCompositeExtract, f32_t, prev_w, prev_c, 3});
+        push({(6u << 16) | OpExtInst, f32_t, abs_cw, glsl_ext_id, GlslExtFAbs, cur_w});
+        push({(6u << 16) | OpExtInst, f32_t, abs_pw, glsl_ext_id, GlslExtFAbs, prev_w});
+        push({(5u << 16) | OpFOrdGreaterThan, bool_t, ok_cw, abs_cw, c_eps});
+        push({(5u << 16) | OpFOrdGreaterThan, bool_t, ok_pw, abs_pw, c_eps});
+        push({(5u << 16) | OpLogicalAnd, bool_t, ok_w, ok_cw, ok_pw});
+
+        const uint32_t fc = alloc_id();
+        const uint32_t fx = alloc_id();
+        const uint32_t fy = alloc_id();
+        const uint32_t px = alloc_id();
+        const uint32_t py = alloc_id();
+        const uint32_t s_ptr = alloc_id();
+        const uint32_t stride = alloc_id();
+        const uint32_t i_ptr = alloc_id();
+        const uint32_t info_v = alloc_id();
+        const uint32_t rh = alloc_id();
+        const uint32_t yflag = alloc_id();
+        const uint32_t y_flipped = alloc_id();
+        push({(4u << 16) | OpLoad, v4_t, fc, fragcoord_var});
+        push({(5u << 16) | OpCompositeExtract, f32_t, fx, fc, 0});
+        push({(5u << 16) | OpCompositeExtract, f32_t, fy, fc, 1});
+        push({(4u << 16) | OpConvertFToU, u32_t, px, fx});
+        push({(4u << 16) | OpConvertFToU, u32_t, py, fy});
+        push({(4u << 16) | OpConvertUToPtr, ptr_psb_uint, s_ptr, c_stride_bda});
+        push({(6u << 16) | OpLoad, u32_t, stride, s_ptr, MemoryAccessAligned, 4});
+        push({(4u << 16) | OpConvertUToPtr, ptr_psb_uint, i_ptr, c_info_bda});
+        push({(6u << 16) | OpLoad, u32_t, info_v, i_ptr, MemoryAccessAligned, 4});
+        push({(5u << 16) | OpBitwiseAnd, u32_t, rh, info_v, c_hmask});
+        push({(5u << 16) | OpBitwiseAnd, u32_t, yflag, info_v, c_ybit});
+        push({(5u << 16) | OpUGreaterThan, bool_t, y_flipped, yflag, c_0_u32});
+
+        const uint32_t ok_s = alloc_id();
+        const uint32_t ok_x = alloc_id();
+        const uint32_t ok_y = alloc_id();
+        const uint32_t idx_row = alloc_id();
+        const uint32_t idx = alloc_id();
+        const uint32_t ok_idx = alloc_id();
+        const uint32_t ok_0 = alloc_id();
+        const uint32_t ok_1 = alloc_id();
+        const uint32_t ok_2 = alloc_id();
+        const uint32_t in_bounds = alloc_id();
+        push({(5u << 16) | OpUGreaterThan, bool_t, ok_s, stride, c_0_u32});
+        push({(5u << 16) | OpULessThan, bool_t, ok_x, px, stride});
+        push({(5u << 16) | OpULessThan, bool_t, ok_y, py, rh});
+        push({(5u << 16) | OpIMul, u32_t, idx_row, py, stride});
+        push({(5u << 16) | OpIAdd, u32_t, idx, idx_row, px});
+        push({(5u << 16) | OpULessThan, bool_t, ok_idx, idx, c_max_px});
+        push({(5u << 16) | OpLogicalAnd, bool_t, ok_0, ok_w, ok_s});
+        push({(5u << 16) | OpLogicalAnd, bool_t, ok_1, ok_x, ok_y});
+        push({(5u << 16) | OpLogicalAnd, bool_t, ok_2, ok_0, ok_1});
+        push({(5u << 16) | OpLogicalAnd, bool_t, in_bounds, ok_2, ok_idx});
+
+        const uint32_t write_blk = alloc_id();
+        const uint32_t done_blk = alloc_id();
+        push({(3u << 16) | OpSelectionMerge, done_blk, 0});
+        push({(4u << 16) | OpBranchConditional, in_bounds, write_blk, done_blk});
+        push({(2u << 16) | OpLabel, write_blk});
+
+        const uint32_t cur_x = alloc_id();
+        const uint32_t cur_y = alloc_id();
+        const uint32_t prev_x = alloc_id();
+        const uint32_t prev_y = alloc_id();
+        const uint32_t cur_xy = alloc_id();
+        const uint32_t prev_xy = alloc_id();
+        const uint32_t cur_ndc_x = alloc_id();
+        const uint32_t cur_ndc_y = alloc_id();
+        const uint32_t prev_ndc_x = alloc_id();
+        const uint32_t prev_ndc_y = alloc_id();
+        const uint32_t cur_ndc = alloc_id();
+        const uint32_t prev_ndc = alloc_id();
+        const uint32_t delta_ndc = alloc_id();
+        const uint32_t delta_half = alloc_id();
+        const uint32_t f_rw = alloc_id();
+        const uint32_t f_rh = alloc_id();
+        const uint32_t y_sign = alloc_id();
+        const uint32_t f_rh_signed = alloc_id();
+        const uint32_t dims = alloc_id();
+        const uint32_t mv_px = alloc_id();
+        const uint32_t packed = alloc_id();
+        const uint32_t idx_u64 = alloc_id();
+        const uint32_t byte_off = alloc_id();
+        const uint32_t addr = alloc_id();
+        const uint32_t out_ptr = alloc_id();
+
+        push({(5u << 16) | OpCompositeExtract, f32_t, cur_x, cur_c, 0});
+        push({(5u << 16) | OpCompositeExtract, f32_t, cur_y, cur_c, 1});
+        push({(5u << 16) | OpCompositeExtract, f32_t, prev_x, prev_c, 0});
+        push({(5u << 16) | OpCompositeExtract, f32_t, prev_y, prev_c, 1});
+        push({(5u << 16) | OpFDiv, f32_t, cur_ndc_x, cur_x, cur_w});
+        push({(5u << 16) | OpFDiv, f32_t, cur_ndc_y, cur_y, cur_w});
+        push({(5u << 16) | OpFDiv, f32_t, prev_ndc_x, prev_x, prev_w});
+        push({(5u << 16) | OpFDiv, f32_t, prev_ndc_y, prev_y, prev_w});
+        push({(5u << 16) | OpCompositeConstruct, v2_t, cur_ndc, cur_ndc_x, cur_ndc_y});
+        push({(5u << 16) | OpCompositeConstruct, v2_t, prev_ndc, prev_ndc_x, prev_ndc_y});
+        push({(5u << 16) | OpFSub, v2_t, delta_ndc, cur_ndc, prev_ndc});
+        push({(5u << 16) | OpVectorTimesScalar, v2_t, delta_half, delta_ndc, c_half});
+        push({(4u << 16) | OpConvertUToF, f32_t, f_rw, stride});
+        push({(4u << 16) | OpConvertUToF, f32_t, f_rh, rh});
+        push({(6u << 16) | OpSelect, f32_t, y_sign, y_flipped, c_neg1, c_pos1});
+        push({(5u << 16) | OpFMul, f32_t, f_rh_signed, f_rh, y_sign});
+        push({(5u << 16) | OpCompositeConstruct, v2_t, dims, f_rw, f_rh_signed});
+        push({(5u << 16) | OpFMul, v2_t, mv_px, delta_half, dims});
+        push({(6u << 16) | OpExtInst, u32_t, packed, glsl_ext_id, GlslExtPackHalf2x16, mv_px});
+        push({(4u << 16) | OpUConvert, u64_t, idx_u64, idx});
+        push({(5u << 16) | OpShiftLeftLogical, u64_t, byte_off, idx_u64, c_shift_2_u64});
+        push({(5u << 16) | OpIAdd, u64_t, addr, c_mv_bda, byte_off});
+        push({(4u << 16) | OpConvertUToPtr, ptr_psb_uint, out_ptr, addr});
+        push({(5u << 16) | OpStore, out_ptr, packed, MemoryAccessAligned, 4});
+        push({(2u << 16) | OpBranch, done_blk});
+        push({(2u << 16) | OpLabel, done_blk});
+        (void)cur_xy;
+        (void)prev_xy;
+        result.modified = true;
+    };
+
+    for (size_t at = 5; at < word_count;) {
+        if (!inserted_caps && at >= last_cap_end) {
+            result.words.insert(result.words.end(), extra_caps.begin(), extra_caps.end());
+            inserted_caps = true;
+        }
+        if (!inserted_exts && at >= last_ext_end) {
+            result.words.insert(result.words.end(), extra_exts.begin(), extra_exts.end());
+            inserted_exts = true;
+        }
+        if (!inserted_ext_imports && at >= last_ext_import_end) {
+            result.words.insert(result.words.end(), extra_ext_imports.begin(),
+                                extra_ext_imports.end());
+            inserted_ext_imports = true;
+        }
+        if (!inserted_execs && at >= last_exec_end) {
+            result.words.insert(result.words.end(), extra_execs.begin(), extra_execs.end());
+            inserted_execs = true;
+        }
+        if (!inserted_annos && at >= anno_insert_at) {
+            result.words.insert(result.words.end(), extra_annos.begin(), extra_annos.end());
+            inserted_annos = true;
+        }
+        if (!inserted_types && at >= first_function_at) {
+            result.words.insert(result.words.end(), extra_types.begin(), extra_types.end());
+            inserted_types = true;
+        }
+
+        const uint32_t head = code[at];
+        const uint32_t length = head >> 16;
+        const uint32_t opcode = head & 0xffffu;
+        const uint32_t* w = &code[at];
+
+        if (opcode == OpMemoryModel && length >= 3) {
+            result.words.push_back(head);
+            result.words.push_back(AddressingModelPhysicalStorageBuffer64);
+            result.words.push_back(w[2]);
+            at += length;
+            continue;
+        }
+        if (opcode == OpEntryPoint && length >= 4 && frag_entries.count(w[2]) != 0) {
+            const size_t ep_pos = result.words.size();
+            result.words.insert(result.words.end(), w, w + length);
+            uint32_t added = 2u;
+            result.words.push_back(in_cur_var);
+            result.words.push_back(in_prev_var);
+            if (need_new_fc) {
+                result.words.push_back(fragcoord_var);
+                ++added;
+            }
+            result.words[ep_pos] = ((length + added) << 16) | OpEntryPoint;
+            at += length;
+            continue;
+        }
+        if (opcode == OpFunction && length >= 3) {
+            cur_func_id = w[2];
+            cur_func_is_frag = frag_entries.count(cur_func_id) != 0;
+        } else if (opcode == OpFunctionEnd) {
+            cur_func_id = 0;
+            cur_func_is_frag = false;
+        } else if (cur_func_is_frag && opcode == OpReturn) {
+            emit_obj_mv_store();
+        }
         result.words.insert(result.words.end(), w, w + length);
         at += length;
     }

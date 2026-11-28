@@ -79,6 +79,11 @@ struct DeviceHeapState {
     uint64_t transparent_mask_address = 0;
     VkDeviceSize transparent_mask_size = 0;
     bool transparent_mask_attempted = false;
+    VkBuffer object_mv_buffer = VK_NULL_HANDLE;
+    VkDeviceMemory object_mv_memory = VK_NULL_HANDLE;
+    uint64_t object_mv_address = 0;
+    VkDeviceSize object_mv_size = 0;
+    bool object_mv_attempted = false;
     uint32_t sampled_image_words = 0;
     uint32_t storage_image_words = 0;
     uint32_t input_attachment_words = 0;
@@ -692,6 +697,14 @@ void ForgetDevice(VkDevice device) {
     if (state->transparent_mask_memory != VK_NULL_HANDLE && state->free_memory != nullptr) {
         state->free_memory(device, state->transparent_mask_memory, nullptr);
         state->transparent_mask_memory = VK_NULL_HANDLE;
+    }
+    if (state->object_mv_buffer != VK_NULL_HANDLE && state->destroy_buffer != nullptr) {
+        state->destroy_buffer(device, state->object_mv_buffer, nullptr);
+        state->object_mv_buffer = VK_NULL_HANDLE;
+    }
+    if (state->object_mv_memory != VK_NULL_HANDLE && state->free_memory != nullptr) {
+        state->free_memory(device, state->object_mv_memory, nullptr);
+        state->object_mv_memory = VK_NULL_HANDLE;
     }
 }
 
@@ -1948,12 +1961,13 @@ bool ReadMappedBufferBytes(VkDevice device, VkBuffer buffer, VkDeviceSize offset
 namespace {
 
 constexpr VkDeviceSize kTransparentMaskBytes = 1024ull * 1024ull;
+constexpr VkDeviceSize kObjectMvBytes =
+    static_cast<VkDeviceSize>(kObjectMvMaxPixels) * sizeof(uint32_t);
 
-void EnsureTransparentMaskLocked(DeviceHeapState& state, VkDevice device) {
-    if (state.transparent_mask_attempted) {
-        return;
-    }
-    state.transparent_mask_attempted = true;
+void AllocateDeviceBdaBufferLocked(DeviceHeapState& state, VkDevice device, VkDeviceSize bytes,
+                                   VkBufferUsageFlags usage, VkBuffer* out_buf,
+                                   VkDeviceMemory* out_mem, uint64_t* out_addr,
+                                   VkDeviceSize* out_size) {
     const DeviceData& d = Device(device);
     if (d.create_buffer == nullptr || d.get_buffer_memory_requirements == nullptr ||
         d.allocate_memory == nullptr || d.bind_buffer_memory == nullptr ||
@@ -1962,9 +1976,8 @@ void EnsureTransparentMaskLocked(DeviceHeapState& state, VkDevice device) {
     }
     VkBufferCreateInfo bci{};
     bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bci.size = kTransparentMaskBytes;
-    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
-                VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bci.size = bytes;
+    bci.usage = usage;
     bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     VkBuffer buf = VK_NULL_HANDLE;
     if (d.create_buffer(device, &bci, nullptr, &buf) != VK_SUCCESS || buf == VK_NULL_HANDLE) {
@@ -2016,10 +2029,36 @@ void EnsureTransparentMaskLocked(DeviceHeapState& state, VkDevice device) {
         }
         return;
     }
-    state.transparent_mask_buffer = buf;
-    state.transparent_mask_memory = mem;
-    state.transparent_mask_address = addr;
-    state.transparent_mask_size = kTransparentMaskBytes;
+    *out_buf = buf;
+    *out_mem = mem;
+    *out_addr = addr;
+    *out_size = bytes;
+}
+
+void EnsureTransparentMaskLocked(DeviceHeapState& state, VkDevice device) {
+    if (state.transparent_mask_attempted) {
+        return;
+    }
+    state.transparent_mask_attempted = true;
+    AllocateDeviceBdaBufferLocked(
+        state, device, kTransparentMaskBytes,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        &state.transparent_mask_buffer, &state.transparent_mask_memory,
+        &state.transparent_mask_address, &state.transparent_mask_size);
+}
+
+void EnsureObjectMvLocked(DeviceHeapState& state, VkDevice device) {
+    if (state.object_mv_attempted) {
+        return;
+    }
+    state.object_mv_attempted = true;
+    AllocateDeviceBdaBufferLocked(
+        state, device, kObjectMvBytes,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+            VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        &state.object_mv_buffer, &state.object_mv_memory, &state.object_mv_address,
+        &state.object_mv_size);
 }
 
 } // namespace
@@ -2078,6 +2117,63 @@ void SetTransparentMaskStride(VkDevice device, uint32_t stride_px) {
         return;
     }
     it->second->mapped[0].header.pad0 = stride_px;
+}
+
+uint64_t ObjectMvAddress(VkDevice device) {
+    GlobalHeapState& gs = State();
+    if (!HeapMode(device)) {
+        return 0;
+    }
+    std::shared_lock guard{gs.mutex};
+    const auto it = gs.devices.find(device);
+    if (it == gs.devices.end()) {
+        return 0;
+    }
+    std::scoped_lock dev_guard{it->second->mutex};
+    EnsureObjectMvLocked(*it->second, device);
+    return it->second->object_mv_address;
+}
+
+VkBuffer ObjectMvBuffer(VkDevice device) {
+    GlobalHeapState& gs = State();
+    if (!HeapMode(device)) {
+        return VK_NULL_HANDLE;
+    }
+    std::shared_lock guard{gs.mutex};
+    const auto it = gs.devices.find(device);
+    if (it == gs.devices.end()) {
+        return VK_NULL_HANDLE;
+    }
+    std::scoped_lock dev_guard{it->second->mutex};
+    return it->second->object_mv_buffer;
+}
+
+VkDeviceSize ObjectMvSize(VkDevice device) {
+    GlobalHeapState& gs = State();
+    if (!HeapMode(device)) {
+        return 0;
+    }
+    std::shared_lock guard{gs.mutex};
+    const auto it = gs.devices.find(device);
+    if (it == gs.devices.end()) {
+        return 0;
+    }
+    std::scoped_lock dev_guard{it->second->mutex};
+    return it->second->object_mv_size;
+}
+
+void SetObjectMvInfo(VkDevice device, uint32_t render_w, uint32_t render_h, bool y_flipped) {
+    GlobalHeapState& gs = State();
+    if (!HeapMode(device)) {
+        return;
+    }
+    std::shared_lock guard{gs.mutex};
+    const auto it = gs.devices.find(device);
+    if (it == gs.devices.end() || it->second->mapped == nullptr) {
+        return;
+    }
+    it->second->mapped[0].header.pad0 = render_w;
+    it->second->mapped[0].header.pad1 = (render_h & 0x7FFFu) | (y_flipped ? 0x80000000u : 0u);
 }
 
 } // namespace BineShaderMods::DrsHeap

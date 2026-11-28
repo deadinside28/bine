@@ -790,12 +790,16 @@ namespace {
 VkPipeline ChooseHeapGraphicsPipelineLocked(const GlobalState& state, const CommandState& cs,
                                             const GraphicsPipelineRecord& rec,
                                             bool* out_need_create, bool* out_scaled_viewport,
-                                            bool* out_post_upscale, float* out_sx, float* out_sy) {
+                                            bool* out_post_upscale, float* out_sx, float* out_sy,
+                                            bool* out_with_object_mv = nullptr) {
     *out_need_create = false;
     *out_scaled_viewport = false;
     *out_post_upscale = false;
     *out_sx = 0.0f;
     *out_sy = 0.0f;
+    if (out_with_object_mv != nullptr) {
+        *out_with_object_mv = false;
+    }
     const VkDevice dev = cs.device != VK_NULL_HANDLE ? cs.device : rec.device;
     const bool vetoed = Verdict::Vetoed(dev) || DrsProfile::ForceOff();
     const auto ds_it =
@@ -809,6 +813,33 @@ VkPipeline ChooseHeapGraphicsPipelineLocked(const GlobalState& state, const Comm
         (cs.had_drs_scene || cs.ds_had_drs_scene_cached ||
          (ds != nullptr && ds->had_drs_scene_in_frame));
     if (!vetoed && !already_upscaled && cs.in_drs_pass) {
+        DrsProjJitter::ObjectMvLayout omv_unused{};
+        const bool want_obj_mv =
+            ObjectMvEnabled() && cs.pass_is_3d_scene && !rec.is_ui && !rec.is_shadow &&
+            !cs.bound_pipe_depth_write_off && !cs.bound_pipe_depth_test_off &&
+            DrsProjJitter::GetObjectMvLayout(dev, rec.original, &omv_unused);
+        if (want_obj_mv) {
+            if (rec.heap_scaled_obj_mv_attempted) {
+                if (rec.heap_scaled_obj_mv_variant != VK_NULL_HANDLE) {
+                    return rec.heap_scaled_obj_mv_variant;
+                }
+            } else {
+                *out_need_create = true;
+                *out_scaled_viewport = true;
+                *out_post_upscale = false;
+                if (out_with_object_mv != nullptr) {
+                    *out_with_object_mv = true;
+                }
+                if (cs.pass_display_w != 0 && cs.pass_display_h != 0 && cs.pass_render_w != 0 &&
+                    cs.pass_render_h != 0) {
+                    *out_sx =
+                        static_cast<float>(cs.pass_render_w) / static_cast<float>(cs.pass_display_w);
+                    *out_sy =
+                        static_cast<float>(cs.pass_render_h) / static_cast<float>(cs.pass_display_h);
+                }
+                return VK_NULL_HANDLE;
+            }
+        }
         if (rec.heap_scaled_attempted) {
             return rec.heap_scaled_variant != VK_NULL_HANDLE
                        ? rec.heap_scaled_variant
@@ -923,6 +954,7 @@ void AfterBeginRenderPass(VkCommandBuffer cmd) {
     bool need_create = false;
     bool create_scaled_vp = false;
     bool create_post_upscale = false;
+    bool create_with_object_mv = false;
     float create_sx = 0.0f;
     float create_sy = 0.0f;
     bool had_outside_bind = false;
@@ -970,13 +1002,17 @@ void AfterBeginRenderPass(VkCommandBuffer cmd) {
                 if (heap_mode && pit->second.is_descriptor_heap) {
                     to_bind = ChooseHeapGraphicsPipelineLocked(
                         state, *cs, pit->second, &need_create, &create_scaled_vp,
-                        &create_post_upscale, &create_sx, &create_sy);
+                        &create_post_upscale, &create_sx, &create_sy, &create_with_object_mv);
                     if (need_create) {
                         create_app_pipe = cs->bound_graphics;
                     } else if (to_bind == cs->active_hw_graphics) {
                         to_bind = VK_NULL_HANDLE;
                     } else {
                         cs->active_hw_graphics = to_bind;
+                    }
+                    if (!need_create && pit->second.heap_scaled_obj_mv_variant != VK_NULL_HANDLE &&
+                        cs->active_hw_graphics == pit->second.heap_scaled_obj_mv_variant) {
+                        cs->obj_mv_wrote_in_cb = true;
                     }
                 } else {
                     if (cs->in_drs_pass) {
@@ -1015,7 +1051,8 @@ void AfterBeginRenderPass(VkCommandBuffer cmd) {
     }
     if (need_create && create_app_pipe != VK_NULL_HANDLE) {
         const VkPipeline variant = GetOrCreateHeapGraphicsVariant(
-            create_app_pipe, create_scaled_vp, create_post_upscale, create_sx, create_sy);
+            create_app_pipe, create_scaled_vp, create_post_upscale, create_sx, create_sy,
+            create_with_object_mv);
         GlobalState& state = State();
         std::shared_lock guard{state.mutex};
         std::unique_lock<std::mutex> cmd_guard;
@@ -1028,6 +1065,10 @@ void AfterBeginRenderPass(VkCommandBuffer cmd) {
                     desired = create_scaled_vp && pit->second.drs_viewport_only != VK_NULL_HANDLE
                                   ? pit->second.drs_viewport_only
                                   : pit->second.original;
+                }
+                if (pit->second.heap_scaled_obj_mv_variant != VK_NULL_HANDLE &&
+                    desired == pit->second.heap_scaled_obj_mv_variant) {
+                    cs->obj_mv_wrote_in_cb = true;
                 }
                 if (desired != VK_NULL_HANDLE && desired != cs->active_hw_graphics) {
                     cs->active_hw_graphics = desired;
@@ -1505,6 +1546,7 @@ VkPipeline OnBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipe
     bool need_create = false;
     bool create_scaled_vp = false;
     bool create_post_upscale = false;
+    bool create_with_object_mv = false;
     float create_sx = 0.0f;
     float create_sy = 0.0f;
     {
@@ -1544,9 +1586,13 @@ VkPipeline OnBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipe
                 if (pit->second.is_descriptor_heap && DrsHeap::HeapMode(cs->device)) {
                     const VkPipeline chosen = ChooseHeapGraphicsPipelineLocked(
                         state, *cs, pit->second, &need_create, &create_scaled_vp,
-                        &create_post_upscale, &create_sx, &create_sy);
+                        &create_post_upscale, &create_sx, &create_sy, &create_with_object_mv);
                     if (!need_create) {
                         cs->active_hw_graphics = chosen;
+                        if (pit->second.heap_scaled_obj_mv_variant != VK_NULL_HANDLE &&
+                            chosen == pit->second.heap_scaled_obj_mv_variant) {
+                            cs->obj_mv_wrote_in_cb = true;
+                        }
                         return chosen;
                     }
                 } else if (cs->in_drs_pass) {
@@ -1591,7 +1637,8 @@ VkPipeline OnBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipe
     }
     if (need_create) {
         const VkPipeline variant = GetOrCreateHeapGraphicsVariant(
-            pipeline, create_scaled_vp, create_post_upscale, create_sx, create_sy);
+            pipeline, create_scaled_vp, create_post_upscale, create_sx, create_sy,
+            create_with_object_mv);
         GlobalState& state = State();
         std::shared_lock guard{state.mutex};
         std::unique_lock<std::mutex> cmd_guard;
@@ -1608,6 +1655,11 @@ VkPipeline OnBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipe
         }
         if (cs != nullptr && cs->bound_graphics == pipeline) {
             cs->active_hw_graphics = chosen;
+            if (pit != state.graphics_pipelines.end() &&
+                pit->second.heap_scaled_obj_mv_variant != VK_NULL_HANDLE &&
+                chosen == pit->second.heap_scaled_obj_mv_variant) {
+                cs->obj_mv_wrote_in_cb = true;
+            }
         }
         return chosen;
     }
@@ -2488,16 +2540,23 @@ void BeforeDraw(VkCommandBuffer cmd) {
             heap_uniform_dev = cs->device;
             heap_uniform_pipe = cs->bound_graphics;
         }
+        const bool need_obj_mv_probe =
+            heap_mode && ObjectMvEnabled() && cs->in_drs_pass && cs->pass_is_3d_scene &&
+            !cs->bound_pipe_depth_write_off && !cs->bound_pipe_depth_test_off &&
+            !cs->bound_pipe_is_ui && !cs->bound_pipe_skip_non_drs &&
+            cs->bound_graphics != VK_NULL_HANDLE &&
+            cs->obj_mv_probed_pipes.count(reinterpret_cast<uint64_t>(cs->bound_graphics)) == 0 &&
+            !DrsProjJitter::IsObjectMvProbed(cs->device, cs->bound_graphics);
         const bool record_proj_ubos =
             FramePipeline::Synthesized::ProjectionCpuJitterInjection() ||
-            !cs->pass_is_3d_scene || cs->bound_pipe_depth_test_off;
+            !cs->pass_is_3d_scene || cs->bound_pipe_depth_test_off || need_obj_mv_probe;
         // Shared camera CBV selection (stage 6d). projection_cpu patches every UBO slice, so it
         // keeps recording everything. The other modes only need the camera: once its
         // pipeline/set/binding key is known, only that binding is recorded; while the key is
         // unknown, at most the first kMaxCameraProbeRefs references per frame are recorded, and
         // nothing at all once the camera was already found for this frame.
         const bool key_filter_enabled =
-            !FramePipeline::Synthesized::ProjectionCpuJitterInjection();
+            !FramePipeline::Synthesized::ProjectionCpuJitterInjection() && !need_obj_mv_probe;
         const bool camera_only_mode =
             !FramePipeline::Synthesized::ProjectionJitterInjection();
         const DrsProjJitter::CameraProbeHint& cam = cs->proj_jitter_camera;
@@ -2505,12 +2564,18 @@ void BeforeDraw(VkCommandBuffer cmd) {
         const bool cam_pipeline_matches =
             !cam_key_usable || reinterpret_cast<uint64_t>(cs->bound_graphics) == cam.key.pipeline;
         const uint32_t probe_cap =
-            camera_only_mode ? DrsProjJitter::kMaxCameraProbeRefs : UINT32_MAX;
-        if (heap_mode && record_proj_ubos && !(camera_only_mode && cam.found_this_frame) &&
-            !(cam_key_usable && !cam_pipeline_matches) && !DrsProfile::ForceOff() &&
+            (camera_only_mode && !need_obj_mv_probe) ? DrsProjJitter::kMaxCameraProbeRefs
+                                                     : UINT32_MAX;
+        if (heap_mode && record_proj_ubos &&
+            (!(camera_only_mode && cam.found_this_frame) || need_obj_mv_probe) &&
+            (!(cam_key_usable && !cam_pipeline_matches) || need_obj_mv_probe) &&
+            !DrsProfile::ForceOff() &&
             cs->in_drs_pass && cs->bound_graphics != VK_NULL_HANDLE &&
             !cs->bound_pipe_push_ubos.empty() && cs->pass_render_w != 0 &&
             cs->pass_render_h != 0 && cs->pass_display_w != 0) {
+            if (need_obj_mv_probe) {
+                cs->obj_mv_probed_pipes.insert(reinterpret_cast<uint64_t>(cs->bound_graphics));
+            }
             std::array<uint32_t, kMaxPassUniforms> heap_offsets{};
             std::array<uint32_t, kMaxPassUniforms> push_offsets{};
             std::array<uint32_t, kMaxPassUniforms> push_indices{};
@@ -2563,6 +2628,7 @@ void BeforeDraw(VkCommandBuffer cmd) {
                                 ref.render_h = cs->pass_render_h;
                                 ref.display_w = cs->pass_display_w;
                                 ref.y_flipped = cs->viewport_y_flipped;
+                                ref.for_object_mv_probe = need_obj_mv_probe;
                                 cs->proj_jitter_refs.push_back(ref);
                             }
                         }
@@ -2593,6 +2659,7 @@ void BeforeDraw(VkCommandBuffer cmd) {
                         ref.render_h = cs->pass_render_h;
                         ref.display_w = cs->pass_display_w;
                         ref.y_flipped = cs->viewport_y_flipped;
+                        ref.for_object_mv_probe = need_obj_mv_probe;
                         cs->proj_jitter_refs.push_back(ref);
                     }
                 }
@@ -3549,6 +3616,12 @@ void MergeSubmittedCommandStateLocked(GlobalState& state, VkCommandBuffer cmd, b
         }
         if (cs.saw_transparent_drs_draws) {
             ds.saw_transparent_drs_draws = true;
+        }
+        if (cs.obj_mv_wrote_in_cb) {
+            ds.obj_mv_wrote_in_frame = true;
+        }
+        if (cs.obj_mv_cleared_in_cb) {
+            ds.obj_mv_cleared_in_frame = true;
         }
         if (!cs.motion_candidates.empty()) {
             ds.motion_candidates.insert(ds.motion_candidates.end(),
