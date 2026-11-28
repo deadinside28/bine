@@ -837,6 +837,7 @@ void AfterBeginRenderPass(VkCommandBuffer cmd) {
                 cs->bound_pipe_has_sampled_images = pit->second.has_sampled_image_bindings;
                 cs->bound_pipe_has_push_ubos = !pit->second.push_address_ubos.empty();
                 cs->bound_pipe_is_ui = pit->second.is_ui;
+                cs->bound_pipe_depth_test_off = pit->second.depth_test_off;
                 cs->bound_pipe_fs_hash = pit->second.fs_hash;
                 if (heap_mode && pit->second.is_descriptor_heap) {
                     to_bind = ChooseHeapGraphicsPipelineLocked(
@@ -870,6 +871,7 @@ void AfterBeginRenderPass(VkCommandBuffer cmd) {
                     SyncBoundPipelineDiag(*cs, nullptr);
                 }
                 cs->bound_pipe_is_ui = false;
+                cs->bound_pipe_depth_test_off = false;
                 cs->bound_pipe_has_push_ubos = false;
                 cs->bound_pipe_fs_hash = 0;
                 cs->vp_sc_dirty = true;
@@ -1063,6 +1065,7 @@ VkPipeline OnBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipe
                 cs->bound_pipe_has_sampled_images = pit->second.has_sampled_image_bindings;
                 cs->bound_pipe_has_push_ubos = !pit->second.push_address_ubos.empty();
                 cs->bound_pipe_is_ui = pit->second.is_ui;
+                cs->bound_pipe_depth_test_off = pit->second.depth_test_off;
                 cs->bound_pipe_fs_hash = pit->second.fs_hash;
                 if (cs->device == VK_NULL_HANDLE) {
                     cs->device = pit->second.device;
@@ -1098,6 +1101,7 @@ VkPipeline OnBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipe
                 cs->bound_pipe_has_sampled_images = true;
                 cs->bound_pipe_has_push_ubos = false;
                 cs->bound_pipe_is_ui = false;
+                cs->bound_pipe_depth_test_off = false;
                 cs->bound_pipe_has_push_ubos = false;
                 cs->bound_pipe_fs_hash = 0;
                 cs->active_hw_graphics = pipeline;
@@ -1184,6 +1188,7 @@ void CmdSetViewport(VkCommandBuffer cmd, uint32_t first, uint32_t count,
     bool in_drs = false;
     bool is_3d_scene = false;
     bool jitter_suppressed = false;
+    bool want_jitter = false;
     bool need_resolve = false;
     uint64_t eff_frame = 0;
     VkDevice device = VK_NULL_HANDLE;
@@ -1208,6 +1213,9 @@ void CmdSetViewport(VkCommandBuffer cmd, uint32_t first, uint32_t count,
         in_drs = cs->in_drs_pass;
         is_3d_scene = cs->pass_is_3d_scene;
         jitter_suppressed = cs->jitter_suppressed;
+        want_jitter = in_drs && is_3d_scene && !jitter_suppressed &&
+                      !cs->bound_pipe_depth_test_off &&
+                      FramePipeline::Synthesized::JitterInjection();
         eff_frame = cs->recorded_frame;
         device = cs->device;
         if (in_drs) {
@@ -1219,11 +1227,14 @@ void CmdSetViewport(VkCommandBuffer cmd, uint32_t first, uint32_t count,
                 render_h = cs->pass_render_h;
                 scale_x = static_cast<float>(render_w) / static_cast<float>(display_w);
                 scale_y = static_cast<float>(render_h) / static_cast<float>(display_h);
+                cs->viewport_jitter_applied = want_jitter;
             } else {
                 need_resolve = true;
                 display_w = cs->pass_display_w;
                 display_h = cs->pass_display_h;
             }
+        } else {
+            cs->viewport_jitter_applied = false;
         }
     }
     if (!in_drs) {
@@ -1234,14 +1245,20 @@ void CmdSetViewport(VkCommandBuffer cmd, uint32_t first, uint32_t count,
     }
     if (need_resolve) {
         GlobalState& state = State();
-        std::shared_lock guard{state.mutex};
-        ResolveExtentsLocked(state, display_w, display_h, &render_w, &render_h, &display_w,
-                             &display_h, &scale_x, &scale_y);
+        {
+            std::shared_lock guard{state.mutex};
+            ResolveExtentsLocked(state, display_w, display_h, &render_w, &render_h, &display_w,
+                                 &display_h, &scale_x, &scale_y);
+        }
+        const bool applied = want_jitter && render_w != 0 && display_w != 0;
+        std::unique_lock<std::mutex> cmd_guard;
+        if (CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false); cs != nullptr) {
+            cs->viewport_jitter_applied = applied;
+        }
     }
     float jitter[2] = {0.0f, 0.0f};
     float prev_jitter[2] = {0.0f, 0.0f};
-    if (is_3d_scene && !jitter_suppressed && FramePipeline::Synthesized::JitterInjection() &&
-        render_w != 0 && display_w != 0) {
+    if (want_jitter && render_w != 0 && display_w != 0) {
         if (eff_frame == 0) {
             GlobalState& state = State();
             std::shared_lock guard{state.mutex};
@@ -1353,6 +1370,7 @@ void CmdSetViewportWithCount(VkCommandBuffer cmd, uint32_t count, const VkViewpo
     bool in_drs = false;
     bool is_3d_scene = false;
     bool jitter_suppressed = false;
+    bool want_jitter = false;
     bool need_resolve = false;
     uint64_t eff_frame = 0;
     VkDevice device = VK_NULL_HANDLE;
@@ -1376,6 +1394,9 @@ void CmdSetViewportWithCount(VkCommandBuffer cmd, uint32_t count, const VkViewpo
         in_drs = cs->in_drs_pass;
         is_3d_scene = cs->pass_is_3d_scene;
         jitter_suppressed = cs->jitter_suppressed;
+        want_jitter = in_drs && is_3d_scene && !jitter_suppressed &&
+                      !cs->bound_pipe_depth_test_off &&
+                      FramePipeline::Synthesized::JitterInjection();
         eff_frame = cs->recorded_frame;
         device = cs->device;
         if (in_drs) {
@@ -1387,11 +1408,14 @@ void CmdSetViewportWithCount(VkCommandBuffer cmd, uint32_t count, const VkViewpo
                 render_h = cs->pass_render_h;
                 scale_x = static_cast<float>(render_w) / static_cast<float>(display_w);
                 scale_y = static_cast<float>(render_h) / static_cast<float>(display_h);
+                cs->viewport_jitter_applied = want_jitter;
             } else {
                 need_resolve = true;
                 display_w = cs->pass_display_w;
                 display_h = cs->pass_display_h;
             }
+        } else {
+            cs->viewport_jitter_applied = false;
         }
     }
     if (!in_drs) {
@@ -1402,14 +1426,20 @@ void CmdSetViewportWithCount(VkCommandBuffer cmd, uint32_t count, const VkViewpo
     }
     if (need_resolve) {
         GlobalState& state = State();
-        std::shared_lock guard{state.mutex};
-        ResolveExtentsLocked(state, display_w, display_h, &render_w, &render_h, &display_w,
-                             &display_h, &scale_x, &scale_y);
+        {
+            std::shared_lock guard{state.mutex};
+            ResolveExtentsLocked(state, display_w, display_h, &render_w, &render_h, &display_w,
+                                 &display_h, &scale_x, &scale_y);
+        }
+        const bool applied = want_jitter && render_w != 0 && display_w != 0;
+        std::unique_lock<std::mutex> cmd_guard;
+        if (CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false); cs != nullptr) {
+            cs->viewport_jitter_applied = applied;
+        }
     }
     float jitter[2] = {0.0f, 0.0f};
     float prev_jitter[2] = {0.0f, 0.0f};
-    if (is_3d_scene && !jitter_suppressed && FramePipeline::Synthesized::JitterInjection() &&
-        render_w != 0 && display_w != 0) {
+    if (want_jitter && render_w != 0 && display_w != 0) {
         if (eff_frame == 0) {
             GlobalState& state = State();
             std::shared_lock guard{state.mutex};
@@ -1875,6 +1905,12 @@ void BeforeDraw(VkCommandBuffer cmd) {
                 PassivePersistentCheck(cmd);
             }
             return;
+        }
+        const bool want_jitter = cs->in_drs_pass && cs->pass_is_3d_scene &&
+                                 !cs->jitter_suppressed && !cs->bound_pipe_depth_test_off &&
+                                 FramePipeline::Synthesized::JitterInjection();
+        if (want_jitter != cs->viewport_jitter_applied) {
+            cs->vp_sc_dirty = true;
         }
         apply_vp_sc = cs->vp_sc_dirty;
         cs->current_pass_has_draws = true;

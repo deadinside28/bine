@@ -10297,6 +10297,8 @@ int main(int argc, char** argv) {
     // scene_pipeline uses dynamic viewport/scissor; postfx_pipeline uses static viewport/scissor!
     const VkPipeline scene_pipeline =
         CreateGraphics(device, scene_pl, scene_pass, scene_vert, scene_frag, true, true, false);
+    const VkPipeline scene_nodepth_pipeline =
+        CreateGraphics(device, scene_pl, scene_pass, scene_vert, scene_frag, false, true, false);
     const VkPipeline postfx_pipeline =
         CreateGraphics(device, postfx_pl, postfx_pass, scene_vert, postfx_frag, false, false, false);
     const VkPipeline compute_pipeline = CreateCompute(device, compute_pl, compute_mod);
@@ -10470,6 +10472,12 @@ int main(int argc, char** argv) {
     bool ui_line_1px_ok = true;
     float jitter_vp_x[2] = {0.0f, 0.0f};
     float jitter_vp_y[2] = {0.0f, 0.0f};
+    float jitter_nodepth_x[2] = {0.0f, 0.0f};
+    float jitter_nodepth_y[2] = {0.0f, 0.0f};
+    float jitter_alt_depth_x[2] = {0.0f, 0.0f};
+    float jitter_alt_depth_y[2] = {0.0f, 0.0f};
+    float jitter_alt_nodepth_x[2] = {0.0f, 0.0f};
+    float jitter_alt_nodepth_y[2] = {0.0f, 0.0f};
 
     const uint32_t frames = jitter_mode ? 2u : 4u;
     for (uint32_t frame = 0; frame < frames; ++frame) {
@@ -10562,6 +10570,43 @@ int main(int argc, char** argv) {
                                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                                sizeof(push), push);
             vkCmdDraw(command_buffer, 3, 1, 0, 0);
+            if (jitter_mode) {
+                // Depth-test-off full-screen draw in the same DRS pass (no vkCmdSetViewport):
+                // must receive unjittered viewport, then alternating back must re-jitter.
+                // Use 2x2 display-space scissors (scaled 0.5x to 1x1) so each draw only writes
+                // its own probe pixel (1,0), (2,0), (3,0).
+                const VkRect2D sc_nd1{{2, 0}, {2, 2}};
+                vkCmdSetScissor(command_buffer, 0, 1, &sc_nd1);
+                vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                  scene_nodepth_pipeline);
+                const float push_nd1[8] = {time, 2.0f, 1.0f, 1.0f,
+                                           pan_bg_uv, pan_character_uv, 0.0f, 0.0f};
+                vkCmdPushConstants(command_buffer, scene_pl,
+                                   VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                                   sizeof(push_nd1), push_nd1);
+                vkCmdDraw(command_buffer, 3, 1, 0, 0);
+
+                const VkRect2D sc_d2{{4, 0}, {2, 2}};
+                vkCmdSetScissor(command_buffer, 0, 1, &sc_d2);
+                vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, scene_pipeline);
+                const float push_d2[8] = {time, 2.0f, 1.0f, 2.0f,
+                                          pan_bg_uv, pan_character_uv, 0.0f, 0.0f};
+                vkCmdPushConstants(command_buffer, scene_pl,
+                                   VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                                   sizeof(push_d2), push_d2);
+                vkCmdDraw(command_buffer, 3, 1, 0, 0);
+
+                const VkRect2D sc_nd2{{6, 0}, {2, 2}};
+                vkCmdSetScissor(command_buffer, 0, 1, &sc_nd2);
+                vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                  scene_nodepth_pipeline);
+                const float push_nd2[8] = {time, 2.0f, 1.0f, 3.0f,
+                                           pan_bg_uv, pan_character_uv, 0.0f, 0.0f};
+                vkCmdPushConstants(command_buffer, scene_pl,
+                                   VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                                   sizeof(push_nd2), push_nd2);
+                vkCmdDraw(command_buffer, 3, 1, 0, 0);
+            }
             vkCmdEndRenderPass(command_buffer);
         }
 
@@ -10697,6 +10742,12 @@ int main(int argc, char** argv) {
         if (jitter_mode) {
             jitter_vp_x[frame] = scene_data.rgba[0];
             jitter_vp_y[frame] = scene_data.rgba[1];
+            jitter_nodepth_x[frame] = scene_data.rgba[4];
+            jitter_nodepth_y[frame] = scene_data.rgba[5];
+            jitter_alt_depth_x[frame] = scene_data.rgba[8];
+            jitter_alt_depth_y[frame] = scene_data.rgba[9];
+            jitter_alt_nodepth_x[frame] = scene_data.rgba[12];
+            jitter_alt_nodepth_y[frame] = scene_data.rgba[13];
             continue;
         }
 
@@ -10776,8 +10827,14 @@ int main(int argc, char** argv) {
     }
 
     if (jitter_mode) {
-        std::printf("jitter frame1: vp_jitter=%.4f,%.4f\n", jitter_vp_x[0], jitter_vp_y[0]);
-        std::printf("jitter frame2: vp_jitter=%.4f,%.4f\n", jitter_vp_x[1], jitter_vp_y[1]);
+        std::printf("jitter frame1: vp_jitter=%.4f,%.4f nodepth=%.4f,%.4f alt_depth=%.4f,%.4f alt_nodepth=%.4f,%.4f\n",
+                    jitter_vp_x[0], jitter_vp_y[0], jitter_nodepth_x[0], jitter_nodepth_y[0],
+                    jitter_alt_depth_x[0], jitter_alt_depth_y[0], jitter_alt_nodepth_x[0],
+                    jitter_alt_nodepth_y[0]);
+        std::printf("jitter frame2: vp_jitter=%.4f,%.4f nodepth=%.4f,%.4f alt_depth=%.4f,%.4f alt_nodepth=%.4f,%.4f\n",
+                    jitter_vp_x[1], jitter_vp_y[1], jitter_nodepth_x[1], jitter_nodepth_y[1],
+                    jitter_alt_depth_x[1], jitter_alt_depth_y[1], jitter_alt_nodepth_x[1],
+                    jitter_alt_nodepth_y[1]);
     } else {
         std::printf("drs_viewport bounds: scene_subregion=%s compute_subregion=%s hud=%s "
                     "ui_1px_line=%s\n",
@@ -10822,6 +10879,7 @@ int main(int argc, char** argv) {
     vkDestroyPipelineLayout(device, compute_pl, nullptr);
     vkDestroyPipelineLayout(device, ui_pl, nullptr);
     vkDestroyPipeline(device, scene_pipeline, nullptr);
+    vkDestroyPipeline(device, scene_nodepth_pipeline, nullptr);
     vkDestroyPipeline(device, postfx_pipeline, nullptr);
     vkDestroyPipeline(device, compute_pipeline, nullptr);
     vkDestroyPipeline(device, ui_pipeline, nullptr);
