@@ -4,6 +4,7 @@
 // bine shader mods: Scenario 4 split-resolution helpers (synthesized_upscale.h).
 
 #include "synthesized_upscale.h"
+#include "drs_profile.h"
 
 #include "shader_roles.h"
 #include "layer_state.h"
@@ -1004,7 +1005,7 @@ bool JitterInjection() {
         const char* value = ProfileOrEnv("BINE_UPSCALER_JITTER_MODE", "jitter_mode");
         return value != nullptr && Equals(value, "viewport");
     }();
-    return injection;
+    return injection && !DrsProfile::JitterOff();
 }
 
 namespace {
