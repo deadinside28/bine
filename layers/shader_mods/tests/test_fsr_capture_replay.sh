@@ -35,8 +35,8 @@ nix-shell -p gcc vulkan-headers vulkan-loader vulkan-validation-layers python3 -
     '$layer_dir/bine-fsr-replay' --capture '$cache_dir/bine/captures' --mode replay \
         --plugin '$layer_dir/libbine_upscaler.so' --out-dir '$work/png_live' --write-pngs last \
         | tee '$work/live_replay.log' &&
-    python3 - '$work/good.log' '$work/bad.log' <<'PY'
-import re, sys
+    python3 - '$work/good.log' '$work/bad.log' '$cache_dir/bine/captures' <<'PY'
+import json, re, struct, sys
 def parse(path):
     txt = open(path).read()
     m = re.search(r'settled_sharpness=([0-9.]+)\s+settled_consistency_rmse=([0-9.]+)', txt)
@@ -46,6 +46,16 @@ gs, gc = parse(sys.argv[1])
 bs, bc = parse(sys.argv[2])
 print(f'metrics good=({gs:.6f}, rmse={gc:.6f}) bad=({bs:.6f}, rmse={bc:.6f})')
 assert gs > 0.0 and bs > 0.0
+cap_root = sys.argv[3]
+for f in range(4):
+    d = f'{cap_root}/fsr_{f:06d}'
+    meta = json.load(open(f'{d}/meta.json'))
+    assert meta['frame_index'] == f, f'frame_index mismatch: {meta["frame_index"]} != {f}'
+    raw = open(f'{d}/color.raw', 'rb').read()
+    r = struct.unpack('<e', raw[:2])[0]
+    exp = (f + 1) * 0.25
+    assert abs(r - exp) < 1e-3, f'P1.1 ring race: frame {f} color.r={r} expected {exp}'
+print('P1.1 ring race check OK: 4 frames matched exact frame_index')
 PY
 "
 

@@ -274,7 +274,8 @@ bool TestLiveCapture(const char* plugin_path, const char* runtime_dir, const cha
     };
 
     Img col = mk(VK_FORMAT_R16G16B16A16_SFLOAT, rw, rh,
-                 VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                 VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                  VK_IMAGE_ASPECT_COLOR_BIT);
     Img dep = mk(VK_FORMAT_D32_SFLOAT, rw, rh,
                  VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
@@ -303,24 +304,63 @@ bool TestLiveCapture(const char* plugin_path, const char* runtime_dir, const cha
         return s;
     };
 
+    std::vector<VkCommandBuffer> cmds(6, VK_NULL_HANDLE);
+    VkCommandBufferAllocateInfo cbai_ring{};
+    cbai_ring.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cbai_ring.commandPool = pool;
+    cbai_ring.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cbai_ring.commandBufferCount = 6;
+    vkAllocateCommandBuffers(device, &cbai_ring, cmds.data());
+
+    // Record all 6 frames BEFORE submitting any of them (simulates dxvk-cs running ahead of
+    // dxvk-submit, which triggered the P1.1 capture ring race). Each frame clears `col` to a
+    // unique value (f + 1) * 0.25f so any frame mixup or duplicate is caught immediately.
     for (uint32_t f = 0; f < 6; ++f) {
-        vkResetCommandBuffer(cmd, 0);
         VkCommandBufferBeginInfo cbi{};
         cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        vkBeginCommandBuffer(cmd, &cbi);
+        vkBeginCommandBuffer(cmds[f], &cbi);
+
+        const VkImageLayout lb =
+            f == 0 ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL;
+        VkImageMemoryBarrier to_clear{};
+        to_clear.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        to_clear.srcAccessMask = f == 0 ? 0 : VK_ACCESS_SHADER_READ_BIT;
+        to_clear.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        to_clear.oldLayout = lb;
+        to_clear.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        to_clear.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_clear.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_clear.image = col.img;
+        to_clear.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(cmds[f],
+                             f == 0 ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
+                                    : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                             &to_clear);
+        VkClearColorValue cv{};
+        cv.float32[0] = static_cast<float>(f + 1) * 0.25f;
+        cv.float32[3] = 1.0f;
+        VkImageSubresourceRange rng{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(cmds[f], col.img, VK_IMAGE_LAYOUT_GENERAL, &cv, 1, &rng);
+        VkImageMemoryBarrier to_read = to_clear;
+        to_read.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        to_read.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        to_read.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        to_read.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        vkCmdPipelineBarrier(cmds[f], VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                             &to_read);
 
         set_meta(user_ctx, 0.01f, -0.02f, 0.32f, -0.64f, "projection", "shared_camera", 0u);
         BineUpscalerDispatchDesc desc;
         bine_upscaler_dispatch_desc_init(&desc);
-        desc.command_buffer = cmd;
+        desc.command_buffer = cmds[f];
         desc.tier = BINE_INPUT_TIER_SYNTHESIZED_DRS;
         desc.frame_index = f;
         desc.dt_seconds = 1.0f / 60.0f;
-        const VkImageLayout lb =
-            f == 0 ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL;
-        desc.inputs.colour =
-            slot(col, VK_FORMAT_R16G16B16A16_SFLOAT, rw, rh, lb, BINE_FRAME_IMAGE_READ);
+        desc.inputs.colour = slot(col, VK_FORMAT_R16G16B16A16_SFLOAT, rw, rh,
+                                  VK_IMAGE_LAYOUT_GENERAL, BINE_FRAME_IMAGE_READ);
         desc.inputs.depth =
             slot(dep, VK_FORMAT_D32_SFLOAT, rw, rh, lb,
                  BINE_FRAME_IMAGE_READ | BINE_FRAME_IMAGE_DEPTH);
@@ -343,11 +383,13 @@ bool TestLiveCapture(const char* plugin_path, const char* runtime_dir, const cha
             slot(out, VK_FORMAT_R16G16B16A16_SFLOAT, dw, dh, lb, BINE_FRAME_IMAGE_WRITE);
 
         if (vtable->dispatch_upscaler(user_ctx, &desc) != BINE_FRAME_EVAL_EXECUTED) return false;
-        vkEndCommandBuffer(cmd);
+        vkEndCommandBuffer(cmds[f]);
+    }
+    for (uint32_t f = 0; f < 6; ++f) {
         VkSubmitInfo si{};
         si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         si.commandBufferCount = 1;
-        si.pCommandBuffers = &cmd;
+        si.pCommandBuffers = &cmds[f];
         vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
         on_present(user_ctx);
     }

@@ -5,6 +5,8 @@
 
 #include "frame_contract.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -636,10 +638,29 @@ BuiltContract Build(const FrameInterceptInput& input, const char* active_role,
         // after EndRenderPass(2)/EndRendering in its own secondary command buffer.
         contract.flags |= BINE_FRAME_CONTRACT_IN_RENDER_PASS;
     }
-    contract.dt_seconds = meta.dt_set ? meta.dt : (1.0f / 60.0f);
     const bool synthesized = Synthesized::Active();
     const Synthesized::Extents extents =
         synthesized ? Synthesized::ResolveExtents(input) : Synthesized::Extents{};
+    if (meta.dt_set) {
+        contract.dt_seconds = meta.dt;
+    } else if (synthesized && extents.split) {
+        static std::chrono::steady_clock::time_point s_last_frame_tp{};
+        static uint64_t s_last_frame_idx = 0;
+        const auto now = std::chrono::steady_clock::now();
+        float dt_s = 1.0f / 60.0f;
+        if (s_last_frame_idx != 0 && input.frame > s_last_frame_idx) {
+            const float elapsed =
+                std::chrono::duration<float>(now - s_last_frame_tp).count();
+            dt_s = std::clamp(elapsed, 0.0005f, 0.25f);
+        }
+        if (input.frame != 0 && input.frame != s_last_frame_idx) {
+            s_last_frame_idx = input.frame;
+            s_last_frame_tp = now;
+        }
+        contract.dt_seconds = dt_s;
+    } else {
+        contract.dt_seconds = 1.0f / 60.0f;
+    }
     if (synthesized && extents.split) {
         // Scenario 4: the pass that reads a low-res colour writes at display size; the contract
         // must name both, not the pass extent twice.
@@ -691,13 +712,10 @@ BuiltContract Build(const FrameInterceptInput& input, const char* active_role,
         const uint64_t jitter_idx = input.has_jitter_frame ? input.jitter_frame : input.frame;
         Synthesized::JitterPixels(jitter_idx, jitter_phases, contract.jitter_px,
                                   contract.prev_jitter_px);
-        // The layer shifts geometry (viewport offset, or the projection / vertex jitter) by -j in the
-        // upscaler's convention: measured live in Metaphor (sharpness A/B with sign-flip debug modes:
-        // both axes flipped = sharp, as-is = blurrier than no jitter). Report the jitter as applied.
-        contract.jitter_px[0] = -contract.jitter_px[0];
-        contract.jitter_px[1] = -contract.jitter_px[1];
-        contract.prev_jitter_px[0] = -contract.prev_jitter_px[0];
-        contract.prev_jitter_px[1] = -contract.prev_jitter_px[1];
+        // The layer shifts rendered geometry by +j in framebuffer pixels (both VS push-data
+        // jitter and CBV P/VP patch add +2*jx/rw, ±2*jy/rh in NDC). FSR3's jitterOffset is
+        // the subpixel offset applied to the rendered image (fSrcUnjitteredPos = p - Jitter()),
+        // so report +j directly.
         contract.flags &= ~static_cast<uint32_t>(BINE_FRAME_FLAG_JITTER_IN_NDC);
     }
     contract.mv_scale[0] = meta.mv_scale_set ? meta.mv_scale[0] : 1.0f;

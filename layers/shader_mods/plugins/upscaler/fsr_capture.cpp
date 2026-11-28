@@ -4,6 +4,7 @@
 #include "fsr_capture.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -15,6 +16,8 @@
 namespace BineUpscalerCapture {
 
 namespace {
+
+constexpr uint64_t kDoneMagic = 0x42494E4543415031ULL; // "BINECAP1"
 
 void LogMsg(const VulkanFns& fns, const char* msg) {
     if (fns.log_fn != nullptr) {
@@ -205,6 +208,7 @@ std::string ResolveOutputRoot() {
 void CaptureState::SetMeta(float vs_ndc_x, float vs_ndc_y, float vs_px_x, float vs_px_y,
                            const char* jitter_mode, const char* camera_source,
                            uint32_t y_flipped) {
+    std::scoped_lock lock(mutex_);
     meta_.vs_jitter_ndc[0] = vs_ndc_x;
     meta_.vs_jitter_ndc[1] = vs_ndc_y;
     meta_.vs_jitter_px[0] = vs_px_x;
@@ -266,55 +270,168 @@ void CaptureState::PollTrigger(const VulkanFns& fns) {
     LogMsg(fns, msg);
 }
 
-bool CaptureState::EnsureStaging(const VulkanFns& fns, VkDeviceSize needed) {
-    if (staging_buf_ != VK_NULL_HANDLE && staging_size_ >= needed && staging_mapped_ != nullptr) {
+bool CaptureState::EnsureSlotStaging(const VulkanFns& fns, CaptureSlot& slot,
+                                     VkDeviceSize needed) {
+    if (slot.staging_buf != VK_NULL_HANDLE && slot.staging_size >= needed &&
+        slot.staging_mapped != nullptr) {
         return true;
     }
-    Destroy(fns);
+    DestroySlot(fns, slot);
     VkBufferCreateInfo bci{};
     bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bci.size = needed;
     bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    if (fns.create_buffer(fns.device, &bci, nullptr, &staging_buf_) != VK_SUCCESS) {
+    if (fns.create_buffer(fns.device, &bci, nullptr, &slot.staging_buf) != VK_SUCCESS) {
         return false;
     }
     VkMemoryRequirements req{};
-    fns.get_buffer_memory_requirements(fns.device, staging_buf_, &req);
+    fns.get_buffer_memory_requirements(fns.device, slot.staging_buf, &req);
     const uint32_t mem_type = FindHostMemoryType(fns, req.memoryTypeBits);
     if (mem_type == UINT32_MAX) {
-        Destroy(fns);
+        DestroySlot(fns, slot);
         return false;
     }
     VkMemoryAllocateInfo ai{};
     ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     ai.allocationSize = req.size;
     ai.memoryTypeIndex = mem_type;
-    if (fns.allocate_memory(fns.device, &ai, nullptr, &staging_mem_) != VK_SUCCESS ||
-        fns.bind_buffer_memory(fns.device, staging_buf_, staging_mem_, 0) != VK_SUCCESS ||
-        fns.map_memory(fns.device, staging_mem_, 0, VK_WHOLE_SIZE, 0, &staging_mapped_) !=
-            VK_SUCCESS) {
-        Destroy(fns);
+    if (fns.allocate_memory(fns.device, &ai, nullptr, &slot.staging_mem) != VK_SUCCESS ||
+        fns.bind_buffer_memory(fns.device, slot.staging_buf, slot.staging_mem, 0) != VK_SUCCESS ||
+        fns.map_memory(fns.device, slot.staging_mem, 0, VK_WHOLE_SIZE, 0,
+                       &slot.staging_mapped) != VK_SUCCESS) {
+        DestroySlot(fns, slot);
         return false;
     }
-    staging_size_ = needed;
+    slot.staging_size = needed;
     return true;
+}
+
+void CaptureState::DestroySlot(const VulkanFns& fns, CaptureSlot& slot) {
+    if (slot.staging_mapped != nullptr && slot.staging_mem != VK_NULL_HANDLE &&
+        fns.unmap_memory != nullptr) {
+        fns.unmap_memory(fns.device, slot.staging_mem);
+    }
+    slot.staging_mapped = nullptr;
+    if (slot.staging_buf != VK_NULL_HANDLE && fns.destroy_buffer != nullptr) {
+        fns.destroy_buffer(fns.device, slot.staging_buf, nullptr);
+    }
+    slot.staging_buf = VK_NULL_HANDLE;
+    if (slot.staging_mem != VK_NULL_HANDLE && fns.free_memory != nullptr) {
+        fns.free_memory(fns.device, slot.staging_mem, nullptr);
+    }
+    slot.staging_mem = VK_NULL_HANDLE;
+    slot.staging_size = 0;
+    slot.marker_offset = 0;
+}
+
+bool CaptureState::IsSlotGpuDoneLocked(const CaptureSlot& slot) const {
+    if (slot.state != SlotState::kRecorded || slot.staging_mapped == nullptr ||
+        slot.marker_offset + 16 > slot.staging_size) {
+        return false;
+    }
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const auto* marker = reinterpret_cast<const volatile uint64_t*>(
+        static_cast<const uint8_t*>(slot.staging_mapped) + slot.marker_offset);
+    return marker[0] == kDoneMagic && marker[1] == slot.pending.frame_index;
+}
+
+void CaptureState::EnqueueCompletedLocked(size_t slot_idx) {
+    CaptureSlot& slot = slots_[slot_idx];
+    slot.state = SlotState::kWriting;
+    if (!writer_started_) {
+        stop_writer_ = false;
+        writer_started_ = true;
+        writer_thread_ = std::thread(&CaptureState::WriterLoop, this);
+    }
+    write_queue_.push_back(slot_idx);
+    cv_.notify_one();
+}
+
+void CaptureState::WriterLoop() {
+    while (true) {
+        size_t slot_idx = 0;
+        {
+            std::unique_lock lock(mutex_);
+            cv_.wait(lock, [this] { return !write_queue_.empty() || stop_writer_; });
+            if (write_queue_.empty() && stop_writer_) {
+                return;
+            }
+            slot_idx = write_queue_.front();
+            write_queue_.pop_front();
+        }
+        WriteSlotToDisk(slots_[slot_idx]);
+        {
+            std::scoped_lock lock(mutex_);
+            slots_[slot_idx].pending = PendingFrame{};
+            slots_[slot_idx].state = SlotState::kFree;
+        }
+        cv_.notify_all();
+    }
 }
 
 void CaptureState::RecordIfArmed(const VulkanFns& fns, VkCommandBuffer cmd, uint64_t frame_index,
                                  const BineUpscalerInputs& inputs,
                                  const bine_upscaler_dispatch_t& dispatch, bool use_game_motion,
                                  bool has_transparency) {
-    if (fns.cmd_copy_image_to_buffer == nullptr || fns.cmd_pipeline_barrier == nullptr) {
+    if (fns.cmd_copy_image_to_buffer == nullptr || fns.cmd_pipeline_barrier == nullptr ||
+        fns.cmd_update_buffer == nullptr) {
         return;
     }
-    if (pending_.active) {
-        FlushPending(fns);
+
+    size_t chosen = kRingSlots;
+    Meta local_meta{};
+    std::string local_root;
+    {
+        std::unique_lock lock(mutex_);
+        PollTrigger(fns);
+        if (remaining_ == 0) {
+            return;
+        }
+        auto find_or_flush = [&]() -> size_t {
+            for (size_t i = 0; i < kRingSlots; ++i) {
+                const size_t idx = (next_slot_ + i) % kRingSlots;
+                if (slots_[idx].state == SlotState::kRecorded && IsSlotGpuDoneLocked(slots_[idx])) {
+                    EnqueueCompletedLocked(idx);
+                }
+            }
+            for (size_t i = 0; i < kRingSlots; ++i) {
+                const size_t idx = (next_slot_ + i) % kRingSlots;
+                if (slots_[idx].state == SlotState::kFree) {
+                    return idx;
+                }
+            }
+            return kRingSlots;
+        };
+        chosen = find_or_flush();
+        if (chosen == kRingSlots) {
+            bool any_writing = false;
+            for (const CaptureSlot& s : slots_) {
+                if (s.state == SlotState::kWriting) {
+                    any_writing = true;
+                    break;
+                }
+            }
+            if (any_writing) {
+                cv_.wait(lock, [&] {
+                    if (stop_writer_) {
+                        return true;
+                    }
+                    chosen = find_or_flush();
+                    return chosen != kRingSlots;
+                });
+            }
+        }
+        if (chosen == kRingSlots) {
+            return;
+        }
+        slots_[chosen].state = SlotState::kRecording;
+        next_slot_ = (chosen + 1) % kRingSlots;
+        local_meta = meta_;
+        local_root = out_root_;
     }
-    PollTrigger(fns);
-    if (remaining_ == 0) {
-        return;
-    }
+
+    CaptureSlot& slot = slots_[chosen];
 
     auto make_plane = [](const bine_upscaler_image_t& img, bool is_depth) -> PlaneSpec {
         PlaneSpec p{};
@@ -366,10 +483,18 @@ void CaptureState::RecordIfArmed(const VulkanFns& fns, VkCommandBuffer cmd, uint
     assign_offset(next.transparency);
     assign_offset(next.output);
 
-    if (cursor == 0 || !EnsureStaging(fns, cursor)) {
+    const VkDeviceSize marker_offset = AlignUp16(cursor);
+    const VkDeviceSize total_needed = marker_offset + 16ull;
+
+    if (cursor == 0 || !EnsureSlotStaging(fns, slot, total_needed)) {
         LogMsg(fns, "bine_upscaler: fsr_capture staging allocation failed");
+        std::scoped_lock lock(mutex_);
+        slot.state = SlotState::kFree;
         return;
     }
+
+    std::memset(static_cast<uint8_t*>(slot.staging_mapped) + marker_offset, 0, 16);
+    std::atomic_thread_fence(std::memory_order_release);
 
     std::vector<PlaneSpec*> planes = {&next.color, &next.depth, &next.motion, &next.reactive};
     if (next.transparency.image != VK_NULL_HANDLE) {
@@ -420,19 +545,43 @@ void CaptureState::RecordIfArmed(const VulkanFns& fns, VkCommandBuffer cmd, uint
             p->is_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         region.imageExtent = {p->width, p->height, 1};
         fns.cmd_copy_image_to_buffer(cmd, p->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                     staging_buf_, 1, &region);
+                                     slot.staging_buf, 1, &region);
     }
 
+    VkBufferMemoryBarrier copy_to_marker{};
+    copy_to_marker.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    copy_to_marker.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    copy_to_marker.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    copy_to_marker.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    copy_to_marker.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    copy_to_marker.buffer = slot.staging_buf;
+    copy_to_marker.offset = 0;
+    copy_to_marker.size = cursor;
     fns.cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, &copy_to_marker,
                              static_cast<uint32_t>(post.size()), post.data());
 
-    next.vs_jitter_ndc[0] = meta_.vs_jitter_ndc[0];
-    next.vs_jitter_ndc[1] = meta_.vs_jitter_ndc[1];
-    next.vs_jitter_px[0] = meta_.vs_jitter_px[0];
-    next.vs_jitter_px[1] = meta_.vs_jitter_px[1];
-    next.y_flipped = meta_.y_flipped;
-    next.jitter_mode = meta_.jitter_mode;
+    const uint64_t marker_data[2] = {kDoneMagic, frame_index};
+    fns.cmd_update_buffer(cmd, slot.staging_buf, marker_offset, sizeof(marker_data), marker_data);
+
+    VkBufferMemoryBarrier host_vis{};
+    host_vis.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    host_vis.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    host_vis.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    host_vis.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    host_vis.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    host_vis.buffer = slot.staging_buf;
+    host_vis.offset = 0;
+    host_vis.size = total_needed;
+    fns.cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
+                             0, nullptr, 1, &host_vis, 0, nullptr);
+
+    next.vs_jitter_ndc[0] = local_meta.vs_jitter_ndc[0];
+    next.vs_jitter_ndc[1] = local_meta.vs_jitter_ndc[1];
+    next.vs_jitter_px[0] = local_meta.vs_jitter_px[0];
+    next.vs_jitter_px[1] = local_meta.vs_jitter_px[1];
+    next.y_flipped = local_meta.y_flipped;
+    next.jitter_mode = local_meta.jitter_mode;
     next.contract_jitter_px[0] = dispatch.jitter_px[0];
     next.contract_jitter_px[1] = dispatch.jitter_px[1];
     next.contract_prev_jitter_px[0] = dispatch.prev_jitter_px[0];
@@ -464,44 +613,50 @@ void CaptureState::RecordIfArmed(const VulkanFns& fns, VkCommandBuffer cmd, uint
     next.frame_time_ms = dispatch.frame_time_ms;
     next.pre_exposure = dispatch.pre_exposure;
     next.sharpness = dispatch.sharpness;
-    next.camera_source = meta_.camera_source;
+    next.camera_source = local_meta.camera_source;
     next.camera_quality = inputs.camera_quality;
     std::memcpy(next.camera_view, inputs.camera_view, sizeof(next.camera_view));
     std::memcpy(next.camera_proj, inputs.camera_proj, sizeof(next.camera_proj));
     std::memcpy(next.inv_view_proj, inputs.inv_view_proj, sizeof(next.inv_view_proj));
     std::memcpy(next.prev_view_proj, inputs.prev_view_proj, sizeof(next.prev_view_proj));
 
-    pending_ = std::move(next);
-    --remaining_;
+    {
+        std::scoped_lock lock(mutex_);
+        slot.pending = std::move(next);
+        slot.marker_offset = marker_offset;
+        slot.state = SlotState::kRecorded;
+        if (remaining_ > 0) {
+            --remaining_;
+        }
+    }
 }
 
-void CaptureState::FlushPending(const VulkanFns& fns) {
-    if (!pending_.active || staging_mapped_ == nullptr) {
-        pending_.active = false;
+void CaptureState::WriteSlotToDisk(CaptureSlot& slot) {
+    const PendingFrame& p = slot.pending;
+    if (!p.active || slot.staging_mapped == nullptr) {
         return;
     }
-    if (fns.queue != VK_NULL_HANDLE && fns.queue_wait_idle != nullptr) {
-        fns.queue_wait_idle(fns.queue);
-    } else if (fns.device != VK_NULL_HANDLE && fns.device_wait_idle != nullptr) {
-        fns.device_wait_idle(fns.device);
+    std::string root;
+    {
+        std::scoped_lock lock(mutex_);
+        root = out_root_;
     }
 
     char frame_dir_buf[512];
-    std::snprintf(frame_dir_buf, sizeof(frame_dir_buf), "%s/fsr_%06llu", out_root_.c_str(),
-                  static_cast<unsigned long long>(pending_.frame_index));
+    std::snprintf(frame_dir_buf, sizeof(frame_dir_buf), "%s/fsr_%06llu", root.c_str(),
+                  static_cast<unsigned long long>(p.frame_index));
     const std::string dir(frame_dir_buf);
     if (CreateDirRecursive(dir)) {
-        const auto* base = static_cast<const uint8_t*>(staging_mapped_);
-        WriteBinaryFile(dir + "/color.raw", base + pending_.color.offset, pending_.color.size);
-        WriteBinaryFile(dir + "/depth.raw", base + pending_.depth.offset, pending_.depth.size);
-        WriteBinaryFile(dir + "/motion.raw", base + pending_.motion.offset, pending_.motion.size);
-        WriteBinaryFile(dir + "/reactive.raw", base + pending_.reactive.offset,
-                        pending_.reactive.size);
-        if (pending_.transparency.image != VK_NULL_HANDLE && pending_.transparency.size > 0) {
-            WriteBinaryFile(dir + "/transparency.raw", base + pending_.transparency.offset,
-                            pending_.transparency.size);
+        const auto* base = static_cast<const uint8_t*>(slot.staging_mapped);
+        WriteBinaryFile(dir + "/color.raw", base + p.color.offset, p.color.size);
+        WriteBinaryFile(dir + "/depth.raw", base + p.depth.offset, p.depth.size);
+        WriteBinaryFile(dir + "/motion.raw", base + p.motion.offset, p.motion.size);
+        WriteBinaryFile(dir + "/reactive.raw", base + p.reactive.offset, p.reactive.size);
+        if (p.transparency.image != VK_NULL_HANDLE && p.transparency.size > 0) {
+            WriteBinaryFile(dir + "/transparency.raw", base + p.transparency.offset,
+                            p.transparency.size);
         }
-        WriteBinaryFile(dir + "/output.raw", base + pending_.output.offset, pending_.output.size);
+        WriteBinaryFile(dir + "/output.raw", base + p.output.offset, p.output.size);
 
         if (FILE* jf = std::fopen((dir + "/meta.json").c_str(), "wb")) {
             float current_vp[16]{};
@@ -509,120 +664,170 @@ void CaptureState::FlushPending(const VulkanFns& fns) {
                 for (int row = 0; row < 4; ++row) {
                     float sum = 0.0f;
                     for (int k = 0; k < 4; ++k) {
-                        sum += pending_.camera_proj[k * 4 + row] *
-                               pending_.camera_view[col * 4 + k];
+                        sum += p.camera_proj[k * 4 + row] * p.camera_view[col * 4 + k];
                     }
                     current_vp[col * 4 + row] = sum;
                 }
             }
+            if (p.y_flipped && p.camera_proj[5] > 0.0f) {
+                current_vp[1] = -current_vp[1];
+                current_vp[5] = -current_vp[5];
+                current_vp[9] = -current_vp[9];
+                current_vp[13] = -current_vp[13];
+            }
             std::fprintf(jf, "{\n");
             std::fprintf(jf, "  \"frame_index\": %llu,\n",
-                         static_cast<unsigned long long>(pending_.frame_index));
+                         static_cast<unsigned long long>(p.frame_index));
             std::fprintf(jf, "  \"dispatch_frame_index\": %llu,\n",
-                         static_cast<unsigned long long>(pending_.dispatch_frame_index));
-            std::fprintf(jf, "  \"render_width\": %u,\n", pending_.render_width);
-            std::fprintf(jf, "  \"render_height\": %u,\n", pending_.render_height);
-            std::fprintf(jf, "  \"display_width\": %u,\n", pending_.display_width);
-            std::fprintf(jf, "  \"display_height\": %u,\n", pending_.display_height);
-            std::fprintf(jf, "  \"output_region\": [%u, %u, %u, %u],\n", pending_.output_x,
-                         pending_.output_y, pending_.output_width, pending_.output_height);
-            std::fprintf(jf, "  \"jitter_mode\": \"%s\",\n", pending_.jitter_mode.c_str());
-            std::fprintf(jf, "  \"y_flipped\": %s,\n", pending_.y_flipped ? "true" : "false");
+                         static_cast<unsigned long long>(p.dispatch_frame_index));
+            std::fprintf(jf, "  \"render_width\": %u,\n", p.render_width);
+            std::fprintf(jf, "  \"render_height\": %u,\n", p.render_height);
+            std::fprintf(jf, "  \"display_width\": %u,\n", p.display_width);
+            std::fprintf(jf, "  \"display_height\": %u,\n", p.display_height);
+            std::fprintf(jf, "  \"output_region\": [%u, %u, %u, %u],\n", p.output_x, p.output_y,
+                         p.output_width, p.output_height);
+            std::fprintf(jf, "  \"jitter_mode\": \"%s\",\n", p.jitter_mode.c_str());
+            std::fprintf(jf, "  \"y_flipped\": %s,\n", p.y_flipped ? "true" : "false");
             std::fprintf(jf, "  \"vs_jitter_ndc\": [%.9g, %.9g],\n",
-                         static_cast<double>(pending_.vs_jitter_ndc[0]),
-                         static_cast<double>(pending_.vs_jitter_ndc[1]));
+                         static_cast<double>(p.vs_jitter_ndc[0]),
+                         static_cast<double>(p.vs_jitter_ndc[1]));
             std::fprintf(jf, "  \"vs_jitter_px\": [%.9g, %.9g],\n",
-                         static_cast<double>(pending_.vs_jitter_px[0]),
-                         static_cast<double>(pending_.vs_jitter_px[1]));
+                         static_cast<double>(p.vs_jitter_px[0]),
+                         static_cast<double>(p.vs_jitter_px[1]));
             std::fprintf(jf, "  \"contract_jitter_px\": [%.9g, %.9g],\n",
-                         static_cast<double>(pending_.contract_jitter_px[0]),
-                         static_cast<double>(pending_.contract_jitter_px[1]));
+                         static_cast<double>(p.contract_jitter_px[0]),
+                         static_cast<double>(p.contract_jitter_px[1]));
             std::fprintf(jf, "  \"contract_prev_jitter_px\": [%.9g, %.9g],\n",
-                         static_cast<double>(pending_.contract_prev_jitter_px[0]),
-                         static_cast<double>(pending_.contract_prev_jitter_px[1]));
-            std::fprintf(jf, "  \"jitter_in_ndc\": %s,\n",
-                         pending_.jitter_in_ndc ? "true" : "false");
+                         static_cast<double>(p.contract_prev_jitter_px[0]),
+                         static_cast<double>(p.contract_prev_jitter_px[1]));
+            std::fprintf(jf, "  \"jitter_in_ndc\": %s,\n", p.jitter_in_ndc ? "true" : "false");
             std::fprintf(jf, "  \"fsr_jitter_offset\": [%.9g, %.9g],\n",
-                         static_cast<double>(pending_.fsr_jitter_offset[0]),
-                         static_cast<double>(pending_.fsr_jitter_offset[1]));
+                         static_cast<double>(p.fsr_jitter_offset[0]),
+                         static_cast<double>(p.fsr_jitter_offset[1]));
             std::fprintf(jf, "  \"mv_scale\": [%.9g, %.9g],\n",
-                         static_cast<double>(pending_.mv_scale[0]),
-                         static_cast<double>(pending_.mv_scale[1]));
+                         static_cast<double>(p.mv_scale[0]), static_cast<double>(p.mv_scale[1]));
             std::fprintf(jf, "  \"mv_is_pixel_space\": %s,\n",
-                         pending_.mv_is_pixel_space ? "true" : "false");
-            std::fprintf(jf, "  \"use_game_motion\": %s,\n",
-                         pending_.use_game_motion ? "true" : "false");
-            std::fprintf(jf, "  \"fsr_mv_sign\": %.9g,\n",
-                         static_cast<double>(pending_.fsr_mv_sign));
-            std::fprintf(jf, "  \"reversed_z\": %s,\n", pending_.reversed_z ? "true" : "false");
-            std::fprintf(jf, "  \"depth_infinite\": %s,\n",
-                         pending_.depth_infinite ? "true" : "false");
-            std::fprintf(jf, "  \"hdr\": %s,\n", pending_.hdr ? "true" : "false");
-            std::fprintf(jf, "  \"duplicate\": %s,\n", pending_.duplicate ? "true" : "false");
-            std::fprintf(jf, "  \"reset\": %s,\n", pending_.reset ? "true" : "false");
-            std::fprintf(jf, "  \"camera_near\": %.9g,\n",
-                         static_cast<double>(pending_.camera_near));
-            std::fprintf(jf, "  \"camera_far\": %.9g,\n", static_cast<double>(pending_.camera_far));
+                         p.mv_is_pixel_space ? "true" : "false");
+            std::fprintf(jf, "  \"use_game_motion\": %s,\n", p.use_game_motion ? "true" : "false");
+            std::fprintf(jf, "  \"fsr_mv_sign\": %.9g,\n", static_cast<double>(p.fsr_mv_sign));
+            std::fprintf(jf, "  \"reversed_z\": %s,\n", p.reversed_z ? "true" : "false");
+            std::fprintf(jf, "  \"depth_infinite\": %s,\n", p.depth_infinite ? "true" : "false");
+            std::fprintf(jf, "  \"hdr\": %s,\n", p.hdr ? "true" : "false");
+            std::fprintf(jf, "  \"duplicate\": %s,\n", p.duplicate ? "true" : "false");
+            std::fprintf(jf, "  \"reset\": %s,\n", p.reset ? "true" : "false");
+            std::fprintf(jf, "  \"camera_near\": %.9g,\n", static_cast<double>(p.camera_near));
+            std::fprintf(jf, "  \"camera_far\": %.9g,\n", static_cast<double>(p.camera_far));
             std::fprintf(jf, "  \"camera_fov_v_rad\": %.9g,\n",
-                         static_cast<double>(pending_.camera_fov_v_rad));
-            std::fprintf(jf, "  \"frame_time_ms\": %.9g,\n",
-                         static_cast<double>(pending_.frame_time_ms));
-            std::fprintf(jf, "  \"pre_exposure\": %.9g,\n",
-                         static_cast<double>(pending_.pre_exposure));
-            std::fprintf(jf, "  \"sharpness\": %.9g,\n", static_cast<double>(pending_.sharpness));
-            std::fprintf(jf, "  \"camera_source\": \"%s\",\n", pending_.camera_source.c_str());
-            std::fprintf(jf, "  \"camera_quality\": %u,\n", pending_.camera_quality);
-            WriteMat4(jf, "camera_view", pending_.camera_view);
+                         static_cast<double>(p.camera_fov_v_rad));
+            std::fprintf(jf, "  \"frame_time_ms\": %.9g,\n", static_cast<double>(p.frame_time_ms));
+            std::fprintf(jf, "  \"pre_exposure\": %.9g,\n", static_cast<double>(p.pre_exposure));
+            std::fprintf(jf, "  \"sharpness\": %.9g,\n", static_cast<double>(p.sharpness));
+            std::fprintf(jf, "  \"camera_source\": \"%s\",\n", p.camera_source.c_str());
+            std::fprintf(jf, "  \"camera_quality\": %u,\n", p.camera_quality);
+            WriteMat4(jf, "camera_view", p.camera_view);
             std::fprintf(jf, ",\n");
-            WriteMat4(jf, "camera_proj", pending_.camera_proj);
+            WriteMat4(jf, "camera_proj", p.camera_proj);
             std::fprintf(jf, ",\n");
             WriteMat4(jf, "current_vp", current_vp);
             std::fprintf(jf, ",\n");
-            WriteMat4(jf, "inv_view_proj", pending_.inv_view_proj);
+            WriteMat4(jf, "inv_view_proj", p.inv_view_proj);
             std::fprintf(jf, ",\n");
-            WriteMat4(jf, "prev_view_proj", pending_.prev_view_proj);
+            WriteMat4(jf, "prev_view_proj", p.prev_view_proj);
             std::fprintf(jf, ",\n");
-            WritePlaneJson(jf, "color_plane", pending_.color);
+            WritePlaneJson(jf, "color_plane", p.color);
             std::fprintf(jf, ",\n");
-            WritePlaneJson(jf, "depth_plane", pending_.depth);
+            WritePlaneJson(jf, "depth_plane", p.depth);
             std::fprintf(jf, ",\n");
-            WritePlaneJson(jf, "motion_plane", pending_.motion);
+            WritePlaneJson(jf, "motion_plane", p.motion);
             std::fprintf(jf, ",\n");
-            WritePlaneJson(jf, "reactive_plane", pending_.reactive);
-            if (pending_.transparency.image != VK_NULL_HANDLE) {
+            WritePlaneJson(jf, "reactive_plane", p.reactive);
+            if (p.transparency.image != VK_NULL_HANDLE) {
                 std::fprintf(jf, ",\n");
-                WritePlaneJson(jf, "transparency_plane", pending_.transparency);
+                WritePlaneJson(jf, "transparency_plane", p.transparency);
             }
             std::fprintf(jf, ",\n");
-            WritePlaneJson(jf, "output_plane", pending_.output);
+            WritePlaneJson(jf, "output_plane", p.output);
             std::fprintf(jf, "\n}\n");
             std::fclose(jf);
         }
-        if (remaining_ == 0) {
-            char msg[256];
-            std::snprintf(msg, sizeof(msg),
-                          "bine_upscaler: fsr_capture completed (last frame %llu -> %s)",
-                          static_cast<unsigned long long>(pending_.frame_index), dir.c_str());
-            LogMsg(fns, msg);
+    }
+}
+
+void CaptureState::FlushPending(const VulkanFns& fns) {
+    bool any_recorded = false;
+    {
+        std::scoped_lock lock(mutex_);
+        for (const CaptureSlot& s : slots_) {
+            if (s.state == SlotState::kRecorded) {
+                any_recorded = true;
+                break;
+            }
         }
     }
-    pending_.active = false;
+    if (!any_recorded) {
+        return;
+    }
+
+    if (fns.queue != VK_NULL_HANDLE && fns.queue_wait_idle != nullptr) {
+        fns.queue_wait_idle(fns.queue);
+    } else if (fns.device != VK_NULL_HANDLE && fns.device_wait_idle != nullptr) {
+        fns.device_wait_idle(fns.device);
+    }
+
+    bool completed_batch = false;
+    uint64_t last_idx = 0;
+    std::string root;
+    {
+        std::scoped_lock lock(mutex_);
+        for (size_t i = 0; i < kRingSlots; ++i) {
+            if (slots_[i].state == SlotState::kRecorded && IsSlotGpuDoneLocked(slots_[i])) {
+                last_idx = slots_[i].pending.frame_index;
+                EnqueueCompletedLocked(i);
+            }
+        }
+        if (remaining_ == 0) {
+            bool any_pending = false;
+            for (const CaptureSlot& s : slots_) {
+                if (s.state == SlotState::kRecorded || s.state == SlotState::kRecording) {
+                    any_pending = true;
+                    break;
+                }
+            }
+            if (!any_pending && last_idx > 0) {
+                completed_batch = true;
+                root = out_root_;
+            }
+        }
+    }
+    if (completed_batch) {
+        char msg[256];
+        std::snprintf(msg, sizeof(msg),
+                      "bine_upscaler: fsr_capture completed (last frame %llu -> %s)",
+                      static_cast<unsigned long long>(last_idx), root.c_str());
+        LogMsg(fns, msg);
+    }
 }
 
 void CaptureState::Destroy(const VulkanFns& fns) {
-    if (staging_mapped_ != nullptr && staging_mem_ != VK_NULL_HANDLE && fns.unmap_memory != nullptr) {
-        fns.unmap_memory(fns.device, staging_mem_);
+    FlushPending(fns);
+    {
+        std::unique_lock lock(mutex_);
+        if (writer_started_) {
+            stop_writer_ = true;
+            cv_.notify_all();
+            lock.unlock();
+            if (writer_thread_.joinable()) {
+                writer_thread_.join();
+            }
+            lock.lock();
+            writer_started_ = false;
+        }
+        for (size_t i = 0; i < kRingSlots; ++i) {
+            DestroySlot(fns, slots_[i]);
+            slots_[i].state = SlotState::kFree;
+            slots_[i].pending = PendingFrame{};
+        }
     }
-    staging_mapped_ = nullptr;
-    if (staging_buf_ != VK_NULL_HANDLE && fns.destroy_buffer != nullptr) {
-        fns.destroy_buffer(fns.device, staging_buf_, nullptr);
-    }
-    staging_buf_ = VK_NULL_HANDLE;
-    if (staging_mem_ != VK_NULL_HANDLE && fns.free_memory != nullptr) {
-        fns.free_memory(fns.device, staging_mem_, nullptr);
-    }
-    staging_mem_ = VK_NULL_HANDLE;
-    staging_size_ = 0;
 }
 
 } // namespace BineUpscalerCapture

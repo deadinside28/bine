@@ -151,6 +151,7 @@ int main(int argc, char** argv) {
     bool vary_obj = false;
     bool transposed_pinvp = false;
     bool split_cb_cam = false;
+    bool scene_only = false;
     uint32_t frame_count = 3;
     for (int i = 5; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) {
@@ -158,6 +159,8 @@ int main(int argc, char** argv) {
             frame_count = 130;
         } else if (std::strcmp(argv[i], "--skip-mem-check") == 0) {
             skip_mem_check = true;
+        } else if (std::strcmp(argv[i], "--scene-only") == 0) {
+            scene_only = true;
         } else if (std::strcmp(argv[i], "--vary-obj") == 0) {
             vary_obj = true;
         } else if (std::strcmp(argv[i], "--transposed-pinvp") == 0) {
@@ -768,14 +771,16 @@ int main(int argc, char** argv) {
         vkCmdEndRendering(cmd);
 
         // Pass 2: Full-screen DRS pass (depth_test_off) reconstructing using shared cam P.
-        col_att.imageView = recon_col_view;
-        ri.pDepthAttachment = nullptr;
-        vkCmdBeginRendering(cmd, &ri);
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, fs_pipe);
-        vkCmdSetViewport(cmd, 0, 1, &vp);
-        vkCmdSetScissor(cmd, 0, 1, &sc);
-        vkCmdDraw(cmd, 3, 1, 0, 0);
-        vkCmdEndRendering(cmd);
+        if (!scene_only) {
+            col_att.imageView = recon_col_view;
+            ri.pDepthAttachment = nullptr;
+            vkCmdBeginRendering(cmd, &ri);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, fs_pipe);
+            vkCmdSetViewport(cmd, 0, 1, &vp);
+            vkCmdSetScissor(cmd, 0, 1, &sc);
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+            vkCmdEndRendering(cmd);
+        }
 
         if (frame + 1 == frame_count && !bench_mode) {
             transition(scene_col, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,

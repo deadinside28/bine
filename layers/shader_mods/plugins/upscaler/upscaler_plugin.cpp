@@ -163,10 +163,17 @@ struct State {
     PFN_vkCmdPushConstants cmd_push_constants = nullptr;
     PFN_vkCmdDispatch cmd_dispatch = nullptr;
     PFN_vkCmdCopyImageToBuffer cmd_copy_image_to_buffer = nullptr;
+    PFN_vkCmdUpdateBuffer cmd_update_buffer = nullptr;
     PFN_vkQueueWaitIdle queue_wait_idle = nullptr;
     PFN_vkDeviceWaitIdle device_wait_idle = nullptr;
     PFN_vkGetPhysicalDeviceMemoryProperties get_mem_props = nullptr;
-    BineUpscalerCapture::CaptureState capture;
+    BineUpscalerCapture::CaptureState* EnsureCapture() {
+        if (!capture) {
+            capture = std::make_unique<BineUpscalerCapture::CaptureState>();
+        }
+        return capture.get();
+    }
+    std::unique_ptr<BineUpscalerCapture::CaptureState> capture;
 };
 
 State& GetState() {
@@ -422,8 +429,8 @@ bool LoadFunctions(State* state) {
         "vkDestroyDescriptorSetLayout", "vkDestroyPipelineLayout", "vkDestroyPipeline",
         "vkDestroyDescriptorPool", "vkUpdateDescriptorSets", "vkCmdPipelineBarrier",
         "vkCmdBindPipeline",      "vkCmdBindDescriptorSets", "vkCmdPushConstants",
-        "vkCmdDispatch",          "vkCmdCopyImageToBuffer", "vkQueueWaitIdle",
-        "vkDeviceWaitIdle",
+        "vkCmdDispatch",          "vkCmdCopyImageToBuffer", "vkCmdUpdateBuffer",
+        "vkQueueWaitIdle",        "vkDeviceWaitIdle",
     };
     PFN_vkVoidFunction* slots[] = {
         reinterpret_cast<PFN_vkVoidFunction*>(&state->create_sampler),
@@ -455,6 +462,7 @@ bool LoadFunctions(State* state) {
         reinterpret_cast<PFN_vkVoidFunction*>(&state->cmd_push_constants),
         reinterpret_cast<PFN_vkVoidFunction*>(&state->cmd_dispatch),
         reinterpret_cast<PFN_vkVoidFunction*>(&state->cmd_copy_image_to_buffer),
+        reinterpret_cast<PFN_vkVoidFunction*>(&state->cmd_update_buffer),
         reinterpret_cast<PFN_vkVoidFunction*>(&state->queue_wait_idle),
         reinterpret_cast<PFN_vkVoidFunction*>(&state->device_wait_idle),
     };
@@ -1010,6 +1018,7 @@ BineUpscalerCapture::VulkanFns MakeCaptureFns(State& state) {
     fns.unmap_memory = state.unmap_memory;
     fns.cmd_pipeline_barrier = state.cmd_pipeline_barrier;
     fns.cmd_copy_image_to_buffer = state.cmd_copy_image_to_buffer;
+    fns.cmd_update_buffer = state.cmd_update_buffer;
     fns.queue_wait_idle = state.queue_wait_idle;
     fns.device_wait_idle = state.device_wait_idle;
     return fns;
@@ -1064,8 +1073,10 @@ void Shutdown(void* /*user_ctx*/) {
     State& state = GetState();
     if (state.device != VK_NULL_HANDLE) {
         const BineUpscalerCapture::VulkanFns cap_fns = MakeCaptureFns(state);
-        state.capture.FlushPending(cap_fns);
-        state.capture.Destroy(cap_fns);
+        if (state.capture) {
+            state.capture->FlushPending(cap_fns);
+            state.capture->Destroy(cap_fns);
+        }
         ShutdownBackend(&state);
         if (state.frame != nullptr) {
             DestroyFrame(&state, state.frame.get());
@@ -1665,8 +1676,9 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
                 std::snprintf(state.active_path, sizeof(state.active_path), "%s",
                               bname != nullptr && bname[0] != '\0' ? bname : "external backend");
             }
-            state.capture.RecordIfArmed(MakeCaptureFns(state), cmd, state.frame_index, inputs,
-                                        dispatch, use_game_motion, has_transparency);
+            state.EnsureCapture()->RecordIfArmed(MakeCaptureFns(state), cmd, state.frame_index,
+                                                  inputs, dispatch, use_game_motion,
+                                                  has_transparency);
             restore_game_layouts();
             ++state.frame_index;
             return BINE_FRAME_EVAL_EXECUTED;
@@ -1751,8 +1763,8 @@ extern "C" BINE_FRAME_PLUGIN_EXPORT const char* BineUpscalerActivePath(void* use
 
 extern "C" BINE_FRAME_PLUGIN_EXPORT void BineUpscalerOnPresent(void* user_ctx) {
     State& state = *static_cast<State*>(user_ctx != nullptr ? user_ctx : &GetState());
-    if (state.device != VK_NULL_HANDLE) {
-        state.capture.FlushPending(MakeCaptureFns(state));
+    if (state.device != VK_NULL_HANDLE && state.capture) {
+        state.capture->FlushPending(MakeCaptureFns(state));
     }
 }
 
@@ -1760,6 +1772,6 @@ extern "C" BINE_FRAME_PLUGIN_EXPORT void BineUpscalerSetCaptureMeta(
     void* user_ctx, float vs_jitter_ndc_x, float vs_jitter_ndc_y, float vs_jitter_px_x,
     float vs_jitter_px_y, const char* jitter_mode, const char* camera_source, uint32_t y_flipped) {
     State& state = *static_cast<State*>(user_ctx != nullptr ? user_ctx : &GetState());
-    state.capture.SetMeta(vs_jitter_ndc_x, vs_jitter_ndc_y, vs_jitter_px_x, vs_jitter_px_y,
-                          jitter_mode, camera_source, y_flipped);
+    state.EnsureCapture()->SetMeta(vs_jitter_ndc_x, vs_jitter_ndc_y, vs_jitter_px_x,
+                                   vs_jitter_px_y, jitter_mode, camera_source, y_flipped);
 }
