@@ -415,6 +415,11 @@ bool HasNonZeroTranslation(const float m[16]) {
     return std::fabs(m[12]) + std::fabs(m[13]) + std::fabs(m[14]) > 1e-3f;
 }
 
+bool RefMatchesCameraKey(const DrawUboRef& ref, const SharedCameraKey& key) {
+    return key.valid && reinterpret_cast<uint64_t>(ref.pipeline) == key.pipeline &&
+           ref.set == key.set && ref.binding == key.binding;
+}
+
 void ExtractSharedCameraSnapshot(DeviceCache& cache, const DrawUboRef& ref,
                                  const DrsHeap::ResolvedWritableHeapUbo& ubo,
                                  const std::vector<MatrixSlot>& slots, VkDeviceSize avail_bytes,
@@ -487,6 +492,7 @@ void ExtractSharedCameraSnapshot(DeviceCache& cache, const DrawUboRef& ref,
     out->valid = true;
     out->has_view = has_view;
     out->has_proj = true;
+    out->pipeline = reinterpret_cast<uint64_t>(ref.pipeline);
     out->set = ref.set;
     out->binding = ref.binding;
     out->buffer = reinterpret_cast<uint64_t>(ubo.buffer);
@@ -499,6 +505,15 @@ void ExtractSharedCameraSnapshot(DeviceCache& cache, const DrawUboRef& ref,
 }
 
 } // namespace
+
+CameraProbeHint MakeCameraProbeHint(const FramePatchState& state, uint64_t frame) {
+    CameraProbeHint hint;
+    hint.key = state.camera_key;
+    hint.key_fresh = state.camera_key.valid && state.camera_frame != 0 &&
+                     state.camera_frame + 1 >= frame;
+    hint.found_this_frame = state.camera_found && state.frame == frame;
+    return hint;
+}
 
 void SubmitAndPatch(VkDevice device, uint64_t frame, const std::vector<DrawUboRef>& refs,
                     bool cmd_y_flipped, FramePatchState* frame_state, bool shared_camera_only,
@@ -521,6 +536,72 @@ void SubmitAndPatch(VkDevice device, uint64_t frame, const std::vector<DrawUboRe
     if (frame_state->frame != frame) {
         frame_state->frame = frame;
         frame_state->patched_slices.clear();
+        frame_state->camera_probes = 0;
+        frame_state->camera_found = false;
+        // A key that produced no camera for a whole frame is stale (the game moved the camera CBV):
+        // drop it so this frame falls back to a bounded broad scan instead of matching old
+        // references forever.
+        if (frame_state->camera_key.valid && frame_state->camera_frame != 0 &&
+            frame_state->camera_frame + 1 < frame) {
+            frame_state->camera_key = SharedCameraKey{};
+        }
+    }
+
+    const bool camera_probe = shared_camera_only && out_shared_cam != nullptr;
+    // Camera-only modes: nothing else needs these references, so once the shared camera is known
+    // for this frame later command buffers must not read any heap descriptor.
+    if (camera_probe && !apply_patch && frame_state->camera_found) {
+        return;
+    }
+    if (camera_probe && !apply_patch && !frame_state->camera_key.valid &&
+        frame_state->camera_probes >= kMaxCameraProbeRefs) {
+        return;
+    }
+
+    // Which references are worth resolving. Camera-only modes need one camera slice per frame;
+    // patching modes must keep covering every slice they patch, so the first frame of projection
+    // jitter (no key yet) still resolves everything.
+    std::vector<uint8_t> resolve;
+    if (camera_probe) {
+        bool key_matched = false;
+        resolve.assign(refs.size(), 0);
+        if (frame_state->camera_key.valid) {
+            for (size_t i = 0; i < refs.size(); ++i) {
+                if (RefMatchesCameraKey(refs[i], frame_state->camera_key)) {
+                    resolve[i] = 1;
+                    key_matched = true;
+                }
+            }
+        }
+        if (key_matched) {
+            if (!apply_patch) {
+                uint32_t left = kMaxCameraProbeRefs > frame_state->camera_probes
+                                    ? kMaxCameraProbeRefs - frame_state->camera_probes
+                                    : 0;
+                for (size_t i = 0; i < refs.size(); ++i) {
+                    if (resolve[i] == 0) {
+                        continue;
+                    }
+                    if (left == 0) {
+                        resolve[i] = 0;
+                        continue;
+                    }
+                    --left;
+                    ++frame_state->camera_probes;
+                }
+            }
+        } else if (apply_patch) {
+            std::fill(resolve.begin(), resolve.end(), 1);
+        } else {
+            uint32_t left = kMaxCameraProbeRefs > frame_state->camera_probes
+                                ? kMaxCameraProbeRefs - frame_state->camera_probes
+                                : 0;
+            for (size_t i = 0; i < refs.size() && left > 0; ++i) {
+                resolve[i] = 1;
+                --left;
+                ++frame_state->camera_probes;
+            }
+        }
     }
 
     std::vector<size_t> heap_indices;
@@ -529,6 +610,9 @@ void SubmitAndPatch(VkDevice device, uint64_t frame, const std::vector<DrawUboRe
     std::vector<uint64_t> push_addrs;
 
     for (size_t i = 0; i < refs.size(); ++i) {
+        if (camera_probe && resolve[i] == 0) {
+            continue;
+        }
         if (refs[i].is_heap_push) {
             heap_indices.push_back(i);
             heap_queries.push_back(
@@ -709,6 +793,13 @@ void SubmitAndPatch(VkDevice device, uint64_t frame, const std::vector<DrawUboRe
             std::memcpy(ubo.mapped_ptr + slot.byte_offset, out_m, 64);
             RememberWrite(*cache, saved_key, local_m, out_m);
         }
+    }
+
+    if (out_shared_cam != nullptr && out_shared_cam->valid) {
+        frame_state->camera_key = SharedCameraKey{out_shared_cam->pipeline, out_shared_cam->set,
+                                                  out_shared_cam->binding, true};
+        frame_state->camera_frame = frame;
+        frame_state->camera_found = true;
     }
 }
 
