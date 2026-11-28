@@ -1046,6 +1046,16 @@ uint32_t JitterPhases(uint32_t render_width, uint32_t display_width) {
 }
 
 void JitterPixels(uint64_t frame, uint32_t phases, float out[2], float prev[2]) {
+    if (const int32_t jd = DrsProfile::JitterDebug(); jd >= 0) {
+        if (jd >= 100) {
+            out[0] = out[1] = prev[0] = prev[1] = 0.0f;
+        } else {
+            HaltonOffset(static_cast<uint64_t>(jd), 1000u, out);
+            prev[0] = out[0];
+            prev[1] = out[1];
+        }
+        return;
+    }
     HaltonOffset(frame, phases, out);
     if (frame == 0) {
         prev[0] = out[0];
