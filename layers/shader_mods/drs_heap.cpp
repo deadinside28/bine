@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -22,6 +23,10 @@ namespace BineShaderMods::DrsHeap {
 namespace {
 
 constexpr size_t kMaxDescriptorHashes = 16384;
+constexpr size_t kDescriptorWriteBatch = 32;
+// Direct-mapped image classification for the descriptor-hash prefilter. 4096 64-bit atomics are
+// 32 KiB per device; a collision only evicts a classification and makes the next write hash.
+constexpr size_t kImageFilterSlots = 4096;
 
 bool HeapLogEnabled() {
     static const bool enabled = []() {
@@ -54,6 +59,12 @@ uint32_t FindMemoryType(PFN_vkGetInstanceProcAddr next_gipa, VkInstance instance
 }
 
 struct DeviceHeapState {
+    DeviceHeapState() {
+        for (auto& slot : image_never_target) {
+            slot.store(0, std::memory_order_relaxed);
+        }
+    }
+
     std::mutex mutex;
     VkDevice device = VK_NULL_HANDLE;
     VkBuffer table_buffer = VK_NULL_HANDLE;
@@ -81,6 +92,14 @@ struct DeviceHeapState {
     // Bounded descriptor hash -> VkImage map, plus reverse map for vkDestroyImage cleanup.
     std::unordered_map<uint64_t, VkImage> hash_to_image;
     std::unordered_map<VkImage, std::vector<uint64_t>> image_to_hashes;
+
+    // "This image can never be a DRS target" filter, read on every image descriptor write without
+    // a lock. 0 = unknown or target-capable: hash as before. Otherwise the slot holds a 63-bit
+    // mixed handle tag (low bit forced to 1) written by NoteImage at vkCreateImage. A tag
+    // collision with another handle in the same slot could in theory skip a target-capable image;
+    // it needs two 64-bit avalanche mixes that differ only in the reserved low bit, while slot
+    // evictions only cost hashing work. ForgetImage clears the slot for recycled handles.
+    std::array<std::atomic<uint64_t>, kImageFilterSlots> image_never_target;
 
     // Bounded UBO descriptor hash -> (device address, size) map for HEAP_WITH_PUSH_INDEX CBVs.
     struct UboDescriptorRange {
@@ -276,6 +295,129 @@ void RebuildTablesLocked(DeviceHeapState& dev, float scale_x, float scale_y, boo
 uint64_t HashDescriptorForDevice(bool use_hash64, const uint32_t* words, uint32_t word_count) {
     return use_hash64 ? HashDescriptorWords64(words, word_count)
                       : static_cast<uint64_t>(HashDescriptorWords(words, word_count));
+}
+
+// The descriptor prefilter is on by default; BINE_DRS_HASH_FILTER=0 restores hashing every
+// written descriptor (A/B measurement and an escape hatch if a target-capable image is missed).
+bool HashFilterEnabled() {
+    static const bool enabled = []() {
+        const char* env = std::getenv("BINE_DRS_HASH_FILTER");
+        return env == nullptr || std::strcmp(env, "0") != 0;
+    }();
+    return enabled;
+}
+
+// 64-bit avalanche of a non-dispatchable handle: the slot index and the stored tag come from the
+// same mix, so a recycled handle never inherits another image's classification.
+template <typename T>
+uint64_t ImageHandleBitsImpl(T image) {
+    if constexpr (std::is_pointer_v<T>) {
+        return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(image));
+    } else {
+        return static_cast<uint64_t>(image);
+    }
+}
+
+uint64_t ImageHandleBits(VkImage image) { return ImageHandleBitsImpl(image); }
+
+uint64_t MixImageHandle(VkImage image) {
+    uint64_t value = ImageHandleBits(image);
+    value ^= value >> 33;
+    value *= 0xff51afd7ed558ccdull;
+    value ^= value >> 33;
+    value *= 0xc4ceb9fe1a85ec53ull;
+    value ^= value >> 33;
+    return value;
+}
+
+size_t ImageFilterSlotFromMix(uint64_t mix) {
+    return static_cast<size_t>(mix >> 40) & (kImageFilterSlots - 1);
+}
+
+bool ImageIsNeverTarget(const DeviceHeapState& dev, uint64_t mix) {
+    return dev.image_never_target[ImageFilterSlotFromMix(mix)].load(std::memory_order_acquire) ==
+           (mix | 1ull);
+}
+
+struct PendingImageDescriptorWrite {
+    uint64_t hash;
+    VkImage image;
+    VkDescriptorType type;
+};
+
+struct PendingUboDescriptorWrite {
+    uint64_t hash;
+    VkDeviceAddress address;
+    VkDeviceSize size;
+};
+
+// Applies hashed image descriptor writes under one device lock. Called with at most
+// kDescriptorWriteBatch entries so a large bindless write does not hold the lock for the whole call.
+// Table rebuilds are left to the caller: one rebuild per call, as before, instead of one per batch.
+void FlushImageDescriptorWrites(DeviceHeapState& dev, const PendingImageDescriptorWrite* writes,
+                                size_t count, bool* table_dirty) {
+    if (count == 0) {
+        return;
+    }
+    std::scoped_lock dev_guard{dev.mutex};
+    for (size_t i = 0; i < count; ++i) {
+        const uint64_t hash = writes[i].hash;
+        const VkImage image = writes[i].image;
+        if (dev.hash_to_image.size() >= kMaxDescriptorHashes &&
+            dev.hash_to_image.find(hash) == dev.hash_to_image.end()) {
+            dev.hash_to_image.clear();
+            dev.image_to_hashes.clear();
+        }
+        dev.hash_to_image[hash] = image;
+        auto& hashes = dev.image_to_hashes[image];
+        if (std::find(hashes.begin(), hashes.end(), hash) == hashes.end()) {
+            hashes.push_back(hash);
+            if (dev.last_active && dev.drs_targets.count(image) != 0) {
+                *table_dirty = true;
+            }
+        }
+        if (HeapLogEnabled()) {
+            if (dev.use_hash64) {
+                Log("bine-shader-mods: drs-heap write hash=0x%016llx image=0x%llx type=%d\n",
+                    static_cast<unsigned long long>(hash), (unsigned long long)(image),
+                    static_cast<int>(writes[i].type));
+            } else {
+                Log("bine-shader-mods: drs-heap write hash=0x%08x image=0x%llx type=%d\n",
+                    static_cast<uint32_t>(hash), (unsigned long long)(image),
+                    static_cast<int>(writes[i].type));
+            }
+        }
+    }
+}
+
+void FlushUboDescriptorWrites(DeviceHeapState& dev, const PendingUboDescriptorWrite* writes,
+                              size_t count) {
+    if (count == 0) {
+        return;
+    }
+    std::unique_lock ubo_guard{dev.ubo_mutex};
+    for (size_t i = 0; i < count; ++i) {
+        const uint64_t hash = writes[i].hash;
+        if (dev.hash_to_ubo_range.size() >= kMaxDescriptorHashes &&
+            dev.hash_to_ubo_range.find(hash) == dev.hash_to_ubo_range.end()) {
+            dev.hash_to_ubo_range.clear();
+        }
+        dev.hash_to_ubo_range[hash] =
+            DeviceHeapState::UboDescriptorRange{writes[i].address, writes[i].size};
+        if (HeapLogEnabled()) {
+            if (dev.use_hash64) {
+                Log("bine-shader-mods: drs-heap write ubo hash=0x%016llx addr=0x%llx size=%llu\n",
+                    static_cast<unsigned long long>(hash),
+                    static_cast<unsigned long long>(writes[i].address),
+                    static_cast<unsigned long long>(writes[i].size));
+            } else {
+                Log("bine-shader-mods: drs-heap write ubo hash=0x%08x addr=0x%llx size=%llu\n",
+                    static_cast<uint32_t>(hash),
+                    static_cast<unsigned long long>(writes[i].address),
+                    static_cast<unsigned long long>(writes[i].size));
+            }
+        }
+    }
 }
 
 } // namespace
@@ -535,67 +677,51 @@ void NoteWrittenResourceDescriptors(VkDevice device, uint32_t resource_count,
         dev = it->second.get();
     }
 
-    bool any_image = false;
-    bool any_ubo = false;
+    // Hash outside the device locks and apply batches under one lock per 32 writes. Images that
+    // can never become DRS targets are skipped before the memcpy/hash (NoteImage classifies them
+    // at creation); an unknown or target-capable image is always hashed.
+    const bool filter = HashFilterEnabled();
+    const uint32_t ubo_words = dev->uniform_buffer_words;
+    const bool want_ubo = ubo_words > 0 && ubo_words <= 32;
+    const size_t ubo_bytes = want_ubo ? static_cast<size_t>(ubo_words) * 4u : 0;
+    std::array<PendingImageDescriptorWrite, kDescriptorWriteBatch> image_writes;
+    std::array<PendingUboDescriptorWrite, kDescriptorWriteBatch> ubo_writes;
+    size_t image_count = 0;
+    size_t ubo_count = 0;
+    bool table_dirty = false;
+
     for (uint32_t i = 0; i < resource_count; ++i) {
         const VkDescriptorType type = resources[i].type;
-        if (type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
-            type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
-            type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
-            any_image = true;
-        } else if (type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
-            any_ubo = true;
-        }
-    }
-
-    if (any_ubo && dev->uniform_buffer_words > 0 && dev->uniform_buffer_words <= 32) {
-        const uint32_t words = dev->uniform_buffer_words;
-        const size_t bytes = static_cast<size_t>(words) * 4u;
-        std::unique_lock ubo_guard{dev->ubo_mutex};
-        for (uint32_t i = 0; i < resource_count; ++i) {
-            if (resources[i].type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
+        if (type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
+            if (!want_ubo) {
                 continue;
             }
             const VkDeviceAddressRangeEXT* addr_range = resources[i].data.pAddressRange;
             if (addr_range == nullptr || addr_range->address == 0 || addr_range->size == 0) {
                 continue;
             }
-            if (descriptors[i].address == nullptr || descriptors[i].size < bytes) {
+            // The camera and projection-jitter consumers skip slices shorter than 64 bytes
+            // (ScanSliceForPerspectiveMatrices and ReadCamera need two 4x4 matrices), so a
+            // shorter range can never resolve to a camera UBO. Do not add an upper bound:
+            // cbv_census shows camera-relevant VP matrices inside 10-13 KiB CBV ranges, and the
+            // scan only reads the first 4 KiB of each slice.
+            if (filter && addr_range->size < 64) {
+                continue;
+            }
+            if (descriptors[i].address == nullptr || descriptors[i].size < ubo_bytes) {
                 continue;
             }
             uint32_t aligned_words[32]{};
-            std::memcpy(aligned_words, descriptors[i].address, bytes);
-            const uint64_t hash = HashDescriptorForDevice(dev->use_hash64, aligned_words, words);
-            if (dev->hash_to_ubo_range.size() >= kMaxDescriptorHashes &&
-                dev->hash_to_ubo_range.find(hash) == dev->hash_to_ubo_range.end()) {
-                dev->hash_to_ubo_range.clear();
+            std::memcpy(aligned_words, descriptors[i].address, ubo_bytes);
+            ubo_writes[ubo_count++] = PendingUboDescriptorWrite{
+                HashDescriptorForDevice(dev->use_hash64, aligned_words, ubo_words),
+                addr_range->address, addr_range->size};
+            if (ubo_count == ubo_writes.size()) {
+                FlushUboDescriptorWrites(*dev, ubo_writes.data(), ubo_count);
+                ubo_count = 0;
             }
-            dev->hash_to_ubo_range[hash] =
-                DeviceHeapState::UboDescriptorRange{addr_range->address, addr_range->size};
-            if (HeapLogEnabled()) {
-                if (dev->use_hash64) {
-                    Log("bine-shader-mods: drs-heap write ubo hash=0x%016llx addr=0x%llx size=%llu\n",
-                        static_cast<unsigned long long>(hash),
-                        static_cast<unsigned long long>(addr_range->address),
-                        static_cast<unsigned long long>(addr_range->size));
-                } else {
-                    Log("bine-shader-mods: drs-heap write ubo hash=0x%08x addr=0x%llx size=%llu\n",
-                        static_cast<uint32_t>(hash),
-                        static_cast<unsigned long long>(addr_range->address),
-                        static_cast<unsigned long long>(addr_range->size));
-                }
-            }
+            continue;
         }
-    }
-
-    if (!any_image) {
-        return;
-    }
-
-    std::scoped_lock dev_guard{dev->mutex};
-    bool table_dirty = false;
-    for (uint32_t i = 0; i < resource_count; ++i) {
-        const VkDescriptorType type = resources[i].type;
         if (type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
             type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
             type != VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
@@ -606,48 +732,52 @@ void NoteWrittenResourceDescriptors(VkDevice device, uint32_t resource_count,
             img_info->pView->image == VK_NULL_HANDLE) {
             continue;
         }
+        const VkImage image = img_info->pView->image;
+        const uint64_t image_mix = MixImageHandle(image);
+        if (filter && ImageIsNeverTarget(*dev, image_mix)) {
+            continue;
+        }
         const uint32_t words = DescriptorWordsLocked(*dev, type);
-        if (words == 0 || descriptors[i].address == nullptr ||
+        if (words == 0 || words > 32 || descriptors[i].address == nullptr ||
             descriptors[i].size < static_cast<size_t>(words) * 4u) {
             continue;
         }
         // Copy into aligned stack buffer to avoid unaligned uint32_t reads.
         uint32_t aligned_words[32]{};
-        if (words > 32) {
-            continue;
-        }
         std::memcpy(aligned_words, descriptors[i].address, static_cast<size_t>(words) * 4u);
-        const uint64_t hash = HashDescriptorForDevice(dev->use_hash64, aligned_words, words);
-        const VkImage image = img_info->pView->image;
-
-        if (dev->hash_to_image.size() >= kMaxDescriptorHashes &&
-            dev->hash_to_image.find(hash) == dev->hash_to_image.end()) {
-            dev->hash_to_image.clear();
-            dev->image_to_hashes.clear();
+        image_writes[image_count++] = PendingImageDescriptorWrite{
+            HashDescriptorForDevice(dev->use_hash64, aligned_words, words), image, type};
+        if (image_count == image_writes.size()) {
+            FlushImageDescriptorWrites(*dev, image_writes.data(), image_count, &table_dirty);
+            image_count = 0;
         }
-        dev->hash_to_image[hash] = image;
-        auto& hashes = dev->image_to_hashes[image];
-        if (std::find(hashes.begin(), hashes.end(), hash) == hashes.end()) {
-            hashes.push_back(hash);
-            if (dev->last_active && dev->drs_targets.count(image) != 0) {
-                table_dirty = true;
-            }
-        }
-        if (HeapLogEnabled()) {
-            if (dev->use_hash64) {
-                Log("bine-shader-mods: drs-heap write hash=0x%016llx image=0x%llx type=%d\n",
-                    static_cast<unsigned long long>(hash), (unsigned long long)(image),
-                    static_cast<int>(type));
-            } else {
-                Log("bine-shader-mods: drs-heap write hash=0x%08x image=0x%llx type=%d\n",
-                    static_cast<uint32_t>(hash), (unsigned long long)(image),
-                    static_cast<int>(type));
-            }
-        }
+    }
+    if (ubo_count != 0) {
+        FlushUboDescriptorWrites(*dev, ubo_writes.data(), ubo_count);
+    }
+    if (image_count != 0) {
+        FlushImageDescriptorWrites(*dev, image_writes.data(), image_count, &table_dirty);
     }
     if (table_dirty) {
+        std::scoped_lock dev_guard{dev->mutex};
         RebuildTablesLocked(*dev, dev->last_scale_x, dev->last_scale_y, dev->last_active);
     }
+}
+
+void NoteImage(VkDevice device, VkImage image, bool can_be_drs_target) {
+    if (device == VK_NULL_HANDLE || image == VK_NULL_HANDLE || !HashFilterEnabled()) {
+        return;
+    }
+    GlobalHeapState& gs = State();
+    std::shared_lock guard{gs.mutex};
+    const auto it = gs.devices.find(device);
+    if (it == gs.devices.end()) {
+        return;
+    }
+    DeviceHeapState& dev = *it->second;
+    const uint64_t mix = MixImageHandle(image);
+    dev.image_never_target[ImageFilterSlotFromMix(mix)].store(
+        can_be_drs_target ? 0 : (mix | 1ull), std::memory_order_release);
 }
 
 void ForgetImage(VkDevice device, VkImage image) {
@@ -665,6 +795,10 @@ void ForgetImage(VkDevice device, VkImage image) {
         dev = it->second.get();
     }
     std::scoped_lock dev_guard{dev->mutex};
+    // A recycled VkImage handle must not inherit the destroyed image's classification. Clearing
+    // the slot unconditionally is safe: a missing entry only means the next write is hashed.
+    dev->image_never_target[ImageFilterSlotFromMix(MixImageHandle(image))].store(
+        0, std::memory_order_release);
     const auto it = dev->image_to_hashes.find(image);
     if (it != dev->image_to_hashes.end()) {
         for (const uint64_t h : it->second) {
