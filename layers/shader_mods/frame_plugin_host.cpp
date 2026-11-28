@@ -16,6 +16,7 @@
 
 #include <dlfcn.h>
 
+#include "drs_profile.h"
 #include "frame_contract.h"
 #include "implicit_profile.h"
 #include "layer_state.h"
@@ -354,6 +355,7 @@ BineFrameEvalStatus DispatchVtable(const PluginState& state, VkCommandBuffer com
         desc.inputs.flags = contract.flags;
         desc.inputs.jitter_quality = contract.jitter_quality;
         desc.inputs.camera_quality = contract.camera_quality;
+        desc.inputs.reserved = DrsProfile::UpscalerDebug();
         std::memcpy(desc.inputs.camera_view, contract.camera_view, sizeof(desc.inputs.camera_view));
         std::memcpy(desc.inputs.camera_proj, contract.camera_proj, sizeof(desc.inputs.camera_proj));
         std::memcpy(desc.inputs.inv_view_proj, contract.inv_view_proj,

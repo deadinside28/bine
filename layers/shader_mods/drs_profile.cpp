@@ -107,7 +107,9 @@ std::string TakeSummary() {
 
 std::atomic<bool> g_ui_split_off{false};
 std::atomic<bool> g_jitter_off{false};
+std::atomic<uint32_t> g_upscaler_debug{0};
 bool JitterOff() { return g_jitter_off.load(std::memory_order_relaxed); }
+uint32_t UpscalerDebug() { return g_upscaler_debug.load(std::memory_order_relaxed); }
 bool UiSplitOff() { return g_ui_split_off.load(std::memory_order_relaxed); }
 std::atomic<int32_t> g_skip_pass{-1};
 int32_t SkipPass() { return g_skip_pass.load(std::memory_order_relaxed); }
@@ -220,6 +222,19 @@ void PollForceOff() {
     }
     if (g_skip_pass.exchange(skip, std::memory_order_relaxed) != skip) {
         Log("bine-shader-mods: drs_viewport: debug skip_pass=%d\n", skip);
+    }
+    // Debug: upscaler_debug holds 0..5 (0/absent = normal).
+    static const std::string upscaler_debug_path = RuntimeFilePath("upscaler_debug");
+    uint32_t udebug = 0;
+    if (FILE* f = std::fopen(upscaler_debug_path.c_str(), "r"); f != nullptr) {
+        unsigned int parsed = 0;
+        if (std::fscanf(f, "%u", &parsed) == 1 && parsed <= 5u) {
+            udebug = parsed;
+        }
+        std::fclose(f);
+    }
+    if (g_upscaler_debug.exchange(udebug, std::memory_order_relaxed) != udebug) {
+        Log("bine-shader-mods: drs_viewport: debug upscaler_debug=%u\n", udebug);
     }
     // Debug: skip_fs holds whitespace-separated hex fragment-shader hashes whose draws are dropped.
     static const std::string skip_fs_path = RuntimeFilePath("skip_fs");

@@ -788,6 +788,129 @@ int main(int argc, char** argv) {
         plugin->shutdown(ctx);
     }
 
+    // 4. Debug mode 2 (MV magnitude heatmap) test: 0 px -> black, 2 disp px -> green, >=4 disp px -> white.
+    {
+        const uint32_t rw = 32, rh = 32, dw = 64, dh = 64;
+        void* ctx = nullptr;
+        if (!init_plugin(&ctx)) {
+            std::fprintf(stderr, "plugin->init failed for debug mode test\n");
+            return 1;
+        }
+        Image color = CreateImage(device, physical, VK_FORMAT_R16G16B16A16_SFLOAT, rw, rh,
+                                  VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        Image depth = CreateImage(device, physical, VK_FORMAT_R32_SFLOAT, rw, rh,
+                                  VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        Image motion = CreateImage(device, physical, VK_FORMAT_R16G16_SFLOAT, rw, rh,
+                                   VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        Image reactive = CreateImage(device, physical, VK_FORMAT_R8_UNORM, rw, rh,
+                                     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        Image output = CreateImage(device, physical, VK_FORMAT_R16G16B16A16_SFLOAT, dw, dh,
+                                   VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        Buffer mv_stg = CreateStagingBuffer(device, physical, rw * rh * 4);
+        Buffer out_stg = CreateStagingBuffer(device, physical, dw * dh * 8);
+
+        uint16_t* mv_ptr = static_cast<uint16_t*>(mv_stg.mapped);
+        for (uint32_t y = 0; y < rh; ++y) {
+            for (uint32_t x = 0; x < rw; ++x) {
+                float mx = 0.0f;
+                if (x >= 21) {
+                    mx = 3.0f; // 6.0 display px (>= 4 px -> white)
+                } else if (x >= 10) {
+                    mx = 1.0f; // 2.0 display px (t = 0.5 -> green)
+                }
+                const size_t idx = (y * rw + x) * 2;
+                mv_ptr[idx + 0] = FloatToHalf(mx);
+                mv_ptr[idx + 1] = FloatToHalf(0.0f);
+            }
+        }
+
+        VkCommandBufferBeginInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                     VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+        vkResetCommandBuffer(cmd, 0);
+        vkBeginCommandBuffer(cmd, &cbi);
+        TransitionImage(cmd, color.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+        TransitionImage(cmd, depth.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+        TransitionImage(cmd, motion.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        TransitionImage(cmd, reactive.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+        TransitionImage(cmd, output.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+        VkBufferImageCopy mv_copy{};
+        mv_copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        mv_copy.imageExtent = {rw, rh, 1};
+        vkCmdCopyBufferToImage(cmd, mv_stg.buffer, motion.image,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &mv_copy);
+        TransitionImage(cmd, motion.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+
+        BineUpscalerDispatchDesc desc{};
+        desc.struct_size = sizeof(desc);
+        desc.abi_version = BINE_FRAME_PLUGIN_ABI_VERSION;
+        desc.command_buffer = cmd;
+        desc.tier = BINE_INPUT_TIER_PARTIAL_SYNTH;
+        desc.frame_index = 0;
+        desc.inputs.struct_size = sizeof(desc.inputs);
+        desc.inputs.abi_version = BINE_FRAME_PLUGIN_ABI_VERSION;
+        desc.inputs.colour = MakeFrameImage(color, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, BINE_FRAME_IMAGE_READ);
+        desc.inputs.depth = MakeFrameImage(depth, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, BINE_FRAME_IMAGE_READ | BINE_FRAME_IMAGE_DEPTH);
+        desc.inputs.motion_vectors = MakeFrameImage(motion, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, BINE_FRAME_IMAGE_READ);
+        desc.inputs.reactive_mask = MakeFrameImage(reactive, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, BINE_FRAME_IMAGE_READ);
+        desc.inputs.mv_scale_x = 1.0f;
+        desc.inputs.mv_scale_y = 1.0f;
+        desc.inputs.render_width = rw;
+        desc.inputs.render_height = rh;
+        desc.inputs.display_width = dw;
+        desc.inputs.display_height = dh;
+        desc.inputs.sharpness = 0.35f;
+        desc.inputs.reset = 1u;
+        desc.inputs.flags = BINE_FRAME_DISPATCH_MV_PIXEL_SPACE;
+        desc.inputs.jitter_quality = BINE_CHANNEL_QUALITY_MISSING;
+        desc.inputs.camera_quality = BINE_CHANNEL_QUALITY_EXACT;
+        desc.inputs.reserved = 2u; // debug mode 2: MV magnitude heatmap
+        desc.output_colour = MakeFrameImage(output, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, BINE_FRAME_IMAGE_WRITE);
+        desc.output_region_width = dw;
+        desc.output_region_height = dh;
+        if (plugin->dispatch_upscaler(ctx, &desc) != BINE_FRAME_EVAL_EXECUTED) {
+            std::fprintf(stderr, "debug mode 2 dispatch failed\n");
+            return 1;
+        }
+        TransitionImage(cmd, output.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        VkBufferImageCopy out_copy{};
+        out_copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        out_copy.imageExtent = {dw, dh, 1};
+        vkCmdCopyImageToBuffer(cmd, output.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, out_stg.buffer, 1, &out_copy);
+        vkEndCommandBuffer(cmd);
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0, nullptr};
+        vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
+        vkQueueWaitIdle(queue);
+
+        const uint16_t* out_ptr = static_cast<const uint16_t*>(out_stg.mapped);
+        const auto check_px = [&](uint32_t px, uint32_t py, float er, float eg, float eb, const char* label) -> bool {
+            const size_t idx = (py * dw + px) * 4;
+            const float r = HalfToFloat(out_ptr[idx + 0]);
+            const float g = HalfToFloat(out_ptr[idx + 1]);
+            const float b = HalfToFloat(out_ptr[idx + 2]);
+            if (std::fabs(r - er) > 0.02f || std::fabs(g - eg) > 0.02f || std::fabs(b - eb) > 0.02f) {
+                std::fprintf(stderr, "debug mode 2 %s (%u,%u): got (%.3f, %.3f, %.3f), expected (%.3f, %.3f, %.3f)\n",
+                             label, px, py, r, g, b, er, eg, eb);
+                return false;
+            }
+            return true;
+        };
+        const bool ok = check_px(4, 32, 0.0f, 0.0f, 0.0f, "zero_mv") &&
+                        check_px(30, 32, 0.0f, 1.0f, 0.2f, "mid_mv_2px") &&
+                        check_px(54, 32, 1.0f, 1.0f, 1.0f, "high_mv_6px");
+        DestroyBuffer(device, &mv_stg);
+        DestroyBuffer(device, &out_stg);
+        DestroyImage(device, &color);
+        DestroyImage(device, &depth);
+        DestroyImage(device, &motion);
+        DestroyImage(device, &reactive);
+        DestroyImage(device, &output);
+        plugin->shutdown(ctx);
+        if (!ok) {
+            return 1;
+        }
+        std::printf("debug_mode=2 heatmap probe: OK (0px=black, 2px=green, >=4px=white)\n");
+    }
+
     vkDestroyCommandPool(device, pool, nullptr);
     vkDestroyDevice(device, nullptr);
     vkDestroyInstance(instance, nullptr);

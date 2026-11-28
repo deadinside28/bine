@@ -1138,8 +1138,9 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
                               SupportedReactive(static_cast<VkFormat>(reactive->format)) &&
                               reactive->width == render_width &&
                               reactive->height == render_height;
+    const uint32_t debug_mode = inputs.reserved <= 5u ? inputs.reserved : 0u;
     const int variant = OutputVariant(state, output_format);
-    bool backend = EnsureBackend(&state);
+    bool backend = debug_mode == 0u && EnsureBackend(&state);
     const bool partial_region = output_x != 0 || output_y != 0 ||
                                 output_width != output->width ||
                                 output_height != output->height;
@@ -1455,6 +1456,9 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
     }
     if ((inputs.flags & BINE_FRAME_DISPATCH_CEL_SHADING_HINT) != 0u) {
         push.p2[0] += 8.0f;
+    }
+    if (debug_mode != 0u) {
+        push.p2[0] += static_cast<float>(debug_mode * 16u);
     }
     push.p2[1] = spatial_only ? 0.0f : 0.88f;
     // Pre-UI RCAS strength: BINE_UPSCALER_RCAS overrides (0 disables); otherwise use inputs.sharpness

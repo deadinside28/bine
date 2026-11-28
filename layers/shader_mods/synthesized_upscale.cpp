@@ -1661,14 +1661,25 @@ struct UniformMissKey {
     VkDeviceSize offset = 0;
 };
 
+struct CameraUboInfo {
+    bool valid = false;
+    uint32_t set = 0;
+    uint32_t binding = 0;
+    uint64_t offset = 0;
+    uint64_t buffer = 0;
+};
+
 struct CameraCache {
     std::mutex mutex;
     VkDevice device = VK_NULL_HANDLE;
     uint64_t frame = 0;
     bool evaluated = false;
     bool has_history = false;
+    bool has_prev_pos = false;
     Camera current;
     float previous_vp[16] = {0.0f};
+    float prev_pos[3] = {0.0f, 0.0f, 0.0f};
+    CameraSanity sanity{};
     CameraSlotCache slot;
     std::vector<UniformMissKey> failed_uniforms;
 };
@@ -1711,8 +1722,33 @@ bool FinalizeCameraMatch(const ScanMatch& match, bool viewport_y_flipped, bool e
     return true;
 }
 
+void DeriveCameraPosition(const Camera& cam, float out[3]) {
+    // kSeparateViewProj populates cam.view; kCombinedViewProj leaves it as identity.
+    const bool has_view = cam.view[0] != 1.0f || cam.view[5] != 1.0f || cam.view[10] != 1.0f ||
+                          cam.view[12] != 0.0f || cam.view[13] != 0.0f || cam.view[14] != 0.0f;
+    if (has_view) {
+        const float tx = cam.view[12];
+        const float ty = cam.view[13];
+        const float tz = cam.view[14];
+        out[0] = -(cam.view[0] * tx + cam.view[1] * ty + cam.view[2] * tz);
+        out[1] = -(cam.view[4] * tx + cam.view[5] * ty + cam.view[6] * tz);
+        out[2] = -(cam.view[8] * tx + cam.view[9] * ty + cam.view[10] * tz);
+        return;
+    }
+    const float z = cam.reversed_z ? 0.99f : 0.01f;
+    const float* m = cam.inv_view_proj;
+    const float wx = m[8] * z + m[12];
+    const float wy = m[9] * z + m[13];
+    const float wz = m[10] * z + m[14];
+    const float ww = m[11] * z + m[15];
+    const float inv_w = std::fabs(ww) > 1e-6f ? (1.0f / ww) : 0.0f;
+    out[0] = wx * inv_w;
+    out[1] = wy * inv_w;
+    out[2] = wz * inv_w;
+}
+
 bool TryReadCachedSlot(const FrameInterceptInput& input, const CameraSlotCache& slot,
-                       Camera* camera) {
+                       Camera* camera, CameraUboInfo* ubo) {
     if (!slot.valid || slot.kind == CameraLayoutKind::kNone) {
         return false;
     }
@@ -1744,6 +1780,13 @@ bool TryReadCachedSlot(const FrameInterceptInput& input, const CameraSlotCache& 
             }
             Multiply(match.proj, match.view, match.vp);
             if (FinalizeCameraMatch(match, input.viewport_y_flipped, false, camera)) {
+                if (ubo != nullptr) {
+                    ubo->valid = true;
+                    ubo->set = uniform.set;
+                    ubo->binding = uniform.binding;
+                    ubo->offset = static_cast<uint64_t>(uniform.offset + slot.view_offset);
+                    ubo->buffer = (uint64_t)uniform.buffer;
+                }
                 return true;
             }
         } else if (slot.kind == CameraLayoutKind::kCombinedViewProj) {
@@ -1762,6 +1805,13 @@ bool TryReadCachedSlot(const FrameInterceptInput& input, const CameraSlotCache& 
             Identity(match.view);
             Identity(match.proj);
             if (FinalizeCameraMatch(match, input.viewport_y_flipped, false, camera)) {
+                if (ubo != nullptr) {
+                    ubo->valid = true;
+                    ubo->set = uniform.set;
+                    ubo->binding = uniform.binding;
+                    ubo->offset = static_cast<uint64_t>(uniform.offset + slot.vp_offset);
+                    ubo->buffer = (uint64_t)uniform.buffer;
+                }
                 return true;
             }
         }
@@ -1770,14 +1820,15 @@ bool TryReadCachedSlot(const FrameInterceptInput& input, const CameraSlotCache& 
 }
 
 bool ReadCamera(const FrameInterceptInput& input, Camera* camera,
-                std::vector<UniformMissKey>* failed_uniforms, CameraSlotCache* slot) {
+                std::vector<UniformMissKey>* failed_uniforms, CameraSlotCache* slot,
+                CameraUboInfo* ubo) {
     uint32_t key_set = 0;
     uint32_t key_binding = 0;
     uint32_t key_offset = 0;
     const bool explicit_key = ParseUbo(
         ProfileOrEnv("BINE_CAMERA_UBO", "camera_ubo"), &key_set, &key_binding, &key_offset);
     if (!explicit_key && slot != nullptr && slot->valid) {
-        if (TryReadCachedSlot(input, *slot, camera)) {
+        if (TryReadCachedSlot(input, *slot, camera, ubo)) {
             return true;
         }
         slot->valid = false;
@@ -1787,6 +1838,8 @@ bool ReadCamera(const FrameInterceptInput& input, Camera* camera,
     ScanMatch best_match;
     uint32_t best_set = 0;
     uint32_t best_binding = 0;
+    uint64_t best_offset = 0;
+    VkBuffer best_buffer = VK_NULL_HANDLE;
     Camera best_camera;
 
     std::vector<float> bytes;
@@ -1850,6 +1903,10 @@ bool ReadCamera(const FrameInterceptInput& input, Camera* camera,
             best_match = match;
             best_set = uniform.set;
             best_binding = uniform.binding;
+            best_offset = static_cast<uint64_t>(effective_offset) +
+                          (match.kind == CameraLayoutKind::kSeparateViewProj ? match.view_offset
+                                                                             : match.vp_offset);
+            best_buffer = uniform.buffer;
             best_camera = candidate_cam;
             if (rank == 3 || explicit_key) {
                 break;
@@ -1860,6 +1917,13 @@ bool ReadCamera(const FrameInterceptInput& input, Camera* camera,
         return false;
     }
     *camera = best_camera;
+    if (ubo != nullptr) {
+        ubo->valid = true;
+        ubo->set = best_set;
+        ubo->binding = best_binding;
+        ubo->offset = best_offset;
+        ubo->buffer = (uint64_t)best_buffer;
+    }
     if (!explicit_key && slot != nullptr) {
         slot->valid = true;
         slot->set = best_set;
@@ -1887,8 +1951,11 @@ Camera CameraFor(const FrameInterceptInput& input) {
         cache.frame = 0;
         cache.evaluated = false;
         cache.has_history = false;
+        cache.has_prev_pos = false;
         cache.current = Camera{};
         std::memset(cache.previous_vp, 0, sizeof(cache.previous_vp));
+        std::memset(cache.prev_pos, 0, sizeof(cache.prev_pos));
+        cache.sanity = CameraSanity{};
         cache.slot = CameraSlotCache{};
         cache.failed_uniforms.clear();
     }
@@ -1902,7 +1969,7 @@ Camera CameraFor(const FrameInterceptInput& input) {
         // camera history (cache.frame / previous_vp / slot) outside the pre-UI upscaler pass.
         Camera probe;
         if (!input.uniforms.empty()) {
-            ReadCamera(input, &probe, nullptr, nullptr);
+            ReadCamera(input, &probe, nullptr, nullptr, nullptr);
         }
         return probe;
     }
@@ -1918,13 +1985,22 @@ Camera CameraFor(const FrameInterceptInput& input) {
         return Camera{};
     }
     Camera camera;
-    if (!ReadCamera(input, &camera, &cache.failed_uniforms, &cache.slot)) {
+    CameraUboInfo ubo;
+    if (!ReadCamera(input, &camera, &cache.failed_uniforms, &cache.slot, &ubo)) {
         return camera; // a later pass in the same frame may carry the UBO
     }
     float current_vp[16];
     const bool vp_valid = Invert(camera.inv_view_proj, current_vp);
+    float vp_max_delta = 0.0f;
+    bool vp_stuck = false;
     if (cache.has_history) {
         std::memcpy(camera.prev_view_proj, cache.previous_vp, sizeof(cache.previous_vp));
+        if (vp_valid) {
+            for (int i = 0; i < 16; ++i) {
+                vp_max_delta = std::max(vp_max_delta, std::fabs(current_vp[i] - cache.previous_vp[i]));
+            }
+            vp_stuck = (vp_max_delta == 0.0f);
+        }
         camera.cut = vp_valid && MatricesDiffer(current_vp, cache.previous_vp);
     } else {
         if (vp_valid) {
@@ -1934,6 +2010,26 @@ Camera CameraFor(const FrameInterceptInput& input) {
         }
         camera.cut = true; // first valid frame: no history to reproject yet
     }
+    float cur_pos[3] = {0.0f, 0.0f, 0.0f};
+    DeriveCameraPosition(camera, cur_pos);
+    float pos_delta = 0.0f;
+    if (cache.has_prev_pos) {
+        const float dx = cur_pos[0] - cache.prev_pos[0];
+        const float dy = cur_pos[1] - cache.prev_pos[1];
+        const float dz = cur_pos[2] - cache.prev_pos[2];
+        pos_delta = std::sqrt(dx * dx + dy * dy + dz * dz);
+    }
+    cache.sanity.valid = ubo.valid;
+    cache.sanity.has_history = cache.has_history;
+    cache.sanity.vp_stuck = vp_stuck;
+    cache.sanity.set = ubo.set;
+    cache.sanity.binding = ubo.binding;
+    cache.sanity.offset = ubo.offset;
+    cache.sanity.buffer = ubo.buffer;
+    cache.sanity.vp_max_delta = vp_max_delta;
+    cache.sanity.pos_delta = pos_delta;
+    std::memcpy(cache.prev_pos, cur_pos, sizeof(cur_pos));
+    cache.has_prev_pos = true;
     cache.current = camera;
     cache.evaluated = true;
     if (vp_valid) {
@@ -1943,6 +2039,12 @@ Camera CameraFor(const FrameInterceptInput& input) {
     return camera;
 }
 
+CameraSanity LastCameraSanity() {
+    CameraCache& cache = GetCameraCache();
+    std::scoped_lock guard{cache.mutex};
+    return cache.sanity;
+}
+
 void Reset() {
     CameraCache& cache = GetCameraCache();
     std::scoped_lock guard{cache.mutex};
@@ -1950,8 +2052,11 @@ void Reset() {
     cache.frame = 0;
     cache.evaluated = false;
     cache.has_history = false;
+    cache.has_prev_pos = false;
     cache.current = Camera{};
     std::memset(cache.previous_vp, 0, sizeof(cache.previous_vp));
+    std::memset(cache.prev_pos, 0, sizeof(cache.prev_pos));
+    cache.sanity = CameraSanity{};
     cache.slot = CameraSlotCache{};
     cache.failed_uniforms.clear();
     Registry& registry = GetRegistry();

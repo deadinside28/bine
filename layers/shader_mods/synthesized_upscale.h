@@ -175,9 +175,24 @@ struct Camera {
     float far_plane = 1000.0f;
 };
 
+struct CameraSanity {
+    bool valid = false;
+    bool has_history = false;
+    bool vp_stuck = false;
+    uint32_t set = 0;
+    uint32_t binding = 0;
+    uint64_t offset = 0;
+    uint64_t buffer = 0;
+    float vp_max_delta = 0.0f;
+    float pos_delta = 0.0f;
+};
+
 /// Recovers the camera of the pass from `input.uniforms` (or from the configured UBO). The first
 /// valid frame of a sequence and a large view-projection jump both report cut = true.
 Camera CameraFor(const Frames::FrameInterceptInput& input);
+
+/// Snapshot of the latest camera UBO selection and frame-to-frame matrix/position deltas.
+CameraSanity LastCameraSanity();
 
 /// Drops the per-frame camera history (device destroyed / process reset).
 void Reset();
