@@ -685,7 +685,8 @@ BuiltContract Build(const FrameInterceptInput& input, const char* active_role,
     if (injected_jitter) {
         const uint32_t jitter_phases =
             Synthesized::JitterPhases(extents.render_width, extents.display_width);
-        Synthesized::JitterPixels(input.frame, jitter_phases, contract.jitter_px,
+        const uint64_t jitter_idx = input.has_jitter_frame ? input.jitter_frame : input.frame;
+        Synthesized::JitterPixels(jitter_idx, jitter_phases, contract.jitter_px,
                                   contract.prev_jitter_px);
         // The layer shifts geometry (viewport offset, or the projection / vertex jitter) by -j in the
         // upscaler's convention: measured live in Metaphor (sharpness A/B with sign-flip debug modes:
@@ -723,13 +724,18 @@ BuiltContract Build(const FrameInterceptInput& input, const char* active_role,
             std::memcpy(contract.camera_proj, camera.proj, sizeof(camera.proj));
             std::memcpy(contract.inv_view_proj, camera.inv_view_proj,
                         sizeof(camera.inv_view_proj));
-            std::memcpy(contract.prev_view_proj, camera.prev_view_proj,
-                        sizeof(camera.prev_view_proj));
+            if (input.duplicate_scene_frame && camera.has_current_vp) {
+                std::memcpy(contract.prev_view_proj, camera.current_vp,
+                            sizeof(camera.current_vp));
+            } else {
+                std::memcpy(contract.prev_view_proj, camera.prev_view_proj,
+                            sizeof(camera.prev_view_proj));
+                if (camera.cut) {
+                    contract.flags |= BINE_FRAME_FLAG_CAMERA_CUT;
+                }
+            }
             contract.near_plane = camera.near_plane;
             contract.far_plane = camera.far_plane;
-            if (camera.cut) {
-                contract.flags |= BINE_FRAME_FLAG_CAMERA_CUT;
-            }
             if (camera.reversed_z) {
                 contract.flags |= BINE_FRAME_FLAG_REVERSED_Z;
             }

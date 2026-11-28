@@ -235,6 +235,8 @@ struct FrameInterceptInput {
     bool deferred = false;
     bool is_ray_tracing = false;
     uint64_t frame = 0;
+    bool has_jitter_frame = false;
+    uint64_t jitter_frame = 0;
     uint32_t pass = 0;      ///< 1-based graphics pass; 0 for a dispatch
     uint32_t passes = 0;    ///< passes recorded in this command buffer so far
     uint32_t after_pass = 0; ///< graphics passes completed before a dispatch
@@ -245,6 +247,7 @@ struct FrameInterceptInput {
     bool swapchain_target = false;
     bool final_pass = false;
     bool had_hdr_scene = false;
+    bool duplicate_scene_frame = false;
     uint32_t dispatch_groups[3] = {0, 0, 0};
     /// Geometry of the first draw of a graphics pass (a composite is a tiny fullscreen draw).
     uint32_t draw_vertices = 0;

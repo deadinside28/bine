@@ -77,6 +77,12 @@ struct MotionCandidate {
     bool is_mrt = false;
 };
 
+struct DepthCandidate {
+    Frames::FrameImage image;
+    uint32_t depth_writes = 0;
+    uint32_t pass_index = 0;
+};
+
 struct RetiredImage {
     InternalImage image;
     uint64_t retire_generation = 0;
@@ -265,6 +271,7 @@ struct RenderPassRecord {
 struct CommandState {
     VkDevice device = VK_NULL_HANDLE;
     uint64_t recorded_frame = 0;
+    uint64_t recorded_jitter_frame = 0;
     bool in_pass = false;
     bool in_drs_pass = false;
     bool pass_is_3d_scene = false;
@@ -313,6 +320,9 @@ struct CommandState {
     Frames::FrameImage last_drs_color;
     Frames::FrameImage last_drs_any_color;
     Frames::FrameImage last_drs_depth;
+    Frames::FrameImage current_pass_depth;
+    uint32_t current_pass_depth_writes = 0;
+    std::vector<DepthCandidate> drs_depth_candidates;
     bool saw_transparent_drs_draws = false;
     std::vector<MotionCandidate> current_pass_motion_candidates;
     std::vector<MotionCandidate> motion_candidates;
@@ -340,6 +350,7 @@ struct CommandState {
     bool bound_pipe_has_sampled_images = true;
     bool bound_pipe_is_ui = false;
     bool bound_pipe_depth_test_off = false;
+    bool bound_pipe_depth_write_off = false;
     bool viewport_jitter_applied = false;
     uint64_t bound_pipe_fs_hash = 0;
     bool has_samplable_drs_images = false;
@@ -494,6 +505,8 @@ struct PendingFrameVerdict {
     uint32_t cam_quality = BINE_CHANNEL_MISSING;
     bool spatial_only = true;
     bool mixed = false;
+    VkImage depth_src_image = VK_NULL_HANDLE;
+    uint32_t depth_src_writes = 0;
 };
 
 struct DeviceFrameState {
@@ -551,6 +564,17 @@ struct DeviceFrameState {
     Frames::FrameImage last_drs_color;
     Frames::FrameImage last_drs_any_color;
     Frames::FrameImage last_drs_depth;
+    std::vector<DepthCandidate> drs_depth_candidates;
+    uint64_t scene_jitter_index = 1;
+    uint64_t last_scene_jitter_index = 1;
+    bool ever_saw_depth_writes = false;
+    bool jitter_advanced_in_frame = false;
+    VkImage prev_frame_depth_src_image = VK_NULL_HANDLE;
+    uint32_t prev_frame_depth_src_writes = 0;
+    uint64_t duplicate_frames_count = 0;
+    std::string depth_census_logged;
+    uint64_t depth_census_last_frame = 0;
+    bool depth_census_has_logged = false;
     bool saw_transparent_drs_draws = false;
     std::vector<MotionCandidate> current_pass_motion_candidates;
     std::vector<MotionCandidate> motion_candidates;
@@ -814,6 +838,8 @@ void OnPresentDiagLocked(DeviceFrameState& ds, bool upscaled, uint32_t drs_passe
 void LogDiagUnresolvedLocked(DeviceFrameState& ds, const char* reason, uint64_t frame);
 void MaybeLogDiagStatus(uint64_t frame, uint32_t drs_passes, bool upscaled, uint32_t cam_quality,
                         bool spatial_only, bool vetoed, const char* veto_reason,
-                        uint32_t display_w, uint32_t display_h, uint32_t scene_w, uint32_t scene_h);
+                        uint32_t display_w, uint32_t display_h, uint32_t scene_w, uint32_t scene_h,
+                        VkImage depth_src_image = VK_NULL_HANDLE, uint32_t depth_src_writes = 0,
+                        uint64_t dup_frames = 0);
 
 } // namespace BineShaderMods::DrsViewport

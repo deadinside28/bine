@@ -2056,7 +2056,7 @@ Camera CameraFor(const FrameInterceptInput& input) {
         cache.slot = CameraSlotCache{};
         cache.failed_uniforms.clear();
     }
-    if (cache.evaluated && cache.frame == input.frame) {
+    if (cache.evaluated && (cache.frame == input.frame || input.duplicate_scene_frame)) {
         return cache.current;
     }
     if (GetScaleMode() == ScaleMode::kDrsViewport && !IsDrsPreUiInsertion()) {
@@ -2089,6 +2089,10 @@ Camera CameraFor(const FrameInterceptInput& input) {
     }
     float current_vp[16];
     const bool vp_valid = Invert(camera.inv_view_proj, current_vp);
+    if (vp_valid) {
+        camera.has_current_vp = true;
+        std::memcpy(camera.current_vp, current_vp, sizeof(current_vp));
+    }
     float vp_max_delta = 0.0f;
     bool vp_stuck = false;
     if (cache.has_history) {
