@@ -345,6 +345,7 @@ BineFrameEvalStatus DispatchVtable(const PluginState& state, VkCommandBuffer com
         desc.inputs.reactive_mask = ToFrameImage(contract.reactive_mask);
         desc.inputs.exposure = ToFrameImage(contract.exposure);
         desc.inputs.history_colour = ToFrameImage(contract.history_color);
+        desc.transparency_compose_mask = ToFrameImage(contract.transparency_compose_mask);
         desc.inputs.jitter_x = contract.jitter_px[0];
         desc.inputs.jitter_y = contract.jitter_px[1];
         desc.inputs.prev_jitter_x = contract.prev_jitter_px[0];

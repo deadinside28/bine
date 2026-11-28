@@ -29,6 +29,7 @@ struct DeviceData {
     PFN_vkAllocateCommandBuffers allocate_command_buffers = nullptr;
     PFN_vkResetCommandPool reset_command_pool = nullptr;
     PFN_vkDestroyCommandPool destroy_command_pool = nullptr;
+    PFN_vkCreateDescriptorPool create_descriptor_pool = nullptr;
     PFN_vkResetDescriptorPool reset_descriptor_pool = nullptr;
     PFN_vkDestroyDescriptorPool destroy_descriptor_pool = nullptr;
     PFN_vkUpdateDescriptorSetWithTemplate update_descriptor_set_with_template = nullptr;
@@ -178,8 +179,10 @@ struct DeviceData {
     PFN_vkCmdTraceRaysIndirectKHR cmd_trace_rays_indirect_khr = nullptr;
     PFN_vkCmdTraceRaysIndirect2KHR cmd_trace_rays_indirect2_khr = nullptr;
     PFN_vkCmdUpdateBuffer cmd_update_buffer = nullptr;
+    PFN_vkCmdFillBuffer cmd_fill_buffer = nullptr;
     PFN_vkCmdCopyImage cmd_copy_image = nullptr;
     PFN_vkCmdBlitImage cmd_blit_image = nullptr;
+    bool fragment_stores_and_atomics = false;
     PFN_vkGetImageMemoryRequirements get_image_memory_requirements = nullptr;
     PFN_vkAllocateMemory allocate_memory = nullptr;
     PFN_vkBindImageMemory bind_image_memory = nullptr;

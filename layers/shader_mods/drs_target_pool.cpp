@@ -4,6 +4,8 @@
 // bine shader mods: internal render-sized target pool for `scale_mode=drs_viewport`.
 
 #include "drs_viewport_internal.h"
+#include "drs_heap.h"
+#include "overlay_spirv.h"
 
 namespace BineShaderMods::DrsViewport {
 
@@ -183,11 +185,14 @@ void DestroyInternalImage(const DeviceCleanupFns& fns, InternalImage* img) {
 
 bool AcquireCroppedPair(VkDevice device, uint32_t render_w, uint32_t render_h,
                         uint32_t display_w, uint32_t display_h, VkFormat color_format,
-                        VkFormat depth_format, bool need_display_staging, InternalPair* out_pair) {
+                        VkFormat depth_format, bool need_display_staging, InternalPair* out_pair,
+                        VkFormat motion_format, bool need_transparency) {
     DeviceCleanupFns fns;
     uint32_t slot = 0;
     bool need_color = false;
     bool need_depth = false;
+    bool need_motion = false;
+    bool need_trans = false;
     bool need_staging = false;
     std::vector<InternalImage> matured_retired;
     {
@@ -211,6 +216,18 @@ bool AcquireCroppedPair(VkDevice device, uint32_t render_w, uint32_t render_h,
             pool.retired.push_back(RetiredImage{pair.depth, gen});
             pair.depth = InternalImage{};
         }
+        if (motion_format != VK_FORMAT_UNDEFINED && pair.motion.image != VK_NULL_HANDLE &&
+            (pair.motion.width != render_w || pair.motion.height != render_h ||
+             pair.motion.format != motion_format)) {
+            pool.retired.push_back(RetiredImage{pair.motion, gen});
+            pair.motion = InternalImage{};
+        }
+        if (need_transparency && pair.transparency.image != VK_NULL_HANDLE &&
+            (pair.transparency.width != render_w || pair.transparency.height != render_h ||
+             pair.transparency.format != VK_FORMAT_R8_UNORM)) {
+            pool.retired.push_back(RetiredImage{pair.transparency, gen});
+            pair.transparency = InternalImage{};
+        }
         const VkFormat staging_fmt = VK_FORMAT_R16G16B16A16_SFLOAT;
         if (need_display_staging && pair.display_staging.image != VK_NULL_HANDLE &&
             (pair.display_staging.width != display_w || pair.display_staging.height != display_h ||
@@ -228,20 +245,24 @@ bool AcquireCroppedPair(VkDevice device, uint32_t render_w, uint32_t render_h,
         }
         need_color = pair.color.image == VK_NULL_HANDLE;
         need_depth = pair.depth.image == VK_NULL_HANDLE;
+        need_motion = motion_format != VK_FORMAT_UNDEFINED && pair.motion.image == VK_NULL_HANDLE;
+        need_trans = need_transparency && pair.transparency.image == VK_NULL_HANDLE;
         need_staging = need_display_staging && pair.display_staging.image == VK_NULL_HANDLE;
-        if (!need_color && !need_depth && !need_staging) {
+        if (!need_color && !need_depth && !need_motion && !need_trans && !need_staging) {
             *out_pair = pair;
         }
     }
     for (InternalImage& img : matured_retired) {
         DestroyInternalImage(fns, &img);
     }
-    if (!need_color && !need_depth && !need_staging) {
+    if (!need_color && !need_depth && !need_motion && !need_trans && !need_staging) {
         return true;
     }
 
     InternalImage new_color;
     InternalImage new_depth;
+    InternalImage new_motion;
+    InternalImage new_trans;
     InternalImage new_staging;
     if (need_color &&
         !CreateInternalImage(fns, color_format, render_w, render_h, false, false, &new_color)) {
@@ -254,8 +275,8 @@ bool AcquireCroppedPair(VkDevice device, uint32_t render_w, uint32_t render_h,
         }
         return false;
     }
-    if (need_staging && !CreateInternalImage(fns, VK_FORMAT_R16G16B16A16_SFLOAT, display_w,
-                                             display_h, false, true, &new_staging)) {
+    if (need_motion &&
+        !CreateInternalImage(fns, motion_format, render_w, render_h, false, false, &new_motion)) {
         if (need_color) {
             DestroyInternalImage(fns, &new_color);
         }
@@ -264,9 +285,40 @@ bool AcquireCroppedPair(VkDevice device, uint32_t render_w, uint32_t render_h,
         }
         return false;
     }
+    if (need_trans && !CreateInternalImage(fns, VK_FORMAT_R8_UNORM, render_w, render_h, false,
+                                           true, &new_trans)) {
+        if (need_color) {
+            DestroyInternalImage(fns, &new_color);
+        }
+        if (need_depth) {
+            DestroyInternalImage(fns, &new_depth);
+        }
+        if (need_motion) {
+            DestroyInternalImage(fns, &new_motion);
+        }
+        return false;
+    }
+    if (need_staging && !CreateInternalImage(fns, VK_FORMAT_R16G16B16A16_SFLOAT, display_w,
+                                             display_h, false, true, &new_staging)) {
+        if (need_color) {
+            DestroyInternalImage(fns, &new_color);
+        }
+        if (need_depth) {
+            DestroyInternalImage(fns, &new_depth);
+        }
+        if (need_motion) {
+            DestroyInternalImage(fns, &new_motion);
+        }
+        if (need_trans) {
+            DestroyInternalImage(fns, &new_trans);
+        }
+        return false;
+    }
 
     InternalImage orphan_color;
     InternalImage orphan_depth;
+    InternalImage orphan_motion;
+    InternalImage orphan_trans;
     InternalImage orphan_staging;
     bool ok = false;
     {
@@ -276,6 +328,8 @@ bool AcquireCroppedPair(VkDevice device, uint32_t render_w, uint32_t render_h,
         if (dit == state.devices.end()) {
             orphan_color = new_color;
             orphan_depth = new_depth;
+            orphan_motion = new_motion;
+            orphan_trans = new_trans;
             orphan_staging = new_staging;
         } else {
             InternalPair& pair = dit->second.slots[slot];
@@ -293,6 +347,20 @@ bool AcquireCroppedPair(VkDevice device, uint32_t render_w, uint32_t render_h,
                     orphan_depth = new_depth;
                 }
             }
+            if (need_motion) {
+                if (pair.motion.image == VK_NULL_HANDLE) {
+                    pair.motion = new_motion;
+                } else {
+                    orphan_motion = new_motion;
+                }
+            }
+            if (need_trans) {
+                if (pair.transparency.image == VK_NULL_HANDLE) {
+                    pair.transparency = new_trans;
+                } else {
+                    orphan_trans = new_trans;
+                }
+            }
             if (need_staging) {
                 if (pair.display_staging.image == VK_NULL_HANDLE) {
                     pair.display_staging = new_staging;
@@ -302,6 +370,8 @@ bool AcquireCroppedPair(VkDevice device, uint32_t render_w, uint32_t render_h,
             }
             *out_pair = pair;
             ok = pair.color.image != VK_NULL_HANDLE && pair.depth.image != VK_NULL_HANDLE &&
+                 (motion_format == VK_FORMAT_UNDEFINED || pair.motion.image != VK_NULL_HANDLE) &&
+                 (!need_transparency || pair.transparency.image != VK_NULL_HANDLE) &&
                  (!need_display_staging || pair.display_staging.image != VK_NULL_HANDLE);
         }
     }
@@ -311,17 +381,231 @@ bool AcquireCroppedPair(VkDevice device, uint32_t render_w, uint32_t render_h,
     if (orphan_depth.image != VK_NULL_HANDLE) {
         DestroyInternalImage(fns, &orphan_depth);
     }
+    if (orphan_motion.image != VK_NULL_HANDLE) {
+        DestroyInternalImage(fns, &orphan_motion);
+    }
+    if (orphan_trans.image != VK_NULL_HANDLE) {
+        DestroyInternalImage(fns, &orphan_trans);
+    }
     if (orphan_staging.image != VK_NULL_HANDLE) {
         DestroyInternalImage(fns, &orphan_staging);
     }
     return ok;
 }
 
+bool UnpackTransparentMask(VkDevice device, VkCommandBuffer cmd, uint32_t render_w,
+                           uint32_t render_h, uint32_t stride_px, const InternalImage& out_img) {
+    const DeviceData& d = Device(device);
+    const VkBuffer buf = DrsHeap::TransparentMaskBuffer(device);
+    const VkDeviceSize buf_sz = DrsHeap::TransparentMaskSize(device);
+    if (buf == VK_NULL_HANDLE || buf_sz == 0 || out_img.image == VK_NULL_HANDLE ||
+        out_img.view == VK_NULL_HANDLE || d.cmd_bind_pipeline == nullptr ||
+        d.cmd_bind_descriptor_sets == nullptr || d.cmd_push_constants == nullptr ||
+        d.cmd_dispatch == nullptr || d.cmd_pipeline_barrier == nullptr ||
+        d.cmd_fill_buffer == nullptr || d.update_descriptor_sets == nullptr) {
+        return false;
+    }
+
+    VkPipeline pipe = VK_NULL_HANDLE;
+    VkPipelineLayout pipe_layout = VK_NULL_HANDLE;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    {
+        GlobalState& state = State();
+        std::scoped_lock guard{state.mutex};
+        EnsureDevicePoolLocked(state, device);
+        DeviceInternalPool& pool = state.devices[device];
+        if (!pool.unpack_attempted) {
+            pool.unpack_attempted = true;
+            if (d.create_descriptor_set_layout != nullptr && d.create_pipeline_layout != nullptr &&
+                d.create_compute_pipelines != nullptr && d.create_shader_module != nullptr &&
+                d.create_descriptor_pool != nullptr && d.allocate_descriptor_sets != nullptr) {
+                VkDescriptorSetLayoutBinding bindings[2]{};
+                bindings[0].binding = 0;
+                bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                bindings[0].descriptorCount = 1;
+                bindings[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+                bindings[1].binding = 1;
+                bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                bindings[1].descriptorCount = 1;
+                bindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+                VkDescriptorSetLayoutCreateInfo dlci{};
+                dlci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+                dlci.bindingCount = 2;
+                dlci.pBindings = bindings;
+                if (d.create_descriptor_set_layout(device, &dlci, nullptr, &pool.unpack_layout) ==
+                    VK_SUCCESS) {
+                    VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
+                    VkPipelineLayoutCreateInfo plci{};
+                    plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+                    plci.setLayoutCount = 1;
+                    plci.pSetLayouts = &pool.unpack_layout;
+                    plci.pushConstantRangeCount = 1;
+                    plci.pPushConstantRanges = &pcr;
+                    if (d.create_pipeline_layout(device, &plci, nullptr,
+                                                 &pool.unpack_pipe_layout) == VK_SUCCESS) {
+                        VkShaderModuleCreateInfo smci{};
+                        smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+                        smci.codeSize = sizeof(BineShaderMods::Overlay::kTransparentUnpackCompData);
+                        smci.pCode = BineShaderMods::Overlay::kTransparentUnpackCompData;
+                        VkShaderModule mod = VK_NULL_HANDLE;
+                        if (d.create_shader_module(device, &smci, nullptr, &mod) == VK_SUCCESS) {
+                            VkComputePipelineCreateInfo cpci{};
+                            cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+                            cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+                            cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+                            cpci.stage.module = mod;
+                            cpci.stage.pName = "main";
+                            cpci.layout = pool.unpack_pipe_layout;
+                            d.create_compute_pipelines(device, VK_NULL_HANDLE, 1, &cpci, nullptr,
+                                                       &pool.unpack_pipeline);
+                            if (d.destroy_shader_module != nullptr) {
+                                d.destroy_shader_module(device, mod, nullptr);
+                            }
+                        }
+                    }
+                    VkDescriptorPoolSize sizes[2]{
+                        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kInternalSlots},
+                        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kInternalSlots},
+                    };
+                    VkDescriptorPoolCreateInfo dpci{};
+                    dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+                    dpci.maxSets = kInternalSlots;
+                    dpci.poolSizeCount = 2;
+                    dpci.pPoolSizes = sizes;
+                    if (d.create_descriptor_pool(device, &dpci, nullptr, &pool.unpack_pool) ==
+                        VK_SUCCESS) {
+                        std::vector<VkDescriptorSetLayout> layouts(kInternalSlots,
+                                                                   pool.unpack_layout);
+                        VkDescriptorSetAllocateInfo dsai{};
+                        dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+                        dsai.descriptorPool = pool.unpack_pool;
+                        dsai.descriptorSetCount = kInternalSlots;
+                        dsai.pSetLayouts = layouts.data();
+                        d.allocate_descriptor_sets(device, &dsai, pool.unpack_sets);
+                    }
+                }
+            }
+        }
+        pipe = pool.unpack_pipeline;
+        pipe_layout = pool.unpack_pipe_layout;
+        set = pool.unpack_sets[pool.slot_cursor % kInternalSlots];
+    }
+    if (pipe == VK_NULL_HANDLE || pipe_layout == VK_NULL_HANDLE || set == VK_NULL_HANDLE) {
+        return false;
+    }
+
+    const VkDescriptorBufferInfo buf_info{buf, 0, buf_sz};
+    const VkDescriptorImageInfo img_info{VK_NULL_HANDLE, out_img.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet writes[2]{};
+    writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[0].dstSet = set;
+    writes[0].dstBinding = 0;
+    writes[0].descriptorCount = 1;
+    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[0].pBufferInfo = &buf_info;
+    writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[1].dstSet = set;
+    writes[1].dstBinding = 1;
+    writes[1].descriptorCount = 1;
+    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    writes[1].pImageInfo = &img_info;
+    d.update_descriptor_sets(device, 2, writes, 0, nullptr);
+
+    VkBufferMemoryBarrier buf_pre{};
+    buf_pre.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    buf_pre.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    buf_pre.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    buf_pre.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    buf_pre.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    buf_pre.buffer = buf;
+    buf_pre.offset = 0;
+    buf_pre.size = buf_sz;
+
+    VkImageMemoryBarrier img_pre{};
+    img_pre.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    img_pre.srcAccessMask = 0;
+    img_pre.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    img_pre.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    img_pre.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    img_pre.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    img_pre.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    img_pre.image = out_img.image;
+    img_pre.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+    d.cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &buf_pre, 1,
+                           &img_pre);
+
+    const uint32_t pc[4] = {render_w, render_h, stride_px, 0};
+    d.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    d.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout, 0, 1, &set, 0,
+                               nullptr);
+    d.cmd_push_constants(cmd, pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+    d.cmd_dispatch(cmd, (render_w + 7) / 8, (render_h + 7) / 8, 1);
+
+    VkImageMemoryBarrier img_post{};
+    img_post.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    img_post.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    img_post.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    img_post.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    img_post.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    img_post.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    img_post.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    img_post.image = out_img.image;
+    img_post.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+    VkBufferMemoryBarrier buf_to_clear{};
+    buf_to_clear.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    buf_to_clear.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    buf_to_clear.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    buf_to_clear.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    buf_to_clear.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    buf_to_clear.buffer = buf;
+    buf_to_clear.offset = 0;
+    buf_to_clear.size = buf_sz;
+
+    d.cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           0, 0, nullptr, 1, &buf_to_clear, 1, &img_post);
+
+    d.cmd_fill_buffer(cmd, buf, 0, buf_sz, 0);
+
+    VkBufferMemoryBarrier buf_cleared{};
+    buf_cleared.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    buf_cleared.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    buf_cleared.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    buf_cleared.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    buf_cleared.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    buf_cleared.buffer = buf;
+    buf_cleared.offset = 0;
+    buf_cleared.size = buf_sz;
+
+    d.cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 1, &buf_cleared,
+                           0, nullptr);
+    return true;
+}
+
 void DestroyDevicePoolResources(DeviceInternalPool& pool) {
     const DeviceCleanupFns& fns = pool.fns;
+    const DeviceData& d = Device(fns.device);
+    if (pool.unpack_pipeline != VK_NULL_HANDLE && fns.destroy_pipeline != nullptr) {
+        fns.destroy_pipeline(fns.device, pool.unpack_pipeline, nullptr);
+    }
+    if (pool.unpack_pipe_layout != VK_NULL_HANDLE && d.destroy_pipeline_layout != nullptr) {
+        d.destroy_pipeline_layout(fns.device, pool.unpack_pipe_layout, nullptr);
+    }
+    if (pool.unpack_layout != VK_NULL_HANDLE && d.destroy_descriptor_set_layout != nullptr) {
+        d.destroy_descriptor_set_layout(fns.device, pool.unpack_layout, nullptr);
+    }
+    if (pool.unpack_pool != VK_NULL_HANDLE && d.destroy_descriptor_pool != nullptr) {
+        d.destroy_descriptor_pool(fns.device, pool.unpack_pool, nullptr);
+    }
     for (InternalPair& pair : pool.slots) {
         DestroyInternalImage(fns, &pair.color);
         DestroyInternalImage(fns, &pair.depth);
+        DestroyInternalImage(fns, &pair.motion);
+        DestroyInternalImage(fns, &pair.transparency);
         DestroyInternalImage(fns, &pair.display_staging);
     }
     for (RetiredImage& entry : pool.retired) {

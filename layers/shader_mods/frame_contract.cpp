@@ -417,6 +417,17 @@ void MapChannels(const FrameInterceptInput& input, const char* role, BuiltContra
             SetSlot(&contract, BINE_FRAME_CHANNEL_DEPTH, input.scene_depth, BINE_CHANNEL_EXACT,
                     BINE_FRAME_SLOT_READ);
         }
+        if (!bine_frame_contract_has_channel(&contract, BINE_FRAME_CHANNEL_MOTION_VECTORS) &&
+            input.has_scene_motion) {
+            SetSlot(&contract, BINE_FRAME_CHANNEL_MOTION_VECTORS, input.scene_motion,
+                    BINE_CHANNEL_EXACT, BINE_FRAME_SLOT_READ);
+        }
+        if (!bine_frame_contract_has_channel(&contract,
+                                             BINE_FRAME_CHANNEL_TRANSPARENCY_COMPOSE_MASK) &&
+            input.has_scene_transparency_compose) {
+            SetSlot(&contract, BINE_FRAME_CHANNEL_TRANSPARENCY_COMPOSE_MASK,
+                    input.scene_transparency_compose, BINE_CHANNEL_EXACT, BINE_FRAME_SLOT_READ);
+        }
         if (!bine_frame_contract_has_channel(&contract, BINE_FRAME_CHANNEL_OUTPUT_COLOR) &&
             !input.colors.empty()) {
             SetSlot(&contract, BINE_FRAME_CHANNEL_OUTPUT_COLOR, input.colors[0],

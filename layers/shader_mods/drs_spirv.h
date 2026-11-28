@@ -93,4 +93,16 @@ struct VertexJitterRewriteResult {
 VertexJitterRewriteResult RewritePreRastPositionJitter(const uint32_t* code, size_t size_bytes,
                                                        uint32_t push_offset = 248);
 
+struct FragTransparentMaskRewriteResult {
+    std::vector<uint32_t> words;
+    bool modified = false;
+};
+
+/// Rewrites a Fragment SPIR-V module to record `1` bit per pixel into a `uint32_t` bitmask at
+/// `mask_bda` (using `uint32_t` pixel stride read from `stride_bda`) before every `OpReturn` in
+/// the fragment entry point. Requires `PhysicalStorageBuffer` and `fragmentStoresAndAtomics`.
+FragTransparentMaskRewriteResult RewriteFragTransparentMask(const uint32_t* code,
+                                                            size_t size_bytes, uint64_t mask_bda,
+                                                            uint64_t stride_bda);
+
 } // namespace BineShaderMods::DrsSpirv

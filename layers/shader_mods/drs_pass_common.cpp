@@ -704,6 +704,8 @@ void ResetDeviceFrameStateLocked(DeviceFrameState& ds, VkDevice device, bool pre
     ds.scene_display_w_in_frame = 0;
     ds.scene_display_h_in_frame = 0;
     ds.drs_scaled_images.clear();
+    ds.motion_candidates.clear();
+    ds.saw_transparent_drs_draws = false;
     ds.fullres_images.clear();
     ds.mixed_in_frame = false;
     ds.mixed_kind = kMixedNone;
@@ -849,6 +851,176 @@ void LogPreUiMrtSkipOnce() {
     }
 }
 
+namespace {
+
+enum class FsrMotionMode {
+    kAuto = 0,
+    kOff = 1,
+    kForced = 2,
+};
+
+struct FsrMotionConfig {
+    FsrMotionMode mode = FsrMotionMode::kAuto;
+    VkFormat forced_format = VK_FORMAT_UNDEFINED;
+    uint32_t forced_attachment = UINT32_MAX;
+    std::string raw;
+};
+
+VkFormat ParseVelocityFormatName(const std::string& raw) {
+    std::string s;
+    s.reserve(raw.size());
+    for (unsigned char c : raw) {
+        if (c != ' ' && c != '\t') {
+            s.push_back(static_cast<char>(std::tolower(c)));
+        }
+    }
+    if (s == "rg16f" || s == "r16g16_sfloat" || s == "vk_format_r16g16_sfloat") {
+        return VK_FORMAT_R16G16_SFLOAT;
+    }
+    if (s == "rg32f" || s == "r32g32_sfloat" || s == "vk_format_r32g32_sfloat") {
+        return VK_FORMAT_R32G32_SFLOAT;
+    }
+    if (s == "rg16_snorm" || s == "rg16snorm" || s == "r16g16_snorm" ||
+        s == "vk_format_r16g16_snorm") {
+        return VK_FORMAT_R16G16_SNORM;
+    }
+    return VK_FORMAT_UNDEFINED;
+}
+
+const char* VelocityFormatName(VkFormat fmt) {
+    switch (fmt) {
+    case VK_FORMAT_R16G16_SFLOAT:
+        return "R16G16_SFLOAT";
+    case VK_FORMAT_R32G32_SFLOAT:
+        return "R32G32_SFLOAT";
+    case VK_FORMAT_R16G16_SNORM:
+        return "R16G16_SNORM";
+    default:
+        return "UNKNOWN";
+    }
+}
+
+const FsrMotionConfig& GetFsrMotionConfig() {
+    static const FsrMotionConfig cfg = [] {
+        FsrMotionConfig out;
+        const char* val = ImplicitProfile::Lookup("BINE_FSR_MOTION_TARGET", "fsr_motion_target");
+        if (val == nullptr || val[0] == '\0') {
+            out.raw = "auto";
+            return out;
+        }
+        out.raw = val;
+        std::string lower;
+        for (unsigned char c : out.raw) {
+            if (c != ' ' && c != '\t') {
+                lower.push_back(static_cast<char>(std::tolower(c)));
+            }
+        }
+        if (lower == "auto") {
+            out.mode = FsrMotionMode::kAuto;
+        } else if (lower == "off" || lower == "none" || lower == "0") {
+            out.mode = FsrMotionMode::kOff;
+        } else {
+            const size_t at = lower.find('@');
+            if (at != std::string::npos) {
+                out.mode = FsrMotionMode::kForced;
+                out.forced_format = ParseVelocityFormatName(lower.substr(0, at));
+                const std::string idx_str = lower.substr(at + 1);
+                if (!idx_str.empty()) {
+                    char* end = nullptr;
+                    const unsigned long idx = std::strtoul(idx_str.c_str(), &end, 10);
+                    if (end != idx_str.c_str() && *end == '\0') {
+                        out.forced_attachment = static_cast<uint32_t>(idx);
+                    }
+                }
+            }
+        }
+        return out;
+    }();
+    return cfg;
+}
+
+Frames::FrameImage SelectMotionTarget(const std::vector<MotionCandidate>& candidates,
+                                      uint32_t display_w, uint32_t display_h,
+                                      DeviceFrameState& ds, uint64_t frame) {
+    const FsrMotionConfig& cfg = GetFsrMotionConfig();
+    Frames::FrameImage chosen;
+    const char* selected_desc = "none";
+    const char* reason = "no_candidates";
+    if (cfg.mode == FsrMotionMode::kOff) {
+        reason = "disabled";
+    } else if (cfg.mode == FsrMotionMode::kForced) {
+        if (cfg.forced_format == VK_FORMAT_UNDEFINED || cfg.forced_attachment == UINT32_MAX) {
+            reason = "invalid_spec";
+        } else {
+            for (const MotionCandidate& mc : candidates) {
+                if (mc.attachment_index == cfg.forced_attachment &&
+                    mc.image.format == cfg.forced_format && mc.draws > 0 &&
+                    mc.image.width == display_w && mc.image.height == display_h) {
+                    chosen = mc.image;
+                    selected_desc = VelocityFormatName(mc.image.format);
+                    reason = "forced";
+                    break;
+                }
+            }
+            if (chosen.image == VK_NULL_HANDLE) {
+                reason = "forced_not_found";
+            }
+        }
+    } else {
+        std::vector<const MotionCandidate*> valid;
+        for (const MotionCandidate& mc : candidates) {
+            if (mc.has_depth && mc.is_mrt && mc.draws > 0 && mc.image.width == display_w &&
+                mc.image.height == display_h) {
+                bool dup = false;
+                for (const MotionCandidate* v : valid) {
+                    if (v->image.image == mc.image.image &&
+                        v->attachment_index == mc.attachment_index) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    valid.push_back(&mc);
+                }
+            }
+        }
+        if (valid.size() == 1) {
+            chosen = valid[0]->image;
+            selected_desc = VelocityFormatName(chosen.format);
+            reason = "auto_mrt";
+        } else if (valid.size() > 1) {
+            reason = "ambiguous";
+        } else if (!candidates.empty()) {
+            reason = "unvalidated_non_mrt";
+        }
+    }
+
+    if (DiagnosticsInterval() > 0 || !candidates.empty() || cfg.mode == FsrMotionMode::kForced) {
+        std::string summary = "mode=" + cfg.raw + " selected=" + selected_desc +
+                              " reason=" + reason + " candidates=[";
+        for (size_t i = 0; i < candidates.size(); ++i) {
+            const MotionCandidate& mc = candidates[i];
+            if (i > 0) {
+                summary += ",";
+            }
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), "%s@%u(p=%u,d=%u,z=%d,mrt=%d)",
+                          VelocityFormatName(mc.image.format), mc.attachment_index,
+                          mc.pass_index, mc.draws, mc.has_depth ? 1 : 0, mc.is_mrt ? 1 : 0);
+            summary += buf;
+        }
+        summary += "]";
+        if (ds.motion_census_logged != summary) {
+            ds.motion_census_logged = summary;
+            Log("bine-shader-mods: drs_viewport: fsr_motion_census frame=%llu %s\n",
+                static_cast<unsigned long long>(frame), summary.c_str());
+        }
+    }
+    return chosen;
+}
+
+} // namespace
+
 /// One-time diagnostic for an untracked sampling pass (see BeforeDraw/BeforeDispatch).
 /// Leaving 2D samples unscaled avoids corrupting LUTs, color ramps, and material textures.
 void LogAllBindingsFallbackOnce(VkCommandBuffer cmd, size_t sampled_count, size_t drs_images_count,
@@ -885,8 +1057,10 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
                                        const Frames::FrameImage* split_color) {
     Frames::FrameImage color_src;
     Frames::FrameImage depth_src;
+    Frames::FrameImage motion_src;
     VkImageLayout color_old_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     VkImageLayout depth_old_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkImageLayout motion_old_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     uint32_t render_w = 0;
     uint32_t render_h = 0;
     uint32_t display_w = 0;
@@ -901,6 +1075,7 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
     bool can_run_plugin = false;
     bool use_staging_blit = false;
     bool can_blit_depth = false;
+    bool has_transparent_draws = false;
     VkDevice device = VK_NULL_HANDLE;
     uint64_t eff_frame = 0;
     {
@@ -1032,6 +1207,18 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
         } else if (depth_src.layout != VK_IMAGE_LAYOUT_UNDEFINED) {
             depth_old_layout = depth_src.layout;
         }
+        std::vector<MotionCandidate> all_motion = ds.motion_candidates;
+        all_motion.insert(all_motion.end(), cs.motion_candidates.begin(),
+                          cs.motion_candidates.end());
+        motion_src = SelectMotionTarget(all_motion, display_w, display_h, ds, eff_frame);
+        if (motion_src.image != VK_NULL_HANDLE) {
+            if (const auto it = state.image_layouts.find(motion_src.image);
+                it != state.image_layouts.end() && it->second != VK_IMAGE_LAYOUT_UNDEFINED) {
+                motion_old_layout = it->second;
+            } else if (motion_src.layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+                motion_old_layout = motion_src.layout;
+            }
+        }
         scene_uniforms =
             !cs.last_scene_uniforms.empty() ? cs.last_scene_uniforms : ds.last_scene_uniforms;
         if (scene_uniforms.empty() && !ds.prev_heap_scene_uniforms.empty()) {
@@ -1040,6 +1227,7 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
         shared_heap_camera = ds.shared_heap_camera;
         drs_passes = std::max(cs.drs_passes, ds.drs_passes_in_frame);
         had_hdr = cs.had_hdr || ds.had_hdr_in_frame;
+        has_transparent_draws = cs.saw_transparent_drs_draws || ds.saw_transparent_drs_draws;
     }
 
     const uint32_t copy_color_w =
@@ -1066,17 +1254,24 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
         use_blit_input ? VK_FORMAT_R16G16B16A16_SFLOAT : color_src.format;
     const bool need_display_staging = use_staging_blit && can_run_plugin && d.cmd_blit_image != nullptr;
 
+    const bool has_motion_src =
+        can_run_plugin && motion_src.image != VK_NULL_HANDLE && motion_src.view != VK_NULL_HANDLE;
+    const bool has_transparent_mask =
+        can_run_plugin && has_transparent_draws &&
+        DrsHeap::TransparentMaskBuffer(device) != VK_NULL_HANDLE;
     InternalPair cropped;
     if (!AcquireCroppedPair(device, render_w, render_h, display_w, display_h, internal_color_fmt,
-                            depth_src.format, need_display_staging, &cropped)) {
+                            depth_src.format, need_display_staging, &cropped,
+                            has_motion_src ? motion_src.format : VK_FORMAT_UNDEFINED,
+                            has_transparent_mask)) {
         return;
     }
 
     const VkImageAspectFlags depth_barrier_aspect = AspectMaskForBarrier(depth_src.format);
 
-    // 1. Transition source colour/depth to TRANSFER_SRC and internal cropped targets to TRANSFER_DST.
-    VkImageMemoryBarrier pre_barriers[4]{};
-    for (int i = 0; i < 4; ++i) {
+    // 1. Transition source colour/depth(/motion) to TRANSFER_SRC and internal cropped targets to TRANSFER_DST.
+    VkImageMemoryBarrier pre_barriers[6]{};
+    for (int i = 0; i < 6; ++i) {
         pre_barriers[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
         pre_barriers[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         pre_barriers[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -1109,8 +1304,26 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
     pre_barriers[3].image = cropped.depth.image;
     pre_barriers[3].subresourceRange = {depth_barrier_aspect, 0, 1, 0, 1};
 
+    uint32_t pre_count = 4;
+    if (has_motion_src) {
+        pre_barriers[4].srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
+        pre_barriers[4].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        pre_barriers[4].oldLayout = motion_old_layout;
+        pre_barriers[4].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        pre_barriers[4].image = motion_src.image;
+        pre_barriers[4].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+        pre_barriers[5].srcAccessMask = 0;
+        pre_barriers[5].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        pre_barriers[5].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        pre_barriers[5].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        pre_barriers[5].image = cropped.motion.image;
+        pre_barriers[5].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        pre_count = 6;
+    }
+
     d.cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                           0, 0, nullptr, 0, nullptr, 4, pre_barriers);
+                           0, 0, nullptr, 0, nullptr, pre_count, pre_barriers);
 
     // 2. Copy/blit the (0, 0, render_w, render_h) DRS subregion into the render-sized inputs.
     if (use_blit_input) {
@@ -1148,9 +1361,21 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
     d.cmd_copy_image(cmd, depth_src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                      cropped.depth.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &depth_copy);
 
-    // 3. Transition cropped colour/depth to SHADER_READ_ONLY_OPTIMAL and restore source layouts.
-    VkImageMemoryBarrier post_barriers[4]{};
-    for (int i = 0; i < 4; ++i) {
+    if (has_motion_src) {
+        VkImageCopy motion_copy{};
+        motion_copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        motion_copy.srcOffset = {0, 0, 0};
+        motion_copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        motion_copy.dstOffset = {0, 0, 0};
+        motion_copy.extent = {render_w, render_h, 1};
+        d.cmd_copy_image(cmd, motion_src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                         cropped.motion.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                         &motion_copy);
+    }
+
+    // 3. Transition cropped colour/depth(/motion) to SHADER_READ_ONLY_OPTIMAL and restore source layouts.
+    VkImageMemoryBarrier post_barriers[6]{};
+    for (int i = 0; i < 6; ++i) {
         post_barriers[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
         post_barriers[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         post_barriers[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -1183,8 +1408,26 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
     post_barriers[3].image = depth_src.image;
     post_barriers[3].subresourceRange = {depth_barrier_aspect, 0, 1, 0, 1};
 
+    uint32_t post_count = 4;
+    if (has_motion_src) {
+        post_barriers[4].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        post_barriers[4].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        post_barriers[4].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        post_barriers[4].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        post_barriers[4].image = cropped.motion.image;
+        post_barriers[4].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+        post_barriers[5].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        post_barriers[5].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        post_barriers[5].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        post_barriers[5].newLayout = motion_old_layout;
+        post_barriers[5].image = motion_src.image;
+        post_barriers[5].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        post_count = 6;
+    }
+
     d.cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                           0, 0, nullptr, 0, nullptr, 4, post_barriers);
+                           0, 0, nullptr, 0, nullptr, post_count, post_barriers);
 
     // 4. Build the synthesized upscaler intercept input and invoke the plugin when views/format are
     //    plugin-eligible.
@@ -1254,6 +1497,30 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
 
         input.sampled.push_back(cropped_color_slot);
         input.sampled.push_back(cropped_depth_slot);
+        if (has_motion_src) {
+            Frames::FrameImage cropped_motion_slot;
+            cropped_motion_slot.image = cropped.motion.image;
+            cropped_motion_slot.view = cropped.motion.view;
+            cropped_motion_slot.format = cropped.motion.format;
+            cropped_motion_slot.width = render_w;
+            cropped_motion_slot.height = render_h;
+            cropped_motion_slot.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            input.has_scene_motion = true;
+            input.scene_motion = cropped_motion_slot;
+        }
+        if (has_transparent_mask &&
+            UnpackTransparentMask(device, cmd, render_w, render_h, render_w,
+                                  cropped.transparency)) {
+            Frames::FrameImage cropped_trans_slot;
+            cropped_trans_slot.image = cropped.transparency.image;
+            cropped_trans_slot.view = cropped.transparency.view;
+            cropped_trans_slot.format = cropped.transparency.format;
+            cropped_trans_slot.width = render_w;
+            cropped_trans_slot.height = render_h;
+            cropped_trans_slot.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            input.has_scene_transparency_compose = true;
+            input.scene_transparency_compose = cropped_trans_slot;
+        }
         input.storage.push_back(output_color_slot);
         input.uniforms = !scene_uniforms.empty() ? scene_uniforms : bound_uniforms;
         if (shared_heap_camera.valid) {
@@ -1696,6 +1963,9 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                 cs.last_drs_color = Frames::FrameImage{};
                 cs.last_drs_any_color = Frames::FrameImage{};
                 cs.last_drs_depth = Frames::FrameImage{};
+                cs.current_pass_motion_candidates.clear();
+                cs.motion_candidates.clear();
+                cs.saw_transparent_drs_draws = false;
                 cs.last_scene_uniforms.clear();
                 cs.pending_heap_ubos.clear();
                 cs.pending_heap_ubos_draws = 0;
@@ -1827,6 +2097,9 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
         cs.pass_display_h = pass_display_h;
         cs.pass_render_w = pass_render_w;
         cs.pass_render_h = pass_render_h;
+        if (pass_render_w != 0) {
+            DrsHeap::SetTransparentMaskStride(device, pass_render_w);
+        }
         // Only a scene-sized pass can consume the DRS scene through an untracked binding: an
         // atlas / portrait / reflection pass (e.g. 2048x2048) renders its own content.
         cs.pass_scene_sized =
@@ -2050,6 +2323,22 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                     IsImageEligibleForDrsLocked(state, col.image, false)) {
                     cs.drs_scaled_images.insert(col.image);
                     ds.drs_scaled_images.insert(col.image);
+                }
+            }
+            for (uint32_t att_i = 0; att_i < inputs.color_targets.size(); ++att_i) {
+                const Frames::FrameImage& col = inputs.color_targets[att_i];
+                if (col.image != VK_NULL_HANDLE && col.view != VK_NULL_HANDLE &&
+                    col.width == target_w && col.height == target_h &&
+                    (col.format == VK_FORMAT_R16G16_SFLOAT ||
+                     col.format == VK_FORMAT_R32G32_SFLOAT ||
+                     col.format == VK_FORMAT_R16G16_SNORM)) {
+                    MotionCandidate mc;
+                    mc.image = col;
+                    mc.attachment_index = att_i;
+                    mc.pass_index = ds.diag_pass_total;
+                    mc.has_depth = inputs.has_depth;
+                    mc.is_mrt = inputs.color_targets.size() >= 2;
+                    cs.current_pass_motion_candidates.push_back(mc);
                 }
             }
             // An MRT G-buffer is compressed by the viewport like any scene pass, but only a
@@ -2397,6 +2686,16 @@ void EndPassCommonLocked(VkCommandBuffer cmd, CommandState& cs) {
             cs.pending_heap_ubos_mrt = cs.current_pass_is_mrt;
         }
     }
+    if (cs.in_drs_pass && !cs.current_pass_motion_candidates.empty()) {
+        const uint32_t pass_draws = std::max(cs.pass_diag.draws, cs.current_pass_draws);
+        if (pass_draws > 0) {
+            for (MotionCandidate& mc : cs.current_pass_motion_candidates) {
+                mc.draws = pass_draws;
+                cs.motion_candidates.push_back(mc);
+            }
+        }
+    }
+    cs.current_pass_motion_candidates.clear();
     cs.in_pass = false;
     cs.in_drs_pass = false;
     cs.pass_is_3d_scene = false;

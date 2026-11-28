@@ -271,6 +271,10 @@ struct FrameInterceptInput {
     FrameImage scene_color;
     bool has_scene_depth = false;
     FrameImage scene_depth;
+    bool has_scene_motion = false;
+    FrameImage scene_motion;
+    bool has_scene_transparency_compose = false;
+    FrameImage scene_transparency_compose;
     /// The buffer the frame was recorded into. For a deferred graphics pass `command_buffer`
     /// points at the plugin's secondary buffer, but frame-level bookkeeping must stay keyed by
     /// this owner.

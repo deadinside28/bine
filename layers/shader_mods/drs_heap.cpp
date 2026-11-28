@@ -62,6 +62,11 @@ struct DeviceHeapState {
     TableBuffer* mapped = nullptr;
     uint64_t table_address = 0;
     uint64_t post_table_address = 0;
+    VkBuffer transparent_mask_buffer = VK_NULL_HANDLE;
+    VkDeviceMemory transparent_mask_memory = VK_NULL_HANDLE;
+    uint64_t transparent_mask_address = 0;
+    VkDeviceSize transparent_mask_size = 0;
+    bool transparent_mask_attempted = false;
     uint32_t sampled_image_words = 0;
     uint32_t storage_image_words = 0;
     uint32_t input_attachment_words = 0;
@@ -501,6 +506,14 @@ void ForgetDevice(VkDevice device) {
     if (state->table_memory != VK_NULL_HANDLE && state->free_memory != nullptr) {
         state->free_memory(device, state->table_memory, nullptr);
         state->table_memory = VK_NULL_HANDLE;
+    }
+    if (state->transparent_mask_buffer != VK_NULL_HANDLE && state->destroy_buffer != nullptr) {
+        state->destroy_buffer(device, state->transparent_mask_buffer, nullptr);
+        state->transparent_mask_buffer = VK_NULL_HANDLE;
+    }
+    if (state->transparent_mask_memory != VK_NULL_HANDLE && state->free_memory != nullptr) {
+        state->free_memory(device, state->transparent_mask_memory, nullptr);
+        state->transparent_mask_memory = VK_NULL_HANDLE;
     }
 }
 
@@ -1753,6 +1766,141 @@ bool ReadMappedBufferBytes(VkDevice device, VkBuffer buffer, VkDeviceSize offset
     out->resize(static_cast<size_t>(avail));
     std::memcpy(out->data(), mit->second.pointer + map_rel, static_cast<size_t>(avail));
     return true;
+}
+
+namespace {
+
+constexpr VkDeviceSize kTransparentMaskBytes = 1024ull * 1024ull;
+
+void EnsureTransparentMaskLocked(DeviceHeapState& state, VkDevice device) {
+    if (state.transparent_mask_attempted) {
+        return;
+    }
+    state.transparent_mask_attempted = true;
+    const DeviceData& d = Device(device);
+    if (d.create_buffer == nullptr || d.get_buffer_memory_requirements == nullptr ||
+        d.allocate_memory == nullptr || d.bind_buffer_memory == nullptr ||
+        d.get_buffer_device_address == nullptr) {
+        return;
+    }
+    VkBufferCreateInfo bci{};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = kTransparentMaskBytes;
+    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkBuffer buf = VK_NULL_HANDLE;
+    if (d.create_buffer(device, &bci, nullptr, &buf) != VK_SUCCESS || buf == VK_NULL_HANDLE) {
+        return;
+    }
+    VkMemoryRequirements mr{};
+    d.get_buffer_memory_requirements(device, buf, &mr);
+    uint32_t mem_type = FindMemoryType(d.next_gipa, d.instance, d.physical, mr.memoryTypeBits,
+                                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mem_type == UINT32_MAX) {
+        mem_type = FindMemoryType(d.next_gipa, d.instance, d.physical, mr.memoryTypeBits,
+                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    }
+    if (mem_type == UINT32_MAX) {
+        if (state.destroy_buffer != nullptr) {
+            state.destroy_buffer(device, buf, nullptr);
+        }
+        return;
+    }
+    VkMemoryAllocateFlagsInfo mafi{};
+    mafi.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+    mafi.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    VkMemoryAllocateInfo mai{};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.pNext = &mafi;
+    mai.allocationSize = mr.size;
+    mai.memoryTypeIndex = mem_type;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    if (d.allocate_memory(device, &mai, nullptr, &mem) != VK_SUCCESS ||
+        d.bind_buffer_memory(device, buf, mem, 0) != VK_SUCCESS) {
+        if (state.destroy_buffer != nullptr) {
+            state.destroy_buffer(device, buf, nullptr);
+        }
+        if (mem != VK_NULL_HANDLE && state.free_memory != nullptr) {
+            state.free_memory(device, mem, nullptr);
+        }
+        return;
+    }
+    VkBufferDeviceAddressInfo bdai{};
+    bdai.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+    bdai.buffer = buf;
+    const uint64_t addr = d.get_buffer_device_address(device, &bdai);
+    if (addr == 0) {
+        if (state.destroy_buffer != nullptr) {
+            state.destroy_buffer(device, buf, nullptr);
+        }
+        if (state.free_memory != nullptr) {
+            state.free_memory(device, mem, nullptr);
+        }
+        return;
+    }
+    state.transparent_mask_buffer = buf;
+    state.transparent_mask_memory = mem;
+    state.transparent_mask_address = addr;
+    state.transparent_mask_size = kTransparentMaskBytes;
+}
+
+} // namespace
+
+uint64_t TransparentMaskAddress(VkDevice device) {
+    GlobalHeapState& gs = State();
+    if (!HeapMode(device)) {
+        return 0;
+    }
+    std::shared_lock guard{gs.mutex};
+    const auto it = gs.devices.find(device);
+    if (it == gs.devices.end()) {
+        return 0;
+    }
+    std::scoped_lock dev_guard{it->second->mutex};
+    EnsureTransparentMaskLocked(*it->second, device);
+    return it->second->transparent_mask_address;
+}
+
+VkBuffer TransparentMaskBuffer(VkDevice device) {
+    GlobalHeapState& gs = State();
+    if (!HeapMode(device)) {
+        return VK_NULL_HANDLE;
+    }
+    std::shared_lock guard{gs.mutex};
+    const auto it = gs.devices.find(device);
+    if (it == gs.devices.end()) {
+        return VK_NULL_HANDLE;
+    }
+    std::scoped_lock dev_guard{it->second->mutex};
+    return it->second->transparent_mask_buffer;
+}
+
+VkDeviceSize TransparentMaskSize(VkDevice device) {
+    GlobalHeapState& gs = State();
+    if (!HeapMode(device)) {
+        return 0;
+    }
+    std::shared_lock guard{gs.mutex};
+    const auto it = gs.devices.find(device);
+    if (it == gs.devices.end()) {
+        return 0;
+    }
+    std::scoped_lock dev_guard{it->second->mutex};
+    return it->second->transparent_mask_size;
+}
+
+void SetTransparentMaskStride(VkDevice device, uint32_t stride_px) {
+    GlobalHeapState& gs = State();
+    if (!HeapMode(device)) {
+        return;
+    }
+    std::shared_lock guard{gs.mutex};
+    const auto it = gs.devices.find(device);
+    if (it == gs.devices.end() || it->second->mapped == nullptr) {
+        return;
+    }
+    it->second->mapped[0].header.pad0 = stride_px;
 }
 
 } // namespace BineShaderMods::DrsHeap

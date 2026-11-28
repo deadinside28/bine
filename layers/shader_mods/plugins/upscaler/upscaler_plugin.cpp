@@ -225,7 +225,8 @@ bool SupportedDepth(VkFormat format) {
 }
 
 bool SupportedMotion(VkFormat format) {
-    return format == VK_FORMAT_R16G16_SFLOAT || format == VK_FORMAT_R32G32_SFLOAT;
+    return format == VK_FORMAT_R16G16_SFLOAT || format == VK_FORMAT_R32G32_SFLOAT ||
+           format == VK_FORMAT_R16G16_SNORM;
 }
 
 bool SupportedReactive(VkFormat format) {
@@ -561,17 +562,18 @@ bool CreateDescriptors(State* state) {
         VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
     };
-    const VkDescriptorType reactive_types[3] = {
+    const VkDescriptorType reactive_types[4] = {
         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
     };
     const VkDescriptorType spatial_types[2] = {
         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
     };
     if (!CreateDescriptorLayout(state, 3, camera_types, &state->camera_layout) ||
-        !CreateDescriptorLayout(state, 3, reactive_types, &state->reactive_layout) ||
+        !CreateDescriptorLayout(state, 4, reactive_types, &state->reactive_layout) ||
         !CreateDescriptorLayout(state, 2, spatial_types, &state->spatial_layout) ||
         !CreateDescriptorPool(state)) {
         return false;
@@ -843,15 +845,19 @@ BineFrameEvalStatus Fallback(State& state, const char* reason) {
 }
 
 bool UpdateReactiveSet(State* state, uint32_t slot, const BineFrameImage& color,
-                       const BineFrameImage& depth, Image* reactive) {
+                       const BineFrameImage& depth, const BineFrameImage* transparency,
+                       Image* reactive) {
     const VkDescriptorImageInfo color_info{state->sampler_nearest, color.view,
                                            VK_IMAGE_LAYOUT_GENERAL};
     const VkDescriptorImageInfo depth_info{state->sampler_nearest, depth.view,
                                            VK_IMAGE_LAYOUT_GENERAL};
     const VkDescriptorImageInfo mask_info{VK_NULL_HANDLE, reactive->view,
                                           VK_IMAGE_LAYOUT_GENERAL};
-    VkWriteDescriptorSet writes[3]{};
-    for (uint32_t i = 0; i < 3; ++i) {
+    const VkDescriptorImageInfo trans_info{
+        state->sampler_nearest, transparency != nullptr ? transparency->view : color.view,
+        VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet writes[4]{};
+    for (uint32_t i = 0; i < 4; ++i) {
         writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[i].dstSet = state->reactive_sets[slot];
         writes[i].dstBinding = i;
@@ -863,7 +869,9 @@ bool UpdateReactiveSet(State* state, uint32_t slot, const BineFrameImage& color,
     writes[1].pImageInfo = &depth_info;
     writes[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     writes[2].pImageInfo = &mask_info;
-    state->update_descriptor_sets(state->device, 3, writes, 0, nullptr);
+    writes[3].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[3].pImageInfo = &trans_info;
+    state->update_descriptor_sets(state->device, 4, writes, 0, nullptr);
     return true;
 }
 
@@ -1157,6 +1165,18 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
                               SupportedReactive(static_cast<VkFormat>(reactive->format)) &&
                               reactive->width == render_width &&
                               reactive->height == render_height;
+    const BineFrameImage* exposure = UsableImage(inputs.exposure);
+    const bool has_exposure = exposure != nullptr;
+    const BineFrameImage* transparency =
+        desc->struct_size >=
+                offsetof(BineUpscalerDispatchDesc, transparency_compose_mask) +
+                    sizeof(BineFrameImage)
+            ? UsableImage(desc->transparency_compose_mask)
+            : nullptr;
+    const bool has_transparency = transparency != nullptr &&
+                                  SupportedReactive(static_cast<VkFormat>(transparency->format)) &&
+                                  transparency->width == render_width &&
+                                  transparency->height == render_height;
     const int variant = OutputVariant(state, output_format);
     const bool partial_region = output_x != 0 || output_y != 0 ||
                                 output_width != output->width ||
@@ -1251,7 +1271,9 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
             writes[2].pImageInfo = &motion_info;
             state.update_descriptor_sets(state.device, 3, writes, 0, nullptr);
         }
-        if (!has_reactive && !UpdateReactiveSet(&state, slot, *color, *depth, &frame.reactive)) {
+        if (!has_reactive &&
+            !UpdateReactiveSet(&state, slot, *color, *depth,
+                               has_transparency ? transparency : nullptr, &frame.reactive)) {
             return Fallback(state, "reactive descriptor update failed");
         }
     }
@@ -1285,6 +1307,14 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
         if (has_reactive) {
             add_restore(reactive->image, AspectOf(static_cast<VkFormat>(reactive->format)),
                         static_cast<VkImageLayout>(reactive->layout_after));
+        }
+        if (has_exposure) {
+            add_restore(exposure->image, AspectOf(static_cast<VkFormat>(exposure->format)),
+                        static_cast<VkImageLayout>(exposure->layout_after));
+        }
+        if (has_transparency) {
+            add_restore(transparency->image, AspectOf(static_cast<VkFormat>(transparency->format)),
+                        static_cast<VkImageLayout>(transparency->layout_after));
         }
         Barrier(&state, cmd, restore, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_WRITE_BIT,
@@ -1324,6 +1354,21 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
         add(reactive->image, AspectOf(static_cast<VkFormat>(reactive->format)),
             reactive_before, VK_IMAGE_LAYOUT_GENERAL,
             reactive_before == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_SHADER_READ_BIT,
+            VK_ACCESS_SHADER_READ_BIT);
+    }
+    if (has_exposure && static_cast<VkImageLayout>(exposure->layout_before) != VK_IMAGE_LAYOUT_GENERAL) {
+        const VkImageLayout exposure_before = static_cast<VkImageLayout>(exposure->layout_before);
+        add(exposure->image, AspectOf(static_cast<VkFormat>(exposure->format)),
+            exposure_before, VK_IMAGE_LAYOUT_GENERAL,
+            exposure_before == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_SHADER_READ_BIT,
+            VK_ACCESS_SHADER_READ_BIT);
+    }
+    if (has_transparency &&
+        static_cast<VkImageLayout>(transparency->layout_before) != VK_IMAGE_LAYOUT_GENERAL) {
+        const VkImageLayout trans_before = static_cast<VkImageLayout>(transparency->layout_before);
+        add(transparency->image, AspectOf(static_cast<VkFormat>(transparency->format)),
+            trans_before, VK_IMAGE_LAYOUT_GENERAL,
+            trans_before == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_SHADER_READ_BIT,
             VK_ACCESS_SHADER_READ_BIT);
     }
     for (Image* internal : {&frame.motion, &frame.reactive}) {
@@ -1375,7 +1420,7 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
             reactive_push.p1[2] =
                 ((inputs.flags & BINE_FRAME_DISPATCH_SKINNING_HINT) != 0u ? 1.0f : 0.0f) +
                 ((inputs.flags & BINE_FRAME_DISPATCH_CEL_SHADING_HINT) != 0u ? 2.0f : 0.0f);
-            reactive_push.p1[3] = 0.0f;
+            reactive_push.p1[3] = has_transparency ? 1.0f : 0.0f;
             state.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, state.reactive_pipeline);
             state.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                            state.reactive_pipeline_layout, 0, 1,
@@ -1427,6 +1472,12 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
         dispatch.depth = ToBackendImage(*depth, BINE_UPSCALER_IMAGE_READ | BINE_UPSCALER_IMAGE_DEPTH);
         dispatch.motion = ToBackendImage(*motion, BINE_UPSCALER_IMAGE_READ);
         dispatch.reactive = ToBackendImage(*reactive, BINE_UPSCALER_IMAGE_READ);
+        if (has_exposure) {
+            dispatch.exposure = ToBackendImage(*exposure, BINE_UPSCALER_IMAGE_READ);
+        }
+        if (has_transparency) {
+            dispatch.transparency_compose = ToBackendImage(*transparency, BINE_UPSCALER_IMAGE_READ);
+        }
         dispatch.output = ToBackendImage(*output, BINE_UPSCALER_IMAGE_WRITE);
         dispatch.render_width = render_width;
         dispatch.render_height = render_height;
@@ -1477,7 +1528,7 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
                 ? desc->pre_exposure
                 : 1.0f;
         dispatch.sharpness = rcas_strength;
-        dispatch.backend_flags = BINE_UPSCALER_BACKEND_FLAG_AUTO_EXPOSURE;
+        dispatch.backend_flags = has_exposure ? 0u : BINE_UPSCALER_BACKEND_FLAG_AUTO_EXPOSURE;
         if (rcas_strength > 0.0f) {
             dispatch.backend_flags |= BINE_UPSCALER_BACKEND_FLAG_ENABLE_SHARPENING;
         }
@@ -1489,6 +1540,7 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
                             : 1000.0f;
         float cam_fov_v = 0.0f;
         bool depth_infinite = false;
+        bool reversed_z = (inputs.flags & BINE_FRAME_DISPATCH_REVERSED_Z) != 0u;
         if (has_camera) {
             const float* p = inputs.camera_proj;
             const bool is_identity =
@@ -1496,13 +1548,35 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
                 std::fabs(p[10] - 1.0f) < 1e-5f && std::fabs(p[14]) < 1e-5f;
             if (!is_identity && std::isfinite(p[5]) && std::fabs(p[5]) > 1e-4f) {
                 cam_fov_v = std::clamp(2.0f * std::atan(1.0f / std::fabs(p[5])), 0.01f, 3.13f);
-                if ((inputs.flags & BINE_FRAME_DISPATCH_REVERSED_Z) != 0u) {
-                    if (std::fabs(p[10]) < 1e-5f && std::fabs(p[11]) > 0.5f && p[14] > 0.0f) {
+                const bool p_rev_z =
+                    std::fabs(p[10]) < 0.5f && (p[10] * p[11] <= 1e-4f) && p[14] > 0.0f &&
+                    std::fabs(p[11]) > 0.5f;
+                if (p_rev_z) {
+                    reversed_z = true;
+                    dispatch.flags |= BINE_UPSCALER_FLAG_REVERSED_Z;
+                }
+                if (reversed_z) {
+                    const float abs_p10 = std::fabs(p[10]);
+                    if (abs_p10 < 1e-5f && std::fabs(p[11]) > 0.5f && p[14] > 0.0f) {
                         cam_near = p[14];
                         depth_infinite = true;
-                    } else if (p[10] < -1e-5f && p[14] > 0.0f) {
-                        const float n = p[14] / (1.0f + p[10]);
-                        const float f = -p[14] / p[10];
+                    } else if (abs_p10 >= 1e-5f && p[14] > 0.0f) {
+                        const float n = p[14] / (1.0f + abs_p10);
+                        const float f = p[14] / abs_p10;
+                        if (std::isfinite(n) && std::isfinite(f) && n > 0.0f && f > n) {
+                            cam_near = n;
+                            cam_far = f;
+                        }
+                    }
+                } else if (std::fabs(p[10]) >= 1.0f - 1e-4f && p[14] < 0.0f &&
+                           std::fabs(p[11]) > 0.5f) {
+                    const float abs_p10 = std::fabs(p[10]);
+                    const float n = std::fabs(p[14]) / abs_p10;
+                    if (abs_p10 <= 1.0f + 1e-5f && std::isfinite(n) && n > 0.0f) {
+                        cam_near = n;
+                        depth_infinite = true;
+                    } else {
+                        const float f = std::fabs(p[14]) / (abs_p10 - 1.0f);
                         if (std::isfinite(n) && std::isfinite(f) && n > 0.0f && f > n) {
                             cam_near = n;
                             cam_far = f;
