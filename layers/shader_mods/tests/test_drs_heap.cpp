@@ -726,6 +726,57 @@ int main(int argc, char** argv) {
         proj[10] = far_p / (n - far_p);
         proj[11] = -1.0f;
         proj[14] = (n * far_p) / (n - far_p);
+        // Combined VP = P * V at +0x80 (floats + 32).
+        float* vp = floats + 32;
+        for (int c = 0; c < 4; ++c) {
+            for (int r = 0; r < 4; ++r) {
+                float sum = 0.0f;
+                for (int k = 0; k < 4; ++k) {
+                    sum += proj[k * 4 + r] * floats[c * 4 + k];
+                }
+                vp[c * 4 + r] = sum;
+            }
+        }
+        // Inverse VP at +0xc0 (floats + 48).
+        float* inv_vp = floats + 48;
+        {
+            double aug[4][8]{};
+            for (int c = 0; c < 4; ++c) {
+                for (int r = 0; r < 4; ++r) {
+                    aug[r][c] = static_cast<double>(vp[c * 4 + r]);
+                }
+                aug[c][c + 4] = 1.0;
+            }
+            for (int c = 0; c < 4; ++c) {
+                int piv = c;
+                for (int r = c + 1; r < 4; ++r) {
+                    if (std::abs(aug[r][c]) > std::abs(aug[piv][c])) {
+                        piv = r;
+                    }
+                }
+                for (int k = 0; k < 8; ++k) {
+                    std::swap(aug[c][k], aug[piv][k]);
+                }
+                const double inv_d = 1.0 / aug[c][c];
+                for (int k = 0; k < 8; ++k) {
+                    aug[c][k] *= inv_d;
+                }
+                for (int r = 0; r < 4; ++r) {
+                    if (r == c) {
+                        continue;
+                    }
+                    const double f_r = aug[r][c];
+                    for (int k = 0; k < 8; ++k) {
+                        aug[r][k] -= f_r * aug[c][k];
+                    }
+                }
+            }
+            for (int c = 0; c < 4; ++c) {
+                for (int r = 0; r < 4; ++r) {
+                    inv_vp[c * 4 + r] = static_cast<float>(aug[r][c + 4]);
+                }
+            }
+        }
 
         VkBufferDeviceAddressInfo bdai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
         bdai.buffer = cam_ubo_buf;
@@ -740,7 +791,7 @@ int main(int argc, char** argv) {
             const VkDeviceSize ubo_desc_size =
                 pfn_get_desc_size(phys, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
             std::vector<uint8_t> ubo_staging(ubo_desc_size, 0);
-            VkDeviceAddressRangeEXT addr_range{cam_ubo_bda + 128, 128};
+            VkDeviceAddressRangeEXT addr_range{cam_ubo_bda + 128, 256};
             VkResourceDescriptorInfoEXT ubo_res_info{
                 VK_STRUCTURE_TYPE_RESOURCE_DESCRIPTOR_INFO_EXT};
             ubo_res_info.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;

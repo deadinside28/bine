@@ -6,6 +6,7 @@
 #include "drs_viewport_internal.h"
 #include "drs_heap.h"
 #include "drs_profile.h"
+#include "drs_cbv_census.h"
 #include "drs_frame_verdict.h"
 #include "overlay_render.h"
 
@@ -1540,6 +1541,7 @@ void BeforeDraw(VkCommandBuffer cmd) {
     constexpr size_t kMaxPassUniforms = 32;
     bool need_uniforms = false;
     bool need_heap_uniforms = false;
+    bool need_census_ubos = false;
     bool draw_heap_mode = false;
     VkDevice heap_uniform_dev = VK_NULL_HANDLE;
     VkPipeline heap_uniform_pipe = VK_NULL_HANDLE;
@@ -1754,6 +1756,15 @@ void BeforeDraw(VkCommandBuffer cmd) {
                                     cs_after->vp_sc_dirty = true;
                                     cs_after->graphics_bound_outside_pass = true;
                                     dev_for_heap = cs_after->device;
+                                    if (DrsHeap::HeapMode(dev_for_heap) &&
+                                        DrsCbvCensus::IsCapturing(dev_for_heap, eff_frame)) {
+                                        DrsCbvCensus::PassCapture split_cap;
+                                        split_cap.is_compute = false;
+                                        split_cap.width = r_area.extent.width;
+                                        split_cap.height = r_area.extent.height;
+                                        split_cap.flags = DrsCbvCensus::kFlagUiSplit;
+                                        cs_after->census_passes.push_back(std::move(split_cap));
+                                    }
                                     bool skipped_color0 = false;
                                     for (VkImage img : cs_after->current_pass_attachments) {
                                         if (img == VK_NULL_HANDLE) {
@@ -1940,6 +1951,28 @@ void BeforeDraw(VkCommandBuffer cmd) {
             heap_uniform_dev = cs->device;
             heap_uniform_pipe = cs->bound_graphics;
         }
+        if (heap_mode && DrsCbvCensus::IsCapturing(cs->device, cs->recorded_frame)) {
+            if (cs->census_passes.empty()) {
+                DrsCbvCensus::PassCapture cap;
+                cap.width = cs->pass_display_w;
+                cap.height = cs->pass_display_h;
+                cap.flags = (cs->in_drs_pass ? DrsCbvCensus::kFlagDrs : 0u) |
+                            (cs->pass_is_3d_scene ? DrsCbvCensus::kFlagScene : 0u) |
+                            (cs->current_pass_is_mrt ? DrsCbvCensus::kFlagMrt : 0u);
+                cs->census_passes.push_back(std::move(cap));
+            }
+            DrsCbvCensus::PassCapture& cpass = cs->census_passes.back();
+            ++cpass.draws;
+            if (cpass.first_fs_hash == 0) {
+                cpass.first_fs_hash = cs->bound_pipe_fs_hash;
+            }
+            if (cs->bound_graphics != VK_NULL_HANDLE && cs->bound_pipe_has_push_ubos &&
+                cs->census_ubo_refs < DrsCbvCensus::kMaxCensusUboRefs) {
+                need_census_ubos = true;
+                heap_uniform_dev = cs->device;
+                heap_uniform_pipe = cs->bound_graphics;
+            }
+        }
         if (need_sampled) {
             sampled.swap(cs->scratch_sampled);
             dummy_storage.swap(cs->scratch_storage);
@@ -1971,7 +2004,7 @@ void BeforeDraw(VkCommandBuffer cmd) {
         CheckDrsDrawSamplesFullres(cmd);
     }
 
-    if (!need_uniforms && !need_sampled && !need_heap_uniforms) {
+    if (!need_uniforms && !need_sampled && !need_heap_uniforms && !need_census_ubos) {
         if (apply_vp_sc) {
             ApplyActiveViewportScissor(cmd);
         }
@@ -1985,7 +2018,8 @@ void BeforeDraw(VkCommandBuffer cmd) {
                                     need_uniforms ? &bound_uniforms : nullptr, nullptr, nullptr);
     }
     std::vector<PendingHeapUboCandidate> pending_heap_candidates;
-    if (need_heap_uniforms) {
+    std::vector<DrsCbvCensus::UboRefCapture> census_refs;
+    if (need_heap_uniforms || need_census_ubos) {
         std::vector<PushAddressUboBinding> push_ubos;
         std::vector<PushAddressUboBinding> heap_push_ubos;
         {
@@ -2015,17 +2049,31 @@ void BeforeDraw(VkCommandBuffer cmd) {
                 offsets[i] = push_ubos[i].push_offset;
             }
             DrsHeap::ReadPushAddresses(cmd, offsets.data(), n, addrs.data());
-            DrsHeap::ResolveBufferAddresses(heap_uniform_dev, addrs.data(), n, resolved.data());
-            for (size_t i = 0; i < n; ++i) {
-                if (resolved[i].buffer == VK_NULL_HANDLE ||
-                    resolved[i].offset >= resolved[i].buffer_size) {
-                    continue;
+            if (need_census_ubos) {
+                for (size_t i = 0; i < n; ++i) {
+                    if (addrs[i] != 0) {
+                        DrsCbvCensus::UboRefCapture ref;
+                        ref.set = push_ubos[i].set;
+                        ref.binding = push_ubos[i].binding;
+                        ref.is_heap_push = false;
+                        ref.push_addr = addrs[i];
+                        census_refs.push_back(ref);
+                    }
                 }
-                const VkDeviceSize remaining = resolved[i].buffer_size - resolved[i].offset;
-                const VkDeviceSize range = std::min<VkDeviceSize>(remaining, 65536ull);
-                bound_uniforms.push_back(Frames::FrameUniform{
-                    push_ubos[i].set, push_ubos[i].binding, resolved[i].buffer,
-                    resolved[i].offset, range, false});
+            }
+            if (need_heap_uniforms) {
+                DrsHeap::ResolveBufferAddresses(heap_uniform_dev, addrs.data(), n, resolved.data());
+                for (size_t i = 0; i < n; ++i) {
+                    if (resolved[i].buffer == VK_NULL_HANDLE ||
+                        resolved[i].offset >= resolved[i].buffer_size) {
+                        continue;
+                    }
+                    const VkDeviceSize remaining = resolved[i].buffer_size - resolved[i].offset;
+                    const VkDeviceSize range = std::min<VkDeviceSize>(remaining, 65536ull);
+                    bound_uniforms.push_back(Frames::FrameUniform{
+                        push_ubos[i].set, push_ubos[i].binding, resolved[i].buffer,
+                        resolved[i].offset, range, false});
+                }
             }
         }
         if (!heap_push_ubos.empty()) {
@@ -2046,8 +2094,20 @@ void BeforeDraw(VkCommandBuffer cmd) {
                             heap_push_ubos[i].heap_index_stride +
                         heap_push_ubos[i].heap_offset;
                     if (heap_size == 0 || byte_off < heap_size) {
-                        pending_heap_candidates.push_back(PendingHeapUboCandidate{
-                            heap_push_ubos[i].set, heap_push_ubos[i].binding, heap_base, byte_off});
+                        if (need_heap_uniforms) {
+                            pending_heap_candidates.push_back(PendingHeapUboCandidate{
+                                heap_push_ubos[i].set, heap_push_ubos[i].binding, heap_base,
+                                byte_off});
+                        }
+                        if (need_census_ubos) {
+                            DrsCbvCensus::UboRefCapture ref;
+                            ref.set = heap_push_ubos[i].set;
+                            ref.binding = heap_push_ubos[i].binding;
+                            ref.is_heap_push = true;
+                            ref.heap_base = heap_base;
+                            ref.heap_byte_offset = byte_off;
+                            census_refs.push_back(ref);
+                        }
                     }
                 }
             }
@@ -2072,6 +2132,12 @@ void BeforeDraw(VkCommandBuffer cmd) {
         std::unique_lock<std::mutex> cmd_guard;
         CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false);
         if (cs != nullptr) {
+            if (!census_refs.empty() && !cs->census_passes.empty()) {
+                DrsCbvCensus::PassCapture& cpass = cs->census_passes.back();
+                for (const DrsCbvCensus::UboRefCapture& ref : census_refs) {
+                    DrsCbvCensus::AddUniqueUboRef(&cpass, &cs->census_ubo_refs, ref);
+                }
+            }
             if (cs->in_drs_pass && cs->pass_is_3d_scene) {
                 if (!need_heap_uniforms || !bound_uniforms.empty() ||
                     !pending_heap_candidates.empty()) {
@@ -2371,6 +2437,57 @@ bool AdjustDispatch(VkCommandBuffer cmd, uint32_t* group_x, uint32_t* group_y,
             cs.recorded_frame = ds.current_frame;
         }
         const uint64_t cur_frame = cs.recorded_frame;
+        if (ds.presented_frames == 0) {
+            DrsCbvCensus::PollTrigger(device, cur_frame);
+        }
+        if (heap_mode && DrsCbvCensus::IsCapturing(device, cur_frame)) {
+            DrsCbvCensus::PassCapture cap;
+            cap.is_compute = true;
+            cap.width = *group_x;
+            cap.height = *group_y;
+            cap.depth_z = 1;
+            cap.draws = 1;
+            if (cs.bound_compute != VK_NULL_HANDLE) {
+                const auto cit = state.compute_pipelines.find(cs.bound_compute);
+                if (cit != state.compute_pipelines.end() &&
+                    !cit->second.push_address_ubos.empty()) {
+                    for (const PushAddressUboBinding& u : cit->second.push_address_ubos) {
+                        if (u.kind == PushAddressMappingKind::kPushAddress) {
+                            uint64_t addr = 0;
+                            DrsHeap::ReadPushAddresses(cmd, &u.push_offset, 1, &addr);
+                            if (addr != 0) {
+                                DrsCbvCensus::UboRefCapture ref;
+                                ref.set = u.set;
+                                ref.binding = u.binding;
+                                ref.is_heap_push = false;
+                                ref.push_addr = addr;
+                                DrsCbvCensus::AddUniqueUboRef(&cap, &cs.census_ubo_refs, ref);
+                            }
+                        } else if (u.kind == PushAddressMappingKind::kHeapPushIndex) {
+                            uint64_t heap_base = 0, heap_size = 0;
+                            uint32_t idx = 0;
+                            DrsHeap::ReadHeapPushOffsets(cmd, &u.push_offset, 1, &heap_base,
+                                                         &heap_size, &idx);
+                            if (heap_base != 0) {
+                                const uint64_t byte_off =
+                                    static_cast<uint64_t>(idx) * u.heap_index_stride +
+                                    u.heap_offset;
+                                if (heap_size == 0 || byte_off < heap_size) {
+                                    DrsCbvCensus::UboRefCapture ref;
+                                    ref.set = u.set;
+                                    ref.binding = u.binding;
+                                    ref.is_heap_push = true;
+                                    ref.heap_base = heap_base;
+                                    ref.heap_byte_offset = byte_off;
+                                    DrsCbvCensus::AddUniqueUboRef(&cap, &cs.census_ubo_refs, ref);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            cs.census_passes.push_back(std::move(cap));
+        }
         ds.had_pass_or_dispatch_in_frame = true;
         cs.ds_had_drs_scene_cached = ds.had_drs_scene_in_frame;
         cs.had_pass_or_dispatch = true;
@@ -2759,6 +2876,10 @@ void MergeSubmittedCommandStateLocked(GlobalState& state, VkCommandBuffer cmd, b
             ds.viewport_y_flipped_in_frame = true;
         }
     }
+    if (!cs.census_passes.empty() && cs.device != VK_NULL_HANDLE &&
+        DrsCbvCensus::IsCapturing(cs.device, cs.recorded_frame)) {
+        DrsCbvCensus::SubmitCommandBuffer(cs.device, cs.recorded_frame, cs.census_passes);
+    }
     const std::vector<PendingHeapUboCandidate>& heap_candidates =
         !cs.pending_heap_ubos.empty() ? cs.pending_heap_ubos
                                       : cs.current_pass_pending_heap_ubos;
@@ -2952,6 +3073,11 @@ void OnPresent(VkDevice device) {
             }
         }
     }
+    if (report_device != VK_NULL_HANDLE) {
+        DrsCbvCensus::FinishFrameAndDump(report_device, presented_frame, display_w, display_h,
+                                         render_w, render_h);
+        DrsCbvCensus::PollTrigger(report_device, presented_frame + 1);
+    }
     PollTraceDump(presented_frame);
     bool vetoed = false;
     uint32_t veto_remaining = 0;
@@ -2997,6 +3123,7 @@ void ForgetDevice(VkDevice device) {
     if (device == VK_NULL_HANDLE) {
         return;
     }
+    DrsCbvCensus::ForgetDevice(device);
     Verdict::ClearDevice(device);
     DeviceInternalPool pool_to_destroy;
     std::vector<VkPipeline> pipes_to_destroy;

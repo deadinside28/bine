@@ -5,6 +5,7 @@
 // scaling for `scale_mode=drs_viewport`.
 
 #include "drs_viewport_internal.h"
+#include "drs_cbv_census.h"
 #include "drs_heap.h"
 #include "drs_profile.h"
 
@@ -1701,6 +1702,9 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
             cs.recorded_frame = ds.current_frame;
         }
         const uint64_t cur_frame = cs.recorded_frame;
+        if (ds.presented_frames == 0) {
+            DrsCbvCensus::PollTrigger(device, cur_frame);
+        }
         ds.had_pass_or_dispatch_in_frame = true;
         cs.in_pass = true;
         cs.in_drs_pass = false;
@@ -2217,6 +2221,19 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                     ? static_cast<float>(cs.pass_render_h) / static_cast<float>(cs.pass_display_h)
                     : 0.0f;
             SyncHeapTableLocked(state, device, ds, pass_sx, pass_sy);
+        }
+        if (DrsHeap::HeapMode(device) && DrsCbvCensus::IsCapturing(device, cur_frame)) {
+            DrsCbvCensus::PassCapture cap;
+            cap.is_compute = false;
+            cap.width = target_w;
+            cap.height = target_h;
+            cap.flags = (cs.in_drs_pass ? DrsCbvCensus::kFlagDrs : 0u) |
+                        (cs.pass_is_3d_scene ? DrsCbvCensus::kFlagScene : 0u) |
+                        (cs.current_pass_is_mrt ? DrsCbvCensus::kFlagMrt : 0u) |
+                        (inputs.has_depth ? DrsCbvCensus::kFlagDepth : 0u) |
+                        (inputs.swapchain_hit ? DrsCbvCensus::kFlagSwap : 0u) |
+                        (inputs.color_is_hdr ? DrsCbvCensus::kFlagHdr : 0u);
+            cs.census_passes.push_back(std::move(cap));
         }
         if (TraceEnabled()) {
             uint32_t flags = 0;

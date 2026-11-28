@@ -75,7 +75,8 @@ for pat in \
     fi
 done
 
-# Also verify HEAP_WITH_PUSH_INDEX CBV camera UBO discovery (the DXVK path).
+# Also verify HEAP_WITH_PUSH_INDEX CBV camera UBO discovery (the DXVK path) + cbv_census.
+touch "$work/runtime/bine/cbv_census"
 nix-shell -p vulkan-loader vulkan-validation-layers --run "
     vvl_dir=\$(echo \"\$buildInputs\" | tr ' ' '\n' | grep 'vulkan-validation-layers' | head -1) &&
     vvl_layer_dir=\"\${vvl_dir}/share/vulkan/explicit_layer.d\" &&
@@ -111,6 +112,27 @@ if ! grep -qE "diag .*cam=(estimated|exact) spatial=0" "$work/layer_heap_cbv.log
     cat "$work/layer_heap_cbv.log"
     exit 1
 fi
+if [[ -e "$work/runtime/bine/cbv_census" ]]; then
+    echo "ERROR: cbv_census trigger file was not deleted after use"
+    exit 1
+fi
+census_file=$(ls "$work"/cbv_census_*.txt 2>/dev/null | head -1 || true)
+if [[ -z "$census_file" || ! -f "$census_file" ]]; then
+    echo "ERROR: cbv_census output file not created next to layer_heap_cbv.log"
+    cat "$work/layer_heap_cbv.log"
+    exit 1
+fi
+for cpat in \
+    "summary: P_slices=1 VP_slices=1 .*invVP_slices=1" \
+    "\+0x0040 col P" \
+    "\+0x0080 col VP" \
+    "\+0x00c0 col invVP"; do
+    if ! grep -qE "$cpat" "$census_file"; then
+        echo "ERROR: cbv_census pattern not found ($cpat) in $census_file:"
+        cat "$census_file"
+        exit 1
+    fi
+done
 
 # Verify PASS_END fs=<hex>:<n> histogram and extract the UI pattern fs hash.
 pass_end_line=$(grep "PASS_END .*draws=3 .*pipes=2" "$work/layer.log" | tail -1 || true)

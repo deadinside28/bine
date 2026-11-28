@@ -7,6 +7,7 @@
 
 #include "drs_viewport.h"
 
+#include "drs_cbv_census.h"
 #include "drs_frame_verdict.h"
 #include "drs_scene_target.h"
 #include "drs_spirv.h"
@@ -328,6 +329,8 @@ struct CommandState {
     std::vector<Frames::FrameUniform> current_pass_uniforms;
     std::vector<PendingHeapUboCandidate> current_pass_pending_heap_ubos;
     std::vector<PendingHeapUboCandidate> pending_heap_ubos;
+    std::vector<DrsCbvCensus::PassCapture> census_passes;
+    uint32_t census_ubo_refs = 0;
     uint32_t pending_heap_ubos_draws = 0;
     bool pending_heap_ubos_mrt = false;
     uint32_t best_scene_uniforms_draws = 0;
