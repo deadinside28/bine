@@ -682,6 +682,9 @@ BuiltContract Build(const FrameInterceptInput& input, const char* active_role,
     contract.prev_jitter_px[1] = meta.prev_jitter_set ? meta.prev_jitter[1] : contract.jitter_px[1];
     const bool injected_jitter =
         synthesized && extents.split && Synthesized::JitterInjection() && !meta.jitter_set;
+    if (input.duplicate_scene_frame) {
+        contract.flags |= BINE_FRAME_FLAG_DUPLICATE_FRAME;
+    }
     if (injected_jitter) {
         const uint32_t jitter_phases =
             Synthesized::JitterPhases(extents.render_width, extents.display_width);

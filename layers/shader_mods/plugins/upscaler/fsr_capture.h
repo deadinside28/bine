@@ -88,6 +88,7 @@ struct PendingFrame {
     bool reversed_z = false;
     bool depth_infinite = false;
     bool hdr = false;
+    bool duplicate = false;
     bool reset = false;
     float camera_near = 0.1f;
     float camera_far = 1000.0f;

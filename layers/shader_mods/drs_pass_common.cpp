@@ -713,6 +713,9 @@ void ResetDeviceFrameStateLocked(DeviceFrameState& ds, VkDevice device, bool pre
     ds.last_drs_any_color = Frames::FrameImage{};
     ds.last_drs_depth = Frames::FrameImage{};
     ds.drs_depth_candidates.clear();
+    ds.recorded_drs_depth_candidates.clear();
+    ds.recorded_scene_color_writes = 0;
+    ds.submitted_scene_color_writes = 0;
     ds.jitter_advanced_in_frame = false;
     ds.last_scene_uniforms.clear();
     ds.best_scene_uniforms_draws = 0;
@@ -1058,7 +1061,8 @@ Frames::FrameImage SelectMotionTarget(const std::vector<MotionCandidate>& candid
 Frames::FrameImage SelectSceneDepthLocked(DeviceFrameState& ds, const CommandState& cs,
                                           uint64_t frame, uint32_t* out_writes) {
     std::vector<DepthCandidate> combined;
-    combined.reserve(ds.drs_depth_candidates.size() + cs.drs_depth_candidates.size() + 1);
+    combined.reserve(ds.drs_depth_candidates.size() + ds.recorded_drs_depth_candidates.size() +
+                     cs.drs_depth_candidates.size() + 1);
     auto add_cand = [&](const Frames::FrameImage& img, uint32_t writes, uint32_t pass_idx) {
         if (img.image == VK_NULL_HANDLE) {
             return;
@@ -1079,11 +1083,34 @@ Frames::FrameImage SelectSceneDepthLocked(DeviceFrameState& ds, const CommandSta
         c.pass_index = pass_idx;
         combined.push_back(c);
     };
+    auto max_cand = [&](const Frames::FrameImage& img, uint32_t writes, uint32_t pass_idx) {
+        if (img.image == VK_NULL_HANDLE) {
+            return;
+        }
+        for (DepthCandidate& c : combined) {
+            if (c.image.image == img.image) {
+                c.depth_writes = std::max(c.depth_writes, writes);
+                if (img.view != VK_NULL_HANDLE) {
+                    c.image = img;
+                }
+                c.pass_index = std::max(c.pass_index, pass_idx);
+                return;
+            }
+        }
+        DepthCandidate c;
+        c.image = img;
+        c.depth_writes = writes;
+        c.pass_index = pass_idx;
+        combined.push_back(c);
+    };
     for (const DepthCandidate& c : ds.drs_depth_candidates) {
         add_cand(c.image, c.depth_writes, c.pass_index);
     }
+    for (const DepthCandidate& c : ds.recorded_drs_depth_candidates) {
+        max_cand(c.image, c.depth_writes, c.pass_index);
+    }
     for (const DepthCandidate& c : cs.drs_depth_candidates) {
-        add_cand(c.image, c.depth_writes, c.pass_index);
+        max_cand(c.image, c.depth_writes, c.pass_index);
     }
     if (cs.in_drs_pass && cs.current_pass_depth.image != VK_NULL_HANDLE) {
         add_cand(cs.current_pass_depth, cs.current_pass_depth_writes, ds.diag_pass_total);
@@ -1245,24 +1272,6 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
         }
         uint32_t depth_src_writes = 0;
         depth_src = SelectSceneDepthLocked(ds, cs, eff_frame, &depth_src_writes);
-        ds.prev_frame_depth_src_image = depth_src.image;
-        ds.prev_frame_depth_src_writes = depth_src_writes;
-        is_duplicate_frame = (depth_src_writes == 0 && ds.ever_saw_depth_writes);
-        if (is_duplicate_frame) {
-            jitter_frame = ds.last_scene_jitter_index;
-            ++ds.duplicate_frames_count;
-        } else {
-            if (depth_src_writes > 0) {
-                ds.ever_saw_depth_writes = true;
-            }
-            jitter_frame =
-                cs.recorded_jitter_frame != 0 ? cs.recorded_jitter_frame : ds.scene_jitter_index;
-            ds.last_scene_jitter_index = jitter_frame;
-            if (!ds.jitter_advanced_in_frame) {
-                ds.scene_jitter_index = jitter_frame + 1;
-                ds.jitter_advanced_in_frame = true;
-            }
-        }
         // A pass split at its first UI draw upscales its own target: the UI is about to be drawn
         // into it, and "the last scene colour" may be another (e.g. cleared, unused) DRS image.
         if (split_color != nullptr && split_color->image != VK_NULL_HANDLE &&
@@ -1290,6 +1299,31 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
                                         color_src.height, color_src.format);
             }
             return;
+        }
+        ds.prev_frame_depth_src_image = depth_src.image;
+        ds.prev_frame_depth_src_writes = depth_src_writes;
+        const uint32_t scene_color_writes =
+            std::max(ds.submitted_scene_color_writes,
+                     std::max(ds.recorded_scene_color_writes, cs.scene_color_writes)) +
+            (cs.in_drs_pass ? cs.current_pass_scene_color_writes : 0u);
+        const bool scene_rendered_so_far = (depth_src_writes > 0) || (scene_color_writes > 0);
+        is_duplicate_frame = (!scene_rendered_so_far && ds.ever_saw_scene_rendered);
+        if (is_duplicate_frame) {
+            jitter_frame = ds.last_scene_jitter_index;
+        } else {
+            if (depth_src_writes > 0) {
+                ds.ever_saw_depth_writes = true;
+            }
+            if (scene_rendered_so_far) {
+                ds.ever_saw_scene_rendered = true;
+            }
+            jitter_frame =
+                cs.recorded_jitter_frame != 0 ? cs.recorded_jitter_frame : ds.scene_jitter_index;
+            ds.last_scene_jitter_index = jitter_frame;
+            if (!ds.jitter_advanced_in_frame) {
+                ds.scene_jitter_index = jitter_frame + 1;
+                ds.jitter_advanced_in_frame = true;
+            }
         }
         const bool final_scene_fmt = IsFinalSceneColorFormat(color_src.format);
         // Validate format compatibility, sample count and non-transient usage BEFORE recording any
@@ -2133,19 +2167,30 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                 pv.mixed = ds.mixed_in_frame;
                 pv.depth_src_image = ds.prev_frame_depth_src_image;
                 pv.depth_src_writes = ds.prev_frame_depth_src_writes;
-                if (!ds.jitter_advanced_in_frame) {
-                    bool had_writes = false;
-                    for (const DepthCandidate& dc : ds.drs_depth_candidates) {
+                bool had_writes =
+                    ds.submitted_scene_color_writes > 0 || ds.recorded_scene_color_writes > 0;
+                for (const DepthCandidate& dc : ds.drs_depth_candidates) {
+                    if (dc.depth_writes > 0) {
+                        had_writes = true;
+                        break;
+                    }
+                }
+                if (!had_writes) {
+                    for (const DepthCandidate& dc : ds.recorded_drs_depth_candidates) {
                         if (dc.depth_writes > 0) {
                             had_writes = true;
                             break;
                         }
                     }
-                    if (had_writes) {
-                        ds.ever_saw_depth_writes = true;
-                        ds.last_scene_jitter_index = ds.scene_jitter_index;
-                        ++ds.scene_jitter_index;
-                    }
+                }
+                pv.scene_rendered = had_writes;
+                if (had_writes) {
+                    ds.ever_saw_depth_writes = true;
+                    ds.ever_saw_scene_rendered = true;
+                }
+                if (!ds.jitter_advanced_in_frame && had_writes) {
+                    ds.last_scene_jitter_index = ds.scene_jitter_index;
+                    ++ds.scene_jitter_index;
                 }
                 ++ds.rollovers_since_present;
                 TraceEvent(kTraceRollover, cmd, cs.recorded_frame, ds.current_frame, target_w,
@@ -2175,6 +2220,8 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                 cs.last_drs_depth = Frames::FrameImage{};
                 cs.current_pass_depth = Frames::FrameImage{};
                 cs.current_pass_depth_writes = 0;
+                cs.current_pass_scene_color_writes = 0;
+                cs.scene_color_writes = 0;
                 cs.drs_depth_candidates.clear();
                 cs.current_pass_motion_candidates.clear();
                 cs.motion_candidates.clear();
@@ -2940,6 +2987,10 @@ void EndPassCommonLocked(VkCommandBuffer cmd, CommandState& cs) {
         }
         cs.current_pass_depth = Frames::FrameImage{};
         cs.current_pass_depth_writes = 0;
+        if (cs.in_drs_pass && cs.current_pass_scene_color_writes > 0) {
+            cs.scene_color_writes += cs.current_pass_scene_color_writes;
+        }
+        cs.current_pass_scene_color_writes = 0;
         cs.current_pass_motion_candidates.clear();
     cs.in_pass = false;
     cs.in_drs_pass = false;

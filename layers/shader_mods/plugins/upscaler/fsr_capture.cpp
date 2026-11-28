@@ -456,6 +456,7 @@ void CaptureState::RecordIfArmed(const VulkanFns& fns, VkCommandBuffer cmd, uint
     next.depth_infinite =
         (dispatch.backend_flags & BINE_UPSCALER_BACKEND_FLAG_DEPTH_INFINITE) != 0u;
     next.hdr = (dispatch.flags & BINE_UPSCALER_FLAG_HDR) != 0u;
+    next.duplicate = (dispatch.flags & BINE_UPSCALER_FLAG_DUPLICATE_FRAME) != 0u;
     next.reset = dispatch.reset != 0u;
     next.camera_near = dispatch.camera_near;
     next.camera_far = dispatch.camera_far;
@@ -557,6 +558,7 @@ void CaptureState::FlushPending(const VulkanFns& fns) {
             std::fprintf(jf, "  \"depth_infinite\": %s,\n",
                          pending_.depth_infinite ? "true" : "false");
             std::fprintf(jf, "  \"hdr\": %s,\n", pending_.hdr ? "true" : "false");
+            std::fprintf(jf, "  \"duplicate\": %s,\n", pending_.duplicate ? "true" : "false");
             std::fprintf(jf, "  \"reset\": %s,\n", pending_.reset ? "true" : "false");
             std::fprintf(jf, "  \"camera_near\": %.9g,\n",
                          static_cast<double>(pending_.camera_near));

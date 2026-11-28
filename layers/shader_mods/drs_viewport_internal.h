@@ -322,6 +322,8 @@ struct CommandState {
     Frames::FrameImage last_drs_depth;
     Frames::FrameImage current_pass_depth;
     uint32_t current_pass_depth_writes = 0;
+    uint32_t current_pass_scene_color_writes = 0;
+    uint32_t scene_color_writes = 0;
     std::vector<DepthCandidate> drs_depth_candidates;
     bool saw_transparent_drs_draws = false;
     std::vector<MotionCandidate> current_pass_motion_candidates;
@@ -507,6 +509,7 @@ struct PendingFrameVerdict {
     bool mixed = false;
     VkImage depth_src_image = VK_NULL_HANDLE;
     uint32_t depth_src_writes = 0;
+    bool scene_rendered = false;
 };
 
 struct DeviceFrameState {
@@ -565,9 +568,13 @@ struct DeviceFrameState {
     Frames::FrameImage last_drs_any_color;
     Frames::FrameImage last_drs_depth;
     std::vector<DepthCandidate> drs_depth_candidates;
+    std::vector<DepthCandidate> recorded_drs_depth_candidates;
+    uint32_t recorded_scene_color_writes = 0;
+    uint32_t submitted_scene_color_writes = 0;
     uint64_t scene_jitter_index = 1;
     uint64_t last_scene_jitter_index = 1;
     bool ever_saw_depth_writes = false;
+    bool ever_saw_scene_rendered = false;
     bool jitter_advanced_in_frame = false;
     VkImage prev_frame_depth_src_image = VK_NULL_HANDLE;
     uint32_t prev_frame_depth_src_writes = 0;
@@ -718,6 +725,28 @@ void* BuildHeapExtendedStagePnext(
 bool IsDrsImage(const CommandState& cs, const DeviceFrameState* ds, VkImage image);
 bool BuildDrsBindingMask(const CommandState& cs, const DeviceFrameState* ds,
                          const std::vector<Frames::FrameImage>& sampled, DrsBindingMask* mask);
+
+inline void MergeDepthCandidate(std::vector<DepthCandidate>& dst, const Frames::FrameImage& img,
+                                uint32_t writes, uint32_t pass_idx) {
+    if (img.image == VK_NULL_HANDLE || writes == 0) {
+        return;
+    }
+    for (DepthCandidate& c : dst) {
+        if (c.image.image == img.image) {
+            c.depth_writes += writes;
+            if (img.view != VK_NULL_HANDLE) {
+                c.image = img;
+            }
+            c.pass_index = std::max(c.pass_index, pass_idx);
+            return;
+        }
+    }
+    DepthCandidate c;
+    c.image = img;
+    c.depth_writes = writes;
+    c.pass_index = pass_idx;
+    dst.push_back(c);
+}
 
 // Common pass / frame / viewport helpers (defined in drs_pass_common.cpp).
 void ApplyActiveViewportScissor(VkCommandBuffer cmd);
