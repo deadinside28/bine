@@ -356,6 +356,30 @@ bine_upscaler_result_t Dispatch(void* user_ctx, const bine_upscaler_dispatch_t* 
         jx = jx * 0.5f * rw;
         jy = -jy * 0.5f * rh;
     }
+    // Debug: $XDG_RUNTIME_DIR/bine/fsr_jitter_scale = "sx sy" multiplies the jitter FSR receives
+    // (live A/B of sign/scale/axis without a restart); re-read every 64 dispatches.
+    {
+        static float dbg_sx = 1.0f, dbg_sy = 1.0f;
+        static uint32_t dbg_tick = 0;
+        if ((dbg_tick++ & 63u) == 0u) {
+            float sx = 1.0f, sy = 1.0f;
+            const char* rt = std::getenv("XDG_RUNTIME_DIR");
+            if (rt != nullptr) {
+                char path[512];
+                std::snprintf(path, sizeof(path), "%s/bine/fsr_jitter_scale", rt);
+                if (FILE* f = std::fopen(path, "r"); f != nullptr) {
+                    if (std::fscanf(f, "%f %f", &sx, &sy) < 2) {
+                        sy = sx;
+                    }
+                    std::fclose(f);
+                }
+            }
+            dbg_sx = sx;
+            dbg_sy = sy;
+        }
+        jx *= dbg_sx;
+        jy *= dbg_sy;
+    }
     info.jitterOffset = {j_sign * jx, j_sign * jy};
 
     const float mv_sign = EnvSign("BINE_FSR3_MV_SIGN", -1.0f);
@@ -393,6 +417,19 @@ bine_upscaler_result_t Dispatch(void* user_ctx, const bine_upscaler_dispatch_t* 
         return BINE_UPSCALER_RESULT_FALLBACK;
     }
 
+    if ((state.dispatch_count % 600u) == 0u) {
+        char msg[320];
+        std::snprintf(msg, sizeof(msg),
+                      "bine_upscaler_fsr3: dispatch #%llu render=%ux%u out=%ux%u jitter=(%.3f,%.3f) "
+                      "mvscale=(%.1f,%.1f) dt=%.2fms near=%.2f far=%.0f fov=%.3f reset=%d preexp=%.3f",
+                      static_cast<unsigned long long>(state.dispatch_count), info.renderSize.width,
+                      info.renderSize.height, info.outputSize.width, info.outputSize.height,
+                      info.jitterOffset.x, info.jitterOffset.y, info.motionVectorScale.x,
+                      info.motionVectorScale.y, info.frameTimeMilliseconds, info.cameraNear,
+                      info.cameraFar, info.cameraVerticalFovRadians, info.reset ? 1 : 0,
+                      info.preExposure);
+        Log(state, msg);
+    }
     ++state.dispatch_count;
     return BINE_UPSCALER_RESULT_EXECUTED;
 }
