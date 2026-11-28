@@ -75,6 +75,31 @@ assert min_d < 0.99, f'P0.1 FAIL: depth.raw was cleared to {min_d}'
 print(f'P0.1 preclear depth OK: min_depth={min_d:.6f} (preserved before clear)')
 PY
 
+    # End-of-pass depth snapshot: Pass A writes depth, Pass B clears via vkCmdClearAttachments
+    # (loadOp=LOAD, 0 draws), then vkCmdClearDepthStencilImage outside passes, then UI_SPLIT.
+    mkdir -p '$work/cap_clear_ai'
+    BINE_FSR_CAPTURE_DIR='$work/cap_clear_ai' BINE_FSR_CAPTURE=4 \
+        run_case clear_ai off '' --clear-attach-and-image
+    python3 - '$work/cap_clear_ai' '$work/layer_clear_ai.log' '$work/out_clear_ai.txt' <<'PY'
+import glob, os, re, struct, sys
+dirs = sorted(glob.glob(os.path.join(sys.argv[1], 'fsr_*')))
+assert len(dirs) >= 1, f'no capture dirs in {sys.argv[1]}'
+raw = open(os.path.join(dirs[-1], 'depth.raw'), 'rb').read()
+vals = struct.unpack(f'<{len(raw)//4}f', raw)
+min_d = min(vals)
+assert min_d < 0.99, f'clear_ai FAIL: depth.raw was cleared to {min_d}'
+log = open(sys.argv[2]).read()
+m = re.search(r'depth_diag .*?saved=(\d+) .*?clears_attach=(\d+) clears_image=(\d+) after_writes=(\d+)', log)
+assert m, f'missing depth_diag with clear counters in {sys.argv[2]}:\n{log}'
+saved, ca, ci, aw = map(int, m.groups())
+assert saved == 1 and ca >= 1 and ci >= 1 and aw == 1, f'unexpected depth_diag: {m.group(0)}'
+out = open(sys.argv[3]).read()
+um = re.search(r'depth_copy_960x540_d32s8_us=([0-9.]+)', out)
+assert um, f'missing copy timing in {sys.argv[3]}'
+print(f'clear_attach_and_image OK: min_depth={min_d:.6f} saved={saved} clears_attach={ca} '
+      f'clears_image={ci} after_writes={aw} d32s8_copy_us={um.group(1)} (0 VUID)')
+PY
+
     # P0.4: Numeric GPU test for camera_mv.comp jitter sign & FSR MV sign.
     run_case cmv_gpu off '' --camera-mv-sign '$work/camera_mv.spv'
     grep -q 'camera_mv_gpu_test:' '$work/out_cmv_gpu.txt'

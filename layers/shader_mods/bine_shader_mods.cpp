@@ -950,6 +950,30 @@ VKAPI_ATTR void VKAPI_CALL CmdEndRenderingKHR(VkCommandBuffer cmdbuf) {
     }
 }
 
+VKAPI_ATTR void VKAPI_CALL CmdClearAttachments(VkCommandBuffer cmdbuf, uint32_t attachment_count,
+                                               const VkClearAttachment* attachments,
+                                               uint32_t rect_count, const VkClearRect* rects) {
+    std::vector<VkClearRect> clamped_rects;
+    if (DrsViewport::Active()) {
+        DrsViewport::OnClearAttachments(cmdbuf, attachment_count, attachments, rect_count, rects,
+                                        &clamped_rects);
+    }
+    const VkClearRect* use_rects = clamped_rects.empty() ? rects : clamped_rects.data();
+    Device(cmdbuf).cmd_clear_attachments(cmdbuf, attachment_count, attachments, rect_count,
+                                         use_rects);
+}
+
+VKAPI_ATTR void VKAPI_CALL CmdClearDepthStencilImage(
+    VkCommandBuffer cmdbuf, VkImage image, VkImageLayout image_layout,
+    const VkClearDepthStencilValue* depth_stencil, uint32_t range_count,
+    const VkImageSubresourceRange* ranges) {
+    if (DrsViewport::Active()) {
+        DrsViewport::OnClearDepthStencilImage(cmdbuf, image, range_count, ranges);
+    }
+    Device(cmdbuf).cmd_clear_depth_stencil_image(cmdbuf, image, image_layout, depth_stencil,
+                                                 range_count, ranges);
+}
+
 VKAPI_ATTR void VKAPI_CALL CmdBindVertexBuffers(VkCommandBuffer cmdbuf, uint32_t first,
                                                 uint32_t count, const VkBuffer* buffers,
                                                 const VkDeviceSize* offsets) {
@@ -3463,6 +3487,10 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical,
     data.bind_image_memory = reinterpret_cast<PFN_vkBindImageMemory>(get("vkBindImageMemory"));
     data.cmd_copy_image = reinterpret_cast<PFN_vkCmdCopyImage>(get("vkCmdCopyImage"));
     data.cmd_blit_image = reinterpret_cast<PFN_vkCmdBlitImage>(get("vkCmdBlitImage"));
+    data.cmd_clear_attachments =
+        reinterpret_cast<PFN_vkCmdClearAttachments>(get("vkCmdClearAttachments"));
+    data.cmd_clear_depth_stencil_image =
+        reinterpret_cast<PFN_vkCmdClearDepthStencilImage>(get("vkCmdClearDepthStencilImage"));
     data.create_semaphore = reinterpret_cast<PFN_vkCreateSemaphore>(get("vkCreateSemaphore"));
     data.destroy_semaphore =
         reinterpret_cast<PFN_vkDestroySemaphore>(get("vkDestroySemaphore"));
@@ -3608,7 +3636,8 @@ bool IsFrameHook(const char* name) {
         "vkCmdEndRenderPass2",        "vkCmdBeginRenderPass2KHR",
         "vkCmdEndRenderPass2KHR",     "vkCmdBeginRendering",
         "vkCmdEndRendering",          "vkCmdBeginRenderingKHR",
-        "vkCmdEndRenderingKHR",       "vkCmdSetViewport",
+        "vkCmdEndRenderingKHR",       "vkCmdClearAttachments",
+        "vkCmdClearDepthStencilImage", "vkCmdSetViewport",
         "vkCmdSetScissor",            "vkCmdSetViewportWithCount",
         "vkCmdSetViewportWithCountEXT", "vkCmdSetScissorWithCount",
         "vkCmdSetScissorWithCountEXT", "vkCmdPipelineBarrier",
@@ -3720,6 +3749,9 @@ PFN_vkVoidFunction Own(const char* name) {
         {"vkCmdEndRendering", reinterpret_cast<PFN_vkVoidFunction>(&CmdEndRendering)},
         {"vkCmdBeginRenderingKHR", reinterpret_cast<PFN_vkVoidFunction>(&CmdBeginRenderingKHR)},
         {"vkCmdEndRenderingKHR", reinterpret_cast<PFN_vkVoidFunction>(&CmdEndRenderingKHR)},
+        {"vkCmdClearAttachments", reinterpret_cast<PFN_vkVoidFunction>(&CmdClearAttachments)},
+        {"vkCmdClearDepthStencilImage",
+         reinterpret_cast<PFN_vkVoidFunction>(&CmdClearDepthStencilImage)},
         {"vkCmdSetViewport", reinterpret_cast<PFN_vkVoidFunction>(&CmdSetViewport)},
         {"vkCmdSetScissor", reinterpret_cast<PFN_vkVoidFunction>(&CmdSetScissor)},
         {"vkCmdSetViewportWithCount",

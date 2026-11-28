@@ -88,6 +88,12 @@ void BeginRendering(VkCommandBuffer cmd, VkRenderingInfo* info);
 void AfterBeginRendering(VkCommandBuffer cmd);
 void EndRendering(VkCommandBuffer cmd);
 
+void OnClearAttachments(VkCommandBuffer cmd, uint32_t attachment_count,
+                        const VkClearAttachment* attachments, uint32_t rect_count,
+                        const VkClearRect* rects, std::vector<VkClearRect>* out_clamped_rects);
+void OnClearDepthStencilImage(VkCommandBuffer cmd, VkImage image, uint32_t range_count,
+                              const VkImageSubresourceRange* ranges);
+
 VkPipeline OnBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline pipeline);
 void AfterBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline app_pipeline);
 void OnBindDescriptorSets(VkCommandBuffer cmd, VkPipelineBindPoint point);

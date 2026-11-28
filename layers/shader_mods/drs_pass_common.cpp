@@ -737,6 +737,7 @@ void ResetDeviceFrameStateLocked(DeviceFrameState& ds, VkDevice device, bool pre
     ds.saved_scene_depth_img = Frames::FrameImage{};
     ds.saved_scene_depth_source = VK_NULL_HANDLE;
     ds.saved_scene_depth_writes = 0;
+    ds.depth_clear_stats.clear();
     ds.recorded_proj_jitter_refs.clear();
     FramePipeline::Synthesized::SetDrsUpscaledInFrame(false, UINT64_MAX, device);
     FramePipeline::Synthesized::SetDrsPassesInFrame(0, device);
@@ -1228,6 +1229,173 @@ void LogAllBindingsFallbackOnce(VkCommandBuffer cmd, size_t sampled_count, size_
     }
 }
 
+bool CopySceneDepthSnapshot(VkCommandBuffer cmd, VkDevice device,
+                            const Frames::FrameImage& src_depth, VkImageLayout src_old_layout,
+                            uint32_t copy_w, uint32_t copy_h, uint32_t writes) {
+    if (device == VK_NULL_HANDLE || src_depth.image == VK_NULL_HANDLE || copy_w == 0 ||
+        copy_h == 0 || !IsSupportedUpscalerDepthFormat(src_depth.format)) {
+        return false;
+    }
+    const DeviceData& d = Device(cmd);
+    if (d.cmd_pipeline_barrier == nullptr || d.cmd_copy_image == nullptr) {
+        return false;
+    }
+    InternalImage saved_img{};
+    VkImageLayout saved_old_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    {
+        GlobalState& state = State();
+        std::scoped_lock guard{state.mutex};
+        const auto ds_it = state.device_frames.find(device);
+        if (ds_it != state.device_frames.end()) {
+            const Frames::FrameImage& cur = ds_it->second.saved_scene_depth_img;
+            if (cur.image != VK_NULL_HANDLE && cur.width == copy_w && cur.height == copy_h &&
+                cur.format == src_depth.format) {
+                saved_img.image = cur.image;
+                saved_img.view = cur.view;
+                saved_img.format = cur.format;
+                saved_img.width = cur.width;
+                saved_img.height = cur.height;
+                saved_old_layout = cur.layout != VK_IMAGE_LAYOUT_UNDEFINED
+                                       ? cur.layout
+                                       : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            }
+        }
+    }
+    if (saved_img.image == VK_NULL_HANDLE &&
+        !AcquireSavedSceneDepth(device, copy_w, copy_h, src_depth.format, &saved_img)) {
+        return false;
+    }
+
+    const VkImageAspectFlags aspect = AspectMaskForBarrier(src_depth.format);
+    VkImageMemoryBarrier pre_b[2]{};
+    for (int i = 0; i < 2; ++i) {
+        pre_b[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        pre_b[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        pre_b[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        pre_b[i].subresourceRange = {aspect, 0, 1, 0, 1};
+    }
+    pre_b[0].srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
+    pre_b[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    pre_b[0].oldLayout = src_old_layout;
+    pre_b[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    pre_b[0].image = src_depth.image;
+    pre_b[1].srcAccessMask = saved_old_layout == VK_IMAGE_LAYOUT_UNDEFINED
+                                 ? 0u
+                                 : (VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT);
+    pre_b[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    pre_b[1].oldLayout = saved_old_layout;
+    pre_b[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    pre_b[1].image = saved_img.image;
+    d.cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, pre_b);
+
+    VkImageCopy region{};
+    region.srcSubresource = {aspect, 0, 0, 1};
+    region.dstSubresource = {aspect, 0, 0, 1};
+    region.extent = {copy_w, copy_h, 1};
+    d.cmd_copy_image(cmd, src_depth.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, saved_img.image,
+                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+
+    VkImageMemoryBarrier post_b[2]{};
+    for (int i = 0; i < 2; ++i) {
+        post_b[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        post_b[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        post_b[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        post_b[i].subresourceRange = {aspect, 0, 1, 0, 1};
+    }
+    post_b[0].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    post_b[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    post_b[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    post_b[0].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    post_b[0].image = saved_img.image;
+    post_b[1].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    post_b[1].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    post_b[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    post_b[1].newLayout = src_old_layout;
+    post_b[1].image = src_depth.image;
+    d.cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 2,
+                           post_b);
+
+    GlobalState& state = State();
+    std::scoped_lock guard{state.mutex};
+    DeviceFrameState& ds = FrameStateForLocked(state, device);
+    ds.saved_scene_depth_img = Frames::FrameImage{
+        saved_img.image, saved_img.view, src_depth.format, copy_w, copy_h,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    ds.saved_scene_depth_source = src_depth.image;
+    ds.saved_scene_depth_writes = writes;
+    return true;
+}
+
+void MaybeSnapshotPassDepthEnd(VkCommandBuffer cmd, VkDevice pass_dev, uint64_t pass_rec_frame,
+                               const Frames::FrameImage& pass_depth, uint32_t pass_depth_writes) {
+    if (pass_dev == VK_NULL_HANDLE || pass_depth.image == VK_NULL_HANDLE ||
+        pass_depth_writes < kMinDepthSnapshotDraws ||
+        !IsSupportedUpscalerDepthFormat(pass_depth.format)) {
+        return;
+    }
+    VkImageLayout old_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    uint32_t snap_w = 0;
+    uint32_t snap_h = 0;
+    uint32_t this_writes = 0;
+    {
+        GlobalState& state = State();
+        std::scoped_lock guard{state.mutex};
+        const auto ds_it = state.device_frames.find(pass_dev);
+        if (ds_it == state.device_frames.end()) {
+            return;
+        }
+        const DeviceFrameState& ds = ds_it->second;
+        if (pass_rec_frame != 0 && pass_rec_frame != ds.current_frame) {
+            return;
+        }
+        std::unordered_map<VkImage, uint32_t> img_writes;
+        for (const DepthCandidate& c : ds.drs_depth_candidates) {
+            img_writes[c.image.image] += c.depth_writes;
+        }
+        for (const DepthCandidate& c : ds.recorded_drs_depth_candidates) {
+            uint32_t& w = img_writes[c.image.image];
+            w = std::max(w, c.depth_writes);
+        }
+        uint32_t best_writes = 0;
+        for (const auto& [img, w] : img_writes) {
+            best_writes = std::max(best_writes, w);
+        }
+        if (const auto wit = img_writes.find(pass_depth.image); wit != img_writes.end()) {
+            this_writes = wit->second;
+        }
+        if (this_writes < kMinDepthSnapshotDraws || this_writes < best_writes) {
+            return;
+        }
+        if (ds.saved_scene_depth_source == pass_depth.image &&
+            ds.saved_scene_depth_writes >= this_writes) {
+            return;
+        }
+        uint32_t rw = 0, rh = 0, dw = 0, dh = 0;
+        float sx = 1.0f, sy = 1.0f, raw_sx = 1.0f, raw_sy = 1.0f;
+        ResolveExtentsLocked(state, pass_depth.width, pass_depth.height, &rw, &rh, &dw, &dh, &sx,
+                             &sy, &raw_sx, &raw_sy);
+        if (pass_depth.width != 0 && pass_depth.height != 0 &&
+            (pass_depth.width != dw || pass_depth.height != dh)) {
+            rw = FramePipeline::Synthesized::ScaledEven(pass_depth.width, raw_sx);
+            rh = FramePipeline::Synthesized::ScaledEven(pass_depth.height, raw_sy);
+        }
+        snap_w = (rw > 0 && rw < pass_depth.width) ? rw : pass_depth.width;
+        snap_h = (rh > 0 && rh < pass_depth.height) ? rh : pass_depth.height;
+        if (snap_w == 0 || snap_h == 0) {
+            return;
+        }
+        if (const auto lit = state.image_layouts.find(pass_depth.image);
+            lit != state.image_layouts.end() && lit->second != VK_IMAGE_LAYOUT_UNDEFINED) {
+            old_layout = lit->second;
+        } else if (pass_depth.layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+            old_layout = pass_depth.layout;
+        }
+    }
+    CopySceneDepthSnapshot(cmd, pass_dev, pass_depth, old_layout, snap_w, snap_h, this_writes);
+}
+
 void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
                                        const Frames::FrameImage* split_color) {
     Frames::FrameImage color_src;
@@ -1289,13 +1457,13 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
         }
         uint32_t depth_src_writes = 0;
         depth_src = SelectSceneDepthLocked(ds, cs, eff_frame, &depth_src_writes);
+        const VkImage selected_depth_orig_img = depth_src.image;
         if (depth_src.image != VK_NULL_HANDLE &&
             ds.saved_scene_depth_source == depth_src.image &&
-            ds.saved_scene_depth_img.image != VK_NULL_HANDLE &&
-            ds.saved_scene_depth_writes >= depth_src_writes) {
+            ds.saved_scene_depth_img.image != VK_NULL_HANDLE) {
             using_saved_depth = true;
             depth_src = ds.saved_scene_depth_img;
-            depth_src_writes = ds.saved_scene_depth_writes;
+            depth_src_writes = std::max(depth_src_writes, ds.saved_scene_depth_writes);
         }
         // A pass split at its first UI draw upscales its own target: the UI is about to be drawn
         // into it, and "the last scene colour" may be another (e.g. cleared, unused) DRS image.
@@ -1429,11 +1597,20 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
         if (DiagnosticsInterval() > 0) {
             static std::atomic<uint32_t> depth_diag_n{0};
             if ((depth_diag_n.fetch_add(1, std::memory_order_relaxed) % 600u) == 0u) {
-                Log("bine-shader-mods: drs_viewport: depth_diag img=%05llx fmt=%d %ux%u old_layout=%d saved=%d tracked=%d\n",
+                const auto cst_it = ds.depth_clear_stats.find(selected_depth_orig_img);
+                const uint32_t clears_attach =
+                    cst_it != ds.depth_clear_stats.end() ? cst_it->second.clears_attach : 0u;
+                const uint32_t clears_image =
+                    cst_it != ds.depth_clear_stats.end() ? cst_it->second.clears_image : 0u;
+                const bool cleared_after =
+                    cst_it != ds.depth_clear_stats.end() ? cst_it->second.cleared_after_writes
+                                                         : false;
+                Log("bine-shader-mods: drs_viewport: depth_diag img=%05llx fmt=%d %ux%u old_layout=%d saved=%d tracked=%d clears_attach=%u clears_image=%u after_writes=%d\n",
                     static_cast<unsigned long long>((reinterpret_cast<uint64_t>(depth_src.image) >> 4) & 0xfffffu),
                     static_cast<int>(depth_src.format), depth_src.width, depth_src.height,
                     static_cast<int>(depth_old_layout), using_saved_depth ? 1 : 0,
-                    state.image_layouts.count(depth_src.image) ? static_cast<int>(state.image_layouts.at(depth_src.image)) : -1);
+                    state.image_layouts.count(selected_depth_orig_img) ? static_cast<int>(state.image_layouts.at(selected_depth_orig_img)) : -1,
+                    clears_attach, clears_image, cleared_after ? 1 : 0);
             }
         }
         std::vector<MotionCandidate> all_motion = ds.motion_candidates;
@@ -2113,10 +2290,18 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                             (ds.saved_scene_depth_source != inputs.depth_target.image ||
                              cand_writes > ds.saved_scene_depth_writes)) {
                             uint32_t rw = 0, rh = 0, dw = 0, dh = 0;
-                            float sx = 1.0f, sy = 1.0f;
+                            float sx = 1.0f, sy = 1.0f, raw_sx = 1.0f, raw_sy = 1.0f;
                             ResolveExtentsLocked(state, inputs.depth_target.width,
                                                  inputs.depth_target.height, &rw, &rh, &dw, &dh,
-                                                 &sx, &sy);
+                                                 &sx, &sy, &raw_sx, &raw_sy);
+                            if (inputs.depth_target.width != 0 && inputs.depth_target.height != 0 &&
+                                (inputs.depth_target.width != dw ||
+                                 inputs.depth_target.height != dh)) {
+                                rw = FramePipeline::Synthesized::ScaledEven(
+                                    inputs.depth_target.width, raw_sx);
+                                rh = FramePipeline::Synthesized::ScaledEven(
+                                    inputs.depth_target.height, raw_sy);
+                            }
                             pre_clear_w = (rw > 0 && rw < inputs.depth_target.width)
                                               ? rw
                                               : inputs.depth_target.width;
@@ -2143,67 +2328,8 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
         }
     }
     if (pre_clear_copy_needed) {
-        InternalImage saved_img;
-        const DeviceData& d = Device(cmd);
-        if (d.cmd_pipeline_barrier != nullptr && d.cmd_copy_image != nullptr &&
-            AcquireSavedSceneDepth(pre_clear_dev, pre_clear_w, pre_clear_h, pre_clear_src.format,
-                                   &saved_img)) {
-            const VkImageAspectFlags aspect = AspectMaskForBarrier(pre_clear_src.format);
-            VkImageMemoryBarrier pre_b[2]{};
-            for (int i = 0; i < 2; ++i) {
-                pre_b[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-                pre_b[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                pre_b[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                pre_b[i].subresourceRange = {aspect, 0, 1, 0, 1};
-            }
-            pre_b[0].srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT;
-            pre_b[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-            pre_b[0].oldLayout = pre_clear_old_layout;
-            pre_b[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-            pre_b[0].image = pre_clear_src.image;
-            pre_b[1].srcAccessMask = 0;
-            pre_b[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            pre_b[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-            pre_b[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            pre_b[1].image = saved_img.image;
-            d.cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                                   VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2,
-                                   pre_b);
-            VkImageCopy region{};
-            region.srcSubresource = {aspect, 0, 0, 1};
-            region.dstSubresource = {aspect, 0, 0, 1};
-            region.extent = {pre_clear_w, pre_clear_h, 1};
-            d.cmd_copy_image(cmd, pre_clear_src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                             saved_img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-            VkImageMemoryBarrier post_b[2]{};
-            for (int i = 0; i < 2; ++i) {
-                post_b[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-                post_b[i].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                post_b[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                post_b[i].subresourceRange = {aspect, 0, 1, 0, 1};
-            }
-            post_b[0].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            post_b[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            post_b[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            post_b[0].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            post_b[0].image = saved_img.image;
-            post_b[1].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-            post_b[1].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-            post_b[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-            post_b[1].newLayout = pre_clear_old_layout;
-            post_b[1].image = pre_clear_src.image;
-            d.cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                   VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 2,
-                                   post_b);
-            GlobalState& state = State();
-            std::scoped_lock guard{state.mutex};
-            DeviceFrameState& ds = FrameStateForLocked(state, pre_clear_dev);
-            ds.saved_scene_depth_img = Frames::FrameImage{
-                saved_img.image, saved_img.view, pre_clear_src.format, pre_clear_w, pre_clear_h,
-                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-            ds.saved_scene_depth_source = pre_clear_src.image;
-            ds.saved_scene_depth_writes = pre_clear_writes;
-        }
+        CopySceneDepthSnapshot(cmd, pre_clear_dev, pre_clear_src, pre_clear_old_layout,
+                               pre_clear_w, pre_clear_h, pre_clear_writes);
     }
     {
         GlobalState& state = State();
