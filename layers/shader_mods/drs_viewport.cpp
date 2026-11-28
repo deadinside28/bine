@@ -1357,31 +1357,16 @@ void OnClearAttachments(VkCommandBuffer cmd, uint32_t attachment_count,
     }
     if (cs->in_drs_pass && cs->pass_render_w > 0 && cs->pass_render_h > 0 && rect_count > 0 &&
         rects != nullptr && out_clamped_rects != nullptr) {
-        const int32_t max_w = static_cast<int32_t>(cs->pass_render_w);
-        const int32_t max_h = static_cast<int32_t>(cs->pass_render_h);
-        bool needs_clamp = false;
-        for (uint32_t i = 0; i < rect_count; ++i) {
-            const VkRect2D& r = rects[i].rect;
-            if (r.offset.x < 0 || r.offset.y < 0 ||
-                static_cast<int64_t>(r.offset.x) + r.extent.width > max_w ||
-                static_cast<int64_t>(r.offset.y) + r.extent.height > max_h) {
-                needs_clamp = true;
-                break;
-            }
-        }
-        if (needs_clamp) {
-            out_clamped_rects->assign(rects, rects + rect_count);
-            for (VkClearRect& cr : *out_clamped_rects) {
-                const int32_t x0 = std::clamp(cr.rect.offset.x, 0, max_w);
-                const int32_t y0 = std::clamp(cr.rect.offset.y, 0, max_h);
-                const int64_t x1 = std::min<int64_t>(
-                    max_w, static_cast<int64_t>(cr.rect.offset.x) + cr.rect.extent.width);
-                const int64_t y1 = std::min<int64_t>(
-                    max_h, static_cast<int64_t>(cr.rect.offset.y) + cr.rect.extent.height);
-                cr.rect.offset = {x0, y0};
-                cr.rect.extent = {x1 > x0 ? static_cast<uint32_t>(x1 - x0) : 0u,
-                                  y1 > y0 ? static_cast<uint32_t>(y1 - y0) : 0u};
-            }
+        // Clear rects come in display coordinates like the game's scissors: map them into the
+        // render area the same way (scale, then clamp). Clamping alone turned a partial clear past
+        // the render width into an empty rect and left HUD targets uncleared (stale garbage).
+        const uint32_t dw = cs->pass_display_w != 0 ? cs->pass_display_w : cs->pass_render_w;
+        const uint32_t dh = cs->pass_display_h != 0 ? cs->pass_display_h : cs->pass_render_h;
+        const float sx = static_cast<float>(cs->pass_render_w) / static_cast<float>(dw);
+        const float sy = static_cast<float>(cs->pass_render_h) / static_cast<float>(dh);
+        out_clamped_rects->assign(rects, rects + rect_count);
+        for (VkClearRect& cr : *out_clamped_rects) {
+            cr.rect = ScaleRect(cr.rect, sx, sy, cs->pass_render_w, cs->pass_render_h, dw, dh);
         }
     }
     if (!clears_depth || cs->current_pass_depth.image == VK_NULL_HANDLE) {
