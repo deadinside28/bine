@@ -203,7 +203,7 @@ fi
 
 # Verify stage 9c: (a) depth selection prefers geometry pass depth with most writes over later
 # cleared depth, and (b) duplicate frames (0 depth writes) do not advance jitter and keep output stable.
-mkdir -p "$work/cap_depth" "$work/cap_dup"
+mkdir -p "$work/cap_depth" "$work/cap_dup" "$work/cap_yflip" "$work/cap_trans"
 nix-shell -p vulkan-loader vulkan-validation-layers python3 --run "
     vvl_dir=\$(echo \"\$buildInputs\" | tr ' ' '\n' | grep 'vulkan-validation-layers' | head -1) &&
     vvl_layer_dir=\"\${vvl_dir}/share/vulkan/explicit_layer.d\" &&
@@ -264,6 +264,43 @@ nix-shell -p vulkan-loader vulkan-validation-layers python3 --run "
         BINE_SHADER_MODS_LOG='$work/layer_multi_cb.log' \
         BINE_MODS_CONFIG_DIR='$work/conf' \
         '$work/test_drs_heap' '$work/tri.vert.spv' '$work/plain.frag.spv' '$work/grad.frag.spv' '$work/consumer.frag.spv' '$work/ui_pattern.frag.spv' '$work/cam.vert.spv' --multi-cb-dup > '$work/app_multi_cb.out' 2> '$work/vvl_multi_cb.err' &&
+    env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
+        -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATALOG \
+        -u BINE_SHADER_FRAMES -u BINE_SHADER_MODS -u BINE_DRS_HIDE_DESCRIPTOR_HEAP \
+        -u BINE_DRS_UI_FRAGMENT_SHADERS \
+        HOME='$work/home' XDG_DATA_HOME='$work/data' XDG_RUNTIME_DIR='$work/runtime' \
+        DISABLE_MANGOHUD=1 MANGOHUD=0 \
+        VK_ADD_IMPLICIT_LAYER_PATH='$work/implicit' \
+        VK_LAYER_PATH=\"\$vvl_layer_dir\" \
+        VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
+        BINE_FRAME_PIPELINE_PLUGIN='$out/libbine_upscaler.so' \
+        BINE_SCALE_MODE=drs_viewport \
+        BINE_RENDER_SCALE=0.5 \
+        BINE_UPSCALER_JITTER_MODE=projection \
+        BINE_FSR_CAPTURE_DIR='$work/cap_yflip' \
+        BINE_FSR_CAPTURE=2 \
+        BINE_SHADER_MODS_LOG='$work/layer_yflip.log' \
+        BINE_MODS_CONFIG_DIR='$work/conf' \
+        '$work/test_drs_heap' '$work/tri.vert.spv' '$work/plain.frag.spv' '$work/grad.frag.spv' '$work/consumer.frag.spv' '$work/ui_pattern.frag.spv' '$work/cam.vert.spv' --yflip-shadow > '$work/app_yflip.out' 2> '$work/vvl_yflip.err' &&
+    env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
+        -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATALOG \
+        -u BINE_SHADER_FRAMES -u BINE_SHADER_MODS -u BINE_DRS_HIDE_DESCRIPTOR_HEAP \
+        -u BINE_DRS_UI_FRAGMENT_SHADERS \
+        HOME='$work/home' XDG_DATA_HOME='$work/data' XDG_RUNTIME_DIR='$work/runtime' \
+        DISABLE_MANGOHUD=1 MANGOHUD=0 \
+        VK_ADD_IMPLICIT_LAYER_PATH='$work/implicit' \
+        VK_LAYER_PATH=\"\$vvl_layer_dir\" \
+        VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
+        BINE_FRAME_PIPELINE_PLUGIN='$out/libbine_upscaler.so' \
+        BINE_SCALE_MODE=drs_viewport \
+        BINE_RENDER_SCALE=0.5 \
+        BINE_UPSCALER_JITTER_MODE=projection \
+        BINE_DRS_DIAG_INTERVAL=0 \
+        BINE_FSR_CAPTURE_DIR='$work/cap_trans' \
+        BINE_FSR_CAPTURE=2 \
+        BINE_SHADER_MODS_LOG='$work/layer_trans.log' \
+        BINE_MODS_CONFIG_DIR='$work/conf' \
+        '$work/test_drs_heap' '$work/tri.vert.spv' '$work/plain.frag.spv' '$work/grad.frag.spv' '$work/consumer.frag.spv' '$work/ui_pattern.frag.spv' '$work/cam.vert.spv' --trans-nodiag > '$work/app_trans.out' 2> '$work/vvl_trans.err' &&
     python3 - '$work/cap_depth' '$work/cap_dup' '$work/cap_multi_cb' '$work/layer_depth.log' '$work/layer_dup.log' '$work/layer_multi_cb.log' <<'PY'
 import glob, json, math, os, re, struct, sys
 
@@ -328,6 +365,18 @@ assert 'reason=duplicate_no_depth_writes' in lmcb, f'missing duplicate_no_depth_
 dup_counts = [int(x) for x in re.findall(r'dup=(\d+)', lmcb)]
 print(f'multi_cb_dup: diag dup={dup_counts}')
 assert dup_counts and dup_counts[0] == 0, f'expected initial multi-CB presented-frame dup=0, got {dup_counts}'
+
+yflip_dirs = sorted(glob.glob(f'{os.path.dirname(cap_depth)}/cap_yflip/fsr_*'))
+assert yflip_dirs, 'P0.2 FAIL: no cap_yflip capture dirs'
+ym = json.load(open(f'{yflip_dirs[-1]}/meta.json'))
+assert ym.get('y_flipped') is True, f'P0.2 FAIL: y_flipped not True: {ym}'
+print(f'P0.2 yflip_shadow OK: y_flipped={ym[\"y_flipped\"]} vs_jitter_ndc={ym[\"vs_jitter_ndc\"]}')
+
+trans_dirs = sorted(glob.glob(f'{os.path.dirname(cap_depth)}/cap_trans/fsr_*'))
+assert trans_dirs, 'P1.2 FAIL: no cap_trans capture dirs'
+tm = json.load(open(f'{trans_dirs[-1]}/meta.json'))
+assert os.path.exists(f'{trans_dirs[-1]}/transparency.raw'), f'P1.2 FAIL: transparency.raw missing with BINE_DRS_DIAG_INTERVAL=0: {tm}'
+print(f'P1.2 trans_nodiag OK: transparency.raw present with BINE_DRS_DIAG_INTERVAL=0')
 PY
 "
 if grep -qiE "VUID-|Validation Error" "$work/app_depth.out" "$work/vvl_depth.err" "$work/app_dup.out" "$work/vvl_dup.err" "$work/app_multi_cb.out" "$work/vvl_multi_cb.err"; then
