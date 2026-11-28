@@ -1426,6 +1426,16 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
         } else if (depth_src.layout != VK_IMAGE_LAYOUT_UNDEFINED) {
             depth_old_layout = depth_src.layout;
         }
+        if (DiagnosticsInterval() > 0) {
+            static std::atomic<uint32_t> depth_diag_n{0};
+            if ((depth_diag_n.fetch_add(1, std::memory_order_relaxed) % 600u) == 0u) {
+                Log("bine-shader-mods: drs_viewport: depth_diag img=%05llx fmt=%d %ux%u old_layout=%d saved=%d tracked=%d\n",
+                    static_cast<unsigned long long>((reinterpret_cast<uint64_t>(depth_src.image) >> 4) & 0xfffffu),
+                    static_cast<int>(depth_src.format), depth_src.width, depth_src.height,
+                    static_cast<int>(depth_old_layout), using_saved_depth ? 1 : 0,
+                    state.image_layouts.count(depth_src.image) ? static_cast<int>(state.image_layouts.at(depth_src.image)) : -1);
+            }
+        }
         std::vector<MotionCandidate> all_motion = ds.motion_candidates;
         all_motion.insert(all_motion.end(), cs.motion_candidates.begin(),
                           cs.motion_candidates.end());
