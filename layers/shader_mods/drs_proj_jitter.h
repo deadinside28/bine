@@ -55,9 +55,11 @@ struct FramePatchState {
 
 /// Resolves all recorded UBO references for a submitted command buffer, learns per-(pipeline, set,
 /// binding) perspective matrix offsets once, re-validates cheaply, and patches each distinct
-/// (buffer, offset) slice at most once for `frame`.
+/// (buffer, offset) slice at most once for `frame`. When `shared_camera_only` is true (stage 6c),
+/// only slices containing a pure projection matrix `P` (the shared camera CBV) are patched.
 void SubmitAndPatch(VkDevice device, uint64_t frame, const std::vector<DrawUboRef>& refs,
-                    bool cmd_y_flipped, FramePatchState* frame_state);
+                    bool cmd_y_flipped, FramePatchState* frame_state,
+                    bool shared_camera_only = false);
 
 void ForgetPipeline(VkDevice device, VkPipeline pipeline);
 void ForgetDevice(VkDevice device);

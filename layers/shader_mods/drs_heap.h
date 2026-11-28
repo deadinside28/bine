@@ -22,6 +22,7 @@
 namespace BineShaderMods::DrsHeap {
 
 constexpr uint32_t kMaxTableEntries = 64;
+constexpr uint32_t kLayerJitterPushOffset = 248;
 
 struct TableHeader {
     uint32_t count;
@@ -162,5 +163,9 @@ void ForgetCommandPool(VkCommandPool pool);
 /// currently chosen graphics/compute pipelines, and viewport/scissor) on `cmd` after the layer
 /// recorded its own commands (e.g. classic descriptor sets / push constants / pipelines) into `cmd`.
 void RestoreAppHeapState(VkCommandBuffer cmd);
+
+bool SupportsLayerJitterPush(VkDevice device);
+void SetLayerJitterPush(VkCommandBuffer cmd, bool active, float jx_ndc, float jy_ndc,
+                        bool ensure_valid = false);
 
 } // namespace BineShaderMods::DrsHeap

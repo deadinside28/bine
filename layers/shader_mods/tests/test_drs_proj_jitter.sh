@@ -10,7 +10,7 @@ cp -r "$out/implicit" "$work/implicit"
 mkdir -p "$work/conf" "$work/runtime/bine"
 DXVK_VK_INC=/home/deadinside/Games/dxvk-upstream/include/vulkan/include
 
-nix-shell -p gcc glslang vulkan-loader vulkan-validation-layers python3 --run "
+nix-shell -p gcc glslang spirv-tools vulkan-loader vulkan-validation-layers python3 --run "
     set -euo pipefail
     glslangValidator -V --target-env vulkan1.3 -o '$work/scene.vert.spv' '$here/shaders/proj_jitter_scene.vert' &&
     glslangValidator -V --target-env vulkan1.3 -o '$work/scene.frag.spv' '$here/shaders/proj_jitter_scene.frag' &&
@@ -20,9 +20,10 @@ nix-shell -p gcc glslang vulkan-loader vulkan-validation-layers python3 --run "
         -I'$DXVK_VK_INC' '$here/test_drs_proj_jitter.cpp' -lvulkan -o '$work/test_drs_proj_jitter' &&
     vvl_dir=\$(echo \"\$buildInputs\" | tr ' ' '\n' | grep 'vulkan-validation-layers' | head -1) &&
     vvl_layer_dir=\"\${vvl_dir}/share/vulkan/explicit_layer.d\" &&
+    mkdir -p '$work/spv_dump' &&
 
     run_case() {
-        local tag=\$1 jmode=\$2
+        local tag=\$1 jmode=\$2 dump_dir=\${3:-}
         env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
             -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATALOG \
             -u BINE_SHADER_FRAMES -u BINE_SHADER_MODS -u BINE_DRS_HIDE_DESCRIPTOR_HEAP \
@@ -36,6 +37,7 @@ nix-shell -p gcc glslang vulkan-loader vulkan-validation-layers python3 --run "
             BINE_SCALE_MODE=drs_viewport \
             BINE_RENDER_SCALE=0.5 \
             BINE_UPSCALER_JITTER_MODE=\"\$jmode\" \
+            BINE_SHADER_DUMP=\"\$dump_dir\" \
             BINE_SHADER_MODS_LOG=\"$work/layer_\${tag}.log\" \
             BINE_MODS_CONFIG_DIR='$work/conf' \
             '$work/test_drs_proj_jitter' \
@@ -52,47 +54,75 @@ nix-shell -p gcc glslang vulkan-loader vulkan-validation-layers python3 --run "
         fi
     }
 
-    # Fixed Halton phase 2 for both viewport and projection modes.
+    # Fixed Halton phase 2 for viewport, projection (6c), and projection_cpu (6b fallback).
     echo 2 > '$work/runtime/bine/jitter_debug'
     run_case vp viewport
-    run_case proj projection
+    run_case proj projection '$work/spv_dump'
+    run_case proj_cpu projection_cpu
 
-    # Runtime jitter_off must leave matrices untouched.
+    # Validate all patched SPIR-V modules with spirv-val.
+    spv_count=0
+    for f in '$work/spv_dump'/*.spv; do
+        [ -e \"\$f\" ] || continue
+        spirv-val --target-env vulkan1.3 \"\$f\"
+        spv_count=\$((spv_count + 1))
+    done
+    [ \"\$spv_count\" -gt 0 ] || { echo 'ERROR: no patched SPIR-V dumped'; exit 1; }
+    echo \"spirv-val PASS on \$spv_count patched modules\"
+
+    # Runtime jitter_off and drs_force_off must produce 0 shader jitter and no CPU patch.
     touch '$work/runtime/bine/jitter_off'
     run_case joff projection
-    rm -f '$work/runtime/bine/jitter_off' '$work/runtime/bine/jitter_debug'
+    rm -f '$work/runtime/bine/jitter_off'
 
-    python3 - \"$work/out_vp.txt\" \"$work/out_proj.txt\" \"$work/out_joff.txt\" <<'PY'
+    touch '$work/runtime/bine/drs_force_off'
+    run_case foff projection
+    rm -f '$work/runtime/bine/drs_force_off' '$work/runtime/bine/jitter_debug'
+
+    python3 - \"$work/out_vp.txt\" \"$work/out_proj.txt\" \"$work/out_proj_cpu.txt\" \"$work/out_joff.txt\" \"$work/out_foff.txt\" <<'PY'
 import re, sys
 
 def parse(path):
     txt = open(path).read()
-    m_mem = re.search(r'mem cam_p_20=([-\d.eE]+) cam_p_21=([-\d.eE]+) cam_invp_20=([-\d.eE]+) cam_v0_00=([-\d.eE]+) obj0_curr_20=([-\d.eE]+) obj0_prev_20=([-\d.eE]+)', txt)
-    m_rb = re.search(r'readback scene_px=\(([-\d.eE]+),([-\d.eE]+),[-\d.eE]+,[-\d.eE]+\) recon_px=\(([-\d.eE]+),([-\d.eE]+),([-\d.eE]+),([-\d.eE]+)\)', txt)
+    m_mem = re.search(r'mem cam_p_20=([-\d.eE]+) cam_p_21=([-\d.eE]+) cam_invp_20=([-\d.eE]+) cam_v0_00=([-\d.eE]+) obj0_curr_20=([-\d.eE]+) obj0_prev_20=([-\d.eE]+).*obj1_curr_20=([-\d.eE]+)', txt)
+    m_rb = re.search(r'readback scene_px=\(([-\d.eE]+),([-\d.eE]+),[-\d.eE]+,[-\d.eE]+\) recon_px=\(([-\d.eE]+),([-\d.eE]+),([-\d.eE]+),([-\d.eE]+)\) recon_corner=\(([-\d.eE]+),([-\d.eE]+),([-\d.eE]+),([-\d.eE]+)\)', txt)
     assert m_mem and m_rb, f'parse failed for {path}:\n{txt}'
     return [float(x) for x in m_mem.groups()], [float(x) for x in m_rb.groups()]
 
 vp_mem, vp_rb = parse(sys.argv[1])
 pr_mem, pr_rb = parse(sys.argv[2])
-jo_mem, jo_rb = parse(sys.argv[3])
+pc_mem, pc_rb = parse(sys.argv[3])
+jo_mem, jo_rb = parse(sys.argv[4])
+fo_mem, fo_rb = parse(sys.argv[5])
 
-# (a) Rasterized geometry shift in projection mode matches viewport mode.
+# (a) Rasterized geometry shift in projection (6c) matches viewport and 6b (projection_cpu).
 assert abs(pr_rb[0] - vp_rb[0]) < 2e-5 and abs(pr_rb[1] - vp_rb[1]) < 2e-5, (vp_rb, pr_rb)
+assert abs(pr_rb[0] - pc_rb[0]) < 2e-5 and abs(pr_rb[1] - pc_rb[1]) < 2e-5, (pc_rb, pr_rb)
 assert abs(pr_rb[0] - jo_rb[0]) > 1e-4, 'projection jitter did not shift geometry!'
 
 # (b) Full-screen reconstruction using shared P matches scene_px.
 assert abs(pr_rb[2] - pr_rb[0]) < 2e-5 and abs(pr_rb[3] - pr_rb[1]) < 2e-5, pr_rb
 
-# (c) Memory patched once per frame: cam.p, obj0.curr_vp, obj0.prev_vp all have exact jx_ndc.
+# (c) 6c: shared cam.p patched once per frame, per-object CBVs NOT written!
 assert abs(pr_mem[0] - pr_rb[4]) < 1e-5 and abs(pr_mem[1] - pr_rb[5]) < 1e-5, (pr_mem, pr_rb)
-assert abs(pr_mem[4] - pr_mem[0]) < 1e-6 and abs(pr_mem[5] - pr_mem[0]) < 1e-6, pr_mem
+assert abs(pr_mem[4]) < 1e-6 and abs(pr_mem[5]) < 1e-6 and abs(pr_mem[6]) < 1e-6, f'per-object CBV modified in 6c: {pr_mem}'
 assert abs(pr_mem[2]) < 1e-6, f'invP modified: {pr_mem}'
 
-# (d) jitter_off leaves memory untouched.
-assert all(abs(x) < 1e-6 for x in (jo_mem[0], jo_mem[1], jo_mem[4], jo_mem[5])), jo_mem
+# 6b fallback (projection_cpu) still patches both cam.p and per-object CBVs.
+assert abs(pc_mem[4] - pc_mem[0]) < 1e-6 and abs(pc_mem[5] - pc_mem[0]) < 1e-6, pc_mem
+
+# (d) jitter_off and drs_force_off produce 0 shader jitter and no CPU patch.
+for label, mem in [('jitter_off', jo_mem), ('drs_force_off', fo_mem)]:
+    assert all(abs(x) < 1e-6 for x in (mem[0], mem[1], mem[4], mem[5], mem[6])), (label, mem)
+assert abs(jo_rb[0] - 0.001562) < 2e-5 and abs(jo_rb[1] - 0.002777) < 2e-5, ('jitter_off', jo_rb)
+assert abs(fo_rb[2] - 0.001562) < 2e-5 and abs(fo_rb[3] - 0.002777) < 2e-5, ('drs_force_off', fo_rb)
 assert abs(vp_mem[0]) < 1e-6 and abs(vp_mem[1]) < 1e-6, vp_mem
 
-print(f'proj_jitter verify OK: scene_vp=({vp_rb[0]:.6f},{vp_rb[1]:.6f}) scene_proj=({pr_rb[0]:.6f},{pr_rb[1]:.6f}) recon=({pr_rb[2]:.6f},{pr_rb[3]:.6f}) cam_p_20={pr_mem[0]:.6f} (0 VUID)')
+# (e) Full-screen depth-test-off draw not shifted: pixel (0,0) is covered (not clear color 0),
+# and its reconstructed corner NDC is (-1+1/640, -1+1/360) - jitter_ndc, NOT shifted by +jitter.
+assert abs(pr_rb[8] - pr_rb[4]) < 1e-5 and abs(pr_rb[9] - pr_rb[5]) < 1e-5, f'corner uncovered (shifted?): {pr_rb}'
+
+print(f'proj_jitter verify OK: scene_vp=({vp_rb[0]:.6f},{vp_rb[1]:.6f}) scene_proj=({pr_rb[0]:.6f},{pr_rb[1]:.6f}) recon=({pr_rb[2]:.6f},{pr_rb[3]:.6f}) cam_p_20={pr_mem[0]:.6f} obj0_20={pr_mem[4]:.6f} (0 VUID)')
 PY
 
     # 1600-draw CPU cost benchmark (no VVL).

@@ -80,4 +80,17 @@ HeapRewriteResult RewriteHeapTable(const uint32_t* code, size_t size_bytes, uint
                                    bool scalarize_subgroup = false,
                                    bool use_hash64 = true);
 
+struct VertexJitterRewriteResult {
+    std::vector<uint32_t> words;
+    bool modified = false;
+    bool skipped_existing_push_overlap = false;
+};
+
+/// Rewrites a pre-rasterization SPIR-V module (Vertex, TessellationEvaluation, or Geometry) to
+/// apply `Position.xy += jitter_ndc.xy * Position.w` from `PushConstant` byte offset
+/// `push_offset` (default 248, 8 bytes = vec2) before every `OpReturn` in the entry point
+/// (Vertex/TessEval) or before every `OpEmitVertex`/`OpEmitStreamVertex` (Geometry).
+VertexJitterRewriteResult RewritePreRastPositionJitter(const uint32_t* code, size_t size_bytes,
+                                                       uint32_t push_offset = 248);
+
 } // namespace BineShaderMods::DrsSpirv

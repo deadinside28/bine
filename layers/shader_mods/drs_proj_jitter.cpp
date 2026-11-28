@@ -348,7 +348,8 @@ bool RevalidatePerspectiveSlot(const float m[16], bool is_proj) {
 } // namespace
 
 void SubmitAndPatch(VkDevice device, uint64_t frame, const std::vector<DrawUboRef>& refs,
-                    bool cmd_y_flipped, FramePatchState* frame_state) {
+                    bool cmd_y_flipped, FramePatchState* frame_state,
+                    bool shared_camera_only) {
     if (device == VK_NULL_HANDLE || refs.empty() || frame_state == nullptr ||
         DrsProfile::ForceOff() || !FramePipeline::Synthesized::ProjectionJitterInjection()) {
         return;
@@ -448,6 +449,18 @@ void SubmitAndPatch(VkDevice device, uint64_t frame, const std::vector<DrawUboRe
         }
         if (layout.slots.empty()) {
             continue;
+        }
+        if (shared_camera_only) {
+            bool has_proj = false;
+            for (const MatrixSlot& slot : layout.slots) {
+                if (slot.is_proj) {
+                    has_proj = true;
+                    break;
+                }
+            }
+            if (!has_proj) {
+                continue;
+            }
         }
 
         const SliceKey skey{reinterpret_cast<uint64_t>(ubo.buffer), static_cast<uint64_t>(ubo.offset)};
