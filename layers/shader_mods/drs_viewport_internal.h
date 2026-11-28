@@ -595,6 +595,7 @@ struct DeviceFrameState {
     uint32_t prev_frame_depth_src_writes = 0;
     uint64_t duplicate_frames_count = 0;
     uint32_t consecutive_no_scene_frames = 0;
+    const char* diag_gate_reason = "none";
     std::unordered_set<VkImage> cleared_no_draw_images;
     Frames::FrameImage saved_scene_depth_img{};
     VkImage saved_scene_depth_source = VK_NULL_HANDLE;
@@ -908,6 +909,6 @@ void MaybeLogDiagStatus(uint64_t frame, uint32_t drs_passes, bool upscaled, uint
                         bool spatial_only, bool vetoed, const char* veto_reason,
                         uint32_t display_w, uint32_t display_h, uint32_t scene_w, uint32_t scene_h,
                         VkImage depth_src_image = VK_NULL_HANDLE, uint32_t depth_src_writes = 0,
-                        uint64_t dup_frames = 0);
+                        uint64_t dup_frames = 0, const char* gate_reason = nullptr);
 
 } // namespace BineShaderMods::DrsViewport
