@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -197,8 +198,36 @@ struct DeviceData {
     PFN_vkQueueSubmit2KHR queue_submit2_khr = nullptr;
 };
 
+namespace detail {
+
+struct DeviceTlsCache {
+    const void* key = nullptr;
+    DeviceData* ptr = nullptr;
+    uint64_t epoch = 0;
+};
+
+extern thread_local DeviceTlsCache g_device_cache;
+/// Bumped whenever a device is registered or destroyed, so a cached dispatch key cannot outlive
+/// its DeviceData.
+extern std::atomic<uint64_t> g_device_epoch;
+
+/// Device()'s slow path: takes the shared lock and fills the per-thread cache.
+DeviceData& DeviceSlow(void* key);
+
+} // namespace detail
+
 /// The device data of `handle` (a VkDevice, VkQueue or VkCommandBuffer: one dispatch key).
-DeviceData& Device(const void* handle);
+/// The map is only searched on a cache miss (a different dispatch key or a new device epoch), so
+/// the per-command path is one thread-local compare and one relaxed atomic load.
+inline DeviceData& Device(const void* handle) {
+    void* const key = *static_cast<void* const*>(handle);
+    const uint64_t epoch = detail::g_device_epoch.load(std::memory_order_acquire);
+    detail::DeviceTlsCache& cache = detail::g_device_cache;
+    if (cache.epoch == epoch && cache.key == key && cache.ptr != nullptr) {
+        return *cache.ptr;
+    }
+    return detail::DeviceSlow(key);
+}
 
 /// A module's hash: the name of its dump and of the mod that replaces it.
 uint64_t HashCode(const uint32_t* code, size_t bytes);

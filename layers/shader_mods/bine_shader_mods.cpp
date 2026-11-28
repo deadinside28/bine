@@ -90,7 +90,6 @@ struct InstanceData {
 
 std::shared_mutex lock;
 std::mutex dump_lock;
-std::atomic<uint64_t> device_map_epoch{1};
 // Per-dispatch-key state indexed by manifest entry slot (0 = explicit VK_LAYER_BINE_shader_mods,
 // 1 = implicit VK_LAYER_BINE_implicit via its own vkGet*ProcAddr exports). Keeping explicit and
 // implicit dispatch tables in separate slots means even if the loader sandwiches another layer
@@ -101,13 +100,6 @@ std::unordered_map<void*, std::unique_ptr<DeviceData>> devices[kLayerSlotCount];
 std::unordered_set<std::string> dumped; // dump file names written
 thread_local int instance_create_depth = 0;
 thread_local int device_create_depth = 0;
-
-struct DeviceTlsCache {
-    void* key = nullptr;
-    DeviceData* ptr = nullptr;
-    uint64_t epoch = 0;
-};
-thread_local DeviceTlsCache cached_device;
 
 struct DepthGuard {
     int& depth;
@@ -151,25 +143,26 @@ std::string FileName(uint64_t hash) {
 
 } // namespace
 
-DeviceData& Device(const void* handle) {
-    void* const key = Key(handle);
-    const uint64_t epoch = device_map_epoch.load(std::memory_order_acquire);
-    if (cached_device.epoch == epoch && cached_device.key == key &&
-        cached_device.ptr != nullptr) {
-        return *cached_device.ptr;
-    }
+namespace detail {
+
+thread_local DeviceTlsCache g_device_cache;
+std::atomic<uint64_t> g_device_epoch{1};
+
+DeviceData& DeviceSlow(void* key) {
     std::shared_lock guard{lock};
-    const uint64_t cur_epoch = device_map_epoch.load(std::memory_order_acquire);
+    const uint64_t epoch = g_device_epoch.load(std::memory_order_acquire);
     for (size_t slot = 0; slot < kLayerSlotCount; ++slot) {
         const auto it = devices[slot].find(key);
         if (it != devices[slot].end()) {
-            cached_device = DeviceTlsCache{key, it->second.get(), cur_epoch};
+            g_device_cache = DeviceTlsCache{key, it->second.get(), epoch};
             return *it->second;
         }
     }
     static DeviceData none; // a lookup during/after teardown: callers check the pointers
     return none;
 }
+
+} // namespace detail
 
 uint64_t HashCode(const uint32_t* code, size_t bytes) {
     return XXH3_64bits(code, bytes);
@@ -2968,7 +2961,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical,
         data.destroy = reinterpret_cast<PFN_vkDestroyDevice>(get("vkDestroyDevice"));
         std::unique_lock guard{lock};
         devices[Slot][Key(*device)] = std::make_unique<DeviceData>(std::move(data));
-        device_map_epoch.fetch_add(1, std::memory_order_acq_rel);
+        detail::g_device_epoch.fetch_add(1, std::memory_order_acq_rel);
         return VK_SUCCESS;
     }
     // Pick a queue family that can actually take the frame plugin's commands: the first created
@@ -3534,7 +3527,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical,
 #endif
     std::unique_lock guard{lock};
     devices[Slot][Key(*device)] = std::make_unique<DeviceData>(std::move(data));
-    device_map_epoch.fetch_add(1, std::memory_order_acq_rel);
+    detail::g_device_epoch.fetch_add(1, std::memory_order_acq_rel);
     return VK_SUCCESS;
 }
 
@@ -3573,7 +3566,7 @@ VKAPI_ATTR void VKAPI_CALL DestroyDevice(VkDevice device, const VkAllocationCall
     }
     {
         std::unique_lock guard{lock};
-        device_map_epoch.fetch_add(1, std::memory_order_acq_rel);
+        detail::g_device_epoch.fetch_add(1, std::memory_order_acq_rel);
         devices[Slot].erase(key);
         last_device = true;
         for (size_t s = 0; s < kLayerSlotCount; ++s) {
