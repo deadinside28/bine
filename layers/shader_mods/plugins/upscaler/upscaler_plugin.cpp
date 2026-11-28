@@ -19,6 +19,7 @@
 // the game's layouts between GENERAL and the layout the contract declared.
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -63,6 +64,7 @@ struct FrameResources {
     Image prev_depth[2];
     bool first_use = true;
     bool history_valid = false;
+    bool backend_history_valid = false;
     uint32_t render_width = 0;
     uint32_t render_height = 0;
     uint32_t display_width = 0;
@@ -667,6 +669,25 @@ const char* HostBackendPath(const State& state) {
     return environment != nullptr && environment[0] != '\0' ? environment : nullptr;
 }
 
+std::string ResolveBackendLibraryPath(const char* spec) {
+    if (spec == nullptr || spec[0] == '\0') {
+        return {};
+    }
+    if (std::strcmp(spec, "fsr3") == 0 || std::strcmp(spec, "FSR3") == 0) {
+        Dl_info info{};
+        if (dladdr(reinterpret_cast<const void*>(&GetState), &info) != 0 &&
+            info.dli_fname != nullptr) {
+            std::string dir(info.dli_fname);
+            const size_t slash = dir.find_last_of('/');
+            if (slash != std::string::npos) {
+                return dir.substr(0, slash + 1) + "libbine_upscaler_fsr3.so";
+            }
+        }
+        return "libbine_upscaler_fsr3.so";
+    }
+    return spec;
+}
+
 const char* HostAssetsDir(const State& state) {
     if (state.host != nullptr &&
         state.host->struct_size >= offsetof(BineFrameHostInfo, upscaler_assets_dir) +
@@ -684,14 +705,14 @@ bool EnsureBackend(State* state) {
         return backend.usable;
     }
     backend.tried = true;
-    const char* path = HostBackendPath(*state);
-    if (path == nullptr) {
+    const char* path_spec = HostBackendPath(*state);
+    if (path_spec == nullptr) {
         return false;
     }
-    backend.path = path;
+    backend.path = ResolveBackendLibraryPath(path_spec);
     const char* assets = HostAssetsDir(*state);
     backend.assets = assets != nullptr ? assets : "";
-    backend.library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    backend.library = dlopen(backend.path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (backend.library == nullptr) {
         Logf(*state, "bine_upscaler: backend dlopen failed: %s", dlerror());
         return false;
@@ -1217,7 +1238,8 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
             return Fallback(state, "reactive descriptor update failed");
         }
     }
-    const bool reset = spatial_only || !frame.history_valid ||
+    const bool reset = spatial_only ||
+                       !(backend ? frame.backend_history_valid : frame.history_valid) ||
                        (inputs.flags & BINE_FRAME_DISPATCH_CAMERA_CUT) != 0u;
     const auto restore_game_layouts = [&]() {
         std::vector<VkImageMemoryBarrier> restore;
@@ -1367,6 +1389,21 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
         }
     }
 
+    // Pre-UI RCAS strength: BINE_UPSCALER_RCAS overrides (0 disables); otherwise use inputs.sharpness
+    // if positive, or default to 0.35 when upscaling so 3D scenes stay crisp without touching UI.
+    float rcas_strength = (render_width < output_width) ? 0.35f : 0.0f;
+    if (inputs.sharpness > 0.0f) {
+        rcas_strength = std::clamp(inputs.sharpness, 0.0f, 1.0f);
+    }
+    if (const char* rcas_env = std::getenv("BINE_UPSCALER_RCAS");
+        rcas_env != nullptr && rcas_env[0] != '\0') {
+        char* end = nullptr;
+        const float parsed = std::strtof(rcas_env, &end);
+        if (end != rcas_env) {
+            rcas_strength = std::clamp(parsed, 0.0f, 1.0f);
+        }
+    }
+
     if (backend && state.backend.usable) {
         bine_upscaler_dispatch_t dispatch;
         bine_upscaler_dispatch_init(&dispatch);
@@ -1416,15 +1453,73 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
         dispatch.assets_dir = state.backend.assets.c_str();
         dispatch.frame_index = static_cast<uint32_t>(state.frame_index);
         dispatch.frame_index_u64 = state.frame_index;
+        dispatch.frame_time_ms =
+            (desc->dt_seconds > 0.0f && std::isfinite(desc->dt_seconds))
+                ? desc->dt_seconds * 1000.0f
+                : 16.6667f;
+        dispatch.pre_exposure =
+            (desc->pre_exposure > 0.0f && std::isfinite(desc->pre_exposure))
+                ? desc->pre_exposure
+                : 1.0f;
+        dispatch.sharpness = rcas_strength;
+        dispatch.backend_flags = BINE_UPSCALER_BACKEND_FLAG_AUTO_EXPOSURE;
+        if (rcas_strength > 0.0f) {
+            dispatch.backend_flags |= BINE_UPSCALER_BACKEND_FLAG_ENABLE_SHARPENING;
+        }
+        float cam_near = (desc->near_plane > 0.0f && std::isfinite(desc->near_plane))
+                             ? desc->near_plane
+                             : 0.1f;
+        float cam_far = (desc->far_plane > 0.0f && std::isfinite(desc->far_plane))
+                            ? desc->far_plane
+                            : 1000.0f;
+        float cam_fov_v = 0.0f;
+        bool depth_infinite = false;
+        if (has_camera) {
+            const float* p = inputs.camera_proj;
+            const bool is_identity =
+                std::fabs(p[0] - 1.0f) < 1e-5f && std::fabs(p[5] - 1.0f) < 1e-5f &&
+                std::fabs(p[10] - 1.0f) < 1e-5f && std::fabs(p[14]) < 1e-5f;
+            if (!is_identity && std::isfinite(p[5]) && std::fabs(p[5]) > 1e-4f) {
+                cam_fov_v = std::clamp(2.0f * std::atan(1.0f / std::fabs(p[5])), 0.01f, 3.13f);
+                if ((inputs.flags & BINE_FRAME_DISPATCH_REVERSED_Z) != 0u) {
+                    if (std::fabs(p[10]) < 1e-5f && std::fabs(p[11]) > 0.5f && p[14] > 0.0f) {
+                        cam_near = p[14];
+                        depth_infinite = true;
+                    } else if (p[10] < -1e-5f && p[14] > 0.0f) {
+                        const float n = p[14] / (1.0f + p[10]);
+                        const float f = -p[14] / p[10];
+                        if (std::isfinite(n) && std::isfinite(f) && n > 0.0f && f > n) {
+                            cam_near = n;
+                            cam_far = f;
+                        }
+                    }
+                }
+            }
+        }
+        if (cam_fov_v <= 0.0f) {
+            cam_fov_v = 1.0f;
+            depth_infinite = true;
+        }
+        if (!depth_infinite && cam_far <= cam_near) {
+            depth_infinite = true;
+        }
+        if (depth_infinite) {
+            dispatch.backend_flags |= BINE_UPSCALER_BACKEND_FLAG_DEPTH_INFINITE;
+        }
+        dispatch.camera_near = cam_near;
+        dispatch.camera_far = cam_far;
+        dispatch.camera_fov_v_rad = cam_fov_v;
         if (state.backend.api->dispatch(state.backend.context, &dispatch) ==
             BINE_UPSCALER_RESULT_EXECUTED) {
             state.external_ran = true;
+            frame.backend_history_valid = true;
             frame.history_valid = false; // the built-in history is not the backend's history
             frame.first_use = false;
             restore_game_layouts();
             ++state.frame_index;
             return BINE_FRAME_EVAL_EXECUTED;
         }
+        frame.backend_history_valid = false;
         Log(state, "bine_upscaler: backend fell back, built-in upscaler runs");
     }
 
@@ -1461,20 +1556,6 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
         push.p2[0] += static_cast<float>(debug_mode * 16u);
     }
     push.p2[1] = spatial_only ? 0.0f : 0.88f;
-    // Pre-UI RCAS strength: BINE_UPSCALER_RCAS overrides (0 disables); otherwise use inputs.sharpness
-    // if positive, or default to 0.35 when upscaling so 3D scenes stay crisp without touching UI.
-    float rcas_strength = (render_width < output_width) ? 0.35f : 0.0f;
-    if (inputs.sharpness > 0.0f) {
-        rcas_strength = std::clamp(inputs.sharpness, 0.0f, 1.0f);
-    }
-    if (const char* rcas_env = std::getenv("BINE_UPSCALER_RCAS");
-        rcas_env != nullptr && rcas_env[0] != '\0') {
-        char* end = nullptr;
-        const float parsed = std::strtof(rcas_env, &end);
-        if (end != rcas_env) {
-            rcas_strength = std::clamp(parsed, 0.0f, 1.0f);
-        }
-    }
     push.p2[2] = rcas_strength;
     push.p2[3] = (inputs.flags & BINE_FRAME_DISPATCH_JITTER_IN_NDC) != 0u ? 1.0f : 0.0f;
     push.p3[0] = use_game_motion ? inputs.mv_scale_x : 1.0f;
@@ -1503,6 +1584,7 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
 
     frame.first_use = false;
     frame.history_valid = !spatial_only;
+    frame.backend_history_valid = false;
     ++state.frame_index;
     return BINE_FRAME_EVAL_EXECUTED;
 }

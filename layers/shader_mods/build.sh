@@ -109,6 +109,28 @@ nix-shell -p gcc glslang python3 vulkan-headers --run "
     g++ $flags $include -I'$scaler_spv' '$scaler_dir/upscaler_plugin.cpp' \
         -o '$out/libbine_upscaler.so' -ldl"
 echo "built $out/libbine_upscaler.so"
+# FidelityFX FSR 3.1.4 external upscaler backend (MIT, 64-bit). Loaded on demand when
+# upscaler_backend=fsr3 (BINE_UPSCALER_BACKEND=fsr3); 32-bit x86 builds fall back to TAAU.
+fsr_root="$here/../../gpu/third_party/fsr-vulkan"
+ffx_sdk="$fsr_root/upstream/ffx-1.1.4/sdk"
+fsr_obj="$out/fsr3_obj"
+fsr_cflags="-O2 -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections -Wall -Wextra -Wno-missing-field-initializers -Wno-unused-parameter -DFFX_FSR3UPSCALER=1 -DFFX_VK_PORTABLE_HAS_FSR3_UPSCALER=1"
+fsr_inc="-I'$fsr_root/include' -I'$ffx_sdk/include' -I'$ffx_sdk/src/shared' -I'$ffx_sdk/src/components' -I'$ffx_sdk/src/backends/shared' -I'$ffx_sdk/src/backends/shared/blob_accessors' -I'$fsr_root/generated/ffx-1.1.4/vk/fsr3upscaler' -I'$fsr_root/generated/ffx-1.1.4/vk/fsr3framegeneration'"
+fsr_cxxflags="-std=c++17 $fsr_cflags -include '$fsr_root/src/ffx_1_1_4_portability.hpp'"
+nix-shell -p gcc vulkan-headers --run "
+    mkdir -p '$fsr_obj' &&
+    gcc -std=c11 $fsr_cflags -I'$fsr_root/include' -I'$fsr_root/generated/ffx-2.3.0/vk/fsr3upscaler' -c '$fsr_root/src/ffx_vk_portable.c' -o '$fsr_obj/ffx_vk_portable.o' &&
+    g++ $fsr_cxxflags $fsr_inc -c '$ffx_sdk/src/shared/ffx_assert.cpp' -o '$fsr_obj/ffx_assert.o' &&
+    g++ $fsr_cxxflags $fsr_inc -c '$ffx_sdk/src/shared/ffx_message.cpp' -o '$fsr_obj/ffx_message.o' &&
+    g++ $fsr_cxxflags $fsr_inc -c '$ffx_sdk/src/shared/ffx_object_management.cpp' -o '$fsr_obj/ffx_object_management.o' &&
+    g++ $fsr_cxxflags $fsr_inc -c '$ffx_sdk/src/shared/ffx_breadcrumbs_list.cpp' -o '$fsr_obj/ffx_breadcrumbs_list.o' &&
+    g++ $fsr_cxxflags $fsr_inc -c '$ffx_sdk/src/components/fsr3upscaler/ffx_fsr3upscaler.cpp' -o '$fsr_obj/ffx_fsr3upscaler.o' &&
+    g++ $fsr_cxxflags $fsr_inc -c '$ffx_sdk/src/backends/vk/ffx_vk.cpp' -o '$fsr_obj/ffx_vk.o' &&
+    g++ $fsr_cxxflags $fsr_inc -c '$ffx_sdk/src/backends/shared/ffx_shader_blobs.cpp' -o '$fsr_obj/ffx_shader_blobs.o' &&
+    g++ $fsr_cxxflags $fsr_inc -c '$ffx_sdk/src/backends/shared/blob_accessors/ffx_fsr3upscaler_shaderblobs.cpp' -o '$fsr_obj/ffx_fsr3upscaler_shaderblobs.o' &&
+    g++ $fsr_cxxflags $fsr_inc -c '$fsr_root/src/ffx_vk_fsr3_portable.cpp' -o '$fsr_obj/ffx_vk_fsr3_portable.o' &&
+    g++ $flags $include -I'$fsr_root/include' -ffunction-sections -fdata-sections '$scaler_dir/fsr3_backend.cpp' '$fsr_obj'/*.o -Wl,--gc-sections -Wl,--no-undefined -o '$out/libbine_upscaler_fsr3.so'"
+echo "built $out/libbine_upscaler_fsr3.so"
 if [[ ${BINE_LAYER_32:-1} = 1 ]]; then
     nix-shell -E 'with import <nixpkgs> {}; pkgsi686Linux.mkShell { buildInputs = with pkgsi686Linux;
         [ xxhash vulkan-headers vulkan-utility-libraries ]; }' --run \
