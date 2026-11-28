@@ -43,6 +43,7 @@
 
 #include "bine/frame_pipeline_sdk.h"
 #include "descriptor_buffer_tracker.h"
+#include "overlay_model.h"
 #include "shader_frames.h"
 
 namespace BineShaderMods::FramePipeline::Synthesized {
@@ -85,9 +86,24 @@ uint32_t DrsPassesInFrame(VkDevice device = VK_NULL_HANDLE);
 void NoteUpscaleExecuted(uint64_t frame, VkCommandBuffer command_buffer);
 bool UpscaleExecutedInFrame(uint64_t frame, VkCommandBuffer command_buffer);
 
+/// The profile-only part of Active(): scale_mode / upscaler_role / scenario, read once.
+bool ConfiguredByProfile();
+
 /// Whether the Scenario 4 split-resolution handling is on: `upscaler_role=synthesized|layer|on`
 /// (BINE_UPSCALER_ROLE), `scenario=synthesized|synthesized_layer`, or a non-default `scale_mode`.
-bool Active();
+/// Reads only published atomics (menu state) on the per-command path.
+inline bool Active() {
+    if (Overlay::Enabled()) {
+        if (Overlay::Upscaler() != Overlay::UpscalerMode::kOff) {
+            return true;
+        }
+        // The menu starts in "off" for a profile that configured no frame-plugin upscaler. Its
+        // scale_mode (drs_viewport/swapchain_upscale) is a layer-owned upscaler and must keep
+        // working; only an explicit menu "off" turns the synthesized path off.
+        return !Overlay::UpscalerChoiceExplicit() && ConfiguredByProfile();
+    }
+    return ConfiguredByProfile();
+}
 
 /// `ui_bypass=0` (BINE_UPSCALER_UI_BYPASS) lets the upscaler claim a ui_2d/final pass too; the
 /// default is 1 (never blur the native UI).

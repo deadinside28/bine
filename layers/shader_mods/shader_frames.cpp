@@ -39,6 +39,12 @@
 
 namespace BineShaderMods::Frames {
 
+namespace detail {
+std::atomic<bool> g_initialized{false};
+std::atomic<bool> g_capture_on{false};
+std::atomic<bool> g_capture_endless{false};
+} // namespace detail
+
 namespace {
 
 struct Capture {
@@ -53,6 +59,10 @@ struct Capture {
 bool InWindow(const Capture& capture, uint64_t frame) {
     return frame >= capture.start &&
            (capture.endless || frame < uint64_t{capture.start} + capture.count);
+}
+
+bool PluginDriven() {
+    return FramePipeline::Requested() || DrsViewport::Active() || SwapchainUpscale::Active();
 }
 
 const Capture& Settings() {
@@ -120,6 +130,15 @@ const Capture& Settings() {
         }
         return result;
     }();
+    // Publish before g_initialized: the hot Enabled()/Recording() path must never observe the
+    // capture flags before Settings() has filled them.
+    static const bool published = [] {
+        detail::g_capture_on.store(capture.enabled, std::memory_order_relaxed);
+        detail::g_capture_endless.store(capture.endless, std::memory_order_relaxed);
+        detail::g_initialized.store(true, std::memory_order_release);
+        return true;
+    }();
+    (void)published;
     return capture;
 }
 
@@ -1574,29 +1593,36 @@ void CopySubmittedCommandSnapshot(VkCommandBuffer command_buffer, std::vector<Pa
 
 } // namespace
 
-bool Enabled() {
+namespace detail {
+
+bool EnabledSlow() {
     const Capture& capture = Settings();
     // Endless capture is plugin-driven; once the plugin failed there is nothing to capture.
-    return capture.enabled && (!capture.endless || FramePipeline::Requested() ||
-                               DrsViewport::Active() || SwapchainUpscale::Active());
+    return capture.enabled && (!capture.endless || PluginDriven());
 }
 
-bool Recording() {
+bool EnabledEndless() { return PluginDriven(); }
+
+bool RecordingActive() {
     const Capture& capture = Settings();
     if (!capture.enabled) {
         return false;
     }
-    if (capture.endless || FramePipeline::Requested() || DrsViewport::Active() ||
-        SwapchainUpscale::Active()) {
+    const bool plugin = PluginDriven();
+    if (capture.endless || plugin) {
         // The endless capture exists only for a plugin. A plugin that failed to load must not keep
         // the hooks and the contract builder running for every frame.
-        return FramePipeline::Requested() || DrsViewport::Active() || SwapchainUpscale::Active();
+        return plugin;
     }
     const uint64_t done = presents.load(std::memory_order_relaxed);
     // Record command buffers one frame ahead too: a frontend may record the next frame before
     // its previous present. Stop once the last recorded present has happened.
     return done + 2 >= capture.start && done < uint64_t{capture.start} + capture.count;
 }
+
+bool RecordingSlow() { return RecordingActive(); }
+
+} // namespace detail
 
 bool CapturingContract(uint64_t frame) {
     const Capture& capture = Settings();

@@ -51,11 +51,17 @@ std::string RuntimeFilePath(const char* filename) {
     return std::string{"/tmp/bine-overlay/"} + filename;
 }
 
-bool Enabled() {
+namespace detail {
+std::atomic<int8_t> g_enabled{-1};
+std::atomic<bool> g_skip_active{false};
+} // namespace detail
+
+bool EnabledSlow() {
     static const bool enabled = [] {
         const char* value = ImplicitProfile::Lookup("BINE_DRS_PROFILE", "drs_profile");
         return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
     }();
+    detail::g_enabled.store(enabled ? 1 : 0, std::memory_order_relaxed);
     return enabled;
 }
 
@@ -236,9 +242,6 @@ void PollForceOff() {
         }
         std::fclose(f);
     }
-    if (g_skip_pass.exchange(skip, std::memory_order_relaxed) != skip) {
-        Log("bine-shader-mods: drs_viewport: debug skip_pass=%d\n", skip);
-    }
     // Debug: skip_fs holds whitespace-separated hex fragment-shader hashes whose draws are dropped.
     static const std::string skip_fs_path = RuntimeFilePath("skip_fs");
     std::vector<uint64_t> next_fs;
@@ -248,6 +251,12 @@ void PollForceOff() {
         buf[n] = '\0';
         std::fclose(f);
         next_fs = ParseHexHashList(buf);
+    }
+    // Publish the combined flag before the individual switches: a draw must never see skip_pass
+    // already set while SkipDraw() still short-circuits on SkipActive() == false.
+    detail::g_skip_active.store(skip > 0 || !next_fs.empty(), std::memory_order_relaxed);
+    if (g_skip_pass.exchange(skip, std::memory_order_relaxed) != skip) {
+        Log("bine-shader-mods: drs_viewport: debug skip_pass=%d\n", skip);
     }
     bool fs_changed = false;
     {

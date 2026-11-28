@@ -31,6 +31,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -42,11 +43,38 @@
 
 namespace BineShaderMods::Frames {
 
+namespace detail {
+// Capture settings published once by Settings(): the hot hooks only load these atomics while the
+// capture is off instead of entering the lazy Settings() initializer on every draw/bind.
+extern std::atomic<bool> g_initialized;
+extern std::atomic<bool> g_capture_on;
+extern std::atomic<bool> g_capture_endless;
+bool EnabledSlow();
+bool EnabledEndless();
+bool RecordingActive();
+bool RecordingSlow();
+} // namespace detail
+
 /// Whether the frame capture is on: BINE_SHADER_FRAMES=N[:K] (windowed) or a frame plugin without
 /// it (every frame, in memory only unless BINE_SHADER_CATALOG also names a file).
-bool Enabled();
+inline bool Enabled() {
+    if (!detail::g_initialized.load(std::memory_order_acquire)) {
+        return detail::EnabledSlow(); // first call: builds Settings()
+    }
+    if (!detail::g_capture_on.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    return detail::g_capture_endless.load(std::memory_order_relaxed)
+               ? detail::EnabledEndless()
+               : true;
+}
 /// True while command buffers should still be recorded for the active capture window or plugin.
-bool Recording();
+inline bool Recording() {
+    if (!detail::g_initialized.load(std::memory_order_acquire)) {
+        return detail::RecordingSlow();
+    }
+    return detail::g_capture_on.load(std::memory_order_relaxed) && detail::RecordingActive();
+}
 /// True when `frame` is inside the configured `BINE_SHADER_FRAMES=N[:K]` window (or on every frame
 /// when `BINE_SHADER_FRAMES` is not set), so `frame_contract` JSONL lines are only written inside
 /// the requested window.

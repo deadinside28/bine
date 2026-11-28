@@ -21,6 +21,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -71,7 +72,24 @@ struct MenuSnapshot {
 void Initialize();
 void ResetForTest();
 
-bool Enabled();
+namespace detail {
+// Hot-path copies of the menu state, defined in overlay_model.cpp. The layer reads them on every
+// command (DrsViewport::Active, FramePipeline::Requested, the overlay draw), so they are published
+// atomically by PublishLocked() instead of taking g_mutex.
+extern std::atomic<bool> g_initialized_atomic;
+extern std::atomic<bool> g_enabled_atomic;
+extern std::atomic<int> g_upscaler_atomic;
+extern std::atomic<bool> g_explicit_upscaler_atomic;
+extern std::atomic<const char*> g_plugin_atomic;
+extern std::atomic<bool> g_suppress_plugin_atomic;
+} // namespace detail
+
+inline bool Enabled() {
+    if (!detail::g_initialized_atomic.load(std::memory_order_acquire)) {
+        Initialize();
+    }
+    return detail::g_enabled_atomic.load(std::memory_order_acquire);
+}
 bool IsOpen();
 void Toggle();
 void Close();
@@ -95,7 +113,13 @@ MenuSnapshot Snapshot();
 // evaluate a pass while the present thread changes a menu item.
 float Sharpness();
 float RuntimeRenderScale(); ///< 0 when the profile's render_scale stays authoritative
-UpscalerMode Upscaler();
+inline UpscalerMode Upscaler() {
+    if (!detail::g_initialized_atomic.load(std::memory_order_acquire)) {
+        Initialize();
+    }
+    return static_cast<UpscalerMode>(
+        detail::g_upscaler_atomic.load(std::memory_order_acquire));
+}
 bool ExternalAvailable();
 const char* KeyName();
 const char* PresetLabel(Preset preset);
@@ -105,16 +129,31 @@ const char* ScaleModeName(ScaleMode mode);
 /// The plugin the menu wants the frame host to load. Null when the menu must not override the
 /// profile's `plugin=` (off, or no bundled upscaler next to the layer). The returned pointer is
 /// stable for the process lifetime.
-const char* RuntimePluginPath();
+inline const char* RuntimePluginPath() {
+    if (!detail::g_initialized_atomic.load(std::memory_order_acquire)) {
+        Initialize();
+    }
+    return detail::g_plugin_atomic.load(std::memory_order_acquire);
+}
 /// Backend override for libbine_upscaler's host struct: "none" forces the built-in spatial path,
 /// a path or "fsr3" selects the external backend, null leaves the profile/environment value alone.
 const char* HostBackendPath();
 void NoteActiveUpscalerPath(const char* path);
 const char* ActiveUpscalerPath();
-bool SuppressFramePlugin();    ///< the configured plugin is an upscaler and the menu says off
+inline bool SuppressFramePlugin() { ///< the configured plugin is an upscaler and the menu says off
+    if (!detail::g_initialized_atomic.load(std::memory_order_acquire)) {
+        Initialize();
+    }
+    return detail::g_suppress_plugin_atomic.load(std::memory_order_acquire);
+}
 /// Whether the menu's upscaler value came from overlay_upscaler= or a user action. When it did
 /// not, "off" only means "no frame plugin": a profile's scale_mode still drives the layer.
-bool UpscalerChoiceExplicit();
+inline bool UpscalerChoiceExplicit() {
+    if (!detail::g_initialized_atomic.load(std::memory_order_acquire)) {
+        Initialize();
+    }
+    return detail::g_explicit_upscaler_atomic.load(std::memory_order_acquire);
+}
 void SetPluginResetHook(void (*hook)());
 void RequestPluginReset();
 

@@ -62,17 +62,33 @@ struct MenuState {
 
 std::mutex g_mutex;
 MenuState g;
+
+} // namespace
+
+namespace detail {
 std::atomic<bool> g_initialized_atomic{false};
-std::vector<std::unique_ptr<std::string>> g_stable_strings;
 std::atomic<bool> g_enabled_atomic{false};
-std::atomic<bool> g_open_atomic{false};
 std::atomic<int> g_upscaler_atomic{0};
-std::atomic<float> g_sharpness_atomic{0.0f};
-std::atomic<float> g_render_scale_atomic{0.0f};
+std::atomic<bool> g_explicit_upscaler_atomic{false};
 std::atomic<const char*> g_plugin_atomic{nullptr};
-std::atomic<const char*> g_backend_atomic{nullptr};
 /// SuppressFramePlugin() for the hot path (every command checks DrsViewport::Active()).
 std::atomic<bool> g_suppress_plugin_atomic{false};
+} // namespace detail
+
+namespace {
+
+using detail::g_enabled_atomic;
+using detail::g_explicit_upscaler_atomic;
+using detail::g_initialized_atomic;
+using detail::g_plugin_atomic;
+using detail::g_suppress_plugin_atomic;
+using detail::g_upscaler_atomic;
+
+std::vector<std::unique_ptr<std::string>> g_stable_strings;
+std::atomic<bool> g_open_atomic{false};
+std::atomic<float> g_sharpness_atomic{0.0f};
+std::atomic<float> g_render_scale_atomic{0.0f};
+std::atomic<const char*> g_backend_atomic{nullptr};
 void (*g_plugin_reset_hook)() = nullptr;
 
 const char* ProfileOrEnv(const char* env, const char* key) {
@@ -302,6 +318,7 @@ void PublishLocked() {
     g_enabled_atomic.store(g.enabled, std::memory_order_release);
     g_open_atomic.store(g.enabled && g.open, std::memory_order_release);
     g_upscaler_atomic.store(static_cast<int>(g.upscaler), std::memory_order_release);
+    g_explicit_upscaler_atomic.store(g.explicit_upscaler, std::memory_order_release);
     g_sharpness_atomic.store(g.sharpness, std::memory_order_release);
     g_render_scale_atomic.store(g.render_scale_override, std::memory_order_release);
 
@@ -722,16 +739,12 @@ void ResetForTest() {
     g_enabled_atomic.store(false);
     g_open_atomic.store(false);
     g_upscaler_atomic.store(0);
+    g_explicit_upscaler_atomic.store(false);
     g_sharpness_atomic.store(0.0f);
     g_render_scale_atomic.store(0.0f);
     g_plugin_atomic.store(nullptr);
     g_suppress_plugin_atomic.store(false);
     g_backend_atomic.store(nullptr);
-}
-
-bool Enabled() {
-    Initialize();
-    return g_enabled_atomic.load(std::memory_order_acquire);
 }
 
 bool IsOpen() {
@@ -1161,12 +1174,6 @@ float RuntimeRenderScale() {
     return g_render_scale_atomic.load(std::memory_order_acquire);
 }
 
-UpscalerMode Upscaler() {
-    Initialize();
-    return static_cast<UpscalerMode>(
-        g_upscaler_atomic.load(std::memory_order_acquire));
-}
-
 bool ExternalAvailable() {
     std::scoped_lock guard{g_mutex};
     InitializeLocked();
@@ -1177,11 +1184,6 @@ const char* KeyName() {
     Initialize();
     std::scoped_lock guard{g_mutex};
     return g.key.c_str();
-}
-
-const char* RuntimePluginPath() {
-    Initialize();
-    return g_plugin_atomic.load(std::memory_order_acquire);
 }
 
 const char* HostBackendPath() {
@@ -1211,19 +1213,6 @@ const char* ActiveUpscalerPath() {
     }
     std::snprintf(copy, sizeof(copy), "%s", g_active_path);
     return copy;
-}
-
-bool SuppressFramePlugin() {
-    // Lock-free: every recorded command reaches this through DrsViewport::Active(); the value is
-    // republished by PublishLocked() whenever the menu changes it.
-    Initialize();
-    return g_suppress_plugin_atomic.load(std::memory_order_acquire);
-}
-
-bool UpscalerChoiceExplicit() {
-    std::scoped_lock guard{g_mutex};
-    InitializeLocked();
-    return g.explicit_upscaler;
 }
 
 void SetPluginResetHook(void (*hook)()) {

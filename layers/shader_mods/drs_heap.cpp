@@ -173,6 +173,37 @@ GlobalHeapState& State() {
     return state;
 }
 
+struct DeviceFactsTlsCache {
+    VkDevice device = VK_NULL_HANDLE;
+    uint32_t max_push_data_size = 0;
+    bool present = false;
+    uint64_t epoch = 0;
+};
+thread_local DeviceFactsTlsCache tls_device_facts;
+std::atomic<uint64_t> device_state_epoch{1};
+
+struct DeviceHeapFacts {
+    bool present = false;
+    uint32_t max_push_data_size = 0;
+};
+
+/// Immutable facts about `device`'s heap registration. Only scalars are copied out while the lock
+/// is held; no DeviceHeapState pointer escapes, so a concurrent ForgetDevice cannot leave a
+/// dangling pointer to dereference on the recording thread.
+DeviceHeapFacts DeviceFactsFast(GlobalHeapState& gs, VkDevice device) {
+    const uint64_t epoch = device_state_epoch.load(std::memory_order_acquire);
+    if (tls_device_facts.epoch == epoch && tls_device_facts.device == device) {
+        return DeviceHeapFacts{tls_device_facts.present, tls_device_facts.max_push_data_size};
+    }
+    std::shared_lock guard{gs.mutex};
+    const auto it = gs.devices.find(device);
+    const bool present = it != gs.devices.end();
+    const uint32_t max_push =
+        present ? it->second->max_push_data_size : 0;
+    tls_device_facts = DeviceFactsTlsCache{device, max_push, present, epoch};
+    return DeviceHeapFacts{present, max_push};
+}
+
 uint32_t DescriptorWordsLocked(const DeviceHeapState& dev, VkDescriptorType type) {
     switch (type) {
     case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
@@ -329,8 +360,10 @@ bool HeapMode(VkDevice device) {
         return false;
     }
     GlobalHeapState& gs = State();
-    std::shared_lock guard{gs.mutex};
-    return gs.devices.find(device) != gs.devices.end();
+    if (!gs.any_device.load(std::memory_order_acquire)) {
+        return false;
+    }
+    return DeviceFactsFast(gs, device).present;
 }
 
 bool UseHash64(VkDevice device) {
@@ -476,6 +509,7 @@ void NoteDevice(VkDevice device, VkPhysicalDevice physical, VkInstance instance,
     std::unique_lock guard{gs.mutex};
     gs.devices[device] = std::move(state);
     gs.any_device.store(true, std::memory_order_release);
+    device_state_epoch.fetch_add(1, std::memory_order_release);
 }
 
 void ForgetDevice(VkDevice device) {
@@ -493,6 +527,7 @@ void ForgetDevice(VkDevice device) {
         state = std::move(it->second);
         gs.devices.erase(it);
         gs.any_device.store(!gs.devices.empty(), std::memory_order_release);
+        device_state_epoch.fetch_add(1, std::memory_order_release);
     }
     if (state->mapped != nullptr && state->unmap_memory != nullptr &&
         state->table_memory != VK_NULL_HANDLE) {
@@ -823,15 +858,11 @@ void NotePushData(VkCommandBuffer cmd, const VkPushDataInfoEXT* push_data_info) 
         return;
     }
     const VkDevice dev = Device(cmd).device;
-    uint32_t max_push = 0;
-    {
-        std::shared_lock guard{gs.mutex};
-        const auto it = gs.devices.find(dev);
-        if (it == gs.devices.end()) {
-            return;
-        }
-        max_push = it->second->max_push_data_size;
+    const DeviceHeapFacts facts = DeviceFactsFast(gs, dev);
+    if (!facts.present) {
+        return;
     }
+    const uint32_t max_push = facts.max_push_data_size;
     if (push_data_info->data.size > UINT32_MAX - push_data_info->offset) {
         return;
     }
