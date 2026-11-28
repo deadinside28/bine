@@ -28,6 +28,7 @@ enum Slot : uint32_t {
     kDispatch,          // vkCmdDispatch*: AdjustDispatch + capture
     kPass,              // vkCmdBeginRenderPass*/vkCmdBeginRendering*: pass entry
     kViewport,          // vkCmdSetViewport*/vkCmdSetScissor*
+    kProjJitter,        // vkQueueSubmit: projection-matrix jitter resolution & patching
     kSlotCount,
 };
 
