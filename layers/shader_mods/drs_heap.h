@@ -132,11 +132,22 @@ struct ResolvedHeapUbo {
     VkDeviceSize offset = 0;
     VkDeviceSize range = 0;
 };
+struct ResolvedWritableHeapUbo {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceSize offset = 0;
+    VkDeviceSize range = 0;
+    uint8_t* mapped_ptr = nullptr;
+    VkDeviceSize writable_bytes = 0;
+};
 void ReadHeapPushOffsets(VkCommandBuffer cmd, const uint32_t* push_offsets, size_t count,
                          uint64_t* out_heap_base, uint64_t* out_heap_size,
                          uint32_t* out_push_indices);
 void ResolveHeapUboDescriptors(VkDevice device, const HeapUboDescriptorQuery* queries,
                                size_t count, ResolvedHeapUbo* out);
+void ResolveAndMapHeapUboDescriptors(VkDevice device, const HeapUboDescriptorQuery* queries,
+                                     size_t count, ResolvedWritableHeapUbo* out);
+void ResolveAndMapBufferAddresses(VkDevice device, const uint64_t* addresses, size_t count,
+                                  ResolvedWritableHeapUbo* out);
 bool ReadMappedBufferBytes(VkDevice device, VkBuffer buffer, VkDeviceSize offset,
                            VkDeviceSize max_bytes, std::vector<uint8_t>* out);
 

@@ -1000,13 +1000,28 @@ uint32_t HintFlags() {
     return flags;
 }
 
-bool JitterInjection() {
-    static const bool injection = [] {
+JitterMode ActiveJitterMode() {
+    static const JitterMode mode = [] {
         const char* value = ProfileOrEnv("BINE_UPSCALER_JITTER_MODE", "jitter_mode");
-        return value != nullptr && Equals(value, "viewport");
+        if (value == nullptr) {
+            return JitterMode::kNone;
+        }
+        if (Equals(value, "viewport")) {
+            return JitterMode::kViewport;
+        }
+        if (Equals(value, "projection")) {
+            return JitterMode::kProjection;
+        }
+        return JitterMode::kNone;
     }();
-    return injection && !DrsProfile::JitterOff();
+    return DrsProfile::JitterOff() ? JitterMode::kNone : mode;
 }
+
+bool JitterInjection() { return ActiveJitterMode() != JitterMode::kNone; }
+
+bool ViewportJitterInjection() { return ActiveJitterMode() == JitterMode::kViewport; }
+
+bool ProjectionJitterInjection() { return ActiveJitterMode() == JitterMode::kProjection; }
 
 namespace {
 

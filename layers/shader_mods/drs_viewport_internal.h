@@ -9,6 +9,7 @@
 
 #include "drs_cbv_census.h"
 #include "drs_frame_verdict.h"
+#include "drs_proj_jitter.h"
 #include "drs_scene_target.h"
 #include "drs_spirv.h"
 #include "frame_intercept.h"
@@ -331,6 +332,11 @@ struct CommandState {
     std::vector<PendingHeapUboCandidate> pending_heap_ubos;
     std::vector<DrsCbvCensus::PassCapture> census_passes;
     uint32_t census_ubo_refs = 0;
+    std::vector<PushAddressUboBinding> bound_pipe_push_ubos;
+    std::vector<DrsProjJitter::DrawUboRef> proj_jitter_refs;
+    std::unordered_set<DrsProjJitter::SliceKey, DrsProjJitter::SliceKeyHash>
+        proj_jitter_seen_heap_offsets;
+    std::unordered_set<uint64_t> proj_jitter_seen_push_addrs;
     uint32_t pending_heap_ubos_draws = 0;
     bool pending_heap_ubos_mrt = false;
     uint32_t best_scene_uniforms_draws = 0;
@@ -533,6 +539,7 @@ struct DeviceFrameState {
     uint32_t best_heap_scene_uniforms_draws = 0;
     bool best_heap_scene_uniforms_mrt = false;
     bool viewport_y_flipped_in_frame = false;
+    DrsProjJitter::FramePatchState proj_jitter_state;
 };
 
 constexpr size_t kDrsCmdShardCount = 64;

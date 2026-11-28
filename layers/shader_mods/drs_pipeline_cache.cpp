@@ -1983,6 +1983,7 @@ void ForgetPipeline(VkDevice device, VkPipeline pipeline) {
             const auto dit = state.devices.find(git->second.device);
             fns = dit != state.devices.end() ? dit->second.fns : CaptureDeviceFns(device);
             state.graphics_pipelines.erase(git);
+            DrsProjJitter::ForgetPipeline(device, pipeline);
         } else {
             const auto cit = state.compute_pipelines.find(pipeline);
             if (cit != state.compute_pipelines.end()) {

@@ -477,7 +477,7 @@ void ApplyActiveViewportScissor(VkCommandBuffer cmd) {
         }
         const GraphicsPipelineRecord& pipe = pipe_it->second;
         want_jitter = in_drs && is_3d_scene && !jitter_suppressed && !pipe.depth_test_off &&
-                      FramePipeline::Synthesized::JitterInjection() &&
+                      FramePipeline::Synthesized::ViewportJitterInjection() &&
                       render_w != 0 && display_w != 0;
         cs->viewport_jitter_applied = want_jitter;
         const bool using_drs_clone =

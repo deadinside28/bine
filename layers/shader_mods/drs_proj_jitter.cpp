@@ -1,0 +1,508 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: MIT
+
+#include "drs_proj_jitter.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <mutex>
+#include <unordered_map>
+
+#include "drs_heap.h"
+#include "drs_profile.h"
+#include "synthesized_upscale.h"
+
+namespace BineShaderMods::DrsProjJitter {
+namespace {
+
+constexpr size_t kMaxSliceScanBytes = 4096;
+
+struct PipeBindingKey {
+    uint64_t pipeline = 0;
+    uint32_t set = 0;
+    uint32_t binding = 0;
+
+    bool operator==(const PipeBindingKey& o) const {
+        return pipeline == o.pipeline && set == o.set && binding == o.binding;
+    }
+};
+
+struct PipeBindingKeyHash {
+    size_t operator()(const PipeBindingKey& k) const noexcept {
+        size_t h = std::hash<uint64_t>{}(k.pipeline);
+        h ^= std::hash<uint32_t>{}(k.set) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= std::hash<uint32_t>{}(k.binding) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
+struct MatrixSlot {
+    uint32_t byte_offset = 0;
+    bool is_proj = false;
+};
+
+struct CachedBindingLayout {
+    bool scanned = false;
+    std::vector<MatrixSlot> slots;
+};
+
+struct DeviceCache {
+    std::mutex mutex;
+    std::unordered_map<PipeBindingKey, CachedBindingLayout, PipeBindingKeyHash> layouts;
+};
+
+std::mutex g_devices_mutex;
+std::unordered_map<VkDevice, std::unique_ptr<DeviceCache>> g_devices;
+
+DeviceCache* CacheFor(VkDevice device, bool create_if_missing) {
+    if (device == VK_NULL_HANDLE) {
+        return nullptr;
+    }
+    std::scoped_lock guard{g_devices_mutex};
+    const auto it = g_devices.find(device);
+    if (it != g_devices.end()) {
+        return it->second.get();
+    }
+    if (!create_if_missing) {
+        return nullptr;
+    }
+    auto dc = std::make_unique<DeviceCache>();
+    DeviceCache* ptr = dc.get();
+    g_devices.emplace(device, std::move(dc));
+    return ptr;
+}
+
+void Transpose4x4(const float in[16], float out[16]) {
+    for (int c = 0; c < 4; ++c) {
+        for (int r = 0; r < 4; ++r) {
+            out[c * 4 + r] = in[r * 4 + c];
+        }
+    }
+}
+
+void Multiply4x4(const float a[16], const float b[16], float out[16]) {
+    for (int c = 0; c < 4; ++c) {
+        for (int r = 0; r < 4; ++r) {
+            float sum = 0.0f;
+            for (int k = 0; k < 4; ++k) {
+                sum += a[k * 4 + r] * b[c * 4 + k];
+            }
+            out[c * 4 + r] = sum;
+        }
+    }
+}
+
+bool IsFinitePlausible(const float m[16]) {
+    float max_abs = 0.0f;
+    for (int i = 0; i < 16; ++i) {
+        if (!std::isfinite(m[i])) {
+            return false;
+        }
+        max_abs = std::max(max_abs, std::fabs(m[i]));
+    }
+    return max_abs > 1e-6f && max_abs < 1e7f;
+}
+
+bool IsIdentity4x4(const float m[16]) {
+    for (int c = 0; c < 4; ++c) {
+        for (int r = 0; r < 4; ++r) {
+            const float expected = (c == r) ? 1.0f : 0.0f;
+            if (std::fabs(m[c * 4 + r] - expected) > 1e-5f) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool IsApproxInverse(const float a[16], const float b[16]) {
+    float prod[16];
+    Multiply4x4(a, b, prod);
+    for (int c = 0; c < 4; ++c) {
+        for (int r = 0; r < 4; ++r) {
+            const float expected = (c == r) ? 1.0f : 0.0f;
+            if (!std::isfinite(prod[c * 4 + r]) ||
+                std::fabs(prod[c * 4 + r] - expected) > 1e-2f) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool LooksProjection(const float m[16]) {
+    if (std::fabs(m[15]) > 0.01f) {
+        return false;
+    }
+    if (std::fabs(std::fabs(m[11]) - 1.0f) > 0.01f) {
+        return false;
+    }
+    if (std::fabs(m[10]) < 1e-6f && std::fabs(m[14]) < 1e-6f) {
+        return false;
+    }
+    if (std::fabs(m[0]) < 1e-6f || std::fabs(m[5]) < 1e-6f) {
+        return false;
+    }
+    if (std::fabs(m[3]) > 0.1f || std::fabs(m[7]) > 0.1f) {
+        return false;
+    }
+    if (std::fabs(m[12]) > 0.5f || std::fabs(m[13]) > 0.5f) {
+        return false;
+    }
+    return true;
+}
+
+bool LooksView(const float m[16]) {
+    if (std::fabs(m[3]) > 1e-3f || std::fabs(m[7]) > 1e-3f || std::fabs(m[11]) > 1e-3f ||
+        std::fabs(m[15] - 1.0f) > 1e-3f) {
+        return false;
+    }
+    const float columns[3] = {m[0] * m[0] + m[1] * m[1] + m[2] * m[2],
+                              m[4] * m[4] + m[5] * m[5] + m[6] * m[6],
+                              m[8] * m[8] + m[9] * m[9] + m[10] * m[10]};
+    for (const float length : columns) {
+        if (std::fabs(length - 1.0f) > 0.05f) {
+            return false;
+        }
+    }
+    const float dot01 = m[0] * m[4] + m[1] * m[5] + m[2] * m[6];
+    const float dot02 = m[0] * m[8] + m[1] * m[9] + m[2] * m[10];
+    const float dot12 = m[4] * m[8] + m[5] * m[9] + m[6] * m[10];
+    return std::fabs(dot01) < 0.05f && std::fabs(dot02) < 0.05f && std::fabs(dot12) < 0.05f;
+}
+
+bool LooksViewProj(const float m[16]) {
+    const float r3_len2 = m[3] * m[3] + m[7] * m[7] + m[11] * m[11];
+    if (std::fabs(r3_len2 - 1.0f) > 0.05f) {
+        return false;
+    }
+    const float r0_len2 = m[0] * m[0] + m[4] * m[4] + m[8] * m[8];
+    const float r1_len2 = m[1] * m[1] + m[5] * m[5] + m[9] * m[9];
+    const float r2_len2 = m[2] * m[2] + m[6] * m[6] + m[10] * m[10];
+    if (r0_len2 < 1e-6f || r1_len2 < 1e-6f ||
+        (r2_len2 < 1e-6f && std::fabs(m[14]) < 1e-6f)) {
+        return false;
+    }
+    const float r0_len = std::sqrt(r0_len2);
+    const float r1_len = std::sqrt(r1_len2);
+    const float aspect_ratio = r0_len / r1_len;
+    if (aspect_ratio < 0.2f || aspect_ratio > 5.0f) {
+        return false;
+    }
+    const float r3_len = std::sqrt(r3_len2);
+    const float dot01 = (m[0] * m[1] + m[4] * m[5] + m[8] * m[9]) / (r0_len * r1_len);
+    const float dot03 = (m[0] * m[3] + m[4] * m[7] + m[8] * m[11]) / (r0_len * r3_len);
+    const float dot13 = (m[1] * m[3] + m[5] * m[7] + m[9] * m[11]) / (r1_len * r3_len);
+    return std::fabs(dot01) <= 0.1f && std::fabs(dot03) <= 0.15f && std::fabs(dot13) <= 0.15f;
+}
+
+bool RangeOverlapsClaimed(uint32_t off, const std::vector<uint32_t>& claimed) {
+    for (const uint32_t c : claimed) {
+        if (off < c + 64u && c < off + 64u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ScanSliceForPerspectiveMatrices(const uint8_t* data, size_t bytes,
+                                     std::vector<MatrixSlot>* out_slots, bool* out_has_nonzero) {
+    out_slots->clear();
+    *out_has_nonzero = false;
+    const size_t scan_bytes = std::min(bytes, kMaxSliceScanBytes);
+    if (scan_bytes < 64) {
+        return false;
+    }
+
+    for (size_t off = 0; off + 4 <= scan_bytes; off += 4) {
+        float v = 0.0f;
+        std::memcpy(&v, data + off, sizeof(float));
+        if (std::isfinite(v) && std::fabs(v) > 1e-6f) {
+            *out_has_nonzero = true;
+            break;
+        }
+    }
+    if (!*out_has_nonzero) {
+        return false;
+    }
+
+    std::vector<uint32_t> claimed;
+    struct FoundProj {
+        uint32_t off = 0;
+        std::array<float, 16> cm{};
+    };
+    std::vector<FoundProj> projs;
+
+    // Pass 1: P (highest specificity; prevents overlapping 16-byte-shifted VP artefacts).
+    for (size_t off = 0; off + 64 <= scan_bytes; off += 16) {
+        float raw[16];
+        std::memcpy(raw, data + off, 64);
+        if (!IsFinitePlausible(raw)) {
+            continue;
+        }
+        float row[16];
+        Transpose4x4(raw, row);
+        if (LooksProjection(row)) {
+            const uint32_t uoff = static_cast<uint32_t>(off);
+            claimed.push_back(uoff);
+            out_slots->push_back(MatrixSlot{uoff, true});
+            FoundProj fp;
+            fp.off = uoff;
+            std::memcpy(fp.cm.data(), row, 64);
+            projs.push_back(fp);
+        } else if (LooksProjection(raw)) {
+            const uint32_t uoff = static_cast<uint32_t>(off);
+            claimed.push_back(uoff);
+            out_slots->push_back(MatrixSlot{uoff, true});
+            FoundProj fp;
+            fp.off = uoff;
+            std::memcpy(fp.cm.data(), raw, 64);
+            projs.push_back(fp);
+        }
+    }
+
+    // Pass 2: V (non-identity orthonormal view; prevents overlapping VP across adjacent V matrices).
+    for (size_t off = 0; off + 64 <= scan_bytes; off += 16) {
+        const uint32_t uoff = static_cast<uint32_t>(off);
+        if (RangeOverlapsClaimed(uoff, claimed)) {
+            continue;
+        }
+        float raw[16];
+        std::memcpy(raw, data + off, 64);
+        if (!IsFinitePlausible(raw)) {
+            continue;
+        }
+        float row[16];
+        Transpose4x4(raw, row);
+        if ((LooksView(row) && !IsIdentity4x4(row)) || (LooksView(raw) && !IsIdentity4x4(raw))) {
+            claimed.push_back(uoff);
+        }
+    }
+
+    // Pass 3: invP (inverse of any P in this slice; must not be patched as VP).
+    if (!projs.empty()) {
+        for (size_t off = 0; off + 64 <= scan_bytes; off += 16) {
+            const uint32_t uoff = static_cast<uint32_t>(off);
+            if (RangeOverlapsClaimed(uoff, claimed)) {
+                continue;
+            }
+            float raw[16];
+            std::memcpy(raw, data + off, 64);
+            if (!IsFinitePlausible(raw)) {
+                continue;
+            }
+            float row[16];
+            Transpose4x4(raw, row);
+            bool is_inv = false;
+            for (const FoundProj& fp : projs) {
+                if (IsApproxInverse(row, fp.cm.data()) || IsApproxInverse(raw, fp.cm.data())) {
+                    is_inv = true;
+                    break;
+                }
+            }
+            if (is_inv) {
+                claimed.push_back(uoff);
+            }
+        }
+    }
+
+    // Pass 4: VP (ViewProj / World*ViewProj, current and previous-frame copies).
+    for (size_t off = 0; off + 64 <= scan_bytes; off += 16) {
+        const uint32_t uoff = static_cast<uint32_t>(off);
+        if (RangeOverlapsClaimed(uoff, claimed)) {
+            continue;
+        }
+        float raw[16];
+        std::memcpy(raw, data + off, 64);
+        if (!IsFinitePlausible(raw)) {
+            continue;
+        }
+        float row[16];
+        Transpose4x4(raw, row);
+        if (LooksViewProj(row) || LooksViewProj(raw)) {
+            claimed.push_back(uoff);
+            out_slots->push_back(MatrixSlot{uoff, false});
+        }
+    }
+
+    return true;
+}
+
+bool RevalidatePerspectiveSlot(const float m[16], bool is_proj) {
+    if (!std::isfinite(m[0]) || !std::isfinite(m[1]) || !std::isfinite(m[3]) ||
+        !std::isfinite(m[4]) || !std::isfinite(m[5]) || !std::isfinite(m[7]) ||
+        !std::isfinite(m[11]) || !std::isfinite(m[15])) {
+        return false;
+    }
+    if (is_proj) {
+        return std::fabs(m[3]) <= 0.1f && std::fabs(m[7]) <= 0.1f &&
+               std::fabs(std::fabs(m[11]) - 1.0f) <= 0.05f && std::fabs(m[15]) <= 0.05f &&
+               std::fabs(m[0]) > 1e-6f && std::fabs(m[5]) > 1e-6f;
+    }
+    const float r3_len2 = m[3] * m[3] + m[7] * m[7] + m[11] * m[11];
+    return r3_len2 >= 0.5f && r3_len2 <= 1.5f;
+}
+
+} // namespace
+
+void SubmitAndPatch(VkDevice device, uint64_t frame, const std::vector<DrawUboRef>& refs,
+                    bool cmd_y_flipped, FramePatchState* frame_state) {
+    if (device == VK_NULL_HANDLE || refs.empty() || frame_state == nullptr ||
+        DrsProfile::ForceOff() || !FramePipeline::Synthesized::ProjectionJitterInjection()) {
+        return;
+    }
+    DeviceCache* cache = CacheFor(device, true);
+    if (cache == nullptr) {
+        return;
+    }
+
+    if (frame_state->frame != frame) {
+        frame_state->frame = frame;
+        frame_state->patched_slices.clear();
+    }
+
+    std::vector<size_t> heap_indices;
+    std::vector<DrsHeap::HeapUboDescriptorQuery> heap_queries;
+    std::vector<size_t> push_indices;
+    std::vector<uint64_t> push_addrs;
+
+    for (size_t i = 0; i < refs.size(); ++i) {
+        if (refs[i].is_heap_push) {
+            heap_indices.push_back(i);
+            heap_queries.push_back(
+                DrsHeap::HeapUboDescriptorQuery{refs[i].heap_base, refs[i].heap_byte_offset});
+        } else if (refs[i].push_addr != 0) {
+            push_indices.push_back(i);
+            push_addrs.push_back(refs[i].push_addr);
+        }
+    }
+
+    std::vector<DrsHeap::ResolvedWritableHeapUbo> resolved(refs.size());
+    if (!heap_queries.empty()) {
+        std::vector<DrsHeap::ResolvedWritableHeapUbo> heap_res(heap_queries.size());
+        DrsHeap::ResolveAndMapHeapUboDescriptors(device, heap_queries.data(), heap_queries.size(),
+                                                 heap_res.data());
+        for (size_t k = 0; k < heap_indices.size(); ++k) {
+            resolved[heap_indices[k]] = heap_res[k];
+        }
+    }
+    if (!push_addrs.empty()) {
+        std::vector<DrsHeap::ResolvedWritableHeapUbo> push_res(push_addrs.size());
+        DrsHeap::ResolveAndMapBufferAddresses(device, push_addrs.data(), push_addrs.size(),
+                                              push_res.data());
+        for (size_t k = 0; k < push_indices.size(); ++k) {
+            resolved[push_indices[k]] = push_res[k];
+        }
+    }
+
+    uint32_t cached_rw = 0;
+    uint32_t cached_rh = 0;
+    uint32_t cached_dw = 0;
+    bool cached_y_flipped = false;
+    float cached_jx_ndc = 0.0f;
+    float cached_jy_ndc = 0.0f;
+
+    std::scoped_lock cache_guard{cache->mutex};
+    for (size_t i = 0; i < refs.size(); ++i) {
+        const DrawUboRef& ref = refs[i];
+        const DrsHeap::ResolvedWritableHeapUbo& ubo = resolved[i];
+        if (ubo.buffer == VK_NULL_HANDLE || ubo.mapped_ptr == nullptr || ubo.range < 64 ||
+            ubo.writable_bytes < 64) {
+            continue;
+        }
+        if (ref.render_w == 0 || ref.render_h == 0 || ref.display_w == 0) {
+            continue;
+        }
+        const bool eff_y_flipped = ref.y_flipped || cmd_y_flipped;
+        if (ref.render_w != cached_rw || ref.render_h != cached_rh ||
+            ref.display_w != cached_dw || eff_y_flipped != cached_y_flipped) {
+            cached_rw = ref.render_w;
+            cached_rh = ref.render_h;
+            cached_dw = ref.display_w;
+            cached_y_flipped = eff_y_flipped;
+            const uint32_t phases =
+                FramePipeline::Synthesized::JitterPhases(cached_rw, cached_dw);
+            float jitter[2] = {0.0f, 0.0f};
+            float prev_jitter[2] = {0.0f, 0.0f};
+            FramePipeline::Synthesized::JitterPixels(frame, phases, jitter, prev_jitter);
+            cached_jx_ndc = 2.0f * jitter[0] / static_cast<float>(cached_rw);
+            cached_jy_ndc = (cached_y_flipped ? -2.0f : 2.0f) * jitter[1] /
+                            static_cast<float>(cached_rh);
+        }
+        if (cached_jx_ndc == 0.0f && cached_jy_ndc == 0.0f) {
+            continue;
+        }
+
+        const PipeBindingKey key{reinterpret_cast<uint64_t>(ref.pipeline), ref.set, ref.binding};
+        CachedBindingLayout& layout = cache->layouts[key];
+        const VkDeviceSize avail_bytes = std::min(ubo.range, ubo.writable_bytes);
+        if (!layout.scanned) {
+            bool has_nonzero = false;
+            ScanSliceForPerspectiveMatrices(ubo.mapped_ptr, static_cast<size_t>(avail_bytes),
+                                            &layout.slots, &has_nonzero);
+            if (has_nonzero || !layout.slots.empty()) {
+                layout.scanned = true;
+            }
+        }
+        if (layout.slots.empty()) {
+            continue;
+        }
+
+        const SliceKey skey{reinterpret_cast<uint64_t>(ubo.buffer), static_cast<uint64_t>(ubo.offset)};
+        if (!frame_state->patched_slices.insert(skey).second) {
+            continue;
+        }
+
+        for (const MatrixSlot& slot : layout.slots) {
+            if (static_cast<VkDeviceSize>(slot.byte_offset) + 64 > avail_bytes) {
+                continue;
+            }
+            alignas(16) float local_m[16];
+            std::memcpy(local_m, ubo.mapped_ptr + slot.byte_offset, 64);
+            if (!RevalidatePerspectiveSlot(local_m, slot.is_proj)) {
+                continue;
+            }
+            // Identical in memory for row-major (M'[i][0..1] += M[i][3]*j) and column-major
+            // (M'[0..1][c] += M[3][c]*j): m[i*4+3] is the clip.w contribution in both conventions.
+            float* m = reinterpret_cast<float*>(ubo.mapped_ptr + slot.byte_offset);
+            for (int row = 0; row < 4; ++row) {
+                const float w = local_m[row * 4 + 3];
+                if (w != 0.0f) {
+                    m[row * 4 + 0] = local_m[row * 4 + 0] + w * cached_jx_ndc;
+                    m[row * 4 + 1] = local_m[row * 4 + 1] + w * cached_jy_ndc;
+                }
+            }
+        }
+    }
+}
+
+void ForgetPipeline(VkDevice device, VkPipeline pipeline) {
+    if (pipeline == VK_NULL_HANDLE) {
+        return;
+    }
+    DeviceCache* cache = CacheFor(device, false);
+    if (cache == nullptr) {
+        return;
+    }
+    const uint64_t handle = reinterpret_cast<uint64_t>(pipeline);
+    std::scoped_lock guard{cache->mutex};
+    for (auto it = cache->layouts.begin(); it != cache->layouts.end();) {
+        if (it->first.pipeline == handle) {
+            it = cache->layouts.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void ForgetDevice(VkDevice device) {
+    if (device == VK_NULL_HANDLE) {
+        return;
+    }
+    std::scoped_lock guard{g_devices_mutex};
+    g_devices.erase(device);
+}
+
+} // namespace BineShaderMods::DrsProjJitter

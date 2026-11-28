@@ -837,6 +837,9 @@ void AfterBeginRenderPass(VkCommandBuffer cmd) {
                     pit->second.is_depth_only || pit->second.is_shadow;
                 cs->bound_pipe_has_sampled_images = pit->second.has_sampled_image_bindings;
                 cs->bound_pipe_has_push_ubos = !pit->second.push_address_ubos.empty();
+                if (FramePipeline::Synthesized::ProjectionJitterInjection()) {
+                    cs->bound_pipe_push_ubos = pit->second.push_address_ubos;
+                }
                 cs->bound_pipe_is_ui = pit->second.is_ui;
                 cs->bound_pipe_depth_test_off = pit->second.depth_test_off;
                 cs->bound_pipe_fs_hash = pit->second.fs_hash;
@@ -874,6 +877,7 @@ void AfterBeginRenderPass(VkCommandBuffer cmd) {
                 cs->bound_pipe_is_ui = false;
                 cs->bound_pipe_depth_test_off = false;
                 cs->bound_pipe_has_push_ubos = false;
+                cs->bound_pipe_push_ubos.clear();
                 cs->bound_pipe_fs_hash = 0;
                 cs->vp_sc_dirty = true;
             }
@@ -1065,6 +1069,9 @@ VkPipeline OnBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipe
                     pit->second.is_depth_only || pit->second.is_shadow;
                 cs->bound_pipe_has_sampled_images = pit->second.has_sampled_image_bindings;
                 cs->bound_pipe_has_push_ubos = !pit->second.push_address_ubos.empty();
+                if (FramePipeline::Synthesized::ProjectionJitterInjection()) {
+                    cs->bound_pipe_push_ubos = pit->second.push_address_ubos;
+                }
                 cs->bound_pipe_is_ui = pit->second.is_ui;
                 cs->bound_pipe_depth_test_off = pit->second.depth_test_off;
                 cs->bound_pipe_fs_hash = pit->second.fs_hash;
@@ -1101,9 +1108,11 @@ VkPipeline OnBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipe
                 cs->bound_pipe_skip_non_drs = false;
                 cs->bound_pipe_has_sampled_images = true;
                 cs->bound_pipe_has_push_ubos = false;
+                cs->bound_pipe_push_ubos.clear();
                 cs->bound_pipe_is_ui = false;
                 cs->bound_pipe_depth_test_off = false;
                 cs->bound_pipe_has_push_ubos = false;
+                cs->bound_pipe_push_ubos.clear();
                 cs->bound_pipe_fs_hash = 0;
                 cs->active_hw_graphics = pipeline;
                 return pipeline;
@@ -1216,7 +1225,7 @@ void CmdSetViewport(VkCommandBuffer cmd, uint32_t first, uint32_t count,
         jitter_suppressed = cs->jitter_suppressed;
         want_jitter = in_drs && is_3d_scene && !jitter_suppressed &&
                       !cs->bound_pipe_depth_test_off &&
-                      FramePipeline::Synthesized::JitterInjection();
+                      FramePipeline::Synthesized::ViewportJitterInjection();
         eff_frame = cs->recorded_frame;
         device = cs->device;
         if (in_drs) {
@@ -1397,7 +1406,7 @@ void CmdSetViewportWithCount(VkCommandBuffer cmd, uint32_t count, const VkViewpo
         jitter_suppressed = cs->jitter_suppressed;
         want_jitter = in_drs && is_3d_scene && !jitter_suppressed &&
                       !cs->bound_pipe_depth_test_off &&
-                      FramePipeline::Synthesized::JitterInjection();
+                      FramePipeline::Synthesized::ViewportJitterInjection();
         eff_frame = cs->recorded_frame;
         device = cs->device;
         if (in_drs) {
@@ -1919,7 +1928,7 @@ void BeforeDraw(VkCommandBuffer cmd) {
         }
         const bool want_jitter = cs->in_drs_pass && cs->pass_is_3d_scene &&
                                  !cs->jitter_suppressed && !cs->bound_pipe_depth_test_off &&
-                                 FramePipeline::Synthesized::JitterInjection();
+                                 FramePipeline::Synthesized::ViewportJitterInjection();
         if (want_jitter != cs->viewport_jitter_applied) {
             cs->vp_sc_dirty = true;
         }
@@ -1950,6 +1959,88 @@ void BeforeDraw(VkCommandBuffer cmd) {
             need_heap_uniforms = true;
             heap_uniform_dev = cs->device;
             heap_uniform_pipe = cs->bound_graphics;
+        }
+        if (heap_mode && FramePipeline::Synthesized::ProjectionJitterInjection() &&
+            !DrsProfile::ForceOff() && cs->in_drs_pass &&
+            cs->bound_graphics != VK_NULL_HANDLE && !cs->bound_pipe_push_ubos.empty() &&
+            cs->pass_render_w != 0 && cs->pass_render_h != 0 && cs->pass_display_w != 0) {
+            std::array<uint32_t, kMaxPassUniforms> heap_offsets{};
+            std::array<uint32_t, kMaxPassUniforms> push_offsets{};
+            std::array<uint32_t, kMaxPassUniforms> push_indices{};
+            size_t heap_n = 0;
+            size_t push_n = 0;
+            for (const PushAddressUboBinding& u : cs->bound_pipe_push_ubos) {
+                if (u.kind == PushAddressMappingKind::kHeapPushIndex) {
+                    if (heap_n < kMaxPassUniforms) {
+                        heap_offsets[heap_n++] = static_cast<uint32_t>(&u - cs->bound_pipe_push_ubos.data());
+                    }
+                } else if (u.kind == PushAddressMappingKind::kPushAddress) {
+                    if (push_n < kMaxPassUniforms) {
+                        push_offsets[push_n++] = static_cast<uint32_t>(&u - cs->bound_pipe_push_ubos.data());
+                    }
+                }
+            }
+            if (heap_n > 0) {
+                std::array<uint32_t, kMaxPassUniforms> raw_push_offsets{};
+                for (size_t i = 0; i < heap_n; ++i) {
+                    raw_push_offsets[i] = cs->bound_pipe_push_ubos[heap_offsets[i]].push_offset;
+                }
+                uint64_t heap_base = 0;
+                uint64_t heap_size = 0;
+                DrsHeap::ReadHeapPushOffsets(cmd, raw_push_offsets.data(), heap_n, &heap_base,
+                                             &heap_size, push_indices.data());
+                if (heap_base != 0) {
+                    for (size_t i = 0; i < heap_n; ++i) {
+                        const PushAddressUboBinding& u = cs->bound_pipe_push_ubos[heap_offsets[i]];
+                        const uint64_t byte_off =
+                            static_cast<uint64_t>(push_indices[i]) * u.heap_index_stride +
+                            u.heap_offset;
+                        if (heap_size == 0 || byte_off < heap_size) {
+                            if (cs->proj_jitter_seen_heap_offsets
+                                    .insert(DrsProjJitter::SliceKey{heap_base, byte_off})
+                                    .second) {
+                                DrsProjJitter::DrawUboRef ref;
+                                ref.pipeline = cs->bound_graphics;
+                                ref.set = u.set;
+                                ref.binding = u.binding;
+                                ref.is_heap_push = true;
+                                ref.heap_base = heap_base;
+                                ref.heap_byte_offset = byte_off;
+                                ref.render_w = cs->pass_render_w;
+                                ref.render_h = cs->pass_render_h;
+                                ref.display_w = cs->pass_display_w;
+                                ref.y_flipped = cs->viewport_y_flipped;
+                                cs->proj_jitter_refs.push_back(ref);
+                            }
+                        }
+                    }
+                }
+            }
+            if (push_n > 0) {
+                std::array<uint32_t, kMaxPassUniforms> raw_push_offsets{};
+                std::array<uint64_t, kMaxPassUniforms> addrs{};
+                for (size_t i = 0; i < push_n; ++i) {
+                    raw_push_offsets[i] = cs->bound_pipe_push_ubos[push_offsets[i]].push_offset;
+                }
+                DrsHeap::ReadPushAddresses(cmd, raw_push_offsets.data(), push_n, addrs.data());
+                for (size_t i = 0; i < push_n; ++i) {
+                    if (addrs[i] != 0 &&
+                        cs->proj_jitter_seen_push_addrs.insert(addrs[i]).second) {
+                        const PushAddressUboBinding& u = cs->bound_pipe_push_ubos[push_offsets[i]];
+                        DrsProjJitter::DrawUboRef ref;
+                        ref.pipeline = cs->bound_graphics;
+                        ref.set = u.set;
+                        ref.binding = u.binding;
+                        ref.is_heap_push = false;
+                        ref.push_addr = addrs[i];
+                        ref.render_w = cs->pass_render_w;
+                        ref.render_h = cs->pass_render_h;
+                        ref.display_w = cs->pass_display_w;
+                        ref.y_flipped = cs->viewport_y_flipped;
+                        cs->proj_jitter_refs.push_back(ref);
+                    }
+                }
+            }
         }
         if (heap_mode && DrsCbvCensus::IsCapturing(cs->device, cs->recorded_frame)) {
             if (cs->census_passes.empty()) {
@@ -2792,6 +2883,14 @@ void MergeSubmittedCommandStateLocked(GlobalState& state, VkCommandBuffer cmd, b
         return;
     }
     DeviceFrameState& ds = FrameStateForLocked(state, device);
+    if (!cs.proj_jitter_refs.empty() &&
+        FramePipeline::Synthesized::ProjectionJitterInjection() && !DrsProfile::ForceOff()) {
+        DrsProfile::Scope prof_proj{DrsProfile::kProjJitter};
+        const uint64_t patch_frame = cs.recorded_frame != 0 ? cs.recorded_frame : ds.current_frame;
+        const bool cmd_y_flipped = cs.viewport_y_flipped || ds.viewport_y_flipped_in_frame;
+        DrsProjJitter::SubmitAndPatch(device, patch_frame, cs.proj_jitter_refs, cmd_y_flipped,
+                                      &ds.proj_jitter_state);
+    }
     TraceEvent(kTraceSubmit, cmd, cs.recorded_frame, ds.current_frame, cs.scene_display_w,
                cs.scene_display_h, VK_FORMAT_UNDEFINED,
                (cs.upscaled_in_cmd ? kTfAlreadyUpscaled : 0u) |
@@ -3124,6 +3223,7 @@ void ForgetDevice(VkDevice device) {
         return;
     }
     DrsCbvCensus::ForgetDevice(device);
+    DrsProjJitter::ForgetDevice(device);
     Verdict::ClearDevice(device);
     DeviceInternalPool pool_to_destroy;
     std::vector<VkPipeline> pipes_to_destroy;

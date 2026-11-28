@@ -34,6 +34,7 @@ const char* SlotName(uint32_t slot) {
     static constexpr const char* kNames[kSlotCount] = {
         "push_tmpl", "push_set", "bind_sets", "bind_pipe", "draw",
         "draw_slow", "query",    "dispatch",  "pass",      "vp_sc",
+        "proj_jitter",
     };
     return slot < kSlotCount ? kNames[slot] : "?";
 }
