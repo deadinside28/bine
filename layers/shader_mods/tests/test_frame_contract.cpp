@@ -31,6 +31,7 @@ using BineShaderMods::Frames::FrameInterceptInput;
 
 namespace BineShaderMods::DrsProfile {
 bool JitterOff() { return false; }
+int32_t JitterDebug() { return -1; }
 } // namespace BineShaderMods::DrsProfile
 
 namespace {

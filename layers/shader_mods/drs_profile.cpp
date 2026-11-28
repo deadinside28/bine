@@ -107,6 +107,8 @@ std::string TakeSummary() {
 
 std::atomic<bool> g_ui_split_off{false};
 std::atomic<bool> g_jitter_off{false};
+std::atomic<int32_t> g_jitter_debug{-1};
+int32_t JitterDebug() { return g_jitter_debug.load(std::memory_order_relaxed); }
 std::atomic<uint32_t> g_upscaler_debug{0};
 bool JitterOff() { return g_jitter_off.load(std::memory_order_relaxed); }
 uint32_t UpscalerDebug() { return g_upscaler_debug.load(std::memory_order_relaxed); }
@@ -197,6 +199,21 @@ void PollForceOff() {
     }
     {
         {
+            {
+                // Debug: jitter_debug = N: N in 0..99 -> fixed Halton phase N every frame; 100 -> zero offset
+                // (jitter code path active); absent -> normal sequence.
+                static const std::string jd_path = RuntimeFilePath("jitter_debug");
+                int32_t jd = -1;
+                if (FILE* f = std::fopen(jd_path.c_str(), "r"); f != nullptr) {
+                    if (std::fscanf(f, "%d", &jd) != 1) {
+                        jd = -1;
+                    }
+                    std::fclose(f);
+                }
+                if (g_jitter_debug.exchange(jd, std::memory_order_relaxed) != jd) {
+                    Log("bine-shader-mods: drs_viewport: debug jitter_debug=%d\n", jd);
+                }
+            }
             static const std::string jitter_off_path = RuntimeFilePath("jitter_off");
             struct stat jst {};
             const bool jo = ::stat(jitter_off_path.c_str(), &jst) == 0;
