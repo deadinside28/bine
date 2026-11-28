@@ -1381,4 +1381,56 @@ void ResolveHeapUboDescriptors(VkDevice device, const HeapUboDescriptorQuery* qu
     }
 }
 
+bool ReadMappedBufferBytes(VkDevice device, VkBuffer buffer, VkDeviceSize offset,
+                           VkDeviceSize max_bytes, std::vector<uint8_t>* out) {
+    if (out == nullptr) {
+        return false;
+    }
+    out->clear();
+    GlobalHeapState& gs = State();
+    if (device == VK_NULL_HANDLE || buffer == VK_NULL_HANDLE || max_bytes == 0 ||
+        !gs.any_device.load(std::memory_order_acquire)) {
+        return false;
+    }
+    std::shared_lock gs_guard{gs.mutex};
+    const auto dit = gs.devices.find(device);
+    if (dit == gs.devices.end()) {
+        return false;
+    }
+    DeviceHeapState& dhs = *dit->second;
+    std::shared_lock bda_guard{dhs.bda_mutex};
+    const auto bit = dhs.bda_buffers.find(buffer);
+    if (bit == dhs.bda_buffers.end() || bit->second.memory == VK_NULL_HANDLE) {
+        return false;
+    }
+    if (bit->second.size != 0 && offset >= bit->second.size) {
+        return false;
+    }
+    const auto mit = dhs.mapped_memories.find(bit->second.memory);
+    if (mit == dhs.mapped_memories.end() || mit->second.pointer == nullptr) {
+        return false;
+    }
+    const VkDeviceSize mem_base = bit->second.memory_offset + offset;
+    if (mem_base < mit->second.offset) {
+        return false;
+    }
+    const VkDeviceSize map_rel = mem_base - mit->second.offset;
+    VkDeviceSize avail = max_bytes;
+    if (bit->second.size != 0) {
+        avail = std::min<VkDeviceSize>(avail, bit->second.size - offset);
+    }
+    if (mit->second.size != VK_WHOLE_SIZE) {
+        if (map_rel >= mit->second.size) {
+            return false;
+        }
+        avail = std::min<VkDeviceSize>(avail, mit->second.size - map_rel);
+    }
+    if (avail == 0) {
+        return false;
+    }
+    out->resize(static_cast<size_t>(avail));
+    std::memcpy(out->data(), mit->second.pointer + map_rel, static_cast<size_t>(avail));
+    return true;
+}
+
 } // namespace BineShaderMods::DrsHeap

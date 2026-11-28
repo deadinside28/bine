@@ -2055,6 +2055,24 @@ CameraSanity LastCameraSanity() {
     return cache.sanity;
 }
 
+bool LastCameraViewProj(float out_vp[16], bool* out_has_prev, float out_prev_vp[16]) {
+    CameraCache& cache = GetCameraCache();
+    std::scoped_lock guard{cache.mutex};
+    if (!cache.has_history) {
+        return false;
+    }
+    if (out_vp != nullptr) {
+        std::memcpy(out_vp, cache.previous_vp, sizeof(cache.previous_vp));
+    }
+    if (out_has_prev != nullptr) {
+        *out_has_prev = cache.has_history;
+    }
+    if (out_prev_vp != nullptr) {
+        std::memcpy(out_prev_vp, cache.previous_vp, sizeof(cache.previous_vp));
+    }
+    return true;
+}
+
 void Reset() {
     CameraCache& cache = GetCameraCache();
     std::scoped_lock guard{cache.mutex};

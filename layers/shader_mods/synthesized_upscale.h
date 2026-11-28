@@ -194,6 +194,9 @@ Camera CameraFor(const Frames::FrameInterceptInput& input);
 /// Snapshot of the latest camera UBO selection and frame-to-frame matrix/position deltas.
 CameraSanity LastCameraSanity();
 
+/// Snapshot of the latest valid camera ViewProj matrix (and previous frame ViewProj if known).
+bool LastCameraViewProj(float out_vp[16], bool* out_has_prev, float out_prev_vp[16]);
+
 /// Drops the per-frame camera history (device destroyed / process reset).
 void Reset();
 
