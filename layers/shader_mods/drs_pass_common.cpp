@@ -2274,6 +2274,30 @@ void SyncHeapTableLocked(const GlobalState& state, VkDevice device, const Device
         ResolveExtentsLocked(state, ds.scene_display_w_in_frame, ds.scene_display_h_in_frame, &rw,
                              &rh, &dw, &dh, &sx, &sy);
     }
+    if (DiagnosticsInterval() > 0) {
+        // Diagnostics: a DRS target larger than the frame's scene extent (e.g. display-sized) is
+        // suspicious — anything sampling it gets the DRS UV scale.
+        static std::mutex logged_mutex;
+        static std::unordered_set<VkImage> logged;
+        for (VkImage img : ds.drs_scaled_images) {
+            const auto it = state.images.find(img);
+            if (it == state.images.end()) {
+                continue;
+            }
+            const uint32_t scene_w = ds.scene_display_w_in_frame;
+            const uint32_t scene_h = ds.scene_display_h_in_frame;
+            if (scene_w != 0 && (it->second.width > scene_w || it->second.height > scene_h)) {
+                std::scoped_lock lg{logged_mutex};
+                if (logged.insert(img).second) {
+                    Log("bine-shader-mods: drs_viewport: suspicious DRS target img=%05llx %ux%u fmt=%d "
+                        "scene=%ux%u frame=%llu\n",
+                        static_cast<unsigned long long>((reinterpret_cast<uint64_t>(img) >> 4) & 0xfffffu),
+                        it->second.width, it->second.height, static_cast<int>(it->second.format),
+                        scene_w, scene_h, static_cast<unsigned long long>(ds.current_frame));
+                }
+            }
+        }
+    }
     DrsHeap::NoteDrsRenderTargets(device, ds.drs_scaled_images, sx, sy);
 }
 

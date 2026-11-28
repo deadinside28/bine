@@ -696,9 +696,11 @@ void NoteDrsRenderTargets(VkDevice device, const std::unordered_set<VkImage>& im
         if (dev->drs_targets.insert(img).second) {
             changed = true;
         }
-        if (dev->upscaled_sources.erase(img) > 0) {
-            changed = true;
-        }
+        // Do NOT drop img from upscaled_sources here: the table is one frame-wide buffer read when
+        // the GPU executes, and the next frame's first DRS write to the scene target is recorded
+        // while the GPU may still run this frame's post-upscale passes (POST table). An image that
+        // is upscaled every frame stays an upscaled source; PRE readers see it via the PRE table.
+        // Full-size (non-DRS) writes still remove it (NoteNonDrsImageWrites).
     }
     if (!dev->last_active || scale_changed || changed) {
         dev->last_active = true;
