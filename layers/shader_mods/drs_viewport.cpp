@@ -270,6 +270,22 @@ void NoteImage(VkDevice device, VkImage image, const VkImageCreateInfo* info) {
     ext.device = device;
     state.images[image] = ext;
     state.image_layouts[image] = info->initialLayout;
+    // A DRS target is always a render-pass attachment or a storage output, and every insertion
+    // into drs_scaled_images requires IsImageEligibleForDrsLocked (single sample, no transient
+    // attachment, TRANSFER_SRC). INPUT_ATTACHMENT and the attachment-role extension usages stay
+    // here because the unrecorded-render-pass fallback treats every non-depth framebuffer
+    // attachment as a colour target. Classify the image once so the descriptor thread can skip
+    // hashing material textures that can never enter the DRS table; unknown images stay hashed.
+    const VkImageUsageFlags drs_target_usage =
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
+        VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR |
+        VK_IMAGE_USAGE_FRAGMENT_DENSITY_MAP_BIT_EXT;
+    const bool can_be_drs_target =
+        (info->usage & drs_target_usage) != 0 && info->samples == VK_SAMPLE_COUNT_1_BIT &&
+        (info->usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) == 0 &&
+        (info->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
+    DrsHeap::NoteImage(device, image, can_be_drs_target);
     UpdateSceneColorExtentCountLocked(state, ext, +1);
 
     const bool is_color_attachment =
