@@ -8,6 +8,7 @@
 #include "drs_cbv_census.h"
 #include "drs_heap.h"
 #include "drs_profile.h"
+#include "implicit_profile.h"
 
 #include <algorithm>
 #include <cmath>
@@ -216,6 +217,16 @@ bool HasMatchingEligibleSceneColorImageLocked(const GlobalState& state, VkDevice
         }
     }
     return !contradicting;
+}
+
+uint32_t MinSceneDepthWrites() {
+    static const uint32_t value = [] {
+        const char* v = ImplicitProfile::Lookup("BINE_DRS_MIN_SCENE_DEPTH_WRITES",
+                                                "drs_min_scene_depth_writes");
+        const long n = v != nullptr ? std::strtol(v, nullptr, 10) : 0;
+        return n > 0 ? static_cast<uint32_t>(n) : 1u;
+    }();
+    return value;
 }
 
 VkImageAspectFlags AspectMaskForBarrier(VkFormat format) {
@@ -2564,12 +2575,11 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                 pv.mixed = ds.mixed_in_frame;
                 pv.depth_src_image = ds.prev_frame_depth_src_image;
                 pv.depth_src_writes = ds.prev_frame_depth_src_writes;
-                bool had_writes = ds.prev_frame_depth_src_writes > 0;
+                bool had_writes = ds.prev_frame_depth_src_writes >= MinSceneDepthWrites();
                 VkImage best_depth_img = VK_NULL_HANDLE;
                 uint32_t best_depth_writes = 0;
                 for (const DepthCandidate& dc : ds.drs_depth_candidates) {
                     if (dc.depth_writes > 0) {
-                        had_writes = true;
                         if (dc.depth_writes >= best_depth_writes) {
                             best_depth_writes = dc.depth_writes;
                             best_depth_img = dc.image.image;
@@ -2578,13 +2588,13 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                 }
                 for (const DepthCandidate& dc : ds.recorded_drs_depth_candidates) {
                     if (dc.depth_writes > 0) {
-                        had_writes = true;
                         if (dc.depth_writes >= best_depth_writes) {
                             best_depth_writes = dc.depth_writes;
                             best_depth_img = dc.image.image;
                         }
                     }
                 }
+                had_writes = had_writes || best_depth_writes >= MinSceneDepthWrites();
                 pv.scene_rendered = had_writes;
                 if (had_writes) {
                     ds.ever_saw_depth_writes = true;

@@ -21,6 +21,7 @@
 #   3. swapchain (scale_mode=swapchain_upscale, render_scale=0.5):
 #      - Virtual 320x180 swapchain images -> 640x360 real headless swapchain upscale in
 #        vkQueuePresentKHR with 0 VUID under VK_LAYER_KHRONOS_validation.
+export BINE_CLEAR_RECT_MAP=1  # synthetic DRS passes: spec-correct clear-rect mapping
 set -euo pipefail
 mkdir -p /tmp/opencode
 here=$(cd "$(dirname "$0")" && pwd)
