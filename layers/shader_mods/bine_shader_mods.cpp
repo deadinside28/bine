@@ -962,7 +962,9 @@ VKAPI_ATTR void VKAPI_CALL CmdClearAttachments(VkCommandBuffer cmdbuf, uint32_t 
     // BINE_CLEAR_RECT_MAP=0 or clear_passthrough forces pass-through.
     static const bool map_rects = [] {
         const char* v = std::getenv("BINE_CLEAR_RECT_MAP");
-        return v == nullptr || v[0] == '\0' || std::strcmp(v, "0") != 0;
+        // Opt-in (=1): offscreen HUD-element passes are still shrunk live in Metaphor and keep
+        // garbage when their clears are mapped (29.11, after 92d6d554).
+        return v != nullptr && v[0] == '1';
     }();
     const VkClearRect* use_rects =
         (!map_rects || clamped_rects.empty() || DrsProfile::ClearPassthrough())

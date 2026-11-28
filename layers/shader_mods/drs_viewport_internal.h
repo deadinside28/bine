@@ -77,6 +77,11 @@ struct MotionCandidate {
     bool is_mrt = false;
 };
 
+// A frame counts as a real 3D scene only with at least this many depth-writing draws on its scene
+// depth. Default 1; profile key drs_min_scene_depth_writes / env BINE_DRS_MIN_SCENE_DEPTH_WRITES
+// (live Metaphor: the load menu has 2 depth-writing draws per frame, the city ~560 -> 16).
+uint32_t MinSceneDepthWrites();
+
 struct DepthCandidate {
     Frames::FrameImage image;
     uint32_t depth_writes = 0;

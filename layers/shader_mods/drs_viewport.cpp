@@ -3952,12 +3952,11 @@ void OnPresent(VkDevice device) {
             if (ds.upscaled_in_current_frame) {
                 gate_reason = "ok";
             }
-            bool frame_scene_rendered = ds.prev_frame_depth_src_writes > 0;
+            bool frame_scene_rendered = ds.prev_frame_depth_src_writes >= MinSceneDepthWrites();
             VkImage best_depth_img = VK_NULL_HANDLE;
             uint32_t best_depth_writes = 0;
             for (const DepthCandidate& dc : ds.drs_depth_candidates) {
                 if (dc.depth_writes > 0) {
-                    frame_scene_rendered = true;
                     if (dc.depth_writes >= best_depth_writes) {
                         best_depth_writes = dc.depth_writes;
                         best_depth_img = dc.image.image;
@@ -3966,13 +3965,13 @@ void OnPresent(VkDevice device) {
             }
             for (const DepthCandidate& dc : ds.recorded_drs_depth_candidates) {
                 if (dc.depth_writes > 0) {
-                    frame_scene_rendered = true;
                     if (dc.depth_writes >= best_depth_writes) {
                         best_depth_writes = dc.depth_writes;
                         best_depth_img = dc.image.image;
                     }
                 }
             }
+            frame_scene_rendered = frame_scene_rendered || best_depth_writes >= MinSceneDepthWrites();
             if (frame_scene_rendered) {
                 ds.ever_saw_scene_rendered = true;
                 ds.consecutive_no_scene_frames = 0;
