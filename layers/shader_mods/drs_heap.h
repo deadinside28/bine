@@ -83,6 +83,14 @@ void NoteWrittenResourceDescriptors(VkDevice device, uint32_t resource_count,
                                     const VkResourceDescriptorInfoEXT* resources,
                                     const VkHostAddressRangeEXT* descriptors);
 
+/// Classifies a vkCreateImage image for the descriptor-hash prefilter. `can_be_drs_target` is
+/// false only for images the DRS viewport can never put into its target set (no colour/depth/
+/// storage/input-attachment/fragment-shading-rate/fragment-density usage, multisampled, transient
+/// attachment, or no TRANSFER_SRC); their descriptor writes then skip hashing. Unknown images
+/// (swapchain/external) are never classified and stay hashed, so a missing classification can
+/// only cost time, not correctness.
+void NoteImage(VkDevice device, VkImage image, bool can_be_drs_target);
+
 void ForgetImage(VkDevice device, VkImage image);
 
 void NoteDrsRenderTargets(VkDevice device, const std::unordered_set<VkImage>& images,

@@ -6,6 +6,7 @@
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -72,6 +73,7 @@ int main(int argc, char** argv) {
     bool use_multi_cb_dup = false;
     bool use_yflip_shadow = false;
     bool use_trans_nodiag = false;
+    uint32_t desc_bench = 0;
     for (int a = 1; a < argc; ++a) {
         if (std::strcmp(argv[a], "--heap-cbv") == 0) {
             use_heap_cbv = true;
@@ -85,6 +87,8 @@ int main(int argc, char** argv) {
             use_yflip_shadow = true;
         } else if (std::strcmp(argv[a], "--trans-nodiag") == 0) {
             use_trans_nodiag = true;
+        } else if (std::strcmp(argv[a], "--desc-bench") == 0 && a + 1 < argc) {
+            desc_bench = static_cast<uint32_t>(std::strtoul(argv[++a], nullptr, 10));
         }
     }
 
@@ -377,6 +381,54 @@ int main(int argc, char** argv) {
     VK_CHECK(pfn_write_res(dev, 1, &res_desc_info, &host_range));
     const uint64_t expected_hash = Fnv1aWords64(desc_bytes.data(), sampled_words);
     std::printf("expected_hash=0x%016llx\n", static_cast<unsigned long long>(expected_hash));
+
+    if (desc_bench != 0) {
+        // Synthetic cost of vkWriteResourceDescriptorsEXT image writes through the layer, with
+        // BINE_DRS_HASH_FILTER=1 (skip images that can never be DRS targets) vs =0 (hash all).
+        // scene_color is target-capable (colour attachment + TRANSFER_SRC); non_drs_tex is a
+        // sampled-only material texture. Each call writes kBenchBatch descriptors.
+        VkImageViewCreateInfo bench_target_view = desc_view_info;
+        VkImageViewCreateInfo bench_texture_view = desc_view_info;
+        bench_texture_view.image = non_drs_tex;
+        constexpr uint32_t kBenchBatch = 16;
+        const auto run_case = [&](const char* name, uint32_t target_count) -> int {
+            std::vector<uint8_t> bytes(static_cast<size_t>(kBenchBatch) * sampled_words * 4u, 0);
+            VkResourceDescriptorInfoEXT resources[kBenchBatch]{};
+            VkHostAddressRangeEXT ranges[kBenchBatch]{};
+            VkImageDescriptorInfoEXT infos[kBenchBatch]{};
+            for (uint32_t i = 0; i < kBenchBatch; ++i) {
+                infos[i].sType = VK_STRUCTURE_TYPE_IMAGE_DESCRIPTOR_INFO_EXT;
+                infos[i].pView = i < target_count ? &bench_target_view : &bench_texture_view;
+                infos[i].layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                resources[i].sType = VK_STRUCTURE_TYPE_RESOURCE_DESCRIPTOR_INFO_EXT;
+                resources[i].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+                resources[i].data.pImage = &infos[i];
+                ranges[i].address = bytes.data() + static_cast<size_t>(i) * sampled_words * 4u;
+                ranges[i].size = static_cast<size_t>(sampled_words) * 4u;
+            }
+            for (uint32_t i = 0; i < 2000; ++i) {
+                VK_CHECK(pfn_write_res(dev, kBenchBatch, resources, ranges));
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            for (uint32_t i = 0; i < desc_bench; ++i) {
+                VK_CHECK(pfn_write_res(dev, kBenchBatch, resources, ranges));
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            const double ns = std::chrono::duration<double, std::nano>(t1 - t0).count();
+            std::printf("desc_bench case=%s target_share=%u/%u calls=%u ns_per_call=%.1f "
+                        "ns_per_desc=%.1f\n",
+                        name, target_count, kBenchBatch, desc_bench, ns / desc_bench,
+                        ns / (desc_bench * static_cast<double>(kBenchBatch)));
+            return 0;
+        };
+        if (run_case("textures", 0) != 0 || run_case("mixed_1of16", 1) != 0 ||
+            run_case("mixed_4of16", 4) != 0) {
+            return 1;
+        }
+        vkDestroyDevice(dev, nullptr);
+        vkDestroyInstance(instance, nullptr);
+        return 0;
+    }
 
     // Create minimal resource & sampler heaps.
     auto make_heap_buf = [&](VkDeviceSize size, VkBuffer* out_buf, VkDeviceMemory* out_mem,

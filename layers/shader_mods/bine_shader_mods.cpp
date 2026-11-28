@@ -1556,8 +1556,11 @@ VKAPI_ATTR void VKAPI_CALL DestroyImage(VkDevice device, VkImage image,
     }
     if (DrsViewport::Active()) {
         DrsViewport::ForgetImage(device, image);
-        DrsHeap::ForgetImage(device, image);
     }
+    // The descriptor-hash prefilter outlives DRS activity: it classifies images while the
+    // upscaler is on and can be cleared while it is off, so a recycled VkImage handle must not
+    // inherit a stale "never a DRS target" tag. ForgetImage exits cheaply without heap state.
+    DrsHeap::ForgetImage(device, image);
     Device(device).destroy_image(device, image, allocator);
 }
 
