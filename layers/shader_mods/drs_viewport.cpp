@@ -1053,7 +1053,7 @@ void EndRenderPass(VkCommandBuffer cmd) {
     bool pass_saw_transparent = false;
     VkImage pass_color0_img = VK_NULL_HANDLE;
     bool pass_color0_clear = false;
-    uint32_t pass_draws = 0;
+    bool pass_has_draws = false;
     std::vector<DrsProjJitter::DrawUboRef> pass_proj_refs;
     {
         GlobalState& state = State();
@@ -1067,7 +1067,7 @@ void EndRenderPass(VkCommandBuffer cmd) {
                 pass_rec_frame = cs->recorded_frame;
                 pass_color0_img = cs->current_pass_color0.image;
                 pass_color0_clear = cs->current_pass_color_load_clear;
-                pass_draws = cs->current_pass_draws;
+                pass_has_draws = cs->current_pass_has_draws;
                 if (cs->in_drs_pass) {
                     pass_depth = cs->current_pass_depth;
                     pass_depth_writes = cs->current_pass_depth_writes;
@@ -1089,9 +1089,9 @@ void EndRenderPass(VkCommandBuffer cmd) {
         DeviceFrameState& ds = FrameStateForLocked(state, pass_dev);
         if (pass_rec_frame == 0 || pass_rec_frame == ds.current_frame) {
             if (pass_color0_img != VK_NULL_HANDLE) {
-                if (pass_draws == 0 && pass_color0_clear) {
+                if (!pass_has_draws && pass_color0_clear) {
                     ds.cleared_no_draw_images.insert(pass_color0_img);
-                } else if (pass_draws > 0) {
+                } else if (pass_has_draws) {
                     ds.cleared_no_draw_images.erase(pass_color0_img);
                 }
             }
@@ -1219,7 +1219,7 @@ void EndRendering(VkCommandBuffer cmd) {
     bool pass_saw_transparent = false;
     VkImage pass_color0_img = VK_NULL_HANDLE;
     bool pass_color0_clear = false;
-    uint32_t pass_draws = 0;
+    bool pass_has_draws = false;
     std::vector<DrsProjJitter::DrawUboRef> pass_proj_refs;
     {
         GlobalState& state = State();
@@ -1231,7 +1231,7 @@ void EndRendering(VkCommandBuffer cmd) {
                 pass_rec_frame = cs->recorded_frame;
                 pass_color0_img = cs->current_pass_color0.image;
                 pass_color0_clear = cs->current_pass_color_load_clear;
-                pass_draws = cs->current_pass_draws;
+                pass_has_draws = cs->current_pass_has_draws;
                 if (cs->in_drs_pass) {
                     pass_depth = cs->current_pass_depth;
                     pass_depth_writes = cs->current_pass_depth_writes;
@@ -1251,9 +1251,9 @@ void EndRendering(VkCommandBuffer cmd) {
         DeviceFrameState& ds = FrameStateForLocked(state, pass_dev);
         if (pass_rec_frame == 0 || pass_rec_frame == ds.current_frame) {
             if (pass_color0_img != VK_NULL_HANDLE) {
-                if (pass_draws == 0 && pass_color0_clear) {
+                if (!pass_has_draws && pass_color0_clear) {
                     ds.cleared_no_draw_images.insert(pass_color0_img);
-                } else if (pass_draws > 0) {
+                } else if (pass_has_draws) {
                     ds.cleared_no_draw_images.erase(pass_color0_img);
                 }
             }
