@@ -275,6 +275,9 @@ void AdoptCurrentFrameLocked(CommandState& cs, DeviceFrameState& ds) {
     }
     const uint64_t old_frame = cs.recorded_frame;
     cs.recorded_frame = ds.current_frame;
+    if (!cs.had_drs_scene) {
+        cs.recorded_jitter_frame = ds.scene_jitter_index;
+    }
     if (ds.had_drs_scene_in_frame && !ds.upscaled_in_current_frame) {
         cs.had_drs_scene = true;
         cs.ds_had_drs_scene_cached = true;

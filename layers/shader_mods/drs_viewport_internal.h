@@ -108,6 +108,8 @@ struct DeviceCleanupFns {
 struct DeviceInternalPool {
     DeviceCleanupFns fns;
     InternalPair slots[kInternalSlots]{};
+    InternalImage saved_scene_depth[kInternalSlots]{};
+    uint32_t saved_depth_cursor = 0;
     std::vector<RetiredImage> retired;
     std::unordered_map<uint32_t, VkFormatProperties> format_props;
     uint32_t slot_cursor = 0;
@@ -353,14 +355,17 @@ struct CommandState {
     bool bound_pipe_is_ui = false;
     bool bound_pipe_depth_test_off = false;
     bool bound_pipe_depth_write_off = false;
+    bool bound_pipe_blend0_on = false;
     bool viewport_jitter_applied = false;
     uint64_t bound_pipe_fs_hash = 0;
     bool has_samplable_drs_images = false;
     bool jitter_suppressed = false;
     bool viewport_y_flipped = false;
+    bool app_viewport_neg_height = false;
     uint32_t current_pass_draws = 0;
     bool current_pass_has_draws = false;
     bool current_pass_is_mrt = false;
+    bool current_pass_color_load_clear = false;
     std::vector<Frames::FrameUniform> current_pass_uniforms;
     std::vector<PendingHeapUboCandidate> current_pass_pending_heap_ubos;
     std::vector<PendingHeapUboCandidate> pending_heap_ubos;
@@ -579,6 +584,12 @@ struct DeviceFrameState {
     VkImage prev_frame_depth_src_image = VK_NULL_HANDLE;
     uint32_t prev_frame_depth_src_writes = 0;
     uint64_t duplicate_frames_count = 0;
+    uint32_t consecutive_no_scene_frames = 0;
+    std::unordered_set<VkImage> cleared_no_draw_images;
+    Frames::FrameImage saved_scene_depth_img{};
+    VkImage saved_scene_depth_source = VK_NULL_HANDLE;
+    uint32_t saved_scene_depth_writes = 0;
+    std::vector<DrsProjJitter::DrawUboRef> recorded_proj_jitter_refs;
     std::string depth_census_logged;
     uint64_t depth_census_last_frame = 0;
     bool depth_census_has_logged = false;
@@ -645,6 +656,8 @@ struct PassEntryInputs {
     bool pre_has_depth = false;
     bool swapchain_hit = false;
     bool color_load_preserve = false;
+    bool color_load_clear = false;
+    bool depth_load_clear = false;
     bool color_is_sdr = false;
     bool color_is_hdr = false;
     bool rp_is_ui = false;
@@ -698,6 +711,8 @@ bool AcquireCroppedPair(VkDevice device, uint32_t render_w, uint32_t render_h,
                         VkFormat depth_format, bool need_display_staging, InternalPair* out_pair,
                         VkFormat motion_format = VK_FORMAT_UNDEFINED,
                         bool need_transparency = false);
+bool AcquireSavedSceneDepth(VkDevice device, uint32_t width, uint32_t height, VkFormat depth_format,
+                            InternalImage* out_img);
 bool UnpackTransparentMask(VkDevice device, VkCommandBuffer cmd, uint32_t render_w,
                            uint32_t render_h, uint32_t stride_px, const InternalImage& out_img);
 void DestroyDevicePoolResources(DeviceInternalPool& pool);
@@ -750,6 +765,7 @@ inline void MergeDepthCandidate(std::vector<DepthCandidate>& dst, const Frames::
 
 // Common pass / frame / viewport helpers (defined in drs_pass_common.cpp).
 void ApplyActiveViewportScissor(VkCommandBuffer cmd);
+void SyncLayerJitterPush(VkCommandBuffer cmd);
 void ResetDeviceFrameStateLocked(DeviceFrameState& ds, VkDevice device,
                                  bool preserve_early_queue = false);
 void ResetAllFrameStatesLocked(GlobalState& state);
