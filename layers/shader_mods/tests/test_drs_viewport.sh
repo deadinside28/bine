@@ -267,10 +267,10 @@ for line in open(sys.argv[2]):
 assert len(pre_ui) >= 2, pre_ui
 c1_jitter = pre_ui[0].get('jitter_px', [0.0, 0.0])
 c2_jitter = pre_ui[1].get('jitter_px', [0.0, 0.0])
-# The contract reports the jitter in the upscaler's convention, the negated geometry offset
-# (measured live in Metaphor 28.11: sign-flip A/B, see frame_contract.cpp).
-assert abs(vp1[0] + c1_jitter[0]) < 5e-3 and abs(vp1[1] + c1_jitter[1]) < 5e-3, (vp1, c1_jitter)
-assert abs(vp2[0] + c2_jitter[0]) < 5e-3 and abs(vp2[1] + c2_jitter[1]) < 5e-3, (vp2, c2_jitter)
+# The contract reports the jitter as the geometry offset itself (FSR 3.1 convention, ffb20cbe).
+
+assert abs(vp1[0] - c1_jitter[0]) < 5e-3 and abs(vp1[1] - c1_jitter[1]) < 5e-3, (vp1, c1_jitter)
+assert abs(vp2[0] - c2_jitter[0]) < 5e-3 and abs(vp2[1] - c2_jitter[1]) < 5e-3, (vp2, c2_jitter)
 print(f'drs_viewport: Halton(2,3) viewport jitter frame1={vp1} frame2={vp2} (depth_test_off=0, alternating OK) matches contract OK')
 PY
 

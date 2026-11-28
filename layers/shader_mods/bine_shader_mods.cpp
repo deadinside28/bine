@@ -958,7 +958,18 @@ VKAPI_ATTR void VKAPI_CALL CmdClearAttachments(VkCommandBuffer cmdbuf, uint32_t 
         DrsViewport::OnClearAttachments(cmdbuf, attachment_count, attachments, rect_count, rects,
                                         &clamped_rects);
     }
-    const VkClearRect* use_rects = clamped_rects.empty() ? rects : clamped_rects.data();
+    // Clear rects pass through by default. Mapping them into a shrunk pass is spec-correct, but live
+    // Metaphor HUD-element passes are (wrongly) shrunk as DRS passes and then stay uncleared
+    // (garbage block, missing labels). Opt in with BINE_CLEAR_RECT_MAP=1 (synthetic tests) until
+    // those passes are classified correctly; clear_passthrough forces pass-through at runtime.
+    static const bool map_rects = [] {
+        const char* v = std::getenv("BINE_CLEAR_RECT_MAP");
+        return v != nullptr && v[0] == '1';
+    }();
+    const VkClearRect* use_rects =
+        (!map_rects || clamped_rects.empty() || DrsProfile::ClearPassthrough())
+            ? rects
+            : clamped_rects.data();
     Device(cmdbuf).cmd_clear_attachments(cmdbuf, attachment_count, attachments, rect_count,
                                          use_rects);
 }
