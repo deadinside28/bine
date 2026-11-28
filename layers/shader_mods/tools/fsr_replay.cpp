@@ -1075,6 +1075,12 @@ int main(int argc, char** argv) {
     bool ignore_mv = false;
     bool use_captured_mv = false;
     bool no_reactive = false;
+    bool no_transparency = false;
+    bool no_hdr = false;
+    int reversed_z_override = -1;
+    float near_override = -1.0f;
+    float far_override = -1.0f;
+    float pre_exposure_override = -1.0f;
     bool reset_per_frame = false;
     bool quiet = false;
     int jitter_frame_offset = 0;
@@ -1108,6 +1114,13 @@ int main(int argc, char** argv) {
         else if (a == "--use-captured-mv") use_captured_mv = true;
         else if (a == "--jitter-frame-offset") jitter_frame_offset = std::atoi(next());
         else if (a == "--no-reactive") no_reactive = true;
+        else if (a == "--no-transparency") no_transparency = true;
+        else if (a == "--no-hdr") no_hdr = true;
+        else if (a == "--reversed-z") reversed_z_override = 1;
+        else if (a == "--no-reversed-z") reversed_z_override = 0;
+        else if (a == "--near") near_override = std::strtof(next(), nullptr);
+        else if (a == "--far") far_override = std::strtof(next(), nullptr);
+        else if (a == "--pre-exposure") pre_exposure_override = std::strtof(next(), nullptr);
         else if (a == "--reset-per-frame") reset_per_frame = true;
         else if (a == "--write-pngs") write_pngs = next();
         else if (a == "--quiet") quiet = true;
@@ -1326,16 +1339,16 @@ int main(int argc, char** argv) {
         desc.tier = BINE_INPUT_TIER_SYNTHESIZED_DRS;
         desc.frame_index = f.frame_index;
         desc.dt_seconds = f.frame_time_ms / 1000.0f;
-        desc.pre_exposure = f.pre_exposure;
-        desc.near_plane = f.near_plane;
-        desc.far_plane = f.far_plane;
+        desc.pre_exposure = pre_exposure_override > 0.0f ? pre_exposure_override : f.pre_exposure;
+        desc.near_plane = near_override > 0.0f ? near_override : f.near_plane;
+        desc.far_plane = far_override > 0.0f ? far_override : f.far_plane;
         desc.inputs.colour = Slot(img_col, BINE_FRAME_IMAGE_READ);
         desc.inputs.depth = Slot(img_dep, BINE_FRAME_IMAGE_READ | BINE_FRAME_IMAGE_DEPTH);
         if (f.use_game_motion || use_captured_mv || ignore_mv) {
             desc.inputs.motion_vectors = Slot(img_mv, BINE_FRAME_IMAGE_READ);
         }
         desc.inputs.reactive_mask = Slot(img_react, BINE_FRAME_IMAGE_READ);
-        if (f.has_transparency) {
+        if (f.has_transparency && !no_transparency) {
             desc.transparency_compose_mask = Slot(img_trans, BINE_FRAME_IMAGE_READ);
         }
         auto pick_j = [&](const CapturedFrame& cf, float* x, float* y) {
@@ -1370,16 +1383,26 @@ int main(int argc, char** argv) {
         desc.inputs.display_height = dh;
         desc.inputs.sharpness = sharpness_override >= 0.0f ? sharpness_override : f.sharpness;
         desc.inputs.reset = (reset_per_frame || k == 0 || f.reset) ? 1u : 0u;
+        const bool use_rev_z = reversed_z_override >= 0 ? (reversed_z_override != 0) : f.reversed_z;
+        const bool use_hdr = no_hdr ? false : f.hdr;
         desc.inputs.flags =
-            (f.reversed_z ? static_cast<uint32_t>(BINE_FRAME_DISPATCH_REVERSED_Z) : 0u) |
-            (f.hdr ? static_cast<uint32_t>(BINE_FRAME_DISPATCH_HDR) : 0u) |
+            (use_rev_z ? static_cast<uint32_t>(BINE_FRAME_DISPATCH_REVERSED_Z) : 0u) |
+            (use_hdr ? static_cast<uint32_t>(BINE_FRAME_DISPATCH_HDR) : 0u) |
             (f.mv_is_pixel_space ? static_cast<uint32_t>(BINE_FRAME_DISPATCH_MV_PIXEL_SPACE) : 0u) |
             (desc.inputs.reset ? static_cast<uint32_t>(BINE_FRAME_DISPATCH_CAMERA_CUT) : 0u);
         desc.inputs.jitter_quality = BINE_CHANNEL_QUALITY_EXACT;
         desc.inputs.camera_quality =
             f.camera_quality ? f.camera_quality : static_cast<uint32_t>(BINE_CHANNEL_QUALITY_EXACT);
         std::memcpy(desc.inputs.camera_view, f.camera_view, sizeof(f.camera_view));
-        std::memcpy(desc.inputs.camera_proj, f.camera_proj, sizeof(f.camera_proj));
+        if (near_override > 0.0f || far_override > 0.0f || reversed_z_override >= 0) {
+            std::memset(desc.inputs.camera_proj, 0, sizeof(desc.inputs.camera_proj));
+            desc.inputs.camera_proj[0] = 1.0f;
+            desc.inputs.camera_proj[5] = 1.0f;
+            desc.inputs.camera_proj[10] = 1.0f;
+            desc.inputs.camera_proj[15] = 1.0f;
+        } else {
+            std::memcpy(desc.inputs.camera_proj, f.camera_proj, sizeof(f.camera_proj));
+        }
         std::memcpy(desc.inputs.inv_view_proj, f.inv_view_proj, sizeof(f.inv_view_proj));
         std::memcpy(desc.inputs.prev_view_proj, f.prev_view_proj, sizeof(f.prev_view_proj));
         desc.output_colour = Slot(img_out, BINE_FRAME_IMAGE_WRITE);

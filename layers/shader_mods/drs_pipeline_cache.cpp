@@ -1949,7 +1949,7 @@ void NoteGraphicsPipelines(VkDevice device, uint32_t count,
                         break;
                     }
                 }
-                if (!vs_has_matrix) {
+                if (!vs_has_matrix || rec.depth_write_off) {
                     rec.skip_vs_jitter = true;
                 }
             }
