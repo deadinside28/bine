@@ -279,7 +279,7 @@ vec4 ComputeUpscaled(ivec2 local_coord, ivec2 offset, ivec2 extent, ivec2 full,
     // accumulate Σ(w*c) and Σw with a Gaussian kernel scaled to cover every pixel at >= 2x.
     const vec2 scale = vec2(extent) / render_size;
     const float ratio_max = max(scale.x, scale.y);
-    const float sigma_px = 0.52 * max(1.0, ratio_max * 0.5);
+    const float sigma_px = 0.45 * max(1.0, ratio_max * 0.5);
     const float inv_2sigma2 = 0.5 / (sigma_px * sigma_px);
     const ivec2 center_tap =
         clamp(ivec2(floor(sample_uv * render_size)), ivec2(0), render_size_i - 1);
@@ -320,7 +320,7 @@ vec4 ComputeUpscaled(ivec2 local_coord, ivec2 offset, ivec2 extent, ivec2 full,
     float dbg_depth_w = 0.0;
 
     if (!reset) {
-        const vec2 motion_texels = texture(in_motion, sample_uv).xy * pc.p3.xy;
+        const vec2 motion_texels = motion ? (texture(in_motion, sample_uv).xy * pc.p3.xy) : vec2(0.0);
         const vec2 previous_uv = motion ? uv - motion_texels / render_size : uv;
         const bool inside = all(greaterThanEqual(previous_uv, vec2(0.0))) &&
                             all(lessThanEqual(previous_uv, vec2(1.0)));
@@ -331,31 +331,45 @@ vec4 ComputeUpscaled(ivec2 local_coord, ivec2 offset, ivec2 extent, ivec2 full,
             const float depth_weight = DepthWeight(depth, previous_depth);
             dbg_depth_w = depth_weight;
 
+            // Motion-aware history trust: on static / sub-pixel-motion pixels with consistent
+            // depth and low reactivity, jittered low-res samples legitimately differ at edges, so
+            // widen the clipping box, skip ghost_factor suppression, and let accumulated weight
+            // reach max_hist_w over JitterPhases frames.
+            const float mv_disp_len = length(motion_texels * scale);
+            const float mv_static = motion ? (1.0 - smoothstep(0.15, 0.65, mv_disp_len)) : 0.0;
+            const float static_trust =
+                mv_static * smoothstep(0.5, 0.95, depth_weight) * (1.0 - reactive);
+
             const vec3 mu = m1 / 9.0;
             const vec3 sigma = sqrt(max(m2 / 9.0 - mu * mu, vec3(0.0)));
             const bool cel_shading = (int(pc.p2.x) & 8) != 0;
-            const float gamma = cel_shading ? 1.0 : 1.25;
-            const vec3 box_min = max(n_min, mu - gamma * sigma);
-            const vec3 box_max = min(n_max, mu + gamma * sigma);
+            const float base_gamma = cel_shading ? 1.0 : 1.25;
+            const float static_gamma = cel_shading ? 2.75 : 3.0;
+            const float gamma = mix(base_gamma, static_gamma, static_trust);
+            const vec3 raw_min = mu - gamma * sigma;
+            const vec3 raw_max = mu + gamma * sigma;
+            const vec3 box_min = mix(max(n_min, raw_min), raw_min, static_trust);
+            const vec3 box_max = mix(min(n_max, raw_max), raw_max, static_trust);
 
             const vec2 previous_full =
                 (vec2(offset) + previous_uv * vec2(extent)) / vec2(full);
             const vec3 history_rgb = SampleHistoryCatmullRom(previous_full, full);
-            const float hist_w = clamp(texture(in_history, previous_full).a, 0.0, 32.0);
+            const float hist_w = clamp(texture(in_history, previous_full).a, 0.0, max_hist_w);
             const vec3 hist_tone = history_rgb / (1.0 + Luminance(history_rgb));
             const vec3 hist_ycocg = RgbToYCoCg(hist_tone);
-            const vec3 clipped_hist =
+            const vec3 aabb_clipped =
                 ClipAABB(box_min, box_max, clamp(mu, box_min, box_max), hist_ycocg);
+            const vec3 clipped_hist = mix(aabb_clipped, hist_ycocg, 0.90 * static_trust);
 
-            const float clip_dist = distance(hist_ycocg, clipped_hist);
+            const float clip_dist = distance(hist_ycocg, aabb_clipped);
             const float rel_clip = clip_dist / max(length(sigma), 0.02);
             const float anti_ghost = 1.0 - smoothstep(0.5, 2.0, rel_clip);
-            const float ghost_factor = mix(0.08, 1.0, anti_ghost);
+            const float ghost_factor = mix(mix(0.08, 1.0, anti_ghost), 1.0, static_trust);
 
             const vec3 clipped_tone = max(YCoCgToRgb(clipped_hist), vec3(0.0));
             const vec3 clipped_rgb = clipped_tone / max(1.0 - Luminance(clipped_tone), 1e-4);
 
-            const float decay = 0.94;
+            const float decay = mix(0.94, 1.0, static_trust);
             const float hist_w_eff =
                 hist_w * decay * (1.0 - reactive) * depth_weight * ghost_factor;
             const float total_w = hist_w_eff + sum_w;

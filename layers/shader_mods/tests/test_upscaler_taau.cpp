@@ -229,6 +229,31 @@ float EvaluateStaticPattern(float dx, float dy, uint32_t disp_w, uint32_t disp_h
     return v;
 }
 
+// High-contrast aliased HDR edge scene: 1-px thin lines, sharp diagonal edge, HDR values [0.05, 6.0].
+float EvaluateStaticHdrEdgePattern(float dx, float dy, uint32_t disp_w, uint32_t disp_h) {
+    const float w = static_cast<float>(disp_w);
+    const float h = static_cast<float>(disp_h);
+    float v = 0.05f;
+    // Sharp diagonal half-plane step edge (high-contrast HDR facade)
+    if (dx * 0.7f + dy * 0.9f > w * 0.45f) {
+        v = 2.5f;
+    }
+    // 1-px thin HDR grid lines every 8 display pixels
+    const float gx = std::fmod(dx + 6000.0f, 8.0f);
+    const float gy = std::fmod(dy + 6000.0f, 8.0f);
+    if (gx < 1.0f || gy < 1.0f) {
+        v = 6.0f;
+    }
+    // 1-px thin diagonal line across the upper-left quadrant
+    if (dx < w * 0.5f && dy < h * 0.5f) {
+        const float dist = std::fabs(dx - dy * 1.25f - 20.0f);
+        if (dist < 0.6f) {
+            v = 5.0f;
+        }
+    }
+    return v;
+}
+
 BineFrameImage MakeFrameImage(const Image& img, VkImageLayout layout_before,
                               VkImageLayout layout_after, uint32_t slot_flags) {
     BineFrameImage fi{};
@@ -520,6 +545,222 @@ int main(int argc, char** argv) {
     if (!(mse_taau < mse_single * 0.65 && mse_taau < mse_nojit * 0.70)) {
         std::fprintf(stderr, "FAIL: TAAU did not beat single-frame and jitter-off sufficiently\n");
         return 1;
+    }
+
+    // 1b. Static aliased high-contrast HDR edge scene + camera micro-sway + debug_mode=3 weight check.
+    {
+        const uint32_t rw = 320, rh = 180, dw = 640, dh = 360;
+        auto run_hdr_scene = [&](bool use_jitter, bool micro_sway, bool cel_shading, uint32_t frames,
+                                 uint32_t debug_mode, double* out_tone_mse, double* out_tone_psnr,
+                                 double* out_mean_w) -> bool {
+            void* ctx = nullptr;
+            if (!init_plugin(&ctx)) return false;
+
+            Image color = CreateImage(device, physical, VK_FORMAT_R16G16B16A16_SFLOAT, rw, rh,
+                                      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+            Image depth = CreateImage(device, physical, VK_FORMAT_R32_SFLOAT, rw, rh,
+                                      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+            Image motion = CreateImage(device, physical, VK_FORMAT_R16G16_SFLOAT, rw, rh,
+                                       VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+            Image reactive = CreateImage(device, physical, VK_FORMAT_R8_UNORM, rw, rh,
+                                         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+            Image output = CreateImage(device, physical, VK_FORMAT_R16G16B16A16_SFLOAT, dw, dh,
+                                       VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+
+            Buffer color_stg = CreateStagingBuffer(device, physical, static_cast<VkDeviceSize>(rw) * rh * 8);
+            Buffer depth_stg = CreateStagingBuffer(device, physical, static_cast<VkDeviceSize>(rw) * rh * 4);
+            Buffer motion_stg = CreateStagingBuffer(device, physical, static_cast<VkDeviceSize>(rw) * rh * 4);
+            Buffer react_stg = CreateStagingBuffer(device, physical, static_cast<VkDeviceSize>(rw) * rh);
+            Buffer out_stg = CreateStagingBuffer(device, physical, static_cast<VkDeviceSize>(dw) * dh * 8);
+
+            std::fill_n(static_cast<float*>(depth_stg.mapped), rw * rh, 0.5f);
+            std::memset(react_stg.mapped, 0, rw * rh);
+
+            float prev_jx = 0.0f, prev_jy = 0.0f;
+            float prev_cam_x = 0.0f, prev_cam_y = 0.0f;
+            float final_cam_x = 0.0f, final_cam_y = 0.0f;
+            for (uint32_t f = 0; f < frames; ++f) {
+                float jx = 0.0f, jy = 0.0f;
+                if (use_jitter) {
+                    HaltonJitter(f, 32u, &jx, &jy);
+                }
+                const float cam_x = micro_sway ? (0.45f * std::sin(static_cast<float>(f) * 0.35f)) : 0.0f;
+                const float cam_y = micro_sway ? (0.35f * std::cos(static_cast<float>(f) * 0.25f)) : 0.0f;
+                if (f == 0) {
+                    prev_jx = jx;
+                    prev_jy = jy;
+                    prev_cam_x = cam_x;
+                    prev_cam_y = cam_y;
+                }
+                const float mv_rx = (cam_x - prev_cam_x) * 0.5f;
+                const float mv_ry = (cam_y - prev_cam_y) * 0.5f;
+                final_cam_x = cam_x;
+                final_cam_y = cam_y;
+
+                auto* dst = static_cast<uint16_t*>(color_stg.mapped);
+                auto* m_dst = static_cast<uint16_t*>(motion_stg.mapped);
+                const uint16_t mv_hx = FloatToHalf(mv_rx);
+                const uint16_t mv_hy = FloatToHalf(mv_ry);
+                for (uint32_t y = 0; y < rh; ++y) {
+                    for (uint32_t x = 0; x < rw; ++x) {
+                        const float dx = (static_cast<float>(x) + 0.5f - jx) * 2.0f - cam_x;
+                        const float dy = (static_cast<float>(y) + 0.5f - jy) * 2.0f - cam_y;
+                        const float val = EvaluateStaticHdrEdgePattern(dx, dy, dw, dh);
+                        const uint16_t h = FloatToHalf(val);
+                        const size_t p = static_cast<size_t>(y) * rw + x;
+                        dst[p * 4 + 0] = h;
+                        dst[p * 4 + 1] = h;
+                        dst[p * 4 + 2] = h;
+                        dst[p * 4 + 3] = FloatToHalf(1.0f);
+                        m_dst[p * 2 + 0] = mv_hx;
+                        m_dst[p * 2 + 1] = mv_hy;
+                    }
+                }
+
+                vkResetCommandBuffer(cmd, 0);
+                VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                            VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+                vkBeginCommandBuffer(cmd, &bi);
+                TransitionImage(cmd, color.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                TransitionImage(cmd, depth.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                TransitionImage(cmd, motion.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                TransitionImage(cmd, reactive.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                TransitionImage(cmd, output.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+
+                VkBufferImageCopy copy{};
+                copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                copy.imageExtent = {rw, rh, 1};
+                vkCmdCopyBufferToImage(cmd, color_stg.buffer, color.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+                vkCmdCopyBufferToImage(cmd, depth_stg.buffer, depth.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+                vkCmdCopyBufferToImage(cmd, motion_stg.buffer, motion.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+                vkCmdCopyBufferToImage(cmd, react_stg.buffer, reactive.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+
+                TransitionImage(cmd, color.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+                TransitionImage(cmd, depth.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+                TransitionImage(cmd, motion.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+                TransitionImage(cmd, reactive.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+
+                BineUpscalerDispatchDesc desc{};
+                desc.struct_size = sizeof(desc);
+                desc.abi_version = BINE_FRAME_PLUGIN_ABI_VERSION;
+                desc.command_buffer = cmd;
+                desc.tier = BINE_INPUT_TIER_PARTIAL_SYNTH;
+                desc.frame_index = f;
+                desc.inputs.struct_size = sizeof(desc.inputs);
+                desc.inputs.abi_version = BINE_FRAME_PLUGIN_ABI_VERSION;
+                desc.inputs.colour = MakeFrameImage(color, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, BINE_FRAME_IMAGE_READ);
+                desc.inputs.depth = MakeFrameImage(depth, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, BINE_FRAME_IMAGE_READ | BINE_FRAME_IMAGE_DEPTH);
+                desc.inputs.motion_vectors = MakeFrameImage(motion, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, BINE_FRAME_IMAGE_READ);
+                desc.inputs.reactive_mask = MakeFrameImage(reactive, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, BINE_FRAME_IMAGE_READ);
+                desc.inputs.jitter_x = jx;
+                desc.inputs.jitter_y = jy;
+                desc.inputs.prev_jitter_x = prev_jx;
+                desc.inputs.prev_jitter_y = prev_jy;
+                desc.inputs.mv_scale_x = 1.0f;
+                desc.inputs.mv_scale_y = 1.0f;
+                desc.inputs.render_width = rw;
+                desc.inputs.render_height = rh;
+                desc.inputs.display_width = dw;
+                desc.inputs.display_height = dh;
+                desc.inputs.sharpness = 0.35f;
+                desc.inputs.reset = (f == 0) ? 1u : 0u;
+                desc.inputs.flags = BINE_FRAME_DISPATCH_MV_PIXEL_SPACE |
+                                    (cel_shading ? static_cast<uint32_t>(BINE_FRAME_DISPATCH_CEL_SHADING_HINT) : 0u) |
+                                    (f == 0 ? static_cast<uint32_t>(BINE_FRAME_DISPATCH_CAMERA_CUT) : 0u);
+                desc.inputs.jitter_quality = use_jitter ? BINE_CHANNEL_QUALITY_ESTIMATED : BINE_CHANNEL_QUALITY_MISSING;
+                desc.inputs.camera_quality = BINE_CHANNEL_QUALITY_EXACT;
+                desc.inputs.reserved = (f + 1 == frames) ? debug_mode : 0u;
+                desc.output_colour = MakeFrameImage(output, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, BINE_FRAME_IMAGE_WRITE);
+                desc.output_region_width = dw;
+                desc.output_region_height = dh;
+                if (plugin->dispatch_upscaler(ctx, &desc) != BINE_FRAME_EVAL_EXECUTED) {
+                    return false;
+                }
+                if (f + 1 == frames) {
+                    TransitionImage(cmd, output.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                    VkBufferImageCopy rcopy{};
+                    rcopy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                    rcopy.imageExtent = {dw, dh, 1};
+                    vkCmdCopyImageToBuffer(cmd, output.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, out_stg.buffer, 1, &rcopy);
+                }
+                vkEndCommandBuffer(cmd);
+                VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0, nullptr};
+                vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
+                vkQueueWaitIdle(queue);
+                prev_jx = jx;
+                prev_jy = jy;
+                prev_cam_x = cam_x;
+                prev_cam_y = cam_y;
+            }
+
+            const auto* out_h = static_cast<const uint16_t*>(out_stg.mapped);
+            double tmse = 0.0;
+            double sum_w = 0.0;
+            size_t count = 0;
+            for (uint32_t y = 8; y < dh - 8; ++y) {
+                for (uint32_t x = 8; x < dw - 8; ++x) {
+                    const float got = HalfToFloat(out_h[(static_cast<size_t>(y) * dw + x) * 4]);
+                    if (debug_mode == 3) {
+                        sum_w += static_cast<double>(got);
+                    } else {
+                        const float ref = EvaluateStaticHdrEdgePattern(
+                            static_cast<float>(x) + 0.5f - final_cam_x,
+                            static_cast<float>(y) + 0.5f - final_cam_y, dw, dh);
+                        const double ref_t = static_cast<double>(ref) / (1.0 + static_cast<double>(ref));
+                        const double got_t = static_cast<double>(got) / (1.0 + std::max(0.0, static_cast<double>(got)));
+                        const double d = got_t - ref_t;
+                        tmse += d * d;
+                    }
+                    ++count;
+                }
+            }
+            if (out_tone_mse) *out_tone_mse = tmse / static_cast<double>(count);
+            if (out_tone_psnr) *out_tone_psnr = (*out_tone_mse <= 1e-12) ? 99.0 : 10.0 * std::log10(1.0 / *out_tone_mse);
+            if (out_mean_w) *out_mean_w = sum_w / static_cast<double>(count);
+
+            DestroyBuffer(device, &color_stg);
+            DestroyBuffer(device, &depth_stg);
+            DestroyBuffer(device, &motion_stg);
+            DestroyBuffer(device, &react_stg);
+            DestroyBuffer(device, &out_stg);
+            DestroyImage(device, &color);
+            DestroyImage(device, &depth);
+            DestroyImage(device, &motion);
+            DestroyImage(device, &reactive);
+            DestroyImage(device, &output);
+            plugin->shutdown(ctx);
+            return true;
+        };
+
+        double hdr_mse_nojit = 0, hdr_psnr_nojit = 0;
+        double hdr_mse_taau = 0, hdr_psnr_taau = 0;
+        double hdr_mse_cel = 0, hdr_psnr_cel = 0;
+        double hdr_mse_sway = 0, hdr_psnr_sway = 0;
+        double mean_hist_w = 0;
+        if (!run_hdr_scene(false, false, false, 32, 0, &hdr_mse_nojit, &hdr_psnr_nojit, nullptr) ||
+            !run_hdr_scene(true, false, false, 32, 0, &hdr_mse_taau, &hdr_psnr_taau, nullptr) ||
+            !run_hdr_scene(true, false, true, 32, 0, &hdr_mse_cel, &hdr_psnr_cel, nullptr) ||
+            !run_hdr_scene(true, true, false, 32, 0, &hdr_mse_sway, &hdr_psnr_sway, nullptr) ||
+            !run_hdr_scene(true, false, false, 32, 3, nullptr, nullptr, &mean_hist_w)) {
+            return 1;
+        }
+        std::printf("hdr-edge jitter-off 32f: tone_mse=%.6f tone_psnr=%.3f dB\n", hdr_mse_nojit, hdr_psnr_nojit);
+        std::printf("hdr-edge TAAU jitter 32f: tone_mse=%.6f tone_psnr=%.3f dB\n", hdr_mse_taau, hdr_psnr_taau);
+        std::printf("hdr-edge TAAU cel 32f: tone_mse=%.6f tone_psnr=%.3f dB\n", hdr_mse_cel, hdr_psnr_cel);
+        std::printf("hdr-edge micro-sway 32f: tone_mse=%.6f tone_psnr=%.3f dB\n", hdr_mse_sway, hdr_psnr_sway);
+        std::printf("hdr-edge debug_mode=3 mean_hist_w=%.3f\n", mean_hist_w);
+        if (!(hdr_mse_taau < hdr_mse_nojit * 0.50 && hdr_mse_cel < hdr_mse_nojit * 0.50)) {
+            std::fprintf(stderr, "FAIL: HDR edge TAAU did not beat jitter-off sufficiently\n");
+            return 1;
+        }
+        if (!(hdr_mse_sway < hdr_mse_nojit * 0.60)) {
+            std::fprintf(stderr, "FAIL: camera micro-sway lost convergence\n");
+            return 1;
+        }
+        if (mean_hist_w < 0.85) {
+            std::fprintf(stderr, "FAIL: debug_mode=3 mean_hist_w=%.3f < 0.85 on static scene\n", mean_hist_w);
+            return 1;
+        }
     }
 
     // 2. Moving bright box with exact motion vectors + Halton jitter: verify no ghosting in trail.
