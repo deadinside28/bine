@@ -3689,6 +3689,9 @@ void RestoreAppPipelinesAndViewport(VkCommandBuffer cmd) {
 namespace BineShaderMods::DrsViewport {
 
 bool SkipDraw(VkCommandBuffer cmd) {
+    if (!DrsProfile::SkipActive()) {
+        return false;
+    }
     const bool check_pass = DrsProfile::SkipPass() > 0;
     const bool check_fs = DrsProfile::HasSkipFs();
     if (!check_pass && !check_fs) {

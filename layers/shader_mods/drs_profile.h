@@ -32,7 +32,24 @@ enum Slot : uint32_t {
     kSlotCount,
 };
 
-bool Enabled();
+namespace detail {
+extern std::atomic<int8_t> g_enabled; ///< -1 not read yet, 0/1 the cached BINE_DRS_PROFILE
+extern std::atomic<bool> g_skip_active; ///< skip_pass > 0 or skip_fs non-empty
+} // namespace detail
+
+bool EnabledSlow();
+
+/// BINE_DRS_PROFILE, read once; the hot scope/scope-check path only loads g_enabled.
+inline bool Enabled() {
+    const int8_t cached = detail::g_enabled.load(std::memory_order_relaxed);
+    if (cached >= 0) {
+        return cached != 0;
+    }
+    return EnabledSlow();
+}
+
+/// True while a debug skip switch (skip_pass / skip_fs) is armed; one atomic load otherwise.
+inline bool SkipActive() { return detail::g_skip_active.load(std::memory_order_relaxed); }
 
 struct Counter {
     std::atomic<uint64_t> ns{0};
