@@ -168,4 +168,11 @@ bool SupportsLayerJitterPush(VkDevice device);
 void SetLayerJitterPush(VkCommandBuffer cmd, bool active, float jx_ndc, float jy_ndc,
                         bool ensure_valid = false);
 
+/// Per-device 1-bit-per-pixel transparent draw mask buffer (lazy-allocated when a
+/// `blend0_on && depth_write_off` pipeline is patched).
+uint64_t TransparentMaskAddress(VkDevice device);
+VkBuffer TransparentMaskBuffer(VkDevice device);
+VkDeviceSize TransparentMaskSize(VkDevice device);
+void SetTransparentMaskStride(VkDevice device, uint32_t stride_px);
+
 } // namespace BineShaderMods::DrsHeap

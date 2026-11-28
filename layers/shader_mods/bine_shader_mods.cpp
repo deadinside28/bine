@@ -3214,6 +3214,8 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical,
             Descriptors::NoteDescriptorSizes(properties);
         }
     }
+    data.create_descriptor_pool =
+        reinterpret_cast<PFN_vkCreateDescriptorPool>(get("vkCreateDescriptorPool"));
     data.reset_descriptor_pool =
         reinterpret_cast<PFN_vkResetDescriptorPool>(get("vkResetDescriptorPool"));
     data.destroy_descriptor_pool =
@@ -3443,6 +3445,22 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical,
         reinterpret_cast<PFN_vkCmdTraceRaysIndirect2KHR>(get("vkCmdTraceRaysIndirect2KHR"));
     data.cmd_update_buffer =
         reinterpret_cast<PFN_vkCmdUpdateBuffer>(get("vkCmdUpdateBuffer"));
+    data.cmd_fill_buffer = reinterpret_cast<PFN_vkCmdFillBuffer>(get("vkCmdFillBuffer"));
+    data.fragment_stores_and_atomics = false;
+    if (info->pEnabledFeatures != nullptr && info->pEnabledFeatures->fragmentStoresAndAtomics) {
+        data.fragment_stores_and_atomics = true;
+    } else {
+        for (const auto* ext = reinterpret_cast<const VkBaseInStructure*>(info->pNext);
+             ext != nullptr; ext = ext->pNext) {
+            if (ext->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) {
+                const auto* f2 = reinterpret_cast<const VkPhysicalDeviceFeatures2*>(ext);
+                if (f2->features.fragmentStoresAndAtomics) {
+                    data.fragment_stores_and_atomics = true;
+                }
+                break;
+            }
+        }
+    }
     data.get_image_memory_requirements = reinterpret_cast<PFN_vkGetImageMemoryRequirements>(
         get("vkGetImageMemoryRequirements"));
     data.allocate_memory = reinterpret_cast<PFN_vkAllocateMemory>(get("vkAllocateMemory"));

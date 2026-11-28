@@ -62,7 +62,18 @@ struct InternalImage {
 struct InternalPair {
     InternalImage color;
     InternalImage depth;
+    InternalImage motion;
+    InternalImage transparency;
     InternalImage display_staging;
+};
+
+struct MotionCandidate {
+    Frames::FrameImage image;
+    uint32_t attachment_index = 0;
+    uint32_t pass_index = 0;
+    uint32_t draws = 0;
+    bool has_depth = false;
+    bool is_mrt = false;
 };
 
 struct RetiredImage {
@@ -94,6 +105,12 @@ struct DeviceInternalPool {
     std::unordered_map<uint32_t, VkFormatProperties> format_props;
     uint32_t slot_cursor = 0;
     uint64_t generation = 0;
+    VkDescriptorSetLayout unpack_layout = VK_NULL_HANDLE;
+    VkPipelineLayout unpack_pipe_layout = VK_NULL_HANDLE;
+    VkPipeline unpack_pipeline = VK_NULL_HANDLE;
+    VkDescriptorPool unpack_pool = VK_NULL_HANDLE;
+    VkDescriptorSet unpack_sets[kInternalSlots]{};
+    bool unpack_attempted = false;
 };
 
 /// The descriptor bindings a draw samples from DRS render targets, as sorted
@@ -295,6 +312,9 @@ struct CommandState {
     Frames::FrameImage last_drs_color;
     Frames::FrameImage last_drs_any_color;
     Frames::FrameImage last_drs_depth;
+    bool saw_transparent_drs_draws = false;
+    std::vector<MotionCandidate> current_pass_motion_candidates;
+    std::vector<MotionCandidate> motion_candidates;
     std::vector<Frames::FrameUniform> last_scene_uniforms;
     uint32_t scene_display_w = 0;
     uint32_t scene_display_h = 0;
@@ -530,6 +550,9 @@ struct DeviceFrameState {
     Frames::FrameImage last_drs_color;
     Frames::FrameImage last_drs_any_color;
     Frames::FrameImage last_drs_depth;
+    bool saw_transparent_drs_draws = false;
+    std::vector<MotionCandidate> current_pass_motion_candidates;
+    std::vector<MotionCandidate> motion_candidates;
     std::vector<Frames::FrameUniform> last_scene_uniforms;
     uint32_t best_scene_uniforms_draws = 0;
     bool best_scene_uniforms_mrt = false;
@@ -541,6 +564,7 @@ struct DeviceFrameState {
     bool viewport_y_flipped_in_frame = false;
     DrsProjJitter::FramePatchState proj_jitter_state;
     DrsProjJitter::SharedCameraSnapshot shared_heap_camera;
+    std::string motion_census_logged;
 };
 
 constexpr size_t kDrsCmdShardCount = 64;
@@ -637,7 +661,11 @@ bool FormatSupportsBlitLocked(GlobalState& state, VkDevice device, VkFormat form
 void DestroyInternalImage(const DeviceCleanupFns& fns, InternalImage* img);
 bool AcquireCroppedPair(VkDevice device, uint32_t render_w, uint32_t render_h,
                         uint32_t display_w, uint32_t display_h, VkFormat color_format,
-                        VkFormat depth_format, bool need_display_staging, InternalPair* out_pair);
+                        VkFormat depth_format, bool need_display_staging, InternalPair* out_pair,
+                        VkFormat motion_format = VK_FORMAT_UNDEFINED,
+                        bool need_transparency = false);
+bool UnpackTransparentMask(VkDevice device, VkCommandBuffer cmd, uint32_t render_w,
+                           uint32_t render_h, uint32_t stride_px, const InternalImage& out_img);
 void DestroyDevicePoolResources(DeviceInternalPool& pool);
 
 // Pipeline & shader variant cache (defined in drs_pipeline_cache.cpp).

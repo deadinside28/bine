@@ -1114,6 +1114,7 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
     bool need_dynamic_scaled_vp = false;
     bool has_dyn_vp = false, has_dyn_sc = false, has_dyn_vp_wc = false, has_dyn_sc_wc = false;
     bool depth_test_off = false;
+    bool is_transparent_scene = false;
     VkDevice device = VK_NULL_HANDLE;
     {
         GlobalState& state = State();
@@ -1168,6 +1169,8 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
         has_dyn_vp_wc = rec.has_dynamic_viewport_with_count;
         has_dyn_sc_wc = rec.has_dynamic_scissor_with_count;
         depth_test_off = rec.depth_test_off;
+        is_transparent_scene =
+            rec.blend0_on && rec.depth_write_off && !rec.is_ui && !rec.is_shadow;
         info_copy = std::make_unique<vku::safe_VkGraphicsPipelineCreateInfo>(*src);
         stage_code = rec.stage_code;
         stage_has_code = rec.stage_has_code;
@@ -1221,7 +1224,8 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
 
     const auto patch_stage = [&](VkPipelineShaderStageCreateInfo* st,
                                  const std::vector<uint32_t>& code,
-                                 const std::vector<VkDescriptorSetAndBindingMappingEXT>& base_maps)
+                                 const std::vector<VkDescriptorSetAndBindingMappingEXT>& base_maps,
+                                 std::vector<uint32_t>* out_words = nullptr)
         -> bool {
         if (table_bda == 0 || desc_words == 0 || d.create_shader_module == nullptr) {
             return false;
@@ -1236,6 +1240,9 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
             scaled_viewport, false, DrsHeap::UseHash64(device));
         if (!rw.modified || rw.words.empty()) {
             return false;
+        }
+        if (out_words != nullptr) {
+            *out_words = rw.words;
         }
         DumpPatchedSpirv("heap_frag", rw.words);
         VkShaderModuleCreateInfo module_info{};
@@ -1271,8 +1278,39 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
             const std::vector<VkDescriptorSetAndBindingMappingEXT> base_maps =
                 s < stage_mappings.size() ? stage_mappings[s]
                                           : ExtractStageMappings(stages[s].pNext);
-            if (patch_stage(&stages[s], *stage_code[s], base_maps)) {
+            std::vector<uint32_t> frag_words;
+            const bool heap_patched =
+                patch_stage(&stages[s], *stage_code[s], base_maps, &frag_words);
+            if (heap_patched) {
                 any_modified = true;
+            }
+            if (is_transparent_scene && scaled_viewport && !post_upscale &&
+                d.fragment_stores_and_atomics && DrsHeap::UseHash64(device) &&
+                d.create_shader_module != nullptr) {
+                const uint64_t mask_bda = DrsHeap::TransparentMaskAddress(device);
+                const uint64_t pre_table_bda = DrsHeap::TableAddress(device, false);
+                if (mask_bda != 0 && pre_table_bda != 0) {
+                    const std::vector<uint32_t>& src_words =
+                        heap_patched && !frag_words.empty() ? frag_words : *stage_code[s];
+                    DrsSpirv::FragTransparentMaskRewriteResult trw =
+                        DrsSpirv::RewriteFragTransparentMask(
+                            src_words.data(), src_words.size() * 4, mask_bda, pre_table_bda + 8u);
+                    if (trw.modified && !trw.words.empty()) {
+                        DumpPatchedSpirv("heap_frag_trans", trw.words);
+                        VkShaderModuleCreateInfo module_info{};
+                        module_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+                        module_info.codeSize = trw.words.size() * 4;
+                        module_info.pCode = trw.words.data();
+                        VkShaderModule mod = VK_NULL_HANDLE;
+                        if (d.create_shader_module(device, &module_info, nullptr, &mod) ==
+                                VK_SUCCESS &&
+                            mod != VK_NULL_HANDLE) {
+                            owned_modules.push_back(mod);
+                            stages[s].module = mod;
+                            any_modified = true;
+                        }
+                    }
+                }
             }
         }
         if (scaled_viewport && !post_upscale && !depth_test_off &&

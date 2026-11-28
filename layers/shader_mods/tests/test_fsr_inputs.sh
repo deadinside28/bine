@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# End-to-end test for stage 7c FSR inputs (object MV discovery, transparent mask, camera params).
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+out=${1:-$here/../../../out/layers}
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+cp -r "$out/implicit" "$work/implicit"
+mkdir -p "$work/conf" "$work/runtime/bine" "$work/spv_dump"
+DXVK_VK_INC=/home/deadinside/Games/dxvk-upstream/include/vulkan/include
+
+nix-shell -p gcc glslang spirv-tools vulkan-loader vulkan-validation-layers python3 --run "
+    set -euo pipefail
+    glslangValidator -V --target-env vulkan1.3 -o '$work/mrt.vert.spv' '$here/shaders/fsr_mv_mrt.vert' &&
+    glslangValidator -V --target-env vulkan1.3 -o '$work/mrt.frag.spv' '$here/shaders/fsr_mv_mrt.frag' &&
+    glslangValidator -V --target-env vulkan1.3 -o '$work/trans.frag.spv' '$here/shaders/fsr_trans.frag' &&
+    g++ -std=c++20 -O2 -Wall -Wextra -Wno-missing-field-initializers \
+        -I'$DXVK_VK_INC' '$here/test_fsr_inputs.cpp' -lvulkan -o '$work/test_fsr_inputs' &&
+    vvl_dir=\$(echo \"\$buildInputs\" | tr ' ' '\n' | grep 'vulkan-validation-layers' | head -1) &&
+    vvl_layer_dir=\"\${vvl_dir}/share/vulkan/explicit_layer.d\" &&
+
+    run_case() {
+        local tag=\$1 mv_mode=\$2 dump_dir=\${3:-}
+        env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
+            -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATALOG \
+            -u BINE_SHADER_FRAMES -u BINE_SHADER_MODS -u BINE_DRS_HIDE_DESCRIPTOR_HEAP \
+            -u BINE_DRS_UI_FRAGMENT_SHADERS \
+            HOME='$work/home' XDG_DATA_HOME='$work/data' XDG_RUNTIME_DIR='$work/runtime' \
+            DISABLE_MANGOHUD=1 MANGOHUD=0 \
+            VK_ADD_IMPLICIT_LAYER_PATH='$work/implicit' \
+            VK_LAYER_PATH=\"\$vvl_layer_dir\" \
+            VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
+            BINE_FRAME_PIPELINE_PLUGIN='$out/libbine_upscaler.so' \
+            BINE_SCALE_MODE=drs_viewport \
+            BINE_RENDER_SCALE=0.5 \
+            BINE_UPSCALER_JITTER_MODE=projection \
+            BINE_FSR_MOTION_TARGET=\"\$mv_mode\" \
+            BINE_UPSCALER_DIAGNOSTICS=1 \
+            BINE_SHADER_DUMP=\"\$dump_dir\" \
+            BINE_SHADER_MODS_LOG=\"$work/layer_\${tag}.log\" \
+            BINE_MODS_CONFIG_DIR='$work/conf' \
+            '$work/test_fsr_inputs' '$work/mrt.vert.spv' '$work/mrt.frag.spv' '$work/trans.frag.spv' \
+            > \"$work/out_\${tag}.txt\" 2> \"$work/vvl_\${tag}.err\" || {
+                cat \"$work/out_\${tag}.txt\" \"$work/vvl_\${tag}.err\"
+                cat \"$work/layer_\${tag}.log\" || true
+                exit 1
+            }
+        if grep -qiE 'VUID-|Validation Error' \"$work/out_\${tag}.txt\" \"$work/vvl_\${tag}.err\"; then
+            echo \"ERROR: Validation errors in \$tag:\"
+            cat \"$work/out_\${tag}.txt\" \"$work/vvl_\${tag}.err\"
+            exit 1
+        fi
+    }
+
+    run_case auto auto '$work/spv_dump'
+    run_case forced R16G16_SFLOAT@1
+    run_case mismatch R16G16_SNORM@1
+    run_case off off
+
+    spv_count=0
+    for f in '$work/spv_dump'/*.spv; do
+        [ -e \"\$f\" ] || continue
+        spirv-val --target-env vulkan1.3 \"\$f\"
+        spv_count=\$((spv_count + 1))
+    done
+    [ \"\$spv_count\" -gt 0 ] || { echo 'ERROR: no patched SPIR-V dumped'; exit 1; }
+    echo \"spirv-val PASS on \$spv_count patched modules (including transparent mask)\"
+
+    grep -q 'fsr_motion_census.*selected=R16G16_SFLOAT reason=auto_mrt' \"$work/layer_auto.log\" || {
+        echo 'ERROR: auto motion census did not select R16G16_SFLOAT@1'; cat \"$work/layer_auto.log\"; exit 1; }
+    grep -q 'fsr_motion_census.*selected=R16G16_SFLOAT reason=forced' \"$work/layer_forced.log\" || {
+        echo 'ERROR: forced motion census failed'; cat \"$work/layer_forced.log\"; exit 1; }
+    grep -q 'fsr_motion_census.*selected=none reason=forced_not_found' \"$work/layer_mismatch.log\" || {
+        echo 'ERROR: mismatch motion census did not reject wrong format'; cat \"$work/layer_mismatch.log\"; exit 1; }
+
+    python3 - \"$work/out_auto.txt\" \"$work/out_forced.txt\" \"$work/out_off.txt\" <<'PY'
+import re, sys
+
+def parse(path):
+    txt = open(path).read()
+    m = re.search(r'trail_max_err=([0-9.]+)\s+trail_mean_err=([0-9.]+)', txt)
+    assert m, f'missing trail output in {path}: {txt}'
+    return float(m.group(1)), float(m.group(2))
+
+auto_max, auto_mean = parse(sys.argv[1])
+forced_max, forced_mean = parse(sys.argv[2])
+off_max, off_mean = parse(sys.argv[3])
+print(f'fsr_inputs e2e: auto(max={auto_max:.6f}, mean={auto_mean:.6f}) '
+      f'forced(max={forced_max:.6f}, mean={forced_mean:.6f}) '
+      f'camera_only(max={off_max:.6f}, mean={off_mean:.6f}) (0 VUID)')
+assert auto_max < 0.08, f'auto object MV trail too high: {auto_max}'
+assert forced_max < 0.08, f'forced object MV trail too high: {forced_max}'
+assert off_mean > auto_mean * 1.25, f'camera-only mean error ({off_mean}) not noticeably worse than object MV ({auto_mean})'
+PY
+"
+echo "test_fsr_inputs: OK"

@@ -110,7 +110,10 @@ enum : uint32_t {
     OpSelect = 169,
     OpIEqual = 170,
     OpULessThan = 176,
+    OpShiftRightLogical = 194,
+    OpShiftLeftLogical = 196,
     OpBitwiseXor = 198,
+    OpBitwiseAnd = 199,
     OpEmitVertex = 218,
     OpEndPrimitive = 219,
     OpEmitStreamVertex = 220,
@@ -118,6 +121,7 @@ enum : uint32_t {
     OpControlBarrier = 224,
     OpMemoryBarrier = 225,
     OpAtomicStore = 228,
+    OpAtomicOr = 241,
     OpAtomicFlagClear = 235,
     OpPhi = 245,
     OpLoopMerge = 246,
@@ -171,6 +175,7 @@ enum : uint32_t {
 
 enum : uint32_t {
     StorageClassUniformConstant = 0,
+    StorageClassInput = 1,
     StorageClassUniform = 2,
     StorageClassOutput = 3,
     StorageClassFunction = 7,
@@ -189,6 +194,7 @@ enum : uint32_t {
     CapabilityGroupNonUniform = 61,
     CapabilityGroupNonUniformBallot = 64,
     CapabilityPhysicalStorageBufferAddresses = 5347,
+    ScopeDevice = 1,
     ScopeSubgroup = 3,
     AddressingModelLogical = 0,
     AddressingModelPhysicalStorageBuffer64 = 5348,
@@ -3450,6 +3456,418 @@ VertexJitterRewriteResult RewritePreRastPositionJitter(const uint32_t* code, siz
         } else if (has_geometry &&
                    (opcode == OpEmitVertex || opcode == OpEmitStreamVertex)) {
             emit_jitter_store();
+        }
+
+        result.words.insert(result.words.end(), w, w + length);
+        at += length;
+    }
+
+    if (!result.modified) {
+        result.words.clear();
+        return result;
+    }
+    result.words[3] = next_id;
+    return result;
+}
+
+FragTransparentMaskRewriteResult RewriteFragTransparentMask(const uint32_t* code,
+                                                            size_t size_bytes, uint64_t mask_bda,
+                                                            uint64_t stride_bda) {
+    FragTransparentMaskRewriteResult result;
+    if (code == nullptr || size_bytes < 20 || (size_bytes % 4) != 0 || mask_bda == 0 ||
+        stride_bda == 0) {
+        return result;
+    }
+    if (code[0] != kSpirvMagic || code[3] == 0) {
+        return result;
+    }
+
+    const size_t word_count = size_bytes / 4;
+    const uint32_t spv_version = code[1];
+
+    struct TypeInfo {
+        uint32_t opcode = 0;
+        uint32_t elem = 0;
+        uint32_t count = 0;
+        uint32_t width = 0;
+        uint32_t storage = 0;
+    };
+    std::unordered_map<uint32_t, TypeInfo> types;
+    std::unordered_map<uint32_t, uint32_t> uint_consts;
+    std::unordered_map<uint64_t, uint32_t> ulong_consts;
+    std::unordered_set<uint32_t> frag_entries;
+    std::unordered_set<uint32_t> fragcoord_vars;
+
+    bool has_cap_int64 = false;
+    bool has_cap_psb = false;
+    bool has_ext_psb = false;
+    uint32_t float32_type = 0;
+    uint32_t vec4_type = 0;
+    uint32_t uint32_type = 0;
+    uint32_t uint64_type = 0;
+    uint32_t ptr_in_vec4 = 0;
+    uint32_t ptr_psb_uint = 0;
+    uint32_t fragcoord_var = 0;
+
+    size_t last_cap_end = 5;
+    size_t last_ext_end = 5;
+    size_t last_anno_end = 5;
+    size_t first_type_at = 0;
+    size_t first_function_at = 0;
+    size_t pending_line_at = 0;
+
+    for (size_t at = 5; at < word_count;) {
+        const uint32_t head = code[at];
+        const uint32_t length = head >> 16;
+        const uint32_t opcode = head & 0xffffu;
+        if (length == 0 || at + length > word_count) {
+            return result;
+        }
+        const uint32_t* w = &code[at];
+
+        if (first_function_at == 0) {
+            if (opcode == OpLine) {
+                if (pending_line_at == 0) {
+                    pending_line_at = at;
+                }
+            } else if (opcode == OpFunction) {
+                first_function_at = pending_line_at != 0 ? pending_line_at : at;
+            } else {
+                pending_line_at = 0;
+            }
+        }
+
+        if (opcode == OpCapability && length >= 2) {
+            if (w[1] == CapabilityInt64) {
+                has_cap_int64 = true;
+            } else if (w[1] == CapabilityPhysicalStorageBufferAddresses) {
+                has_cap_psb = true;
+            }
+            last_cap_end = at + length;
+            last_ext_end = std::max(last_ext_end, last_cap_end);
+        } else if (opcode == OpExtension && length >= 2) {
+            if (std::strcmp(reinterpret_cast<const char*>(&w[1]),
+                            "SPV_KHR_physical_storage_buffer") == 0) {
+                has_ext_psb = true;
+            }
+            last_ext_end = at + length;
+        } else if (opcode == OpEntryPoint && length >= 3 && w[1] == ExecutionModelFragment) {
+            frag_entries.insert(w[2]);
+        } else if (opcode == OpDecorate && length >= 4 && w[2] == DecorationBuiltIn &&
+                   w[3] == BuiltInFragCoord) {
+            fragcoord_vars.insert(w[1]);
+            last_anno_end = at + length;
+        } else if (opcode == OpDecorate || opcode == OpMemberDecorate ||
+                   opcode == OpDecorateId || opcode == OpDecorateString ||
+                   opcode == OpMemberDecorateString) {
+            last_anno_end = at + length;
+        } else if (opcode == OpTypeFloat && length >= 3) {
+            if (first_type_at == 0) {
+                first_type_at = at;
+            }
+            types[w[1]] = {OpTypeFloat, 0, 0, w[2], 0};
+            if (w[2] == 32) {
+                float32_type = w[1];
+            }
+        } else if (opcode == OpTypeInt && length >= 4) {
+            if (first_type_at == 0) {
+                first_type_at = at;
+            }
+            types[w[1]] = {OpTypeInt, 0, 0, w[2], 0};
+            if (w[2] == 32 && w[3] == 0) {
+                uint32_type = w[1];
+            } else if (w[2] == 64 && w[3] == 0) {
+                uint64_type = w[1];
+            }
+        } else if (opcode == OpTypeVector && length >= 4) {
+            if (first_type_at == 0) {
+                first_type_at = at;
+            }
+            types[w[1]] = {OpTypeVector, w[2], w[3], 0, 0};
+            if (w[2] == float32_type && w[3] == 4) {
+                vec4_type = w[1];
+            }
+        } else if (opcode == OpTypePointer && length >= 4) {
+            if (first_type_at == 0) {
+                first_type_at = at;
+            }
+            types[w[1]] = {OpTypePointer, w[3], 0, 0, w[2]};
+            if (w[2] == StorageClassInput && w[3] == vec4_type) {
+                ptr_in_vec4 = w[1];
+            } else if (w[2] == StorageClassPhysicalStorageBuffer && w[3] == uint32_type) {
+                ptr_psb_uint = w[1];
+            }
+        } else if (opcode == OpTypeVoid || opcode == OpTypeBool || opcode == OpTypeStruct ||
+                   opcode == OpTypeFunction) {
+            if (first_type_at == 0) {
+                first_type_at = at;
+            }
+        } else if (opcode == OpConstant && length >= 4) {
+            if (w[1] == uint32_type) {
+                uint_consts[w[3]] = w[2];
+            } else if (w[1] == uint64_type && length >= 5) {
+                const uint64_t val =
+                    static_cast<uint64_t>(w[3]) | (static_cast<uint64_t>(w[4]) << 32);
+                ulong_consts[val] = w[2];
+            }
+        } else if (opcode == OpVariable && length >= 4 && w[3] == StorageClassInput &&
+                   fragcoord_vars.count(w[2]) != 0) {
+            fragcoord_var = w[2];
+        }
+        at += length;
+    }
+
+    if (frag_entries.empty() || first_function_at == 0) {
+        return result;
+    }
+
+    uint32_t next_id = code[3];
+    auto alloc_id = [&]() -> uint32_t { return next_id++; };
+
+    std::vector<uint32_t> extra_caps;
+    if (!has_cap_int64) {
+        extra_caps.push_back((2u << 16) | OpCapability);
+        extra_caps.push_back(CapabilityInt64);
+    }
+    if (!has_cap_psb) {
+        extra_caps.push_back((2u << 16) | OpCapability);
+        extra_caps.push_back(CapabilityPhysicalStorageBufferAddresses);
+    }
+    std::vector<uint32_t> extra_exts;
+    if (!has_ext_psb && spv_version < 0x00010500u) {
+        // "SPV_KHR_physical_storage_buffer\0" = 32 bytes = 8 words
+        static constexpr const char kExt[] = "SPV_KHR_physical_storage_buffer";
+        const uint32_t str_words = (sizeof(kExt) + 3) / 4;
+        extra_exts.push_back(((1u + str_words) << 16) | OpExtension);
+        for (uint32_t i = 0; i < str_words; ++i) {
+            uint32_t word = 0;
+            for (uint32_t b = 0; b < 4; ++b) {
+                const size_t idx = i * 4 + b;
+                if (idx < sizeof(kExt)) {
+                    word |= static_cast<uint32_t>(static_cast<unsigned char>(kExt[idx]))
+                            << (b * 8);
+                }
+            }
+            extra_exts.push_back(word);
+        }
+    }
+
+    std::vector<uint32_t> extra_types;
+    auto ensure_uint32 = [&]() -> uint32_t {
+        if (uint32_type == 0) {
+            uint32_type = alloc_id();
+            extra_types.push_back((4u << 16) | OpTypeInt);
+            extra_types.push_back(uint32_type);
+            extra_types.push_back(32);
+            extra_types.push_back(0);
+        }
+        return uint32_type;
+    };
+    auto ensure_uint64 = [&]() -> uint32_t {
+        if (uint64_type == 0) {
+            uint64_type = alloc_id();
+            extra_types.push_back((4u << 16) | OpTypeInt);
+            extra_types.push_back(uint64_type);
+            extra_types.push_back(64);
+            extra_types.push_back(0);
+        }
+        return uint64_type;
+    };
+    auto ensure_float32 = [&]() -> uint32_t {
+        if (float32_type == 0) {
+            float32_type = alloc_id();
+            extra_types.push_back((3u << 16) | OpTypeFloat);
+            extra_types.push_back(float32_type);
+            extra_types.push_back(32);
+        }
+        return float32_type;
+    };
+    auto ensure_vec4 = [&]() -> uint32_t {
+        if (vec4_type == 0) {
+            const uint32_t f32 = ensure_float32();
+            vec4_type = alloc_id();
+            extra_types.push_back((4u << 16) | OpTypeVector);
+            extra_types.push_back(vec4_type);
+            extra_types.push_back(f32);
+            extra_types.push_back(4);
+        }
+        return vec4_type;
+    };
+    auto ensure_uint_const = [&](uint32_t val) -> uint32_t {
+        const auto it = uint_consts.find(val);
+        if (it != uint_consts.end()) {
+            return it->second;
+        }
+        const uint32_t u32 = ensure_uint32();
+        const uint32_t id = alloc_id();
+        extra_types.push_back((4u << 16) | OpConstant);
+        extra_types.push_back(u32);
+        extra_types.push_back(id);
+        extra_types.push_back(val);
+        uint_consts[val] = id;
+        return id;
+    };
+    auto ensure_ulong_const = [&](uint64_t val) -> uint32_t {
+        const auto it = ulong_consts.find(val);
+        if (it != ulong_consts.end()) {
+            return it->second;
+        }
+        const uint32_t u64 = ensure_uint64();
+        const uint32_t id = alloc_id();
+        extra_types.push_back((5u << 16) | OpConstant);
+        extra_types.push_back(u64);
+        extra_types.push_back(id);
+        extra_types.push_back(static_cast<uint32_t>(val & 0xffffffffu));
+        extra_types.push_back(static_cast<uint32_t>(val >> 32));
+        ulong_consts[val] = id;
+        return id;
+    };
+
+    const uint32_t u32_t = ensure_uint32();
+    const uint32_t u64_t = ensure_uint64();
+    const uint32_t f32_t = ensure_float32();
+    const uint32_t v4_t = ensure_vec4();
+    if (ptr_in_vec4 == 0) {
+        ptr_in_vec4 = alloc_id();
+        extra_types.push_back((4u << 16) | OpTypePointer);
+        extra_types.push_back(ptr_in_vec4);
+        extra_types.push_back(StorageClassInput);
+        extra_types.push_back(v4_t);
+    }
+    if (ptr_psb_uint == 0) {
+        ptr_psb_uint = alloc_id();
+        extra_types.push_back((4u << 16) | OpTypePointer);
+        extra_types.push_back(ptr_psb_uint);
+        extra_types.push_back(StorageClassPhysicalStorageBuffer);
+        extra_types.push_back(u32_t);
+    }
+
+    const uint32_t c_1 = ensure_uint_const(1u);
+    const uint32_t c_5 = ensure_uint_const(5u);
+    const uint32_t c_31 = ensure_uint_const(31u);
+    const uint32_t c_scope_dev = ensure_uint_const(ScopeDevice);
+    const uint32_t c_sem_none = ensure_uint_const(0u);
+    const uint32_t c_shift_2_u64 = ensure_ulong_const(2ull);
+    const uint32_t c_mask_bda = ensure_ulong_const(mask_bda);
+    const uint32_t c_stride_bda = ensure_ulong_const(stride_bda);
+
+    std::vector<uint32_t> extra_annos;
+    const bool need_new_fc = (fragcoord_var == 0);
+    if (need_new_fc) {
+        fragcoord_var = alloc_id();
+        extra_annos.push_back((4u << 16) | OpDecorate);
+        extra_annos.push_back(fragcoord_var);
+        extra_annos.push_back(DecorationBuiltIn);
+        extra_annos.push_back(BuiltInFragCoord);
+
+        extra_types.push_back((4u << 16) | OpVariable);
+        extra_types.push_back(ptr_in_vec4);
+        extra_types.push_back(fragcoord_var);
+        extra_types.push_back(StorageClassInput);
+    }
+
+    result.words.reserve(word_count + 128);
+    result.words.insert(result.words.end(), code, code + 5);
+
+    const size_t anno_insert_at = last_anno_end > 5 ? last_anno_end : first_type_at;
+    uint32_t cur_func_id = 0;
+    bool cur_func_is_frag = false;
+
+    auto emit_mask_atomic = [&]() {
+        const uint32_t fc = alloc_id();
+        const uint32_t fx = alloc_id();
+        const uint32_t fy = alloc_id();
+        const uint32_t x = alloc_id();
+        const uint32_t y = alloc_id();
+        const uint32_t stride_ptr = alloc_id();
+        const uint32_t stride = alloc_id();
+        const uint32_t y_stride = alloc_id();
+        const uint32_t bit_idx = alloc_id();
+        const uint32_t word_idx = alloc_id();
+        const uint32_t bit_mod = alloc_id();
+        const uint32_t bit_val = alloc_id();
+        const uint32_t word_u64 = alloc_id();
+        const uint32_t byte_off = alloc_id();
+        const uint32_t addr = alloc_id();
+        const uint32_t ptr = alloc_id();
+        const uint32_t dummy = alloc_id();
+
+        auto push = [&](std::initializer_list<uint32_t> inst) {
+            result.words.insert(result.words.end(), inst.begin(), inst.end());
+        };
+        push({(4u << 16) | OpLoad, v4_t, fc, fragcoord_var});
+        push({(5u << 16) | OpCompositeExtract, f32_t, fx, fc, 0});
+        push({(5u << 16) | OpCompositeExtract, f32_t, fy, fc, 1});
+        push({(4u << 16) | OpConvertFToU, u32_t, x, fx});
+        push({(4u << 16) | OpConvertFToU, u32_t, y, fy});
+        push({(4u << 16) | OpConvertUToPtr, ptr_psb_uint, stride_ptr, c_stride_bda});
+        push({(6u << 16) | OpLoad, u32_t, stride, stride_ptr, MemoryAccessAligned, 4});
+        push({(5u << 16) | OpIMul, u32_t, y_stride, y, stride});
+        push({(5u << 16) | OpIAdd, u32_t, bit_idx, y_stride, x});
+        push({(5u << 16) | OpShiftRightLogical, u32_t, word_idx, bit_idx, c_5});
+        push({(5u << 16) | OpBitwiseAnd, u32_t, bit_mod, bit_idx, c_31});
+        push({(5u << 16) | OpShiftLeftLogical, u32_t, bit_val, c_1, bit_mod});
+        push({(4u << 16) | OpUConvert, u64_t, word_u64, word_idx});
+        push({(5u << 16) | OpShiftLeftLogical, u64_t, byte_off, word_u64, c_shift_2_u64});
+        push({(5u << 16) | OpIAdd, u64_t, addr, c_mask_bda, byte_off});
+        push({(4u << 16) | OpConvertUToPtr, ptr_psb_uint, ptr, addr});
+        push({(7u << 16) | OpAtomicOr, u32_t, dummy, ptr, c_scope_dev, c_sem_none, bit_val});
+        result.modified = true;
+    };
+
+    bool inserted_caps = false;
+    bool inserted_exts = false;
+    bool inserted_annos = false;
+    bool inserted_types = false;
+
+    for (size_t at = 5; at < word_count;) {
+        if (!inserted_caps && at >= last_cap_end) {
+            result.words.insert(result.words.end(), extra_caps.begin(), extra_caps.end());
+            inserted_caps = true;
+        }
+        if (!inserted_exts && at >= last_ext_end) {
+            result.words.insert(result.words.end(), extra_exts.begin(), extra_exts.end());
+            inserted_exts = true;
+        }
+        if (!inserted_annos && at >= anno_insert_at) {
+            result.words.insert(result.words.end(), extra_annos.begin(), extra_annos.end());
+            inserted_annos = true;
+        }
+        if (!inserted_types && at >= first_function_at) {
+            result.words.insert(result.words.end(), extra_types.begin(), extra_types.end());
+            inserted_types = true;
+        }
+
+        const uint32_t head = code[at];
+        const uint32_t length = head >> 16;
+        const uint32_t opcode = head & 0xffffu;
+        const uint32_t* w = &code[at];
+
+        if (opcode == OpMemoryModel && length >= 3) {
+            result.words.push_back(head);
+            result.words.push_back(AddressingModelPhysicalStorageBuffer64);
+            result.words.push_back(w[2]);
+            at += length;
+            continue;
+        }
+        if (need_new_fc && spv_version >= 0x00010400u && opcode == OpEntryPoint &&
+            length >= 4 && frag_entries.count(w[2]) != 0) {
+            const size_t ep_pos = result.words.size();
+            result.words.insert(result.words.end(), w, w + length);
+            result.words.push_back(fragcoord_var);
+            result.words[ep_pos] = ((length + 1u) << 16) | OpEntryPoint;
+            at += length;
+            continue;
+        }
+
+        if (opcode == OpFunction && length >= 3) {
+            cur_func_id = w[2];
+            cur_func_is_frag = frag_entries.count(cur_func_id) != 0;
+        } else if (opcode == OpFunctionEnd) {
+            cur_func_id = 0;
+            cur_func_is_frag = false;
+        } else if (cur_func_is_frag && opcode == OpReturn) {
+            emit_mask_atomic();
         }
 
         result.words.insert(result.words.end(), w, w + length);

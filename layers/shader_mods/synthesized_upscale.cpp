@@ -1685,20 +1685,37 @@ bool MatricesDiffer(const float current[16], const float previous[16]) {
 }
 
 void DeriveNearFar(const float proj[16], Camera* camera) {
-    if (std::fabs(proj[10] - 1.0f) > 1e-5f) {
-        const float near_plane = proj[14] / (proj[10] - 1.0f);
-        const float far_plane = proj[14] / (proj[10] + 1.0f);
-        float low = std::min(near_plane, far_plane);
-        float high = std::max(near_plane, far_plane);
-        if (std::isfinite(low) && std::isfinite(high) && low > 0.0f && high > low) {
-            camera->near_plane = low;
-            camera->far_plane = high;
+    const bool rev_z =
+        std::fabs(proj[10]) < 0.5f && (proj[10] * proj[11] <= 1e-4f) && proj[14] > 0.0f &&
+        std::fabs(proj[11]) > 0.5f;
+    camera->reversed_z = rev_z;
+    if (rev_z) {
+        const float abs_p10 = std::fabs(proj[10]);
+        if (abs_p10 < 1e-5f) {
+            camera->near_plane = proj[14];
+            camera->far_plane = proj[14] * 10000.0f;
+        } else {
+            const float near_plane = proj[14] / (1.0f + abs_p10);
+            const float far_plane = proj[14] / abs_p10;
+            if (std::isfinite(near_plane) && std::isfinite(far_plane) && near_plane > 0.0f &&
+                far_plane > near_plane) {
+                camera->near_plane = near_plane;
+                camera->far_plane = far_plane;
+            }
+        }
+    } else if (std::fabs(proj[10]) >= 1.0f - 1e-4f && proj[14] < 0.0f &&
+               std::fabs(proj[11]) > 0.5f) {
+        const float abs_p10 = std::fabs(proj[10]);
+        const float near_plane = std::fabs(proj[14]) / abs_p10;
+        const float far_plane = abs_p10 > 1.0f + 1e-5f
+                                    ? std::fabs(proj[14]) / (abs_p10 - 1.0f)
+                                    : near_plane * 10000.0f;
+        if (std::isfinite(near_plane) && std::isfinite(far_plane) && near_plane > 0.0f &&
+            far_plane > near_plane) {
+            camera->near_plane = near_plane;
+            camera->far_plane = far_plane;
         }
     }
-    // Reversed Z: near maps to 1, far to 0 (D3D-style proj[10] == 0 or tiny negative).
-    camera->reversed_z =
-        std::fabs(proj[10]) < 0.05f && (proj[10] * proj[11] <= 1e-5f) && proj[14] > 0.0f &&
-        std::fabs(proj[11]) > 0.5f;
 }
 
 struct UniformMissKey {

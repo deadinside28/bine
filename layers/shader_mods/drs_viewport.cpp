@@ -1646,6 +1646,10 @@ void BeforeDraw(VkCommandBuffer cmd) {
         if (TraceEnabled() && cs->in_pass) {
             RecordPassDrawDiag(*cs);
         }
+        if (cs->in_pass && cs->in_drs_pass && cs->pass_diag.pipe_blend0_on &&
+            cs->pass_diag.pipe_depth_write_off && !cs->pass_diag.pipe_is_ui) {
+            cs->saw_transparent_drs_draws = true;
+        }
         const bool maybe_ui_split = !DrsProfile::UiSplitOff() && cs->in_pass && cs->in_drs_pass && cs->bound_pipe_is_ui &&
                                     !cs->debug_skip && !cs->upscaled_in_cmd;
         if (maybe_ui_split) {
@@ -3048,6 +3052,14 @@ void MergeSubmittedCommandStateLocked(GlobalState& state, VkCommandBuffer cmd, b
         }
         if (cs.last_drs_depth.image != VK_NULL_HANDLE) {
             ds.last_drs_depth = cs.last_drs_depth;
+        }
+        if (cs.saw_transparent_drs_draws) {
+            ds.saw_transparent_drs_draws = true;
+        }
+        if (!cs.motion_candidates.empty()) {
+            ds.motion_candidates.insert(ds.motion_candidates.end(),
+                                        cs.motion_candidates.begin(),
+                                        cs.motion_candidates.end());
         }
         if (!cs.last_scene_uniforms.empty() &&
             (ds.last_scene_uniforms.empty() ||

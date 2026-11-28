@@ -191,7 +191,10 @@ bine_upscaler_result_t Dispatch(void* user_ctx, const bine_upscaler_dispatch_t* 
 
     CollectRetired(&state);
 
-    const bool has_tail = dispatch->struct_size >= sizeof(bine_upscaler_dispatch_t);
+    const bool has_tail =
+        dispatch->struct_size >=
+        offsetof(bine_upscaler_dispatch_t, reserved2) + sizeof(dispatch->reserved2);
+    const bool has_tail_images = dispatch->struct_size >= sizeof(bine_upscaler_dispatch_t);
     const uint32_t backend_flags =
         has_tail ? dispatch->backend_flags
                  : static_cast<uint32_t>(BINE_UPSCALER_BACKEND_FLAG_AUTO_EXPOSURE);
@@ -321,6 +324,11 @@ bine_upscaler_result_t Dispatch(void* user_ctx, const bine_upscaler_dispatch_t* 
                                            VK_IMAGE_ASPECT_COLOR_BIT,
                                            FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
     info.exposure.structSize = sizeof(info.exposure);
+    if (has_tail_images && bine_upscaler_image_usable(&dispatch->exposure)) {
+        info.exposure = MakePortableImage(dispatch->exposure, VK_IMAGE_USAGE_SAMPLED_BIT,
+                                          VK_IMAGE_ASPECT_COLOR_BIT,
+                                          FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
+    }
     info.reactiveMask.structSize = sizeof(info.reactiveMask);
     const bool has_reactive = bine_upscaler_image_usable(&dispatch->reactive);
     if (has_reactive) {
@@ -329,6 +337,11 @@ bine_upscaler_result_t Dispatch(void* user_ctx, const bine_upscaler_dispatch_t* 
                                               FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
     }
     info.transparencyAndCompositionMask.structSize = sizeof(info.transparencyAndCompositionMask);
+    if (has_tail_images && bine_upscaler_image_usable(&dispatch->transparency_compose)) {
+        info.transparencyAndCompositionMask = MakePortableImage(
+            dispatch->transparency_compose, VK_IMAGE_USAGE_SAMPLED_BIT,
+            VK_IMAGE_ASPECT_COLOR_BIT, FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ);
+    }
     info.output = MakePortableImage(dispatch->output,
                                     VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                                     VK_IMAGE_ASPECT_COLOR_BIT,
