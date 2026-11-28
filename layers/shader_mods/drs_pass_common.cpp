@@ -2397,6 +2397,8 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                 ds.early_next_frame_active = true;
                 cs.recorded_frame = ds.current_frame;
                 cs.recorded_jitter_frame = ds.scene_jitter_index;
+                cs.proj_jitter_camera = DrsProjJitter::MakeCameraProbeHint(
+                    ds.proj_jitter_state, cs.recorded_jitter_frame);
                 cs.upscaled_in_cmd = false;
                 cs.had_drs_scene = false;
                 cs.had_hdr = false;

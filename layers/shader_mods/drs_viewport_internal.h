@@ -373,6 +373,7 @@ struct CommandState {
     uint32_t census_ubo_refs = 0;
     std::vector<PushAddressUboBinding> bound_pipe_push_ubos;
     std::vector<DrsProjJitter::DrawUboRef> proj_jitter_refs;
+    DrsProjJitter::CameraProbeHint proj_jitter_camera;
     std::unordered_set<DrsProjJitter::SliceKey, DrsProjJitter::SliceKeyHash>
         proj_jitter_seen_heap_offsets;
     std::unordered_set<uint64_t> proj_jitter_seen_push_addrs;

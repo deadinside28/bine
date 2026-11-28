@@ -496,6 +496,8 @@ void BeginCommandBuffer(VkCommandBuffer cmd) {
     auto cs = std::make_unique<CommandState>();
     cs->device = dev;
     cs->recorded_jitter_frame = ds.scene_jitter_index;
+    cs->proj_jitter_camera =
+        DrsProjJitter::MakeCameraProbeHint(ds.proj_jitter_state, cs->recorded_jitter_frame);
     cs->began_after_swapchain = ds.saw_swapchain_pass_in_frame || ds.swapchain_submitted_in_frame;
     // If an earlier command buffer in the same frame recorded a 3D scene pass without yet reaching
     // the pre-UI upscaler boundary, inherit its pending scene state.
@@ -2284,16 +2286,35 @@ void BeforeDraw(VkCommandBuffer cmd) {
         const bool record_proj_ubos =
             FramePipeline::Synthesized::ProjectionCpuJitterInjection() ||
             !cs->pass_is_3d_scene || cs->bound_pipe_depth_test_off;
-        if (heap_mode && record_proj_ubos &&
-            !DrsProfile::ForceOff() && cs->in_drs_pass &&
-            cs->bound_graphics != VK_NULL_HANDLE && !cs->bound_pipe_push_ubos.empty() &&
-            cs->pass_render_w != 0 && cs->pass_render_h != 0 && cs->pass_display_w != 0) {
+        // Shared camera CBV selection (stage 6d). projection_cpu patches every UBO slice, so it
+        // keeps recording everything. The other modes only need the camera: once its
+        // pipeline/set/binding key is known, only that binding is recorded; while the key is
+        // unknown, at most the first kMaxCameraProbeRefs references per frame are recorded, and
+        // nothing at all once the camera was already found for this frame.
+        const bool key_filter_enabled =
+            !FramePipeline::Synthesized::ProjectionCpuJitterInjection();
+        const bool camera_only_mode =
+            !FramePipeline::Synthesized::ProjectionJitterInjection();
+        const DrsProjJitter::CameraProbeHint& cam = cs->proj_jitter_camera;
+        const bool cam_key_usable = key_filter_enabled && cam.key_fresh && cam.key.valid;
+        const bool cam_pipeline_matches =
+            !cam_key_usable || reinterpret_cast<uint64_t>(cs->bound_graphics) == cam.key.pipeline;
+        const uint32_t probe_cap =
+            camera_only_mode ? DrsProjJitter::kMaxCameraProbeRefs : UINT32_MAX;
+        if (heap_mode && record_proj_ubos && !(camera_only_mode && cam.found_this_frame) &&
+            !(cam_key_usable && !cam_pipeline_matches) && !DrsProfile::ForceOff() &&
+            cs->in_drs_pass && cs->bound_graphics != VK_NULL_HANDLE &&
+            !cs->bound_pipe_push_ubos.empty() && cs->pass_render_w != 0 &&
+            cs->pass_render_h != 0 && cs->pass_display_w != 0) {
             std::array<uint32_t, kMaxPassUniforms> heap_offsets{};
             std::array<uint32_t, kMaxPassUniforms> push_offsets{};
             std::array<uint32_t, kMaxPassUniforms> push_indices{};
             size_t heap_n = 0;
             size_t push_n = 0;
             for (const PushAddressUboBinding& u : cs->bound_pipe_push_ubos) {
+                if (cam_key_usable && (u.set != cam.key.set || u.binding != cam.key.binding)) {
+                    continue;
+                }
                 if (u.kind == PushAddressMappingKind::kHeapPushIndex) {
                     if (heap_n < kMaxPassUniforms) {
                         heap_offsets[heap_n++] = static_cast<uint32_t>(&u - cs->bound_pipe_push_ubos.data());
@@ -2315,6 +2336,9 @@ void BeforeDraw(VkCommandBuffer cmd) {
                                              &heap_size, push_indices.data());
                 if (heap_base != 0) {
                     for (size_t i = 0; i < heap_n; ++i) {
+                        if (cs->proj_jitter_refs.size() >= probe_cap) {
+                            break;
+                        }
                         const PushAddressUboBinding& u = cs->bound_pipe_push_ubos[heap_offsets[i]];
                         const uint64_t byte_off =
                             static_cast<uint64_t>(push_indices[i]) * u.heap_index_stride +
@@ -2348,6 +2372,9 @@ void BeforeDraw(VkCommandBuffer cmd) {
                 }
                 DrsHeap::ReadPushAddresses(cmd, raw_push_offsets.data(), push_n, addrs.data());
                 for (size_t i = 0; i < push_n; ++i) {
+                    if (cs->proj_jitter_refs.size() >= probe_cap) {
+                        break;
+                    }
                     if (addrs[i] != 0 &&
                         cs->proj_jitter_seen_push_addrs.insert(addrs[i]).second) {
                         const PushAddressUboBinding& u = cs->bound_pipe_push_ubos[push_offsets[i]];
