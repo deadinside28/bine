@@ -321,6 +321,10 @@ void ForgetImage(VkDevice /*device*/, VkImage image) {
         ds.drs_scaled_images.erase(image);
         ds.fullres_images.erase(image);
         ds.persistent_images.erase(image);
+        ds.offscreen_ui_images.erase(image);
+        if (ds.learned_scene_depth_image == image) {
+            ds.learned_scene_depth_image = VK_NULL_HANDLE;
+        }
         ds.depth_clear_stats.erase(image);
         if (ds.last_drs_color.image == image) {
             ds.last_drs_color = Frames::FrameImage{};
@@ -1096,9 +1100,11 @@ void EndRenderPass(VkCommandBuffer cmd) {
                 pass_color0_img = cs->current_pass_color0.image;
                 pass_color0_clear = cs->current_pass_color_load_clear;
                 pass_has_draws = cs->current_pass_has_draws;
-                if (cs->in_drs_pass) {
+                if (cs->current_pass_depth_eligible) {
                     pass_depth = cs->current_pass_depth;
                     pass_depth_writes = cs->current_pass_depth_writes;
+                }
+                if (cs->in_drs_pass) {
                     pass_scene_color_writes = cs->current_pass_scene_color_writes;
                     pass_saw_transparent = cs->saw_transparent_drs_draws;
                     pass_proj_refs = cs->proj_jitter_refs;
@@ -1272,9 +1278,11 @@ void EndRendering(VkCommandBuffer cmd) {
                 pass_color0_img = cs->current_pass_color0.image;
                 pass_color0_clear = cs->current_pass_color_load_clear;
                 pass_has_draws = cs->current_pass_has_draws;
-                if (cs->in_drs_pass) {
+                if (cs->current_pass_depth_eligible) {
                     pass_depth = cs->current_pass_depth;
                     pass_depth_writes = cs->current_pass_depth_writes;
+                }
+                if (cs->in_drs_pass) {
                     pass_scene_color_writes = cs->current_pass_scene_color_writes;
                     pass_saw_transparent = cs->saw_transparent_drs_draws;
                     pass_proj_refs = cs->proj_jitter_refs;
@@ -2076,13 +2084,13 @@ void BeforeDraw(VkCommandBuffer cmd) {
         if (TraceEnabled() && cs->in_pass) {
             RecordPassDrawDiag(*cs);
         }
-        if (cs->in_pass && cs->in_drs_pass && cs->pass_is_3d_scene && !cs->bound_pipe_is_ui) {
-            if (cs->current_pass_depth.image != VK_NULL_HANDLE &&
+        if (cs->in_pass && !cs->bound_pipe_is_ui) {
+            if (cs->current_pass_depth_eligible && cs->current_pass_depth.image != VK_NULL_HANDLE &&
                 !cs->bound_pipe_depth_test_off && !cs->bound_pipe_depth_write_off) {
                 ++cs->current_pass_depth_writes;
             }
-            if (!cs->current_pass_is_mrt && cs->current_pass_color0.image != VK_NULL_HANDLE &&
-                !cs->bound_pipe_depth_test_off) {
+            if (cs->in_drs_pass && cs->pass_is_3d_scene && !cs->current_pass_is_mrt &&
+                cs->current_pass_color0.image != VK_NULL_HANDLE && !cs->bound_pipe_depth_test_off) {
                 ++cs->current_pass_scene_color_writes;
             }
         }
@@ -2152,10 +2160,24 @@ void BeforeDraw(VkCommandBuffer cmd) {
                 uint32_t eff_scene_w = 0;
                 uint32_t eff_scene_h = 0;
                 bool has_prior_scene_color = false;
+                bool has_depth_writes_in_frame = false;
+                bool split_color_was_shrunk = false;
                 {
                     std::shared_lock<std::shared_mutex> guard{state.mutex};
                     CommandState* cs_check = LockCommandState(state, cmd, &cmd_guard, false);
                     if (cs_check != nullptr && cs_check->device != VK_NULL_HANDLE) {
+                        has_depth_writes_in_frame = cs_check->current_pass_depth_writes > 0;
+                        if (!has_depth_writes_in_frame) {
+                            for (const DepthCandidate& c : cs_check->drs_depth_candidates) {
+                                if (c.depth_writes > 0) {
+                                    has_depth_writes_in_frame = true;
+                                    break;
+                                }
+                            }
+                        }
+                        split_color_was_shrunk =
+                            split_color.image != VK_NULL_HANDLE &&
+                            cs_check->drs_scaled_images.count(split_color.image) != 0;
                         const auto ds_it = state.device_frames.find(cs_check->device);
                         if (ds_it != state.device_frames.end()) {
                             const uint64_t eff_frame = cs_check->recorded_frame != 0
@@ -2165,6 +2187,27 @@ void BeforeDraw(VkCommandBuffer cmd) {
                                                (ds_it->second.upscaled_in_current_frame &&
                                                 ds_it->second.upscaled_frame == eff_frame);
                             had_hdr = cs_check->had_hdr || ds_it->second.had_hdr_in_frame;
+                            if (!has_depth_writes_in_frame) {
+                                for (const DepthCandidate& c : ds_it->second.drs_depth_candidates) {
+                                    if (c.depth_writes > 0) {
+                                        has_depth_writes_in_frame = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!has_depth_writes_in_frame) {
+                                for (const DepthCandidate& c :
+                                     ds_it->second.recorded_drs_depth_candidates) {
+                                    if (c.depth_writes > 0) {
+                                        has_depth_writes_in_frame = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!split_color_was_shrunk && split_color.image != VK_NULL_HANDLE) {
+                                split_color_was_shrunk =
+                                    ds_it->second.drs_scaled_images.count(split_color.image) != 0;
+                            }
                             eff_scene_w =
                                 cs_check->scene_display_w != 0
                                     ? cs_check->scene_display_w
@@ -2211,6 +2254,67 @@ void BeforeDraw(VkCommandBuffer cmd) {
                 const bool continues_scene = split_has_depth || split_has_load;
                 const bool is_scene_color_candidate = format_ok && extent_ok && continues_scene;
                 if (!already_upscaled && !is_scene_color_candidate) {
+                    {
+                        std::scoped_lock guard{state.mutex};
+                        CommandState* cs_off = LockCommandState(state, cmd, &cmd_guard, false);
+                        if (cs_off != nullptr) {
+                            cs_off->in_drs_pass = false;
+                            cs_off->pass_is_3d_scene = false;
+                            cs_off->vp_sc_dirty = true;
+                            if (cs_off->drs_passes > 0) {
+                                --cs_off->drs_passes;
+                            }
+                            for (VkImage img : cs_off->current_pass_attachments) {
+                                if (img != VK_NULL_HANDLE &&
+                                    img != cs_off->current_pass_depth.image) {
+                                    cs_off->drs_scaled_images.erase(img);
+                                }
+                            }
+                            if (cs_off->device != VK_NULL_HANDLE) {
+                                const auto ds_it = state.device_frames.find(cs_off->device);
+                                if (ds_it != state.device_frames.end()) {
+                                    if (ds_it->second.drs_passes_in_frame > 0) {
+                                        --ds_it->second.drs_passes_in_frame;
+                                    }
+                                    FramePipeline::Synthesized::SetDrsPassesInFrame(
+                                        ds_it->second.drs_passes_in_frame, cs_off->device);
+                                    for (VkImage img : cs_off->current_pass_attachments) {
+                                        if (img != VK_NULL_HANDLE &&
+                                            img != cs_off->current_pass_depth.image) {
+                                            ds_it->second.drs_scaled_images.erase(img);
+                                            ds_it->second.fullres_images.insert(img);
+                                        }
+                                    }
+                                    if (split_color.image != VK_NULL_HANDLE && !split_has_depth) {
+                                        ds_it->second.offscreen_ui_images.insert(split_color.image);
+                                    }
+                                    if (split_color.image != VK_NULL_HANDLE) {
+                                        if (ds_it->second.last_drs_color.image ==
+                                            split_color.image) {
+                                            ds_it->second.last_drs_color =
+                                                ds_it->second.prev_last_drs_color;
+                                        }
+                                        if (ds_it->second.last_drs_any_color.image ==
+                                            split_color.image) {
+                                            ds_it->second.last_drs_any_color =
+                                                ds_it->second.prev_last_drs_color;
+                                        }
+                                    }
+                                }
+                            }
+                            if (split_color.image != VK_NULL_HANDLE) {
+                                if (cs_off->last_drs_color.image == split_color.image) {
+                                    cs_off->last_drs_color = cs_off->prev_last_drs_color;
+                                }
+                                if (cs_off->last_drs_any_color.image == split_color.image) {
+                                    cs_off->last_drs_any_color = cs_off->prev_last_drs_color;
+                                }
+                            }
+                        }
+                        if (cmd_guard.owns_lock()) {
+                            cmd_guard.unlock();
+                        }
+                    }
                     static std::mutex offscreen_log_mu;
                     static std::unordered_set<uint64_t> offscreen_logged;
                     const uint64_t log_key =
@@ -2229,6 +2333,33 @@ void BeforeDraw(VkCommandBuffer cmd) {
                             static_cast<int>(split_color.format), split_color.width,
                             split_color.height);
                     }
+                } else if (!already_upscaled && !(at_draw_zero && !split_has_load) &&
+                           (!has_depth_writes_in_frame || !split_color_was_shrunk)) {
+                    if (!has_depth_writes_in_frame) {
+                        std::scoped_lock guard{state.mutex};
+                        CommandState* cs_off = LockCommandState(state, cmd, &cmd_guard, false);
+                        if (cs_off != nullptr) {
+                            cs_off->in_drs_pass = false;
+                            cs_off->pass_is_3d_scene = false;
+                            cs_off->vp_sc_dirty = true;
+                            if (cs_off->drs_passes > 0) {
+                                --cs_off->drs_passes;
+                            }
+                            if (cs_off->device != VK_NULL_HANDLE) {
+                                const auto ds_it = state.device_frames.find(cs_off->device);
+                                if (ds_it != state.device_frames.end()) {
+                                    if (ds_it->second.drs_passes_in_frame > 0) {
+                                        --ds_it->second.drs_passes_in_frame;
+                                    }
+                                    FramePipeline::Synthesized::SetDrsPassesInFrame(
+                                        ds_it->second.drs_passes_in_frame, cs_off->device);
+                                }
+                            }
+                        }
+                        if (cmd_guard.owns_lock()) {
+                            cmd_guard.unlock();
+                        }
+                    }
                 } else if (!already_upscaled) {
                     const DeviceData& d = Device(cmd);
                     const PFN_vkCmdEndRendering end_fn =
@@ -2241,7 +2372,7 @@ void BeforeDraw(VkCommandBuffer cmd) {
                         const bool split_at_clear_draw0 = at_draw_zero && !split_has_load;
                         end_fn(cmd);
                         if (split_at_clear_draw0) {
-                            if (has_prior_scene_color) {
+                            if (has_prior_scene_color && has_depth_writes_in_frame) {
                                 TryRunSynthesizedUpscalerBeforeUi(cmd, false, nullptr);
                             }
                         } else {
@@ -2319,6 +2450,15 @@ void BeforeDraw(VkCommandBuffer cmd) {
                                         }
                                     }
                                     if (split_at_clear_draw0 && !has_prior_scene_color) {
+                                        if (cs_after->last_drs_color.image == split_color.image) {
+                                            cs_after->last_drs_color = cs_after->prev_last_drs_color;
+                                        }
+                                        if (ds_it != state.device_frames.end() &&
+                                            ds_it->second.last_drs_color.image ==
+                                                split_color.image) {
+                                            ds_it->second.last_drs_color =
+                                                ds_it->second.prev_last_drs_color;
+                                        }
                                         if (cs_after->drs_passes > 0) {
                                             --cs_after->drs_passes;
                                         }
@@ -3734,18 +3874,38 @@ void OnPresent(VkDevice device) {
             spatial_only = ds.prev_frame_spatial_only;
             depth_src_image = ds.prev_frame_depth_src_image;
             depth_src_writes = ds.prev_frame_depth_src_writes;
-            bool frame_scene_rendered = ds.submitted_scene_color_writes > 0;
+            bool frame_scene_rendered = ds.prev_frame_depth_src_writes > 0;
+            VkImage best_depth_img = VK_NULL_HANDLE;
+            uint32_t best_depth_writes = 0;
             for (const DepthCandidate& dc : ds.drs_depth_candidates) {
                 if (dc.depth_writes > 0) {
                     frame_scene_rendered = true;
-                    break;
+                    if (dc.depth_writes >= best_depth_writes) {
+                        best_depth_writes = dc.depth_writes;
+                        best_depth_img = dc.image.image;
+                    }
+                }
+            }
+            for (const DepthCandidate& dc : ds.recorded_drs_depth_candidates) {
+                if (dc.depth_writes > 0) {
+                    frame_scene_rendered = true;
+                    if (dc.depth_writes >= best_depth_writes) {
+                        best_depth_writes = dc.depth_writes;
+                        best_depth_img = dc.image.image;
+                    }
                 }
             }
             if (frame_scene_rendered) {
                 ds.ever_saw_scene_rendered = true;
                 ds.consecutive_no_scene_frames = 0;
+                if (best_depth_img != VK_NULL_HANDLE) {
+                    ds.learned_scene_depth_image = best_depth_img;
+                }
             } else {
                 ++ds.consecutive_no_scene_frames;
+                if (ds.consecutive_no_scene_frames >= 4) {
+                    ds.learned_scene_depth_image = VK_NULL_HANDLE;
+                }
                 if (ds.consecutive_no_scene_frames >= 8) {
                     ds.ever_saw_scene_rendered = false;
                     ds.ever_saw_depth_writes = false;
