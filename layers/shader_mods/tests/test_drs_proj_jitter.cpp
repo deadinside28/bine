@@ -149,6 +149,8 @@ int main(int argc, char** argv) {
     bool bench_mode = false;
     bool skip_mem_check = false;
     bool vary_obj = false;
+    bool transposed_pinvp = false;
+    bool split_cb_cam = false;
     uint32_t frame_count = 3;
     for (int i = 5; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) {
@@ -158,6 +160,10 @@ int main(int argc, char** argv) {
             skip_mem_check = true;
         } else if (std::strcmp(argv[i], "--vary-obj") == 0) {
             vary_obj = true;
+        } else if (std::strcmp(argv[i], "--transposed-pinvp") == 0) {
+            transposed_pinvp = true;
+        } else if (std::strcmp(argv[i], "--split-cb-cam") == 0) {
+            split_cb_cam = true;
         } else if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
             frame_count = static_cast<uint32_t>(std::atoi(argv[++i]));
         }
@@ -608,11 +614,13 @@ int main(int argc, char** argv) {
     cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     VK_CHECK(vkCreateCommandPool(dev, &cpci, nullptr, &pool));
     VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkCommandBuffer cmd2 = VK_NULL_HANDLE;
     VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     cbai.commandPool = pool;
     cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     cbai.commandBufferCount = 1;
     VK_CHECK(vkAllocateCommandBuffers(dev, &cbai, &cmd));
+    VK_CHECK(vkAllocateCommandBuffers(dev, &cbai, &cmd2));
 
     VkFence fence = VK_NULL_HANDLE;
     VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
@@ -648,11 +656,30 @@ int main(int argc, char** argv) {
         cam->screen_vec[1] = static_cast<float>(H);
         cam->screen_vec[2] = 1.0f / static_cast<float>(W);
         cam->screen_vec[3] = 1.0f / static_cast<float>(H);
-        FillTestView(cam->v0, 1.0f);
+        FillTestView(cam->v0, split_cb_cam ? (1.0f + static_cast<float>(frame) * 5.0f) : 1.0f);
         FillTestView(cam->v1, -1.0f);
-        FillTestProj(cam->p, cam->inv_p);
+        if (transposed_pinvp) {
+            std::memset(cam->p, 0, 64);
+            cam->p[0] = 1.5f;
+            cam->p[5] = 2.0f;
+            cam->p[10] = -1.00005f;
+            cam->p[11] = -20.0005f;
+            cam->p[14] = -1.0f;
+
+            std::memset(cam->inv_p, 0, 64);
+            cam->inv_p[0] = 1.0f / 1.5f;
+            cam->inv_p[5] = 0.5f;
+            cam->inv_p[11] = -1.0f;
+            cam->inv_p[14] = -1.0f / 20.0005f;
+            cam->inv_p[15] = 1.00005f / 20.0005f;
+        } else {
+            FillTestProj(cam->p, cam->inv_p);
+        }
 
         VK_CHECK(vkResetCommandBuffer(cmd, 0));
+        if (split_cb_cam) {
+            VK_CHECK(vkResetCommandBuffer(cmd2, 0));
+        }
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         VK_CHECK(vkBeginCommandBuffer(cmd, &bi));
 
@@ -662,8 +689,8 @@ int main(int argc, char** argv) {
         bind_heap.reservedRangeSize = res_base_off;
         pfn_bind_res_heap(cmd, &bind_heap);
 
-        auto transition = [&](VkImage img, VkImageLayout old_l, VkImageLayout new_l,
-                              VkImageAspectFlags aspect) {
+        auto transition_cb = [&](VkCommandBuffer cb, VkImage img, VkImageLayout old_l,
+                                 VkImageLayout new_l, VkImageAspectFlags aspect) {
             VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
             b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
             b.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT;
@@ -676,7 +703,11 @@ int main(int argc, char** argv) {
             VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
             di.imageMemoryBarrierCount = 1;
             di.pImageMemoryBarriers = &b;
-            vkCmdPipelineBarrier2(cmd, &di);
+            vkCmdPipelineBarrier2(cb, &di);
+        };
+        auto transition = [&](VkImage img, VkImageLayout old_l, VkImageLayout new_l,
+                              VkImageAspectFlags aspect) {
+            transition_cb(cmd, img, old_l, new_l, aspect);
         };
 
         transition(scene_col, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
@@ -762,22 +793,29 @@ int main(int argc, char** argv) {
         }
 
         // Pass 3: Swapchain/UI boundary (triggers pre-UI upscaler & OnPresent frame cycle).
-        transition(sw_imgs[img_idx], VK_IMAGE_LAYOUT_UNDEFINED,
-                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+        VkCommandBuffer ui_cmd = cmd;
+        if (split_cb_cam) {
+            VK_CHECK(vkEndCommandBuffer(cmd));
+            VK_CHECK(vkBeginCommandBuffer(cmd2, &bi));
+            ui_cmd = cmd2;
+        }
+        transition_cb(ui_cmd, sw_imgs[img_idx], VK_IMAGE_LAYOUT_UNDEFINED,
+                      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
         col_att.imageView = sw_views[img_idx];
-        vkCmdBeginRendering(cmd, &ri);
-        vkCmdEndRendering(cmd);
-        transition(sw_imgs[img_idx], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                   VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_ASPECT_COLOR_BIT);
+        vkCmdBeginRendering(ui_cmd, &ri);
+        vkCmdEndRendering(ui_cmd);
+        transition_cb(ui_cmd, sw_imgs[img_idx], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                      VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_ASPECT_COLOR_BIT);
 
-        VK_CHECK(vkEndCommandBuffer(cmd));
+        VK_CHECK(vkEndCommandBuffer(ui_cmd));
         const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        VkCommandBuffer submit_cbs[2] = {cmd, cmd2};
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.waitSemaphoreCount = 1;
         si.pWaitSemaphores = &img_avail;
         si.pWaitDstStageMask = &wait_stage;
-        si.commandBufferCount = 1;
-        si.pCommandBuffers = &cmd;
+        si.commandBufferCount = split_cb_cam ? 2u : 1u;
+        si.pCommandBuffers = submit_cbs;
         si.signalSemaphoreCount = 1;
         si.pSignalSemaphores = &render_done[img_idx];
         VK_CHECK(vkQueueSubmit(queue, 1, &si, fence));
@@ -806,17 +844,50 @@ int main(int argc, char** argv) {
                             cam->v0[0], obj0->curr_vp[2 * 4 + 0], obj0->prev_vp[2 * 4 + 0],
                             obj0->curr_vp[3 * 4 + 0], obj1->curr_vp[2 * 4 + 0],
                             obj1->curr_vp[3 * 4 + 0]);
-                // Verify V0, V1, inv_p are untouched.
-                float exp_v0[16], exp_v1[16], exp_p[16], exp_invp[16];
-                FillTestView(exp_v0, 1.0f);
-                FillTestView(exp_v1, -1.0f);
-                FillTestProj(exp_p, exp_invp);
-                for (int k = 0; k < 16; ++k) {
-                    if (std::fabs(cam->v0[k] - exp_v0[k]) > 1e-6f ||
-                        std::fabs(cam->v1[k] - exp_v1[k]) > 1e-6f ||
-                        std::fabs(cam->inv_p[k] - exp_invp[k]) > 1e-6f) {
-                        std::fprintf(stderr, "ERROR: V or invP was modified at index %d!\n", k);
+                if (transposed_pinvp) {
+                    // P is stored row-major (m[14]=-1, m[11]=-20.0005); verify both P and invP were
+                    // patched and Transpose(P_patched) * Transpose(invP_patched) == I.
+                    if (std::fabs(cam->p[2]) < 1e-6f) {
+                        std::fprintf(stderr, "ERROR: transposed P was not patched (p[2]=%.6f)\n",
+                                     cam->p[2]);
                         return 1;
+                    }
+                    float p_cm[16]{}, invp_cm[16]{};
+                    for (int r = 0; r < 4; ++r) {
+                        for (int c = 0; c < 4; ++c) {
+                            p_cm[c * 4 + r] = cam->p[r * 4 + c];
+                            invp_cm[c * 4 + r] = cam->inv_p[r * 4 + c];
+                        }
+                    }
+                    for (int c = 0; c < 4; ++c) {
+                        for (int r = 0; r < 4; ++r) {
+                            float s = 0.0f;
+                            for (int k = 0; k < 4; ++k) {
+                                s += p_cm[k * 4 + r] * invp_cm[c * 4 + k];
+                            }
+                            const float expected = (c == r) ? 1.0f : 0.0f;
+                            if (std::fabs(s - expected) > 1e-5f) {
+                                std::fprintf(stderr,
+                                             "ERROR: P_patched * invP_patched != I at (%d,%d): "
+                                             "%.6f vs %.6f\n",
+                                             r, c, s, expected);
+                                return 1;
+                            }
+                        }
+                    }
+                    std::printf("transposed_pinvp OK: p[2]=%.6f max_id_err<1e-5\n", cam->p[2]);
+                } else {
+                    // Verify V0 and V1 are untouched (inv_p is patched consistently with P).
+                    float exp_v0[16], exp_v1[16];
+                    FillTestView(exp_v0, split_cb_cam ? (1.0f + static_cast<float>(frame) * 5.0f) : 1.0f);
+                    FillTestView(exp_v1, -1.0f);
+                    for (int k = 0; k < 16; ++k) {
+                        if (std::fabs(cam->v0[k] - exp_v0[k]) > 1e-6f ||
+                            std::fabs(cam->v1[k] - exp_v1[k]) > 1e-6f) {
+                            std::fprintf(stderr, "ERROR: V was modified at index %d (v0=%.6f/%.6f v1=%.6f/%.6f)!\n",
+                                         k, cam->v0[k], exp_v0[k], cam->v1[k], exp_v1[k]);
+                            return 1;
+                        }
                     }
                 }
             }

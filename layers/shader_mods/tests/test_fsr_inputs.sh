@@ -15,6 +15,7 @@ nix-shell -p gcc glslang spirv-tools vulkan-loader vulkan-validation-layers pyth
     glslangValidator -V --target-env vulkan1.3 -o '$work/mrt.vert.spv' '$here/shaders/fsr_mv_mrt.vert' &&
     glslangValidator -V --target-env vulkan1.3 -o '$work/mrt.frag.spv' '$here/shaders/fsr_mv_mrt.frag' &&
     glslangValidator -V --target-env vulkan1.3 -o '$work/trans.frag.spv' '$here/shaders/fsr_trans.frag' &&
+    glslangValidator -V --target-env vulkan1.3 -o '$work/camera_mv.spv' '$here/../plugins/upscaler/shaders/camera_mv.comp' &&
     g++ -std=c++20 -O2 -Wall -Wextra -Wno-missing-field-initializers \
         -I'$DXVK_VK_INC' '$here/test_fsr_inputs.cpp' -lvulkan -o '$work/test_fsr_inputs' &&
     vvl_dir=\$(echo \"\$buildInputs\" | tr ' ' '\n' | grep 'vulkan-validation-layers' | head -1) &&
@@ -22,6 +23,7 @@ nix-shell -p gcc glslang spirv-tools vulkan-loader vulkan-validation-layers pyth
 
     run_case() {
         local tag=\$1 mv_mode=\$2 dump_dir=\${3:-}
+        shift 3 || true
         env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
             -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATALOG \
             -u BINE_SHADER_FRAMES -u BINE_SHADER_MODS -u BINE_DRS_HIDE_DESCRIPTOR_HEAP \
@@ -40,7 +42,7 @@ nix-shell -p gcc glslang spirv-tools vulkan-loader vulkan-validation-layers pyth
             BINE_SHADER_DUMP=\"\$dump_dir\" \
             BINE_SHADER_MODS_LOG=\"$work/layer_\${tag}.log\" \
             BINE_MODS_CONFIG_DIR='$work/conf' \
-            '$work/test_fsr_inputs' '$work/mrt.vert.spv' '$work/mrt.frag.spv' '$work/trans.frag.spv' \
+            '$work/test_fsr_inputs' '$work/mrt.vert.spv' '$work/mrt.frag.spv' '$work/trans.frag.spv' \"\$@\" \
             > \"$work/out_\${tag}.txt\" 2> \"$work/vvl_\${tag}.err\" || {
                 cat \"$work/out_\${tag}.txt\" \"$work/vvl_\${tag}.err\"
                 cat \"$work/layer_\${tag}.log\" || true
@@ -57,6 +59,34 @@ nix-shell -p gcc glslang spirv-tools vulkan-loader vulkan-validation-layers pyth
     run_case forced R16G16_SFLOAT@1
     run_case mismatch R16G16_SNORM@1
     run_case off off
+
+    # P0.1: Pre-clear scene depth copy before 0-draw LOAD_OP_CLEAR pass.
+    mkdir -p '$work/cap_preclear'
+    BINE_FSR_CAPTURE_DIR='$work/cap_preclear' BINE_FSR_CAPTURE=4 \
+        run_case preclear off '' --preclear-depth
+    python3 - '$work/cap_preclear' <<'PY'
+import glob, os, struct, sys
+dirs = sorted(glob.glob(os.path.join(sys.argv[1], 'fsr_*')))
+assert len(dirs) >= 1, f'no capture dirs in {sys.argv[1]}'
+raw = open(os.path.join(dirs[-1], 'depth.raw'), 'rb').read()
+vals = struct.unpack(f'<{len(raw)//4}f', raw)
+min_d = min(vals)
+assert min_d < 0.99, f'P0.1 FAIL: depth.raw was cleared to {min_d}'
+print(f'P0.1 preclear depth OK: min_depth={min_d:.6f} (preserved before clear)')
+PY
+
+    # P0.4: Numeric GPU test for camera_mv.comp jitter sign & FSR MV sign.
+    run_case cmv_gpu off '' --camera-mv-sign '$work/camera_mv.spv'
+    grep -q 'camera_mv_gpu_test:' '$work/out_cmv_gpu.txt'
+
+    # P2.1: 100 0-draw clear-only menu frames after 1 3D frame must not increment dup counter.
+    run_case menu_clear off '' --menu-clear-only
+    if grep -qE 'dup=[1-9]' '$work/layer_menu_clear.log'; then
+        echo 'P2.1 FAIL: dup counter incremented on 0-draw clear-only menu frames:'
+        grep 'dup=' '$work/layer_menu_clear.log'
+        exit 1
+    fi
+    echo 'P2.1 menu clear-only dup=0 OK'
 
     spv_count=0
     for f in '$work/spv_dump'/*.spv; do

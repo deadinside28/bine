@@ -70,6 +70,8 @@ int main(int argc, char** argv) {
     bool use_depth_select = false;
     bool use_dup_frames = false;
     bool use_multi_cb_dup = false;
+    bool use_yflip_shadow = false;
+    bool use_trans_nodiag = false;
     for (int a = 1; a < argc; ++a) {
         if (std::strcmp(argv[a], "--heap-cbv") == 0) {
             use_heap_cbv = true;
@@ -79,6 +81,10 @@ int main(int argc, char** argv) {
             use_dup_frames = true;
         } else if (std::strcmp(argv[a], "--multi-cb-dup") == 0) {
             use_multi_cb_dup = true;
+        } else if (std::strcmp(argv[a], "--yflip-shadow") == 0) {
+            use_yflip_shadow = true;
+        } else if (std::strcmp(argv[a], "--trans-nodiag") == 0) {
+            use_trans_nodiag = true;
         }
     }
 
@@ -193,6 +199,7 @@ int main(int argc, char** argv) {
     VkPhysicalDeviceFeatures2 en_feat2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     en_feat2.pNext = &en_vk12;
     en_feat2.features.shaderInt64 = VK_TRUE;
+    en_feat2.features.fragmentStoresAndAtomics = VK_TRUE;
 
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.pNext = &en_feat2;
@@ -932,7 +939,7 @@ int main(int argc, char** argv) {
 
     VkCommandBufferBeginInfo cbbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (!use_depth_select && !use_dup_frames && !use_multi_cb_dup) {
+    if (!use_depth_select && !use_dup_frames && !use_multi_cb_dup && !use_yflip_shadow && !use_trans_nodiag) {
     VK_CHECK(vkAcquireNextImageKHR(dev, swapchain, UINT64_MAX, acq_sem, VK_NULL_HANDLE, &img_idx));
     VK_CHECK(vkBeginCommandBuffer(cmd, &cbbi));
 
@@ -2365,9 +2372,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "Display-sized composite target was unexpectedly DRS-scaled!\n");
         return 1;
     }
-    } // end if (!use_depth_select && !use_dup_frames && !use_multi_cb_dup)
+    } // end if (!use_depth_select && !use_dup_frames && !use_multi_cb_dup && !use_yflip_shadow && !use_trans_nodiag)
 
-    if (use_depth_select || use_dup_frames || use_multi_cb_dup) {
+    if (use_depth_select || use_dup_frames || use_multi_cb_dup || use_yflip_shadow || use_trans_nodiag) {
         VkBindHeapInfoEXT res_bind{VK_STRUCTURE_TYPE_BIND_HEAP_INFO_EXT};
         res_bind.heapRange = {res_heap_bda, res_heap_size};
         res_bind.reservedRangeOffset = 0;
@@ -2826,6 +2833,331 @@ int main(int argc, char** argv) {
             run_multi_cb_frame(true, true, 1.05f);  // scene CB submitted before upscale CB
             run_multi_cb_frame(false, false, 1.10f); // duplicate frame: only upscale/composite CB
             run_multi_cb_frame(true, false, 1.15f); // scene + upscale batched in 1 submit
+        }
+        if (use_yflip_shadow) {
+            // P0.2: Non-DRS shadow pass sets negative-height viewport -> 3D DRS pass -> draw.
+            VkViewport vport{0.0f, 0.0f, 1280.0f, 720.0f, 0.0f, 1.0f};
+            VkRect2D scis{{0, 0}, {1280, 720}};
+            for (int f = 0; f < 3; ++f) {
+                if (cam_ubo_ptr != nullptr) {
+                    auto* floats = reinterpret_cast<float*>(static_cast<uint8_t*>(cam_ubo_ptr) + 128);
+                    floats[12] = 1.0f + static_cast<float>(f) * 0.05f;
+                    float* proj = floats + 16;
+                    float* vp = floats + 32;
+                    for (int c = 0; c < 4; ++c) {
+                        for (int r = 0; r < 4; ++r) {
+                            float sum = 0.0f;
+                            for (int k = 0; k < 4; ++k) sum += proj[k * 4 + r] * floats[c * 4 + k];
+                            vp[c * 4 + r] = sum;
+                        }
+                    }
+                }
+                VK_CHECK(vkAcquireNextImageKHR(dev, swapchain, UINT64_MAX, acq_sem, VK_NULL_HANDLE,
+                                               &img_idx));
+                VK_CHECK(vkResetCommandPool(dev, pool, 0));
+                VK_CHECK(vkBeginCommandBuffer(cmd, &cbbi));
+
+                VkImageMemoryBarrier2 pre[4]{};
+                for (int i = 0; i < 4; ++i) {
+                    pre[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                    pre[i].srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                    pre[i].srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT;
+                    pre[i].dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                    pre[i].dstAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT;
+                    pre[i].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                    pre[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                }
+                pre[0].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                pre[0].image = scene_color;
+                pre[1].newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+                pre[1].image = scene_depth;
+                pre[1].subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+                pre[2].newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+                pre[2].image = dummy_depth;
+                pre[2].subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+                pre[3].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                pre[3].image = sw_imgs[img_idx];
+                dep.imageMemoryBarrierCount = 4;
+                dep.pImageMemoryBarriers = pre;
+                vkCmdPipelineBarrier2(cmd, &dep);
+
+                // Non-DRS shadow-like pass (depth-only, negative-height viewport).
+                VkRenderingAttachmentInfo sh_d{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+                sh_d.imageView = dummy_depth_view;
+                sh_d.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+                sh_d.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                sh_d.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                sh_d.clearValue.depthStencil = {1.0f, 0};
+                VkRenderingInfo sh_ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+                sh_ri.renderArea = {{0, 0}, {1280, 720}};
+                sh_ri.layerCount = 1;
+                sh_ri.pDepthAttachment = &sh_d;
+                vkCmdBeginRendering(cmd, &sh_ri);
+                VkViewport neg_vp{0.0f, 720.0f, 1280.0f, -720.0f, 0.0f, 1.0f};
+                vkCmdSetViewport(cmd, 0, 1, &neg_vp);
+                vkCmdSetScissor(cmd, 0, 1, &scis);
+                vkCmdEndRendering(cmd);
+
+                // 3D DRS pass with negative-height viewport.
+                VkRenderingAttachmentInfo c_att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+                c_att.imageView = color_view;
+                c_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                c_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                c_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                VkRenderingAttachmentInfo d_att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+                d_att.imageView = depth_view;
+                d_att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+                d_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                d_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                d_att.clearValue.depthStencil = {1.0f, 0};
+                VkRenderingInfo r_info{VK_STRUCTURE_TYPE_RENDERING_INFO};
+                r_info.renderArea = {{0, 0}, {1280, 720}};
+                r_info.layerCount = 1;
+                r_info.colorAttachmentCount = 1;
+                r_info.pColorAttachments = &c_att;
+                r_info.pDepthAttachment = &d_att;
+                vkCmdBeginRendering(cmd, &r_info);
+                pfn_bind_res_heap(cmd, &res_bind);
+                pfn_bind_samp_heap(cmd, &samp_bind);
+                pfn_push_data(cmd, &pdi);
+                if (grad_cam_pipe != VK_NULL_HANDLE) {
+                    const uint64_t cam_addr = cam_ubo_bda + 128;
+                    VkPushDataInfoEXT cam_pdi{VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT};
+                    cam_pdi.offset = 16;
+                    cam_pdi.data = {&cam_addr, sizeof(cam_addr)};
+                    pfn_push_data(cmd, &cam_pdi);
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, grad_cam_pipe);
+                } else {
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, grad_pipe);
+                }
+                vkCmdSetViewport(cmd, 0, 1, &neg_vp);
+                vkCmdSetScissor(cmd, 0, 1, &scis);
+                vkCmdDraw(cmd, 3, 1, 0, 0);
+                vkCmdEndRendering(cmd);
+
+                // Swapchain UI pass -> triggers pre-UI upscale.
+                VkRenderingAttachmentInfo sw_att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+                sw_att.imageView = sw_views[img_idx];
+                sw_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                sw_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                sw_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                VkRenderingInfo sw_ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+                sw_ri.renderArea = {{0, 0}, {1280, 720}};
+                sw_ri.layerCount = 1;
+                sw_ri.colorAttachmentCount = 1;
+                sw_ri.pColorAttachments = &sw_att;
+                vkCmdBeginRendering(cmd, &sw_ri);
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ui_pipe);
+                vkCmdSetViewport(cmd, 0, 1, &vport);
+                vkCmdSetScissor(cmd, 0, 1, &scis);
+                vkCmdDraw(cmd, 3, 1, 0, 0);
+                vkCmdEndRendering(cmd);
+
+                VkImageMemoryBarrier2 sw_pres{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+                sw_pres.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+                sw_pres.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+                sw_pres.dstStageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+                sw_pres.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                sw_pres.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+                sw_pres.image = sw_imgs[img_idx];
+                sw_pres.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                dep.imageMemoryBarrierCount = 1;
+                dep.pImageMemoryBarriers = &sw_pres;
+                vkCmdPipelineBarrier2(cmd, &dep);
+                VK_CHECK(vkEndCommandBuffer(cmd));
+
+                VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                si.waitSemaphoreCount = 1;
+                si.pWaitSemaphores = &acq_sem;
+                si.pWaitDstStageMask = &wait_stage;
+                si.commandBufferCount = 1;
+                si.pCommandBuffers = &cmd;
+                si.signalSemaphoreCount = 1;
+                si.pSignalSemaphores = &rend_sem;
+                VK_CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+                VkPresentInfoKHR pi2{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+                pi2.waitSemaphoreCount = 1;
+                pi2.pWaitSemaphores = &rend_sem;
+                pi2.swapchainCount = 1;
+                pi2.pSwapchains = &swapchain;
+                pi2.pImageIndices = &img_idx;
+                VK_CHECK(vkQueuePresentKHR(queue, &pi2));
+                VK_CHECK(vkDeviceWaitIdle(dev));
+            }
+        }
+        if (use_trans_nodiag) {
+            // P1.2: Transparent draw (blend0_on && depth_write_off && !is_ui) in cb1, UI_SPLIT in cb2,
+            // with BINE_DRS_DIAG_INTERVAL=0 (TraceEnabled() == false).
+            VkViewport vport{0.0f, 0.0f, 1280.0f, 720.0f, 0.0f, 1.0f};
+            VkRect2D scis{{0, 0}, {1280, 720}};
+            VkPipeline trans_pipe = VK_NULL_HANDLE;
+            {
+                VkPipelineColorBlendAttachmentState tcba{};
+                tcba.blendEnable = VK_TRUE;
+                tcba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+                tcba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+                tcba.colorBlendOp = VK_BLEND_OP_ADD;
+                tcba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+                tcba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+                tcba.alphaBlendOp = VK_BLEND_OP_ADD;
+                tcba.colorWriteMask = 0xf;
+                VkPipelineColorBlendStateCreateInfo tcb{
+                    VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+                tcb.attachmentCount = 1;
+                tcb.pAttachments = &tcba;
+                const auto* saved_cb = gpci.pColorBlendState;
+                gpci.pColorBlendState = &tcb;
+                color_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+                rend_ci.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
+                ds.depthTestEnable = VK_TRUE;
+                ds.depthWriteEnable = VK_FALSE;
+                ds.depthCompareOp = VK_COMPARE_OP_LESS;
+                stages[0].pNext = nullptr;
+                stages[0].module = vert_mod;
+                stages[1].pNext = nullptr;
+                stages[1].module = grad_mod;
+                VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr,
+                                                   &trans_pipe));
+                gpci.pColorBlendState = saved_cb;
+            }
+            VkCommandBuffer cmd_b = VK_NULL_HANDLE;
+            {
+                VkCommandBufferAllocateInfo cbai2{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+                cbai2.commandPool = pool;
+                cbai2.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+                cbai2.commandBufferCount = 1;
+                VK_CHECK(vkAllocateCommandBuffers(dev, &cbai2, &cmd_b));
+            }
+            for (int f = 0; f < 3; ++f) {
+                if (cam_ubo_ptr != nullptr) {
+                    auto* floats = reinterpret_cast<float*>(static_cast<uint8_t*>(cam_ubo_ptr) + 128);
+                    floats[12] = 1.0f + static_cast<float>(f) * 0.05f;
+                    float* proj = floats + 16;
+                    float* vp = floats + 32;
+                    for (int c = 0; c < 4; ++c) {
+                        for (int r = 0; r < 4; ++r) {
+                            float sum = 0.0f;
+                            for (int k = 0; k < 4; ++k) sum += proj[k * 4 + r] * floats[c * 4 + k];
+                            vp[c * 4 + r] = sum;
+                        }
+                    }
+                }
+                VK_CHECK(vkAcquireNextImageKHR(dev, swapchain, UINT64_MAX, acq_sem, VK_NULL_HANDLE,
+                                               &img_idx));
+                VK_CHECK(vkResetCommandPool(dev, pool, 0));
+
+                VK_CHECK(vkBeginCommandBuffer(cmd, &cbbi));
+                VkImageMemoryBarrier2 pre[3]{};
+                for (int i = 0; i < 3; ++i) {
+                    pre[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                    pre[i].srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                    pre[i].srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT;
+                    pre[i].dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                    pre[i].dstAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT;
+                    pre[i].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                    pre[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                }
+                pre[0].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                pre[0].image = scene_color;
+                pre[1].newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+                pre[1].image = scene_depth;
+                pre[1].subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+                pre[2].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                pre[2].image = sw_imgs[img_idx];
+                dep.imageMemoryBarrierCount = 3;
+                dep.pImageMemoryBarriers = pre;
+                vkCmdPipelineBarrier2(cmd, &dep);
+
+                VkRenderingAttachmentInfo c_att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+                c_att.imageView = color_view;
+                c_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                c_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                c_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                VkRenderingAttachmentInfo d_att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+                d_att.imageView = depth_view;
+                d_att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+                d_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                d_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                d_att.clearValue.depthStencil = {1.0f, 0};
+                VkRenderingInfo r_info{VK_STRUCTURE_TYPE_RENDERING_INFO};
+                r_info.renderArea = {{0, 0}, {1280, 720}};
+                r_info.layerCount = 1;
+                r_info.colorAttachmentCount = 1;
+                r_info.pColorAttachments = &c_att;
+                r_info.pDepthAttachment = &d_att;
+                vkCmdBeginRendering(cmd, &r_info);
+                pfn_bind_res_heap(cmd, &res_bind);
+                pfn_bind_samp_heap(cmd, &samp_bind);
+                pfn_push_data(cmd, &pdi);
+                if (grad_cam_pipe != VK_NULL_HANDLE) {
+                    const uint64_t cam_addr = cam_ubo_bda + 128;
+                    VkPushDataInfoEXT cam_pdi{VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT};
+                    cam_pdi.offset = 16;
+                    cam_pdi.data = {&cam_addr, sizeof(cam_addr)};
+                    pfn_push_data(cmd, &cam_pdi);
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, grad_cam_pipe);
+                } else {
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, grad_pipe);
+                }
+                vkCmdSetViewport(cmd, 0, 1, &vport);
+                vkCmdSetScissor(cmd, 0, 1, &scis);
+                vkCmdDraw(cmd, 3, 1, 0, 0);
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, trans_pipe);
+                vkCmdDraw(cmd, 3, 1, 0, 0);
+                vkCmdEndRendering(cmd);
+                VK_CHECK(vkEndCommandBuffer(cmd));
+
+                VK_CHECK(vkBeginCommandBuffer(cmd_b, &cbbi));
+                VkRenderingAttachmentInfo sw_att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+                sw_att.imageView = sw_views[img_idx];
+                sw_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                sw_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                sw_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                VkRenderingInfo sw_ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+                sw_ri.renderArea = {{0, 0}, {1280, 720}};
+                sw_ri.layerCount = 1;
+                sw_ri.colorAttachmentCount = 1;
+                sw_ri.pColorAttachments = &sw_att;
+                vkCmdBeginRendering(cmd_b, &sw_ri);
+                vkCmdBindPipeline(cmd_b, VK_PIPELINE_BIND_POINT_GRAPHICS, ui_pipe);
+                vkCmdSetViewport(cmd_b, 0, 1, &vport);
+                vkCmdSetScissor(cmd_b, 0, 1, &scis);
+                vkCmdDraw(cmd_b, 3, 1, 0, 0);
+                vkCmdEndRendering(cmd_b);
+
+                VkImageMemoryBarrier2 sw_pres{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+                sw_pres.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+                sw_pres.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+                sw_pres.dstStageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+                sw_pres.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                sw_pres.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+                sw_pres.image = sw_imgs[img_idx];
+                sw_pres.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                dep.imageMemoryBarrierCount = 1;
+                dep.pImageMemoryBarriers = &sw_pres;
+                vkCmdPipelineBarrier2(cmd_b, &dep);
+                VK_CHECK(vkEndCommandBuffer(cmd_b));
+
+                VkCommandBuffer cbs[2] = {cmd, cmd_b};
+                VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                si.waitSemaphoreCount = 1;
+                si.pWaitSemaphores = &acq_sem;
+                si.pWaitDstStageMask = &wait_stage;
+                si.commandBufferCount = 2;
+                si.pCommandBuffers = cbs;
+                si.signalSemaphoreCount = 1;
+                si.pSignalSemaphores = &rend_sem;
+                VK_CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+                VkPresentInfoKHR pi2{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+                pi2.waitSemaphoreCount = 1;
+                pi2.pWaitSemaphores = &rend_sem;
+                pi2.swapchainCount = 1;
+                pi2.pSwapchains = &swapchain;
+                pi2.pImageIndices = &img_idx;
+                VK_CHECK(vkQueuePresentKHR(queue, &pi2));
+                VK_CHECK(vkDeviceWaitIdle(dev));
+            }
+            vkDestroyPipeline(dev, trans_pipe, nullptr);
         }
 
         vkDestroyPipeline(dev, depth_nowrite_pipe, nullptr);

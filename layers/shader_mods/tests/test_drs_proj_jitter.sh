@@ -141,6 +141,21 @@ assert abs(pr_rb[8] - pr_rb[4]) < 1e-5 and abs(pr_rb[9] - pr_rb[5]) < 1e-5, f'co
 print(f'proj_jitter verify OK: scene_vp=({vp_rb[0]:.6f},{vp_rb[1]:.6f}) scene_proj=({pr_rb[0]:.6f},{pr_rb[1]:.6f}) recon=({pr_rb[2]:.6f},{pr_rb[3]:.6f}) cam_p_20={pr_mem[0]:.6f} obj0_20={pr_mem[4]:.6f} (0 VUID)')
 PY
 
+    # P0.3: transposed P + invP in Metaphor layout (P * invP == I).
+    echo 2 > '$work/runtime/bine/jitter_debug'
+    run_case transposed_pinvp projection '' --transposed-pinvp --frames 3
+    grep -q 'transposed_pinvp OK' '$work/out_transposed_pinvp.txt'
+    rm -f '$work/runtime/bine/jitter_debug'
+
+    # P0.5: split-CB camera snapshot taken at record time (no 1-frame lag / stuck=1).
+    run_case split_cb projection '' --split-cb-cam --frames 4
+    if ! grep -qE 'diag .*cam_src=shared .*stuck=0' '$work/layer_split_cb.log'; then
+        echo 'ERROR: split-CB camera snapshot stayed stuck=1:'
+        grep 'diag ' '$work/layer_split_cb.log' || cat '$work/layer_split_cb.log'
+        exit 1
+    fi
+    echo 'P0.3 transposed P*invP==I and P0.5 split-CB record-time camera snapshot OK'
+
     # 1600-draw CPU cost benchmark (no VVL).
     env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
         -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATALOG \
