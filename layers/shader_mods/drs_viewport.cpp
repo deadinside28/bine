@@ -321,6 +321,7 @@ void ForgetImage(VkDevice /*device*/, VkImage image) {
         ds.drs_scaled_images.erase(image);
         ds.fullres_images.erase(image);
         ds.persistent_images.erase(image);
+        ds.depth_clear_stats.erase(image);
         if (ds.last_drs_color.image == image) {
             ds.last_drs_color = Frames::FrameImage{};
         }
@@ -1148,6 +1149,9 @@ void EndRenderPass(VkCommandBuffer cmd) {
             }
         }
     }
+    if (pass_depth_writes >= kMinDepthSnapshotDraws) {
+        MaybeSnapshotPassDepthEnd(cmd, pass_dev, pass_rec_frame, pass_depth, pass_depth_writes);
+    }
 }
 
 void BeginRendering(VkCommandBuffer cmd, VkRenderingInfo* info) {
@@ -1290,6 +1294,149 @@ void EndRendering(VkCommandBuffer cmd) {
                 ds.recorded_proj_jitter_refs.push_back(r);
             }
         }
+    }
+    if (pass_depth_writes >= kMinDepthSnapshotDraws) {
+        MaybeSnapshotPassDepthEnd(cmd, pass_dev, pass_rec_frame, pass_depth, pass_depth_writes);
+    }
+}
+
+namespace {
+
+bool HasDepthWritesInFrameLocked(const DeviceFrameState& ds, const CommandState* cs,
+                                 VkImage image) {
+    if (image == VK_NULL_HANDLE) {
+        return false;
+    }
+    for (const DepthCandidate& c : ds.drs_depth_candidates) {
+        if (c.image.image == image && c.depth_writes > 0) {
+            return true;
+        }
+    }
+    for (const DepthCandidate& c : ds.recorded_drs_depth_candidates) {
+        if (c.image.image == image && c.depth_writes > 0) {
+            return true;
+        }
+    }
+    if (cs != nullptr) {
+        for (const DepthCandidate& c : cs->drs_depth_candidates) {
+            if (c.image.image == image && c.depth_writes > 0) {
+                return true;
+            }
+        }
+        if (cs->in_drs_pass && cs->current_pass_depth.image == image &&
+            cs->current_pass_depth_writes > 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+void OnClearAttachments(VkCommandBuffer cmd, uint32_t attachment_count,
+                        const VkClearAttachment* attachments, uint32_t rect_count,
+                        const VkClearRect* rects, std::vector<VkClearRect>* out_clamped_rects) {
+    if (!Active()) {
+        return;
+    }
+    bool clears_depth = false;
+    if (attachment_count > 0 && attachments != nullptr) {
+        for (uint32_t i = 0; i < attachment_count; ++i) {
+            if ((attachments[i].aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0) {
+                clears_depth = true;
+                break;
+            }
+        }
+    }
+    GlobalState& state = State();
+    std::scoped_lock guard{state.mutex};
+    std::unique_lock<std::mutex> cmd_guard;
+    const CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false);
+    if (cs == nullptr || !cs->in_pass) {
+        return;
+    }
+    if (cs->in_drs_pass && cs->pass_render_w > 0 && cs->pass_render_h > 0 && rect_count > 0 &&
+        rects != nullptr && out_clamped_rects != nullptr) {
+        const int32_t max_w = static_cast<int32_t>(cs->pass_render_w);
+        const int32_t max_h = static_cast<int32_t>(cs->pass_render_h);
+        bool needs_clamp = false;
+        for (uint32_t i = 0; i < rect_count; ++i) {
+            const VkRect2D& r = rects[i].rect;
+            if (r.offset.x < 0 || r.offset.y < 0 ||
+                static_cast<int64_t>(r.offset.x) + r.extent.width > max_w ||
+                static_cast<int64_t>(r.offset.y) + r.extent.height > max_h) {
+                needs_clamp = true;
+                break;
+            }
+        }
+        if (needs_clamp) {
+            out_clamped_rects->assign(rects, rects + rect_count);
+            for (VkClearRect& cr : *out_clamped_rects) {
+                const int32_t x0 = std::clamp(cr.rect.offset.x, 0, max_w);
+                const int32_t y0 = std::clamp(cr.rect.offset.y, 0, max_h);
+                const int64_t x1 = std::min<int64_t>(
+                    max_w, static_cast<int64_t>(cr.rect.offset.x) + cr.rect.extent.width);
+                const int64_t y1 = std::min<int64_t>(
+                    max_h, static_cast<int64_t>(cr.rect.offset.y) + cr.rect.extent.height);
+                cr.rect.offset = {x0, y0};
+                cr.rect.extent = {x1 > x0 ? static_cast<uint32_t>(x1 - x0) : 0u,
+                                  y1 > y0 ? static_cast<uint32_t>(y1 - y0) : 0u};
+            }
+        }
+    }
+    if (!clears_depth || cs->current_pass_depth.image == VK_NULL_HANDLE) {
+        return;
+    }
+    const VkDevice dev = cs->device != VK_NULL_HANDLE ? cs->device : Device(cmd).device;
+    if (dev == VK_NULL_HANDLE) {
+        return;
+    }
+    DeviceFrameState& ds = FrameStateForLocked(state, dev);
+    if (cs->recorded_frame != 0 && cs->recorded_frame != ds.current_frame) {
+        return;
+    }
+    const VkImage img = cs->current_pass_depth.image;
+    DeviceFrameState::DepthClearStats& st = ds.depth_clear_stats[img];
+    ++st.clears_attach;
+    if (HasDepthWritesInFrameLocked(ds, cs, img)) {
+        st.cleared_after_writes = true;
+    }
+}
+
+void OnClearDepthStencilImage(VkCommandBuffer cmd, VkImage image, uint32_t range_count,
+                              const VkImageSubresourceRange* ranges) {
+    if (!Active() || image == VK_NULL_HANDLE) {
+        return;
+    }
+    if (range_count > 0 && ranges != nullptr) {
+        bool clears_depth = false;
+        for (uint32_t i = 0; i < range_count; ++i) {
+            if ((ranges[i].aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0) {
+                clears_depth = true;
+                break;
+            }
+        }
+        if (!clears_depth) {
+            return;
+        }
+    }
+    GlobalState& state = State();
+    std::scoped_lock guard{state.mutex};
+    std::unique_lock<std::mutex> cmd_guard;
+    const CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false);
+    const VkDevice dev =
+        (cs != nullptr && cs->device != VK_NULL_HANDLE) ? cs->device : Device(cmd).device;
+    if (dev == VK_NULL_HANDLE) {
+        return;
+    }
+    DeviceFrameState& ds = FrameStateForLocked(state, dev);
+    if (cs != nullptr && cs->recorded_frame != 0 && cs->recorded_frame != ds.current_frame) {
+        return;
+    }
+    DeviceFrameState::DepthClearStats& st = ds.depth_clear_stats[image];
+    ++st.clears_image;
+    if (HasDepthWritesInFrameLocked(ds, cs, image)) {
+        st.cleared_after_writes = true;
     }
 }
 

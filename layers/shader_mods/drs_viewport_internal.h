@@ -590,6 +590,12 @@ struct DeviceFrameState {
     Frames::FrameImage saved_scene_depth_img{};
     VkImage saved_scene_depth_source = VK_NULL_HANDLE;
     uint32_t saved_scene_depth_writes = 0;
+    struct DepthClearStats {
+        uint32_t clears_attach = 0;
+        uint32_t clears_image = 0;
+        bool cleared_after_writes = false;
+    };
+    std::unordered_map<VkImage, DepthClearStats> depth_clear_stats;
     std::vector<DrsProjJitter::DrawUboRef> recorded_proj_jitter_refs;
     std::string depth_census_logged;
     uint64_t depth_census_last_frame = 0;
@@ -775,6 +781,13 @@ void LogPreUiMrtSkipOnce();
 void LogAllBindingsFallbackOnce(VkCommandBuffer cmd, size_t sampled_count, size_t drs_images_count,
                                 size_t mask_count, uint32_t stage_count, size_t lib_count,
                                 bool has_frag_stage, bool is_dispatch = false);
+constexpr uint32_t kMinDepthSnapshotDraws = 2;
+
+bool CopySceneDepthSnapshot(VkCommandBuffer cmd, VkDevice device,
+                            const Frames::FrameImage& src_depth, VkImageLayout src_old_layout,
+                            uint32_t copy_w, uint32_t copy_h, uint32_t writes);
+void MaybeSnapshotPassDepthEnd(VkCommandBuffer cmd, VkDevice pass_dev, uint64_t pass_rec_frame,
+                               const Frames::FrameImage& pass_depth, uint32_t pass_depth_writes);
 void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth = false,
                                        const Frames::FrameImage* split_color = nullptr);
 void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,

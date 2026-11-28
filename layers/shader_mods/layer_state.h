@@ -183,6 +183,8 @@ struct DeviceData {
     PFN_vkCmdFillBuffer cmd_fill_buffer = nullptr;
     PFN_vkCmdCopyImage cmd_copy_image = nullptr;
     PFN_vkCmdBlitImage cmd_blit_image = nullptr;
+    PFN_vkCmdClearAttachments cmd_clear_attachments = nullptr;
+    PFN_vkCmdClearDepthStencilImage cmd_clear_depth_stencil_image = nullptr;
     bool fragment_stores_and_atomics = false;
     PFN_vkGetImageMemoryRequirements get_image_memory_requirements = nullptr;
     PFN_vkAllocateMemory allocate_memory = nullptr;

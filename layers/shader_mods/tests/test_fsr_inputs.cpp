@@ -155,11 +155,14 @@ int main(int argc, char** argv) {
     const std::vector<uint32_t> fs_code = ReadSpv(argv[2]);
     const std::vector<uint32_t> trans_fs_code = ReadSpv(argv[3]);
     bool preclear_depth = false;
+    bool clear_attach_and_image = false;
     bool menu_clear_only = false;
     const char* camera_mv_spv_path = nullptr;
     for (int i = 4; i < argc; ++i) {
         if (std::strcmp(argv[i], "--preclear-depth") == 0) {
             preclear_depth = true;
+        } else if (std::strcmp(argv[i], "--clear-attach-and-image") == 0) {
+            clear_attach_and_image = true;
         } else if (std::strcmp(argv[i], "--menu-clear-only") == 0) {
             menu_clear_only = true;
         } else if (std::strcmp(argv[i], "--camera-mv-sign") == 0 && i + 1 < argc) {
@@ -432,7 +435,8 @@ int main(int argc, char** argv) {
                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                  VK_IMAGE_ASPECT_COLOR_BIT, scene_mv, scene_mv_mem, scene_mv_view) != 0 ||
         make_img(VK_FORMAT_D32_SFLOAT,
-                 VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                 VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                  VK_IMAGE_ASPECT_DEPTH_BIT, scene_dep, scene_dep_mem, scene_dep_view) != 0) {
         return 1;
     }
@@ -602,7 +606,8 @@ int main(int argc, char** argv) {
         VK_CHECK(vkCreateSemaphore(dev, &sci, nullptr, &render_done[i]));
     }
 
-    const uint32_t frame_count = menu_clear_only ? 101u : (preclear_depth ? 4u : 16u);
+    const uint32_t frame_count =
+        menu_clear_only ? 101u : ((preclear_depth || clear_attach_and_image) ? 4u : 16u);
     for (uint32_t frame = 0; frame < frame_count; ++frame) {
         uint32_t img_idx = 0;
         VK_CHECK(vkAcquireNextImageKHR(dev, swapchain, UINT64_MAX, img_avail, VK_NULL_HANDLE,
@@ -738,7 +743,8 @@ int main(int argc, char** argv) {
             vkCmdDraw(cmd, 6, 1, 0, 0);
             vkCmdEndRendering(cmd);
 
-            // Pass 2: Either clear depth with 0 draws (P0.1 preclear test) or transparent draw.
+            // Pass 2: Either clear depth with 0 draws (P0.1 preclear or clear-attach/image test)
+            // or transparent draw.
             mrt_atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
             if (preclear_depth) {
                 dep_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
@@ -746,6 +752,26 @@ int main(int argc, char** argv) {
                 ri.colorAttachmentCount = 1;
                 vkCmdBeginRendering(cmd, &ri);
                 vkCmdEndRendering(cmd);
+            } else if (clear_attach_and_image) {
+                dep_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                ri.colorAttachmentCount = 1;
+                vkCmdBeginRendering(cmd, &ri);
+                VkClearAttachment clr_att{};
+                clr_att.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+                clr_att.clearValue.depthStencil = {1.0f, 0};
+                VkClearRect clr_rect{{{0, 0}, {W, H}}, 0, 1};
+                vkCmdClearAttachments(cmd, 1, &clr_att, 1, &clr_rect);
+                vkCmdEndRendering(cmd);
+
+                transition(scene_dep, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_ASPECT_DEPTH_BIT);
+                VkClearDepthStencilValue ds_clear{1.0f, 0};
+                VkImageSubresourceRange ds_range{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+                vkCmdClearDepthStencilImage(cmd, scene_dep, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                            &ds_clear, 1, &ds_range);
+                transition(scene_dep, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                           VK_IMAGE_ASPECT_DEPTH_BIT);
             } else {
                 dep_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
                 ri.colorAttachmentCount = 1;
@@ -1056,6 +1082,113 @@ int main(int argc, char** argv) {
         vkUnmapMemory(dev, m_stg_m); vkFreeMemory(dev, m_stg_m, nullptr); vkDestroyBuffer(dev, m_stg, nullptr);
         vkDestroyImageView(dev, d_view, nullptr); vkDestroyImage(dev, d_img, nullptr); vkFreeMemory(dev, d_mem, nullptr);
         vkDestroyImageView(dev, m_view, nullptr); vkDestroyImage(dev, m_img, nullptr); vkFreeMemory(dev, m_mem, nullptr);
+    } else if (clear_attach_and_image) {
+        // Measure GPU cost of a 960x540 D32_SFLOAT_S8_UINT vkCmdCopyImage.
+        VkPhysicalDeviceProperties pd_props{};
+        vkGetPhysicalDeviceProperties(phys, &pd_props);
+        auto mk_d32s8 = [&](VkImageUsageFlags usage, VkImage* out_i, VkDeviceMemory* out_m) -> int {
+            VkImageCreateInfo ici2{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+            ici2.imageType = VK_IMAGE_TYPE_2D;
+            ici2.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+            ici2.extent = {1920, 1080, 1};
+            ici2.mipLevels = 1;
+            ici2.arrayLayers = 1;
+            ici2.samples = VK_SAMPLE_COUNT_1_BIT;
+            ici2.tiling = VK_IMAGE_TILING_OPTIMAL;
+            ici2.usage = usage;
+            VK_CHECK(vkCreateImage(dev, &ici2, nullptr, out_i));
+            VkMemoryRequirements mr{};
+            vkGetImageMemoryRequirements(dev, *out_i, &mr);
+            VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            mai.allocationSize = mr.size;
+            mai.memoryTypeIndex =
+                FindMemType(mem_props, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            VK_CHECK(vkAllocateMemory(dev, &mai, nullptr, out_m));
+            VK_CHECK(vkBindImageMemory(dev, *out_i, *out_m, 0));
+            return 0;
+        };
+        VkImage d_src = VK_NULL_HANDLE, d_dst = VK_NULL_HANDLE;
+        VkDeviceMemory d_src_m = VK_NULL_HANDLE, d_dst_m = VK_NULL_HANDLE;
+        if (mk_d32s8(VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                     &d_src, &d_src_m) != 0 ||
+            mk_d32s8(VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, &d_dst,
+                     &d_dst_m) != 0) {
+            return 1;
+        }
+        VkQueryPool qp = VK_NULL_HANDLE;
+        VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qpci.queryCount = 2;
+        VK_CHECK(vkCreateQueryPool(dev, &qpci, nullptr, &qp));
+
+        auto run_copy_bench = [&](bool timed, double* out_us) -> int {
+            VK_CHECK(vkResetCommandBuffer(cmd, 0));
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            VK_CHECK(vkBeginCommandBuffer(cmd, &bi));
+            if (timed) {
+                vkCmdResetQueryPool(cmd, qp, 0, 2);
+            }
+            VkImageMemoryBarrier2 b[2]{};
+            for (int i = 0; i < 2; ++i) {
+                b[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                b[i].srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                b[i].srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT;
+                b[i].dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+                b[i].dstAccessMask =
+                    i == 0 ? VK_ACCESS_2_TRANSFER_READ_BIT : VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                b[i].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                b[i].newLayout = i == 0 ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+                                        : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                b[i].image = i == 0 ? d_src : d_dst;
+                b[i].subresourceRange = {
+                    VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1};
+            }
+            VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            di.imageMemoryBarrierCount = 2;
+            di.pImageMemoryBarriers = b;
+            vkCmdPipelineBarrier2(cmd, &di);
+            if (timed) {
+                vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, qp, 0);
+            }
+            VkImageCopy reg{};
+            reg.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1};
+            reg.dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1};
+            reg.extent = {960, 540, 1};
+            constexpr uint32_t kIters = 20;
+            for (uint32_t it = 0; it < (timed ? kIters : 2u); ++it) {
+                vkCmdCopyImage(cmd, d_src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, d_dst,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+            }
+            if (timed) {
+                vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, qp, 1);
+            }
+            VK_CHECK(vkEndCommandBuffer(cmd));
+            VkSubmitInfo si2{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            si2.commandBufferCount = 1;
+            si2.pCommandBuffers = &cmd;
+            VK_CHECK(vkQueueSubmit(queue, 1, &si2, fence));
+            VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
+            VK_CHECK(vkResetFences(dev, 1, &fence));
+            if (timed) {
+                uint64_t ts[2]{};
+                VK_CHECK(vkGetQueryPoolResults(dev, qp, 0, 2, sizeof(ts), ts, sizeof(uint64_t),
+                                               VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+                const double ns =
+                    static_cast<double>(ts[1] - ts[0]) * pd_props.limits.timestampPeriod;
+                *out_us = (ns / 1000.0) / static_cast<double>(kIters);
+            }
+            return 0;
+        };
+        double copy_us = 0.0;
+        if (run_copy_bench(false, &copy_us) != 0 || run_copy_bench(true, &copy_us) != 0) {
+            return 1;
+        }
+        std::printf("depth_copy_960x540_d32s8_us=%.3f\n", copy_us);
+        vkDestroyQueryPool(dev, qp, nullptr);
+        vkDestroyImage(dev, d_dst, nullptr);
+        vkFreeMemory(dev, d_dst_m, nullptr);
+        vkDestroyImage(dev, d_src, nullptr);
+        vkFreeMemory(dev, d_src_m, nullptr);
     } else if (!preclear_depth && !menu_clear_only) {
         // Check memory values on moving striped box interior at frame 15:
     // Box center at frame 15: view_x = 0.6 -> display x = 374, box spans x=[347..401].
