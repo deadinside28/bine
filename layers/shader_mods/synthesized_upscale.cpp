@@ -1708,6 +1708,7 @@ struct UniformMissKey {
 
 struct CameraUboInfo {
     bool valid = false;
+    bool from_shared = false;
     uint32_t set = 0;
     uint32_t binding = 0;
     uint64_t offset = 0;
@@ -1764,6 +1765,40 @@ bool FinalizeCameraMatch(const ScanMatch& match, bool viewport_y_flipped, bool e
     }
     camera->valid = true;
     camera->quality = explicit_key ? BINE_CHANNEL_EXACT : BINE_CHANNEL_ESTIMATED;
+    return true;
+}
+
+bool ReadSharedCamera(const FrameInterceptInput& input, Camera* camera, CameraUboInfo* ubo) {
+    if (!input.shared_camera.valid) {
+        return false;
+    }
+    ScanMatch match;
+    if (input.shared_camera.has_view && input.shared_camera.has_proj) {
+        match.kind = CameraLayoutKind::kSeparateViewProj;
+        std::memcpy(match.view, input.shared_camera.view, sizeof(match.view));
+        std::memcpy(match.proj, input.shared_camera.proj, sizeof(match.proj));
+        std::memcpy(match.vp, input.shared_camera.vp, sizeof(match.vp));
+    } else {
+        match.kind = CameraLayoutKind::kCombinedViewProj;
+        Identity(match.view);
+        Identity(match.proj);
+        std::memcpy(match.vp, input.shared_camera.vp, sizeof(match.vp));
+    }
+    if (!FinalizeCameraMatch(match, input.viewport_y_flipped, false, camera)) {
+        return false;
+    }
+    if (input.shared_camera.has_proj && match.kind == CameraLayoutKind::kCombinedViewProj) {
+        std::memcpy(camera->proj, input.shared_camera.proj, sizeof(camera->proj));
+        DeriveNearFar(input.shared_camera.proj, camera);
+    }
+    if (ubo != nullptr) {
+        ubo->valid = true;
+        ubo->from_shared = true;
+        ubo->set = input.shared_camera.set;
+        ubo->binding = input.shared_camera.binding;
+        ubo->offset = input.shared_camera.offset;
+        ubo->buffer = input.shared_camera.buffer;
+    }
     return true;
 }
 
@@ -2026,12 +2061,13 @@ Camera CameraFor(const FrameInterceptInput& input) {
     if (cache.evaluated) {
         return cache.current;
     }
-    if (input.uniforms.empty()) {
+    if (!input.shared_camera.valid && input.uniforms.empty()) {
         return Camera{};
     }
     Camera camera;
     CameraUboInfo ubo;
-    if (!ReadCamera(input, &camera, &cache.failed_uniforms, &cache.slot, &ubo)) {
+    if (!ReadSharedCamera(input, &camera, &ubo) &&
+        !ReadCamera(input, &camera, &cache.failed_uniforms, &cache.slot, &ubo)) {
         return camera; // a later pass in the same frame may carry the UBO
     }
     float current_vp[16];
@@ -2067,6 +2103,7 @@ Camera CameraFor(const FrameInterceptInput& input) {
     cache.sanity.valid = ubo.valid;
     cache.sanity.has_history = cache.has_history;
     cache.sanity.vp_stuck = vp_stuck;
+    cache.sanity.from_shared = ubo.from_shared;
     cache.sanity.set = ubo.set;
     cache.sanity.binding = ubo.binding;
     cache.sanity.offset = ubo.offset;

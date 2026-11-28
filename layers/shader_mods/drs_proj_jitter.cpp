@@ -38,11 +38,16 @@ struct PipeBindingKeyHash {
     }
 };
 
+enum class SlotKind : uint8_t {
+    kViewProj = 0,
+    kProj = 1,
+    kInvProj = 2,
+    kView = 3,
+};
+
 struct MatrixSlot {
     uint32_t byte_offset = 0;
-    bool is_proj = false;
-    /// Inverse projection (screen-space passes reconstruct positions with it): patched with T^-1.
-    bool is_inv_proj = false;
+    SlotKind kind = SlotKind::kViewProj;
 };
 
 struct CachedBindingLayout {
@@ -282,7 +287,7 @@ bool ScanSliceForPerspectiveMatrices(const uint8_t* data, size_t bytes,
         if (LooksProjection(row)) {
             const uint32_t uoff = static_cast<uint32_t>(off);
             claimed.push_back(uoff);
-            out_slots->push_back(MatrixSlot{uoff, true});
+            out_slots->push_back(MatrixSlot{uoff, SlotKind::kProj});
             FoundProj fp;
             fp.off = uoff;
             std::memcpy(fp.cm.data(), row, 64);
@@ -290,7 +295,7 @@ bool ScanSliceForPerspectiveMatrices(const uint8_t* data, size_t bytes,
         } else if (LooksProjection(raw)) {
             const uint32_t uoff = static_cast<uint32_t>(off);
             claimed.push_back(uoff);
-            out_slots->push_back(MatrixSlot{uoff, true});
+            out_slots->push_back(MatrixSlot{uoff, SlotKind::kProj});
             FoundProj fp;
             fp.off = uoff;
             std::memcpy(fp.cm.data(), raw, 64);
@@ -313,6 +318,7 @@ bool ScanSliceForPerspectiveMatrices(const uint8_t* data, size_t bytes,
         Transpose4x4(raw, row);
         if ((LooksView(row) && !IsIdentity4x4(row)) || (LooksView(raw) && !IsIdentity4x4(raw))) {
             claimed.push_back(uoff);
+            out_slots->push_back(MatrixSlot{uoff, SlotKind::kView});
         }
     }
 
@@ -339,7 +345,7 @@ bool ScanSliceForPerspectiveMatrices(const uint8_t* data, size_t bytes,
             }
             if (is_inv) {
                 claimed.push_back(uoff);
-                out_slots->push_back(MatrixSlot{uoff, false, true});
+                out_slots->push_back(MatrixSlot{uoff, SlotKind::kInvProj});
             }
         }
     }
@@ -359,7 +365,7 @@ bool ScanSliceForPerspectiveMatrices(const uint8_t* data, size_t bytes,
         Transpose4x4(raw, row);
         if (LooksViewProj(row) || LooksViewProj(raw)) {
             claimed.push_back(uoff);
-            out_slots->push_back(MatrixSlot{uoff, false});
+            out_slots->push_back(MatrixSlot{uoff, SlotKind::kViewProj});
         }
     }
 
@@ -381,14 +387,107 @@ bool RevalidatePerspectiveSlot(const float m[16], bool is_proj) {
     return r3_len2 >= 0.5f && r3_len2 <= 1.5f;
 }
 
+bool HasNonZeroTranslation(const float m[16]) {
+    return std::fabs(m[12]) + std::fabs(m[13]) + std::fabs(m[14]) > 1e-3f;
+}
+
+void ExtractSharedCameraSnapshot(DeviceCache& cache, const DrawUboRef& ref,
+                                 const DrsHeap::ResolvedWritableHeapUbo& ubo,
+                                 const std::vector<MatrixSlot>& slots, VkDeviceSize avail_bytes,
+                                 SharedCameraSnapshot* out) {
+    if (out == nullptr || out->valid) {
+        return;
+    }
+    bool has_proj = false;
+    bool has_view = false;
+    bool has_vp = false;
+    bool has_vp_trans = false;
+    uint32_t view_off = 0;
+    uint32_t vp_off = 0;
+    float proj[16] = {};
+    float view[16] = {};
+    float vp[16] = {};
+    for (const MatrixSlot& slot : slots) {
+        if (static_cast<VkDeviceSize>(slot.byte_offset) + 64 > avail_bytes ||
+            slot.kind == SlotKind::kInvProj) {
+            continue;
+        }
+        alignas(16) float local_m[16];
+        std::memcpy(local_m, ubo.mapped_ptr + slot.byte_offset, 64);
+        const uint64_t saved_key = SavedSlotKey(ubo.buffer, ubo.offset, slot.byte_offset);
+        OriginalOf(cache, saved_key, local_m);
+        alignas(16) float trans_m[16];
+        Transpose4x4(local_m, trans_m);
+        if (slot.kind == SlotKind::kProj && !has_proj) {
+            if (LooksProjection(local_m)) {
+                std::memcpy(proj, local_m, 64);
+                has_proj = true;
+            } else if (LooksProjection(trans_m)) {
+                std::memcpy(proj, trans_m, 64);
+                has_proj = true;
+            }
+        } else if (slot.kind == SlotKind::kView && !has_view) {
+            if (LooksView(local_m) && !IsIdentity4x4(local_m)) {
+                std::memcpy(view, local_m, 64);
+                view_off = slot.byte_offset;
+                has_view = true;
+            } else if (LooksView(trans_m) && !IsIdentity4x4(trans_m)) {
+                std::memcpy(view, trans_m, 64);
+                view_off = slot.byte_offset;
+                has_view = true;
+            }
+        } else if (slot.kind == SlotKind::kViewProj && !has_vp_trans) {
+            const float* matched = nullptr;
+            if (LooksViewProj(local_m)) {
+                matched = local_m;
+            } else if (LooksViewProj(trans_m)) {
+                matched = trans_m;
+            }
+            if (matched != nullptr) {
+                const bool has_trans = HasNonZeroTranslation(matched);
+                if (!has_vp || has_trans) {
+                    std::memcpy(vp, matched, 64);
+                    vp_off = slot.byte_offset;
+                    has_vp = true;
+                    has_vp_trans = has_trans;
+                }
+            }
+        }
+    }
+    if (!has_proj || (!has_view && !has_vp)) {
+        return;
+    }
+    if (has_view) {
+        Multiply4x4(proj, view, vp);
+    }
+    out->valid = true;
+    out->has_view = has_view;
+    out->has_proj = true;
+    out->set = ref.set;
+    out->binding = ref.binding;
+    out->buffer = reinterpret_cast<uint64_t>(ubo.buffer);
+    out->offset = static_cast<uint64_t>(ubo.offset) + (has_view ? view_off : vp_off);
+    std::memcpy(out->proj, proj, 64);
+    if (has_view) {
+        std::memcpy(out->view, view, 64);
+    }
+    std::memcpy(out->vp, vp, 64);
+}
+
 } // namespace
 
 void SubmitAndPatch(VkDevice device, uint64_t frame, const std::vector<DrawUboRef>& refs,
-                    bool cmd_y_flipped, FramePatchState* frame_state,
-                    bool shared_camera_only) {
+                    bool cmd_y_flipped, FramePatchState* frame_state, bool shared_camera_only,
+                    bool apply_patch, SharedCameraSnapshot* out_shared_cam) {
     if (device == VK_NULL_HANDLE || refs.empty() || frame_state == nullptr ||
-        DrsProfile::ForceOff() || !FramePipeline::Synthesized::ProjectionJitterInjection()) {
+        DrsProfile::ForceOff() || (!apply_patch && out_shared_cam == nullptr)) {
         return;
+    }
+    if (apply_patch && !FramePipeline::Synthesized::ProjectionJitterInjection()) {
+        apply_patch = false;
+        if (out_shared_cam == nullptr) {
+            return;
+        }
     }
     DeviceCache* cache = CacheFor(device, true);
     if (cache == nullptr) {
@@ -446,35 +545,35 @@ void SubmitAndPatch(VkDevice device, uint64_t frame, const std::vector<DrawUboRe
         const DrawUboRef& ref = refs[i];
         const DrsHeap::ResolvedWritableHeapUbo& ubo = resolved[i];
         if (ubo.buffer == VK_NULL_HANDLE || ubo.mapped_ptr == nullptr || ubo.range < 64 ||
-            ubo.writable_bytes < 64) {
+            (apply_patch && ubo.writable_bytes < 64)) {
             continue;
         }
-        if (ref.render_w == 0 || ref.render_h == 0 || ref.display_w == 0) {
-            continue;
-        }
-        const bool eff_y_flipped = ref.y_flipped || cmd_y_flipped;
-        if (ref.render_w != cached_rw || ref.render_h != cached_rh ||
-            ref.display_w != cached_dw || eff_y_flipped != cached_y_flipped) {
-            cached_rw = ref.render_w;
-            cached_rh = ref.render_h;
-            cached_dw = ref.display_w;
-            cached_y_flipped = eff_y_flipped;
-            const uint32_t phases =
-                FramePipeline::Synthesized::JitterPhases(cached_rw, cached_dw);
-            float jitter[2] = {0.0f, 0.0f};
-            float prev_jitter[2] = {0.0f, 0.0f};
-            FramePipeline::Synthesized::JitterPixels(frame, phases, jitter, prev_jitter);
-            cached_jx_ndc = 2.0f * jitter[0] / static_cast<float>(cached_rw);
-            cached_jy_ndc = (cached_y_flipped ? -2.0f : 2.0f) * jitter[1] /
-                            static_cast<float>(cached_rh);
-        }
-        if (cached_jx_ndc == 0.0f && cached_jy_ndc == 0.0f) {
-            continue;
+        if (apply_patch) {
+            if (ref.render_w == 0 || ref.render_h == 0 || ref.display_w == 0) {
+                continue;
+            }
+            const bool eff_y_flipped = ref.y_flipped || cmd_y_flipped;
+            if (ref.render_w != cached_rw || ref.render_h != cached_rh ||
+                ref.display_w != cached_dw || eff_y_flipped != cached_y_flipped) {
+                cached_rw = ref.render_w;
+                cached_rh = ref.render_h;
+                cached_dw = ref.display_w;
+                cached_y_flipped = eff_y_flipped;
+                const uint32_t phases =
+                    FramePipeline::Synthesized::JitterPhases(cached_rw, cached_dw);
+                float jitter[2] = {0.0f, 0.0f};
+                float prev_jitter[2] = {0.0f, 0.0f};
+                FramePipeline::Synthesized::JitterPixels(frame, phases, jitter, prev_jitter);
+                cached_jx_ndc = 2.0f * jitter[0] / static_cast<float>(cached_rw);
+                cached_jy_ndc = (cached_y_flipped ? -2.0f : 2.0f) * jitter[1] /
+                                static_cast<float>(cached_rh);
+            }
         }
 
         const PipeBindingKey key{reinterpret_cast<uint64_t>(ref.pipeline), ref.set, ref.binding};
         CachedBindingLayout& layout = cache->layouts[key];
-        const VkDeviceSize avail_bytes = std::min(ubo.range, ubo.writable_bytes);
+        const VkDeviceSize avail_bytes =
+            apply_patch ? std::min(ubo.range, ubo.writable_bytes) : ubo.range;
         if (!layout.scanned) {
             bool has_nonzero = false;
             ScanSliceForPerspectiveMatrices(ubo.mapped_ptr, static_cast<size_t>(avail_bytes),
@@ -486,17 +585,28 @@ void SubmitAndPatch(VkDevice device, uint64_t frame, const std::vector<DrawUboRe
         if (layout.slots.empty()) {
             continue;
         }
-        if (shared_camera_only) {
-            bool has_proj = false;
-            for (const MatrixSlot& slot : layout.slots) {
-                if (slot.is_proj) {
-                    has_proj = true;
-                    break;
-                }
+        bool has_proj = false;
+        for (const MatrixSlot& slot : layout.slots) {
+            if (slot.kind == SlotKind::kProj) {
+                has_proj = true;
+                break;
             }
-            if (!has_proj) {
-                continue;
+        }
+        if (out_shared_cam != nullptr && !out_shared_cam->valid && has_proj) {
+            ExtractSharedCameraSnapshot(*cache, ref, ubo, layout.slots, avail_bytes,
+                                        out_shared_cam);
+        }
+        if (!apply_patch) {
+            if (out_shared_cam != nullptr && out_shared_cam->valid) {
+                break;
             }
+            continue;
+        }
+        if (cached_jx_ndc == 0.0f && cached_jy_ndc == 0.0f) {
+            continue;
+        }
+        if (shared_camera_only && !has_proj) {
+            continue;
         }
 
         const SliceKey skey{reinterpret_cast<uint64_t>(ubo.buffer), static_cast<uint64_t>(ubo.offset)};
@@ -508,14 +618,17 @@ void SubmitAndPatch(VkDevice device, uint64_t frame, const std::vector<DrawUboRe
         alignas(16) float slice_p[16] = {};
         bool have_slice_p = false;
         for (const MatrixSlot& slot : layout.slots) {
-            if (slot.is_proj && static_cast<VkDeviceSize>(slot.byte_offset) + 64 <= avail_bytes) {
+            if (slot.kind == SlotKind::kProj &&
+                static_cast<VkDeviceSize>(slot.byte_offset) + 64 <= avail_bytes) {
                 std::memcpy(slice_p, ubo.mapped_ptr + slot.byte_offset, 64);
+                OriginalOf(*cache, SavedSlotKey(ubo.buffer, ubo.offset, slot.byte_offset), slice_p);
                 have_slice_p = true;
                 break;
             }
         }
         for (const MatrixSlot& slot : layout.slots) {
-            if (static_cast<VkDeviceSize>(slot.byte_offset) + 64 > avail_bytes) {
+            if (slot.kind == SlotKind::kView ||
+                static_cast<VkDeviceSize>(slot.byte_offset) + 64 > avail_bytes) {
                 continue;
             }
             alignas(16) float local_m[16];
@@ -524,7 +637,7 @@ void SubmitAndPatch(VkDevice device, uint64_t frame, const std::vector<DrawUboRe
             OriginalOf(*cache, saved_key, local_m);
             alignas(16) float out_m[16];
             std::memcpy(out_m, local_m, 64);
-            if (slot.is_inv_proj) {
+            if (slot.kind == SlotKind::kInvProj) {
                 // invP' = T^-1 . invP (row-vector convention): row3 -= jx*row0 + jy*row1. Memory may
                 // hold it transposed; pick the form whose w-structure matches, never guess.
                 if (!have_slice_p || std::fabs(local_m[0] * slice_p[0] - 1.0f) > 0.02f ||
@@ -545,7 +658,7 @@ void SubmitAndPatch(VkDevice device, uint64_t frame, const std::vector<DrawUboRe
                     continue;
                 }
             } else {
-                if (!RevalidatePerspectiveSlot(local_m, slot.is_proj)) {
+                if (!RevalidatePerspectiveSlot(local_m, slot.kind == SlotKind::kProj)) {
                     continue;
                 }
                 // Identical in memory for row-major (M'[i][0..1] += M[i][3]*j) and column-major

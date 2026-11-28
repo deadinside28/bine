@@ -148,6 +148,7 @@ int main(int argc, char** argv) {
 
     bool bench_mode = false;
     bool skip_mem_check = false;
+    bool vary_obj = false;
     uint32_t frame_count = 3;
     for (int i = 5; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) {
@@ -155,6 +156,8 @@ int main(int argc, char** argv) {
             frame_count = 130;
         } else if (std::strcmp(argv[i], "--skip-mem-check") == 0) {
             skip_mem_check = true;
+        } else if (std::strcmp(argv[i], "--vary-obj") == 0) {
+            vary_obj = true;
         } else if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
             frame_count = static_cast<uint32_t>(std::atoi(argv[++i]));
         }
@@ -632,8 +635,10 @@ int main(int argc, char** argv) {
             auto* obj = reinterpret_cast<ObjectUbo*>(static_cast<uint8_t*>(ubo_ptr) +
                                                      i * ubo_stride);
             std::memset(obj, 0, sizeof(*obj));
-            FillTestView(obj->v, 10.0f + static_cast<float>(i));
+            const float frame_shift = vary_obj ? static_cast<float>(frame + 1) * 5.0f : 0.0f;
+            FillTestView(obj->v, 10.0f + static_cast<float>(i) + frame_shift);
             FillTestVp(obj->curr_vp);
+            obj->curr_vp[12] += frame_shift;
             FillTestVp(obj->prev_vp);
         }
         auto* cam = reinterpret_cast<SharedCamUbo*>(static_cast<uint8_t*>(ubo_ptr) +

@@ -540,6 +540,7 @@ struct DeviceFrameState {
     bool best_heap_scene_uniforms_mrt = false;
     bool viewport_y_flipped_in_frame = false;
     DrsProjJitter::FramePatchState proj_jitter_state;
+    DrsProjJitter::SharedCameraSnapshot shared_heap_camera;
 };
 
 constexpr size_t kDrsCmdShardCount = 64;

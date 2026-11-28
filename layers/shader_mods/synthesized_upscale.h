@@ -206,6 +206,7 @@ struct CameraSanity {
     bool valid = false;
     bool has_history = false;
     bool vp_stuck = false;
+    bool from_shared = false;
     uint32_t set = 0;
     uint32_t binding = 0;
     uint64_t offset = 0;

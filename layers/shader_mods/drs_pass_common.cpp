@@ -816,15 +816,16 @@ void MaybeLogDiagStatus(uint64_t frame, uint32_t drs_passes, bool upscaled, uint
     double seconds = 0.0;
     TakeFrameDiagCounters(&mixed_frames, &rollovers, &seconds);
     const std::string prof = DrsProfile::TakeSummary();
-    char cam_buf[192] = "";
+    char cam_buf[256] = "";
     if (cam_quality != BINE_CHANNEL_MISSING) {
         const FramePipeline::Synthesized::CameraSanity s =
             FramePipeline::Synthesized::LastCameraSanity();
         if (s.valid) {
             std::snprintf(cam_buf, sizeof(cam_buf),
-                          " cam_ubo=s%u:b%u:+0x%llx@0x%llx vp_d=%.4g stuck=%d pos_d=%.4g",
+                          " cam_ubo=s%u:b%u:+0x%llx@0x%llx cam_src=%s vp_d=%.4g stuck=%d pos_d=%.4g",
                           s.set, s.binding, static_cast<unsigned long long>(s.offset),
                           static_cast<unsigned long long>(s.buffer),
+                          s.from_shared ? "shared" : "first_draw",
                           static_cast<double>(s.vp_max_delta), s.vp_stuck ? 1 : 0,
                           static_cast<double>(s.pos_delta));
         }
@@ -893,6 +894,7 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
     float scale_x = 1.0f;
     float scale_y = 1.0f;
     std::vector<Frames::FrameUniform> scene_uniforms;
+    DrsProjJitter::SharedCameraSnapshot shared_heap_camera;
     uint32_t drs_passes = 0;
     bool had_hdr = false;
     bool viewport_y_flipped = false;
@@ -1035,6 +1037,7 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
         if (scene_uniforms.empty() && !ds.prev_heap_scene_uniforms.empty()) {
             scene_uniforms = ds.prev_heap_scene_uniforms;
         }
+        shared_heap_camera = ds.shared_heap_camera;
         drs_passes = std::max(cs.drs_passes, ds.drs_passes_in_frame);
         had_hdr = cs.had_hdr || ds.had_hdr_in_frame;
     }
@@ -1253,6 +1256,21 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
         input.sampled.push_back(cropped_depth_slot);
         input.storage.push_back(output_color_slot);
         input.uniforms = !scene_uniforms.empty() ? scene_uniforms : bound_uniforms;
+        if (shared_heap_camera.valid) {
+            input.shared_camera.valid = true;
+            input.shared_camera.has_view = shared_heap_camera.has_view;
+            input.shared_camera.has_proj = shared_heap_camera.has_proj;
+            input.shared_camera.set = shared_heap_camera.set;
+            input.shared_camera.binding = shared_heap_camera.binding;
+            input.shared_camera.buffer = shared_heap_camera.buffer;
+            input.shared_camera.offset = shared_heap_camera.offset;
+            std::memcpy(input.shared_camera.view, shared_heap_camera.view,
+                        sizeof(input.shared_camera.view));
+            std::memcpy(input.shared_camera.proj, shared_heap_camera.proj,
+                        sizeof(input.shared_camera.proj));
+            std::memcpy(input.shared_camera.vp, shared_heap_camera.vp,
+                        sizeof(input.shared_camera.vp));
+        }
 
         in_pre_ui_insertion = true;
         FramePipeline::Synthesized::SetDrsPreUiInsertion(true);

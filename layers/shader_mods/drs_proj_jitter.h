@@ -53,13 +53,29 @@ struct FramePatchState {
     std::unordered_set<SliceKey, SliceKeyHash> patched_slices;
 };
 
+struct SharedCameraSnapshot {
+    bool valid = false;
+    bool has_view = false;
+    bool has_proj = false;
+    uint32_t set = 0;
+    uint32_t binding = 0;
+    uint64_t buffer = 0;
+    uint64_t offset = 0;
+    float view[16] = {};
+    float proj[16] = {};
+    float vp[16] = {};
+};
+
 /// Resolves all recorded UBO references for a submitted command buffer, learns per-(pipeline, set,
 /// binding) perspective matrix offsets once, re-validates cheaply, and patches each distinct
-/// (buffer, offset) slice at most once for `frame`. When `shared_camera_only` is true (stage 6c),
-/// only slices containing a pure projection matrix `P` (the shared camera CBV) are patched.
+/// (buffer, offset) slice at most once for `frame` when `apply_patch` is true. When
+/// `shared_camera_only` is true (stage 6c), only slices containing a pure projection matrix `P`
+/// (the shared camera CBV) are patched. When `out_shared_cam` is non-null, extracts the unjittered
+/// column-major camera matrices from the first matching shared camera slice.
 void SubmitAndPatch(VkDevice device, uint64_t frame, const std::vector<DrawUboRef>& refs,
                     bool cmd_y_flipped, FramePatchState* frame_state,
-                    bool shared_camera_only = false);
+                    bool shared_camera_only = false, bool apply_patch = true,
+                    SharedCameraSnapshot* out_shared_cam = nullptr);
 
 void ForgetPipeline(VkDevice device, VkPipeline pipeline);
 void ForgetDevice(VkDevice device);
