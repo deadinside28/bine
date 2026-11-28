@@ -61,9 +61,10 @@ nix-shell -p gcc glslang python3 vulkan-headers --run "
         OverlayFrag '$overlay_spv/overlay_frag.spv' \
         SharpnessComp '$overlay_spv/sharpness_comp.spv' \
         TransparentUnpackComp '$overlay_spv/transparent_unpack_comp.spv'"
-nix-shell -p gcc xxhash vulkan-headers vulkan-utility-libraries --run \
+nix-shell -p gcc xxhash vulkan-headers vulkan-utility-libraries vulkan-loader --run \
     "g++ $flags $sources -lxxhash -lVulkanSafeStruct -ldl -o '$out/libbine_shader_mods.so' && \
-     g++ -std=c++20 -O2 -Wall -Wextra $include $tool_sources -lxxhash -o '$out/bine-shader-catalog'"
+     g++ -std=c++20 -O2 -Wall -Wextra $include $tool_sources -lxxhash -o '$out/bine-shader-catalog' && \
+     g++ -std=c++20 -O2 -Wall -Wextra $include '$here/tools/fsr_replay.cpp' -lvulkan -ldl -o '$out/bine-fsr-replay'"
 sed "s|@LIBRARY@|$out/libbine_shader_mods.so|; s|@ARCH@|64|" "$here/VkLayer_bine_shader_mods.json.in" \
     > "$out/VkLayer_bine_shader_mods.json"
 sed "s|@LIBRARY@|$out/libbine_shader_mods.so|; s|@ARCH@|64|" "$here/VkLayer_bine_implicit.json.in" \
@@ -109,7 +110,7 @@ nix-shell -p gcc glslang python3 vulkan-headers --run "
         ReactiveMask '$scaler_spv/reactive_mask.spv' \
         Spatial16 '$scaler_spv/spatial_upscale16.spv' \
         Spatial8 '$scaler_spv/spatial_upscale8.spv' &&
-    g++ $flags $include -I'$scaler_spv' '$scaler_dir/upscaler_plugin.cpp' \
+    g++ $flags $include -I'$scaler_spv' '$scaler_dir/upscaler_plugin.cpp' '$scaler_dir/fsr_capture.cpp' \
         -o '$out/libbine_upscaler.so' -ldl"
 echo "built $out/libbine_upscaler.so"
 # FidelityFX FSR 3.1.4 external upscaler backend (MIT, 64-bit). Default when camera is available;

@@ -10,6 +10,7 @@
 #include "drs_cbv_census.h"
 #include "drs_frame_verdict.h"
 #include "drs_proj_jitter.h"
+#include "frame_plugin_host.h"
 #include "drs_scene_target.h"
 #include "drs_spirv.h"
 #include "frame_intercept.h"
@@ -565,6 +566,8 @@ struct DeviceFrameState {
     DrsProjJitter::FramePatchState proj_jitter_state;
     DrsProjJitter::SharedCameraSnapshot shared_heap_camera;
     std::string motion_census_logged;
+    uint64_t motion_census_last_frame = 0;
+    bool motion_census_has_logged = false;
 };
 
 constexpr size_t kDrsCmdShardCount = 64;

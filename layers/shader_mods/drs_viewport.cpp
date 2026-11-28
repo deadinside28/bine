@@ -3273,6 +3273,7 @@ void OnPresent(VkDevice device) {
         }
     }
     if (report_device != VK_NULL_HANDLE) {
+        FramePipeline::OnPresent(report_device);
         DrsCbvCensus::FinishFrameAndDump(report_device, presented_frame, display_w, display_h,
                                          render_w, render_h);
         DrsCbvCensus::PollTrigger(report_device, presented_frame + 1);
