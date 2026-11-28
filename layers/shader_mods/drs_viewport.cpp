@@ -1357,16 +1357,64 @@ void OnClearAttachments(VkCommandBuffer cmd, uint32_t attachment_count,
     }
     if (cs->in_drs_pass && cs->pass_render_w > 0 && cs->pass_render_h > 0 && rect_count > 0 &&
         rects != nullptr && out_clamped_rects != nullptr) {
-        // Clear rects come in display coordinates like the game's scissors: map them into the
-        // render area the same way (scale, then clamp). Clamping alone turned a partial clear past
-        // the render width into an empty rect and left HUD targets uncleared (stale garbage).
-        const uint32_t dw = cs->pass_display_w != 0 ? cs->pass_display_w : cs->pass_render_w;
-        const uint32_t dh = cs->pass_display_h != 0 ? cs->pass_display_h : cs->pass_render_h;
-        const float sx = static_cast<float>(cs->pass_render_w) / static_cast<float>(dw);
-        const float sy = static_cast<float>(cs->pass_render_h) / static_cast<float>(dh);
-        out_clamped_rects->assign(rects, rects + rect_count);
-        for (VkClearRect& cr : *out_clamped_rects) {
-            cr.rect = ScaleRect(cr.rect, sx, sy, cs->pass_render_w, cs->pass_render_h, dw, dh);
+        const VkDevice dev = cs->device != VK_NULL_HANDLE ? cs->device : Device(cmd).device;
+        const auto ds_it =
+            dev != VK_NULL_HANDLE ? state.device_frames.find(dev) : state.device_frames.end();
+        const DeviceFrameState* ds =
+            ds_it != state.device_frames.end() ? &ds_it->second : nullptr;
+        bool has_drs_attachment = false;
+        if (attachment_count > 0 && attachments != nullptr) {
+            for (uint32_t i = 0; i < attachment_count; ++i) {
+                if ((attachments[i].aspectMask &
+                     (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0 &&
+                    cs->current_pass_depth.image != VK_NULL_HANDLE &&
+                    IsDrsImage(*cs, ds, cs->current_pass_depth.image)) {
+                    has_drs_attachment = true;
+                    break;
+                }
+                if ((attachments[i].aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) != 0) {
+                    if (attachments[i].colorAttachment == 0 &&
+                        cs->current_pass_color0.image != VK_NULL_HANDLE) {
+                        if (IsDrsImage(*cs, ds, cs->current_pass_color0.image)) {
+                            has_drs_attachment = true;
+                            break;
+                        }
+                    } else {
+                        for (VkImage img : cs->current_pass_attachments) {
+                            if (IsDrsImage(*cs, ds, img)) {
+                                has_drs_attachment = true;
+                                break;
+                            }
+                        }
+                        if (has_drs_attachment) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        bool exceeds_render = false;
+        if (has_drs_attachment) {
+            for (uint32_t i = 0; i < rect_count; ++i) {
+                const VkRect2D& r = rects[i].rect;
+                if (r.offset.x < 0 || r.offset.y < 0 ||
+                    static_cast<int64_t>(r.offset.x) + r.extent.width > cs->pass_render_w ||
+                    static_cast<int64_t>(r.offset.y) + r.extent.height > cs->pass_render_h) {
+                    exceeds_render = true;
+                    break;
+                }
+            }
+        }
+        if (has_drs_attachment && exceeds_render) {
+            const uint32_t dw = cs->pass_display_w != 0 ? cs->pass_display_w : cs->pass_render_w;
+            const uint32_t dh = cs->pass_display_h != 0 ? cs->pass_display_h : cs->pass_render_h;
+            const float sx = static_cast<float>(cs->pass_render_w) / static_cast<float>(dw);
+            const float sy = static_cast<float>(cs->pass_render_h) / static_cast<float>(dh);
+            out_clamped_rects->assign(rects, rects + rect_count);
+            for (VkClearRect& cr : *out_clamped_rects) {
+                cr.rect =
+                    ScaleRect(cr.rect, sx, sy, cs->pass_render_w, cs->pass_render_h, dw, dh);
+            }
         }
     }
     if (!clears_depth || cs->current_pass_depth.image == VK_NULL_HANDLE) {

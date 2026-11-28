@@ -226,6 +226,7 @@ struct GraphicsPipelineRecord {
     bool depth_write_off = false;
     bool depth_compare_known = false;
     VkCompareOp depth_compare = VK_COMPARE_OP_ALWAYS;
+    bool skip_vs_jitter = false;
     bool blend0_on = false;
     /// Diagnostics: primary shader role is ui_2d (>= 0.70), regardless of the depth attachment.
     bool role_ui2d = false;

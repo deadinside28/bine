@@ -152,6 +152,7 @@ int main(int argc, char** argv) {
     bool transposed_pinvp = false;
     bool split_cb_cam = false;
     bool scene_only = false;
+    bool fs_depth_test = false;
     uint32_t frame_count = 3;
     for (int i = 5; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) {
@@ -161,6 +162,8 @@ int main(int argc, char** argv) {
             skip_mem_check = true;
         } else if (std::strcmp(argv[i], "--scene-only") == 0) {
             scene_only = true;
+        } else if (std::strcmp(argv[i], "--fs-depth-test") == 0) {
+            fs_depth_test = true;
         } else if (std::strcmp(argv[i], "--vary-obj") == 0) {
             vary_obj = true;
         } else if (std::strcmp(argv[i], "--transposed-pinvp") == 0) {
@@ -270,6 +273,9 @@ int main(int argc, char** argv) {
     sync2_feat.pNext = &dyn_feat;
     sync2_feat.synchronization2 = VK_TRUE;
 
+    VkPhysicalDeviceFeatures enabled_feats{};
+    enabled_feats.shaderInt64 = VK_TRUE;
+
     const char* dev_exts[] = {VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME,
                             VK_KHR_MAINTENANCE_5_EXTENSION_NAME,
                             VK_KHR_SWAPCHAIN_EXTENSION_NAME};
@@ -277,6 +283,7 @@ int main(int argc, char** argv) {
     dci.pNext = &sync2_feat;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
+    dci.pEnabledFeatures = &enabled_feats;
     dci.enabledExtensionCount = 3;
     dci.ppEnabledExtensionNames = dev_exts;
 
@@ -602,11 +609,13 @@ int main(int argc, char** argv) {
     VkPipeline scene_pipe = VK_NULL_HANDLE;
     VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &scene_pipe));
 
-    // Full-screen reconstruction pipeline (depthTestEnable = VK_FALSE, uses shared s2:b3 P).
+    // Full-screen reconstruction pipeline (depthTestEnable = VK_FALSE, or VK_TRUE with ALWAYS for
+    // --fs-depth-test regression).
     stages[0].module = fs_vs;
     stages[1].module = fs_fs;
-    ds_state.depthTestEnable = VK_FALSE;
+    ds_state.depthTestEnable = fs_depth_test ? VK_TRUE : VK_FALSE;
     ds_state.depthWriteEnable = VK_FALSE;
+    ds_state.depthCompareOp = VK_COMPARE_OP_ALWAYS;
     prci.depthAttachmentFormat = VK_FORMAT_UNDEFINED;
     VkPipeline fs_pipe = VK_NULL_HANDLE;
     VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &fs_pipe));

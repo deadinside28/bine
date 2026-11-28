@@ -3259,6 +3259,7 @@ VertexJitterRewriteResult RewritePreRastPositionJitter(const uint32_t* code, siz
 
     uint32_t cur_func_id = 0;
     bool cur_func_is_vs_or_tes = false;
+    bool cur_func_is_gs = false;
 
     const auto emit_jitter_store = [&]() {
         uint32_t pos_ptr_id = pos_var;
@@ -3448,12 +3449,15 @@ VertexJitterRewriteResult RewritePreRastPositionJitter(const uint32_t* code, siz
                 (em_it != entry_models.end() &&
                  (em_it->second == ExecutionModelVertex ||
                   em_it->second == ExecutionModelTessellationEvaluation));
+            cur_func_is_gs =
+                (em_it != entry_models.end() && em_it->second == ExecutionModelGeometry);
         } else if (opcode == OpFunctionEnd) {
             cur_func_id = 0;
             cur_func_is_vs_or_tes = false;
+            cur_func_is_gs = false;
         } else if (cur_func_is_vs_or_tes && opcode == OpReturn) {
             emit_jitter_store();
-        } else if (has_geometry &&
+        } else if (cur_func_is_gs && has_geometry &&
                    (opcode == OpEmitVertex || opcode == OpEmitStreamVertex)) {
             emit_jitter_store();
         }
