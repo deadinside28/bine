@@ -1567,6 +1567,9 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
         if ((inputs.flags & BINE_FRAME_DISPATCH_CEL_SHADING_HINT) != 0u) {
             dispatch.flags |= BINE_UPSCALER_FLAG_CEL_SHADING_HINT;
         }
+        if ((inputs.flags & BINE_FRAME_DISPATCH_DUPLICATE_FRAME) != 0u) {
+            dispatch.flags |= BINE_UPSCALER_FLAG_DUPLICATE_FRAME;
+        }
         dispatch.reset = reset ? 1u : 0u;
         dispatch.assets_dir = state.backend.assets.c_str();
         dispatch.frame_index = static_cast<uint32_t>(state.frame_index);

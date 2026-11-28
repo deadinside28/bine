@@ -316,6 +316,8 @@ void ForgetImage(VkDevice /*device*/, VkImage image) {
         }
         std::erase_if(ds.drs_depth_candidates,
                       [image](const DepthCandidate& c) { return c.image.image == image; });
+        std::erase_if(ds.recorded_drs_depth_candidates,
+                      [image](const DepthCandidate& c) { return c.image.image == image; });
     }
     for (size_t i = 0; i < kDrsCmdShardCount; ++i) {
         std::scoped_lock shard_guard{state.cmd_shards[i].mutex};
@@ -358,6 +360,11 @@ void ForgetImageView(VkImageView view) {
             ds.last_drs_depth.view = VK_NULL_HANDLE;
         }
         for (DepthCandidate& c : ds.drs_depth_candidates) {
+            if (c.image.view == view) {
+                c.image.view = VK_NULL_HANDLE;
+            }
+        }
+        for (DepthCandidate& c : ds.recorded_drs_depth_candidates) {
             if (c.image.view == view) {
                 c.image.view = VK_NULL_HANDLE;
             }
@@ -988,6 +995,11 @@ void EndRenderPass(VkCommandBuffer cmd) {
     }
     VkRenderPass rp_handle = VK_NULL_HANDLE;
     VkFramebuffer fb_handle = VK_NULL_HANDLE;
+    VkDevice pass_dev = VK_NULL_HANDLE;
+    uint64_t pass_rec_frame = 0;
+    Frames::FrameImage pass_depth{};
+    uint32_t pass_depth_writes = 0;
+    uint32_t pass_scene_color_writes = 0;
     {
         GlobalState& state = State();
         std::unique_lock<std::mutex> cmd_guard;
@@ -995,9 +1007,28 @@ void EndRenderPass(VkCommandBuffer cmd) {
         if (cs != nullptr) {
             rp_handle = cs->current_render_pass;
             fb_handle = cs->current_framebuffer;
+            if (cs->in_drs_pass) {
+                pass_dev = cs->device;
+                pass_rec_frame = cs->recorded_frame;
+                pass_depth = cs->current_pass_depth;
+                pass_depth_writes = cs->current_pass_depth_writes;
+                pass_scene_color_writes = cs->current_pass_scene_color_writes;
+            }
             EndPassCommonLocked(cmd, *cs);
             cs->current_render_pass = VK_NULL_HANDLE;
             cs->current_framebuffer = VK_NULL_HANDLE;
+        }
+    }
+    if ((pass_depth_writes > 0 || pass_scene_color_writes > 0) && pass_dev != VK_NULL_HANDLE) {
+        GlobalState& state = State();
+        std::scoped_lock guard{state.mutex};
+        DeviceFrameState& ds = FrameStateForLocked(state, pass_dev);
+        if (pass_rec_frame == 0 || pass_rec_frame == ds.current_frame) {
+            if (pass_depth_writes > 0 && pass_depth.image != VK_NULL_HANDLE) {
+                MergeDepthCandidate(ds.recorded_drs_depth_candidates, pass_depth, pass_depth_writes,
+                                    ds.diag_pass_total);
+            }
+            ds.recorded_scene_color_writes += pass_scene_color_writes;
         }
     }
     if (rp_handle != VK_NULL_HANDLE && fb_handle != VK_NULL_HANDLE) {
@@ -1095,11 +1126,37 @@ void EndRendering(VkCommandBuffer cmd) {
     if (!Active()) {
         return;
     }
-    GlobalState& state = State();
-    std::unique_lock<std::mutex> cmd_guard;
-    CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false);
-    if (cs != nullptr) {
-        EndPassCommonLocked(cmd, *cs);
+    VkDevice pass_dev = VK_NULL_HANDLE;
+    uint64_t pass_rec_frame = 0;
+    Frames::FrameImage pass_depth{};
+    uint32_t pass_depth_writes = 0;
+    uint32_t pass_scene_color_writes = 0;
+    {
+        GlobalState& state = State();
+        std::unique_lock<std::mutex> cmd_guard;
+        CommandState* cs = LockCommandState(state, cmd, &cmd_guard, false);
+        if (cs != nullptr) {
+            if (cs->in_drs_pass) {
+                pass_dev = cs->device;
+                pass_rec_frame = cs->recorded_frame;
+                pass_depth = cs->current_pass_depth;
+                pass_depth_writes = cs->current_pass_depth_writes;
+                pass_scene_color_writes = cs->current_pass_scene_color_writes;
+            }
+            EndPassCommonLocked(cmd, *cs);
+        }
+    }
+    if ((pass_depth_writes > 0 || pass_scene_color_writes > 0) && pass_dev != VK_NULL_HANDLE) {
+        GlobalState& state = State();
+        std::scoped_lock guard{state.mutex};
+        DeviceFrameState& ds = FrameStateForLocked(state, pass_dev);
+        if (pass_rec_frame == 0 || pass_rec_frame == ds.current_frame) {
+            if (pass_depth_writes > 0 && pass_depth.image != VK_NULL_HANDLE) {
+                MergeDepthCandidate(ds.recorded_drs_depth_candidates, pass_depth, pass_depth_writes,
+                                    ds.diag_pass_total);
+            }
+            ds.recorded_scene_color_writes += pass_scene_color_writes;
+        }
     }
 }
 
@@ -1673,10 +1730,15 @@ void BeforeDraw(VkCommandBuffer cmd) {
         if (TraceEnabled() && cs->in_pass) {
             RecordPassDrawDiag(*cs);
         }
-        if (cs->in_pass && cs->in_drs_pass && cs->pass_is_3d_scene &&
-            cs->current_pass_depth.image != VK_NULL_HANDLE && !cs->bound_pipe_is_ui &&
-            !cs->bound_pipe_depth_test_off && !cs->bound_pipe_depth_write_off) {
-            ++cs->current_pass_depth_writes;
+        if (cs->in_pass && cs->in_drs_pass && cs->pass_is_3d_scene && !cs->bound_pipe_is_ui) {
+            if (cs->current_pass_depth.image != VK_NULL_HANDLE &&
+                !cs->bound_pipe_depth_test_off && !cs->bound_pipe_depth_write_off) {
+                ++cs->current_pass_depth_writes;
+            }
+            if (!cs->current_pass_is_mrt && cs->current_pass_color0.image != VK_NULL_HANDLE &&
+                !cs->bound_pipe_depth_test_off) {
+                ++cs->current_pass_scene_color_writes;
+            }
         }
         if (cs->in_pass && cs->in_drs_pass && cs->pass_diag.pipe_blend0_on &&
             cs->pass_diag.pipe_depth_write_off && !cs->pass_diag.pipe_is_ui) {
@@ -1922,6 +1984,8 @@ void BeforeDraw(VkCommandBuffer cmd) {
                                             cs_after->last_drs_depth = Frames::FrameImage{};
                                             cs_after->current_pass_depth = Frames::FrameImage{};
                                             cs_after->current_pass_depth_writes = 0;
+                                            cs_after->current_pass_scene_color_writes = 0;
+                                            cs_after->scene_color_writes = 0;
                                             cs_after->drs_depth_candidates.clear();
                                         }
                                         if (ds_it != state.device_frames.end()) {
@@ -1936,6 +2000,9 @@ void BeforeDraw(VkCommandBuffer cmd) {
                                                     Frames::FrameImage{};
                                                 ds_it->second.last_drs_depth = Frames::FrameImage{};
                                                 ds_it->second.drs_depth_candidates.clear();
+                                                ds_it->second.recorded_drs_depth_candidates.clear();
+                                                ds_it->second.recorded_scene_color_writes = 0;
+                                                ds_it->second.submitted_scene_color_writes = 0;
                                             }
                                             FramePipeline::Synthesized::SetDrsPassesInFrame(
                                                 ds_it->second.drs_passes_in_frame,
@@ -3040,6 +3107,19 @@ void MergeSubmittedCommandStateLocked(GlobalState& state, VkCommandBuffer cmd, b
                     pv.upscaled |= cs.upscaled_in_cmd;
                     pv.mixed |= cs.mixed_res;
                     pv.drs_passes = std::max(pv.drs_passes, cs.drs_passes);
+                    if (cs.scene_color_writes > 0) {
+                        pv.scene_rendered = true;
+                    }
+                    for (const DepthCandidate& cand : cs.drs_depth_candidates) {
+                        if (cand.depth_writes > 0) {
+                            pv.scene_rendered = true;
+                            if (pv.depth_src_writes == 0) {
+                                pv.depth_src_writes = cand.depth_writes;
+                                pv.depth_src_image = cand.image.image;
+                            }
+                            break;
+                        }
+                    }
                     if (pv.scene_w == 0 && cs.scene_display_w != 0) {
                         pv.scene_w = cs.scene_display_w;
                         pv.scene_h = cs.scene_display_h;
@@ -3054,6 +3134,11 @@ void MergeSubmittedCommandStateLocked(GlobalState& state, VkCommandBuffer cmd, b
         ds.swapchain_submitted_in_frame = true;
         ds.saw_swapchain_pass_in_frame = true;
     }
+    for (const DepthCandidate& cand : cs.drs_depth_candidates) {
+        MergeDepthCandidate(ds.drs_depth_candidates, cand.image, cand.depth_writes,
+                            cand.pass_index);
+    }
+    ds.submitted_scene_color_writes += cs.scene_color_writes;
     if (cs.upscaled_in_cmd) {
         // The pre-UI upscaler already ran in this command buffer; clear pending un-upscaled scene
         // state so frame N+1 can start clean even if recorded before frame N's present. The
@@ -3272,6 +3357,9 @@ void OnPresent(VkDevice device) {
                 spatial_only = pv.spatial_only;
                 depth_src_image = pv.depth_src_image;
                 depth_src_writes = pv.depth_src_writes;
+                if (pv.upscaled && !pv.scene_rendered && ds.ever_saw_scene_rendered) {
+                    ++ds.duplicate_frames_count;
+                }
                 dup_frames = ds.duplicate_frames_count;
                 if (scene_w == 0 && pv.scene_w != 0) {
                     scene_w = pv.scene_w;
@@ -3291,21 +3379,26 @@ void OnPresent(VkDevice device) {
             spatial_only = ds.prev_frame_spatial_only;
             depth_src_image = ds.prev_frame_depth_src_image;
             depth_src_writes = ds.prev_frame_depth_src_writes;
-            dup_frames = ds.duplicate_frames_count;
-            if (!ds.jitter_advanced_in_frame) {
-                bool had_writes = false;
-                for (const DepthCandidate& dc : ds.drs_depth_candidates) {
-                    if (dc.depth_writes > 0) {
-                        had_writes = true;
-                        break;
-                    }
-                }
-                if (had_writes) {
-                    ds.ever_saw_depth_writes = true;
-                    ds.last_scene_jitter_index = ds.scene_jitter_index;
-                    ++ds.scene_jitter_index;
+            bool frame_scene_rendered = ds.submitted_scene_color_writes > 0;
+            for (const DepthCandidate& dc : ds.drs_depth_candidates) {
+                if (dc.depth_writes > 0) {
+                    frame_scene_rendered = true;
+                    break;
                 }
             }
+            if (frame_scene_rendered) {
+                ds.ever_saw_scene_rendered = true;
+            }
+            if (!ds.jitter_advanced_in_frame && frame_scene_rendered) {
+                ds.ever_saw_depth_writes = true;
+                ds.last_scene_jitter_index = ds.scene_jitter_index;
+                ++ds.scene_jitter_index;
+            }
+            if (ds.upscaled_in_current_frame && !frame_scene_rendered &&
+                ds.ever_saw_scene_rendered) {
+                ++ds.duplicate_frames_count;
+            }
+            dup_frames = ds.duplicate_frames_count;
             if (scene_w == 0 && ds.scene_display_w_in_frame != 0) {
                 scene_w = ds.scene_display_w_in_frame;
                 scene_h = ds.scene_display_h_in_frame;

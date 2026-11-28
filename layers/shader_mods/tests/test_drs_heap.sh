@@ -245,10 +245,29 @@ nix-shell -p vulkan-loader vulkan-validation-layers python3 --run "
         BINE_SHADER_MODS_LOG='$work/layer_dup.log' \
         BINE_MODS_CONFIG_DIR='$work/conf' \
         '$work/test_drs_heap' '$work/tri.vert.spv' '$work/plain.frag.spv' '$work/grad.frag.spv' '$work/consumer.frag.spv' '$work/ui_pattern.frag.spv' '$work/cam.vert.spv' --dup-frames > '$work/app_dup.out' 2> '$work/vvl_dup.err' &&
-    python3 - '$work/cap_depth' '$work/cap_dup' '$work/layer_depth.log' '$work/layer_dup.log' <<'PY'
-import glob, json, math, os, struct, sys
+    env -u VK_LAYER_PATH -u VK_ADD_LAYER_PATH -u VK_INSTANCE_LAYERS \
+        -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATALOG \
+        -u BINE_SHADER_FRAMES -u BINE_SHADER_MODS -u BINE_DRS_HIDE_DESCRIPTOR_HEAP \
+        -u BINE_DRS_UI_FRAGMENT_SHADERS \
+        HOME='$work/home' XDG_DATA_HOME='$work/data' XDG_RUNTIME_DIR='$work/runtime' \
+        DISABLE_MANGOHUD=1 MANGOHUD=0 \
+        VK_ADD_IMPLICIT_LAYER_PATH='$work/implicit' \
+        VK_LAYER_PATH=\"\$vvl_layer_dir\" \
+        VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
+        BINE_FRAME_PIPELINE_PLUGIN='$out/libbine_upscaler.so' \
+        BINE_SCALE_MODE=drs_viewport \
+        BINE_RENDER_SCALE=0.5 \
+        BINE_UPSCALER_JITTER_MODE=projection \
+        BINE_UPSCALER_DIAGNOSTICS=1 \
+        BINE_FSR_CAPTURE_DIR='$work/cap_multi_cb' \
+        BINE_FSR_CAPTURE=4 \
+        BINE_SHADER_MODS_LOG='$work/layer_multi_cb.log' \
+        BINE_MODS_CONFIG_DIR='$work/conf' \
+        '$work/test_drs_heap' '$work/tri.vert.spv' '$work/plain.frag.spv' '$work/grad.frag.spv' '$work/consumer.frag.spv' '$work/ui_pattern.frag.spv' '$work/cam.vert.spv' --multi-cb-dup > '$work/app_multi_cb.out' 2> '$work/vvl_multi_cb.err' &&
+    python3 - '$work/cap_depth' '$work/cap_dup' '$work/cap_multi_cb' '$work/layer_depth.log' '$work/layer_dup.log' '$work/layer_multi_cb.log' <<'PY'
+import glob, json, math, os, re, struct, sys
 
-cap_depth, cap_dup, log_depth, log_dup = sys.argv[1:5]
+cap_depth, cap_dup, cap_mcb, log_depth, log_dup, log_mcb = sys.argv[1:7]
 
 ld = open(log_depth).read()
 assert 'fsr_depth_census' in ld and 'reason=most_depth_writes' in ld and '(w=4)' in ld, f'missing depth census in {ld}'
@@ -273,6 +292,8 @@ assert jits[1] != jits[0], f'expected f1 jitter != f0 jitter: {jits}'
 assert jits[2] == jits[1], f'expected duplicate f2 jitter == f1 (no advance): {jits}'
 assert cjits[2] == cjits[1], f'expected duplicate f2 contract_jitter == f1: {cjits}'
 assert jits[3] != jits[1] and jits[3] != jits[0], f'expected f3 jitter to advance: {jits}'
+dups = [m.get('duplicate') for m in metas]
+assert dups == [False, False, True, False], f'expected duplicate flags [False, False, True, False], got {dups}'
 vp_diff = max(abs(a - b) for a, b in zip(metas[2]['prev_view_proj'], metas[2]['current_vp']))
 assert vp_diff < 1e-3, f'expected zero camera motion on duplicate frame, vp_diff={vp_diff}'
 
@@ -291,11 +312,27 @@ else:
 rmse = math.sqrt(sq / max(1, n_cnt))
 print(f'dup_frames: output_stability_rmse={rmse:.6f}')
 assert rmse < 0.01, f'duplicate frame output drifted: rmse={rmse}'
+
+mcb_dirs = sorted(glob.glob(f'{cap_mcb}/fsr_*'))
+assert len(mcb_dirs) == 4, f'expected 4 multi-cb captures, got {len(mcb_dirs)}: {mcb_dirs}'
+mcb_metas = [json.load(open(f'{d}/meta.json')) for d in mcb_dirs]
+mcb_dups = [m.get('duplicate') for m in mcb_metas]
+mcb_jits = [m['vs_jitter_px'] for m in mcb_metas]
+print(f'multi_cb_dup: dups={mcb_dups} vs_jitters={mcb_jits}')
+assert mcb_dups == [False, False, True, False], f'multi-cb duplicate flags mismatch: {mcb_dups}'
+assert mcb_jits[1] != mcb_jits[0], f'multi-cb f1 jitter did not advance: {mcb_jits}'
+assert mcb_jits[2] == mcb_jits[1], f'multi-cb f2 duplicate jitter did not freeze: {mcb_jits}'
+assert mcb_jits[3] != mcb_jits[1] and mcb_jits[3] != mcb_jits[0], f'multi-cb f3 jitter did not advance: {mcb_jits}'
+lmcb = open(log_mcb).read()
+assert 'reason=duplicate_no_depth_writes' in lmcb, f'missing duplicate_no_depth_writes in {lmcb}'
+dup_counts = [int(x) for x in re.findall(r'dup=(\d+)', lmcb)]
+print(f'multi_cb_dup: diag dup={dup_counts}')
+assert dup_counts and dup_counts[0] == 0, f'expected initial multi-CB presented-frame dup=0, got {dup_counts}'
 PY
 "
-if grep -qiE "VUID-|Validation Error" "$work/app_depth.out" "$work/vvl_depth.err" "$work/app_dup.out" "$work/vvl_dup.err"; then
+if grep -qiE "VUID-|Validation Error" "$work/app_depth.out" "$work/vvl_depth.err" "$work/app_dup.out" "$work/vvl_dup.err" "$work/app_multi_cb.out" "$work/vvl_multi_cb.err"; then
     echo "ERROR: Validation errors detected in depth-select/dup-frames runs:"
-    head -30 "$work/app_depth.out" "$work/app_dup.out"
+    head -30 "$work/app_depth.out" "$work/vvl_depth.err" "$work/app_dup.out" "$work/vvl_dup.err" "$work/app_multi_cb.out" "$work/vvl_multi_cb.err"
     exit 1
 fi
 echo "test_drs_heap: PASS (0 VUID, hash=${expected_hash} recorded & synced, ui_split fs=${ui_fs_hash} & skip_fs OK, depth_select & dup_frames OK)"
