@@ -996,22 +996,49 @@ Frames::FrameImage SelectMotionTarget(const std::vector<MotionCandidate>& candid
     }
 
     if (DiagnosticsInterval() > 0 || !candidates.empty() || cfg.mode == FsrMotionMode::kForced) {
-        std::string summary = "mode=" + cfg.raw + " selected=" + selected_desc +
-                              " reason=" + reason + " candidates=[";
-        for (size_t i = 0; i < candidates.size(); ++i) {
-            const MotionCandidate& mc = candidates[i];
-            if (i > 0) {
-                summary += ",";
-            }
-            char buf[96];
-            std::snprintf(buf, sizeof(buf), "%s@%u(p=%u,d=%u,z=%d,mrt=%d)",
+        std::vector<std::string> candidate_keys;
+        candidate_keys.reserve(candidates.size());
+        for (const MotionCandidate& mc : candidates) {
+            char kbuf[64];
+            std::snprintf(kbuf, sizeof(kbuf), "%s@%u(z=%d,mrt=%d)",
                           VelocityFormatName(mc.image.format), mc.attachment_index,
-                          mc.pass_index, mc.draws, mc.has_depth ? 1 : 0, mc.is_mrt ? 1 : 0);
-            summary += buf;
+                          mc.has_depth ? 1 : 0, mc.is_mrt ? 1 : 0);
+            candidate_keys.emplace_back(kbuf);
         }
-        summary += "]";
-        if (ds.motion_census_logged != summary) {
-            ds.motion_census_logged = summary;
+        std::sort(candidate_keys.begin(), candidate_keys.end());
+        candidate_keys.erase(std::unique(candidate_keys.begin(), candidate_keys.end()),
+                             candidate_keys.end());
+        std::string dedup_key = "mode=" + cfg.raw + " selected=" + selected_desc +
+                                " reason=" + reason + " set=[";
+        for (size_t i = 0; i < candidate_keys.size(); ++i) {
+            if (i > 0) {
+                dedup_key += ",";
+            }
+            dedup_key += candidate_keys[i];
+        }
+        dedup_key += "]";
+
+        const bool changed = !ds.motion_census_has_logged || ds.motion_census_logged != dedup_key;
+        const bool periodic = ds.motion_census_has_logged &&
+                              frame >= ds.motion_census_last_frame + 600ull;
+        if (changed || periodic) {
+            std::string summary = "mode=" + cfg.raw + " selected=" + selected_desc +
+                                  " reason=" + reason + " candidates=[";
+            for (size_t i = 0; i < candidates.size(); ++i) {
+                const MotionCandidate& mc = candidates[i];
+                if (i > 0) {
+                    summary += ",";
+                }
+                char buf[96];
+                std::snprintf(buf, sizeof(buf), "%s@%u(p=%u,d=%u,z=%d,mrt=%d)",
+                              VelocityFormatName(mc.image.format), mc.attachment_index,
+                              mc.pass_index, mc.draws, mc.has_depth ? 1 : 0, mc.is_mrt ? 1 : 0);
+                summary += buf;
+            }
+            summary += "]";
+            ds.motion_census_logged = std::move(dedup_key);
+            ds.motion_census_last_frame = frame;
+            ds.motion_census_has_logged = true;
             Log("bine-shader-mods: drs_viewport: fsr_motion_census frame=%llu %s\n",
                 static_cast<unsigned long long>(frame), summary.c_str());
         }
@@ -1544,6 +1571,42 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
         FramePipeline::Synthesized::SetDrsPatchedShaders(
             patched_shaders.load(std::memory_order_relaxed));
         FramePipeline::Synthesized::SetDrsPassesInFrame(drs_passes, device);
+        {
+            const FramePipeline::Synthesized::JitterMode jmode =
+                FramePipeline::Synthesized::ActiveJitterMode();
+            const char* jmode_name = "off";
+            switch (jmode) {
+            case FramePipeline::Synthesized::JitterMode::kViewport:
+                jmode_name = "viewport";
+                break;
+            case FramePipeline::Synthesized::JitterMode::kProjection:
+                jmode_name = "projection";
+                break;
+            case FramePipeline::Synthesized::JitterMode::kProjectionCpu:
+                jmode_name = "projection_cpu";
+                break;
+            default:
+                break;
+            }
+            float vs_jpx[2] = {0.0f, 0.0f};
+            float vs_jndc[2] = {0.0f, 0.0f};
+            if (jmode != FramePipeline::Synthesized::JitterMode::kNone && render_w > 0 &&
+                render_h > 0 && display_w > 0) {
+                float prev_jpx[2] = {0.0f, 0.0f};
+                const uint32_t phases =
+                    FramePipeline::Synthesized::JitterPhases(render_w, display_w);
+                FramePipeline::Synthesized::JitterPixels(eff_frame, phases, vs_jpx, prev_jpx);
+                vs_jndc[0] = 2.0f * vs_jpx[0] / static_cast<float>(render_w);
+                vs_jndc[1] = (viewport_y_flipped ? -2.0f : 2.0f) * vs_jpx[1] /
+                             static_cast<float>(render_h);
+            }
+            const char* cam_src = shared_heap_camera.valid
+                                      ? "shared_camera"
+                                      : (!input.uniforms.empty() ? "ubo_scan" : "missing");
+            FramePipeline::SetCaptureMeta(
+                vs_jndc[0], vs_jndc[1], vs_jpx[0], vs_jpx[1], jmode_name, cam_src,
+                viewport_y_flipped ? 1u : 0u);
+        }
         executed = FramePipeline::Intercept(input);
         TraceEvent(executed ? kTraceUpscale : kTraceUpscaleSkip, cmd, eff_frame, 0, render_w,
                    render_h, color_src.format, 0, executed ? drs_passes : 100u, color_src.image);
