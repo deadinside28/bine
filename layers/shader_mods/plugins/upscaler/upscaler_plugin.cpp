@@ -6,12 +6,12 @@
 // It claims BINE_FRAME_ROLE_UPSCALER and turns a split-resolution pass (render-sized colour/depth
 // written into a display-sized target) into:
 //   1. camera_mv.comp      pixel-space motion vectors from depth + inv/prev view-projection when
-//                          the game has no motion buffer;
-//   2. reactive_mask.comp  R8 mask from colour/depth gradients and skinning/cel-shading hints;
-//   3. temporal_upscale.comp  YCoCg temporal reconstruction with a neighbourhood clamp, or
-//   4. an external backend loaded through include/bine/upscaler_backend_abi.h
-//      (BINE_UPSCALER_BACKEND / `upscaler_backend`, assets in BINE_FSR4_ASSETS_DIR /
-//      `fsr4_assets_dir`).
+//                          the game has no motion buffer (for external temporal backends);
+//   2. reactive_mask.comp  R8 mask from colour/depth gradients and skinning/cel-shading hints
+//                          (for external temporal backends);
+//   3. an external backend loaded through include/bine/upscaler_backend_abi.h (default: fsr3 /
+//      libbine_upscaler_fsr3.so when camera/motion is available; FSR4 later via the same ABI);
+//   4. spatial_upscale.comp Catmull-Rom + RCAS spatial fallback when no temporal backend runs.
 //
 // Every check (render pass, formats, extents, required channels, ABI struct_size) runs before the
 // first barrier or command; any failure returns BINE_FRAME_EVAL_FALLBACK_NATIVE with nothing
@@ -60,10 +60,7 @@ struct Image {
 struct FrameResources {
     Image motion;
     Image reactive;
-    Image history[2];
-    Image prev_depth[2];
     bool first_use = true;
-    bool history_valid = false;
     bool backend_history_valid = false;
     uint32_t render_width = 0;
     uint32_t render_height = 0;
@@ -85,12 +82,20 @@ struct CameraBuffer {
     void* mapped = nullptr;
 };
 
+enum class BackendFailure {
+    kNone = 0,
+    kDisabled,
+    kLoadFailed,
+    kInitFailed,
+};
+
 struct Backend {
     void* library = nullptr;
     const bine_upscaler_backend_v1_t* api = nullptr;
     void* context = nullptr;
     bool tried = false;
     bool usable = false;
+    BackendFailure failure = BackendFailure::kNone;
     std::string path;
     std::string assets;
 };
@@ -104,17 +109,17 @@ struct State {
     VkSampler sampler_nearest = VK_NULL_HANDLE;
     VkDescriptorSetLayout camera_layout = VK_NULL_HANDLE;
     VkDescriptorSetLayout reactive_layout = VK_NULL_HANDLE;
-    VkDescriptorSetLayout temporal_layout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout spatial_layout = VK_NULL_HANDLE;
     VkPipelineLayout camera_pipeline_layout = VK_NULL_HANDLE;
     VkPipelineLayout reactive_pipeline_layout = VK_NULL_HANDLE;
-    VkPipelineLayout temporal_pipeline_layout = VK_NULL_HANDLE;
+    VkPipelineLayout spatial_pipeline_layout = VK_NULL_HANDLE;
     VkPipeline camera_pipeline = VK_NULL_HANDLE;
     VkPipeline reactive_pipeline = VK_NULL_HANDLE;
-    VkPipeline temporal_pipelines[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkPipeline spatial_pipelines[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkDescriptorPool pool = VK_NULL_HANDLE;
     VkDescriptorSet camera_sets[kFramesInFlight]{};
     VkDescriptorSet reactive_sets[kFramesInFlight]{};
-    VkDescriptorSet temporal_sets[kFramesInFlight]{};
+    VkDescriptorSet spatial_sets[kFramesInFlight]{};
     CameraBuffer cameras[kFramesInFlight]{};
     std::unique_ptr<FrameResources> frame;
     std::vector<RetiredFrame> retired;
@@ -123,6 +128,7 @@ struct State {
     bool failed = false;
     bool external_ran = false;
     bool backend_region_warned = false;
+    char active_path[96]{};
     // Fallback reasons repeat every frame; log each distinct one once.
     std::unordered_set<std::string> logged_fallbacks;
     Backend backend;
@@ -231,11 +237,11 @@ int OutputVariant(const State& state, VkFormat format) {
     // The storage-image format qualifier of each pipeline must match the output view: rgba16f
     // cannot imageStore into R32G32B32A32_SFLOAT and rgba8 cannot into A2B10G10R10_UNORM_PACK32,
     // so those formats are left to an external backend or fall back to the game's own pass.
-    if (format == VK_FORMAT_R16G16B16A16_SFLOAT && state.temporal_pipelines[0] != VK_NULL_HANDLE) {
+    if (format == VK_FORMAT_R16G16B16A16_SFLOAT && state.spatial_pipelines[0] != VK_NULL_HANDLE) {
         return 0;
     }
     // Only R8G8B8A8_UNORM: the SPIR-V `rgba8` qualifier does not match B8G8R8A8_UNORM views.
-    if (format == VK_FORMAT_R8G8B8A8_UNORM && state.temporal_pipelines[1] != VK_NULL_HANDLE) {
+    if (format == VK_FORMAT_R8G8B8A8_UNORM && state.spatial_pipelines[1] != VK_NULL_HANDLE) {
         return 1;
     }
     return -1;
@@ -327,10 +333,6 @@ bool CreateImage(State* state, VkFormat format, VkImageAspectFlags aspect, uint3
 void DestroyFrame(State* state, FrameResources* frame) {
     DestroyImage(state, &frame->motion);
     DestroyImage(state, &frame->reactive);
-    DestroyImage(state, &frame->history[0]);
-    DestroyImage(state, &frame->history[1]);
-    DestroyImage(state, &frame->prev_depth[0]);
-    DestroyImage(state, &frame->prev_depth[1]);
 }
 
 std::unique_ptr<FrameResources> CreateFrame(State* state, uint32_t render_width,
@@ -351,15 +353,7 @@ std::unique_ptr<FrameResources> CreateFrame(State* state, uint32_t render_width,
     if (!CreateImage(state, VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, render_width,
                      render_height, storage, &frame->motion) ||
         !CreateImage(state, VK_FORMAT_R8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, render_width,
-                     render_height, storage, &frame->reactive) ||
-        !CreateImage(state, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT,
-                     display_width, display_height, storage, &frame->history[0]) ||
-        !CreateImage(state, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT,
-                     display_width, display_height, storage, &frame->history[1]) ||
-        !CreateImage(state, VK_FORMAT_R32_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, render_width,
-                     render_height, storage, &frame->prev_depth[0]) ||
-        !CreateImage(state, VK_FORMAT_R32_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT, render_width,
-                     render_height, storage, &frame->prev_depth[1])) {
+                     render_height, storage, &frame->reactive)) {
         DestroyFrame(state, frame.get());
         return nullptr;
     }
@@ -572,16 +566,13 @@ bool CreateDescriptors(State* state) {
         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
     };
-    const VkDescriptorType temporal_types[9] = {
-        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+    const VkDescriptorType spatial_types[2] = {
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
     };
     if (!CreateDescriptorLayout(state, 3, camera_types, &state->camera_layout) ||
         !CreateDescriptorLayout(state, 3, reactive_types, &state->reactive_layout) ||
-        !CreateDescriptorLayout(state, 9, temporal_types, &state->temporal_layout) ||
+        !CreateDescriptorLayout(state, 2, spatial_types, &state->spatial_layout) ||
         !CreateDescriptorPool(state)) {
         return false;
     }
@@ -592,9 +583,9 @@ bool CreateDescriptors(State* state) {
     }
     for (uint32_t i = 0; i < kFramesInFlight; ++i) {
         const VkDescriptorSetLayout layouts[3] = {state->camera_layout, state->reactive_layout,
-                                                  state->temporal_layout};
+                                                  state->spatial_layout};
         VkDescriptorSet* sets[3] = {&state->camera_sets[i], &state->reactive_sets[i],
-                                    &state->temporal_sets[i]};
+                                    &state->spatial_sets[i]};
         for (uint32_t s = 0; s < 3; ++s) {
             VkDescriptorSetAllocateInfo info{};
             info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
@@ -634,46 +625,71 @@ bool Initialize(State* state) {
     if (!CreatePipelineLayout(state, state->camera_layout, 16, &state->camera_pipeline_layout) ||
         !CreatePipelineLayout(state, state->reactive_layout, 32,
                               &state->reactive_pipeline_layout) ||
-        !CreatePipelineLayout(state, state->temporal_layout, 80,
-                              &state->temporal_pipeline_layout) ||
+        !CreatePipelineLayout(state, state->spatial_layout, 48,
+                              &state->spatial_pipeline_layout) ||
         !CreatePipeline(state, state->camera_pipeline_layout, BineUpscaler::kCameraMvSpirv,
                         &state->camera_pipeline) ||
         !CreatePipeline(state, state->reactive_pipeline_layout, BineUpscaler::kReactiveMaskSpirv,
                         &state->reactive_pipeline) ||
-        !CreatePipeline(state, state->temporal_pipeline_layout, BineUpscaler::kTemporal16Spirv,
-                        &state->temporal_pipelines[0]) ||
-        !CreatePipeline(state, state->temporal_pipeline_layout, BineUpscaler::kTemporal8Spirv,
-                        &state->temporal_pipelines[1])) {
+        !CreatePipeline(state, state->spatial_pipeline_layout, BineUpscaler::kSpatial16Spirv,
+                        &state->spatial_pipelines[0]) ||
+        !CreatePipeline(state, state->spatial_pipeline_layout, BineUpscaler::kSpatial8Spirv,
+                        &state->spatial_pipelines[1])) {
         state->failed = true;
         return false;
     }
     state->initialized = true;
-    Log(*state, "bine_upscaler: initialized (camera_mv + reactive_mask + temporal)");
+    Log(*state, "bine_upscaler: initialized (camera_mv + reactive_mask + spatial)");
     return true;
 }
 
 // --- external backend --------------------------------------------------------
 
+bool EqualsNoCase(const char* left, const char* right) {
+    if (left == nullptr || right == nullptr) {
+        return false;
+    }
+    while (*left != '\0' && *right != '\0') {
+        char a = *left++;
+        char b = *right++;
+        if (a >= 'A' && a <= 'Z') {
+            a = static_cast<char>(a - 'A' + 'a');
+        }
+        if (b >= 'A' && b <= 'Z') {
+            b = static_cast<char>(b - 'A' + 'a');
+        }
+        if (a != b) {
+            return false;
+        }
+    }
+    return *left == '\0' && *right == '\0';
+}
+
 const char* HostBackendPath(const State& state) {
+    const char* spec = nullptr;
     if (state.host != nullptr &&
         state.host->struct_size >= offsetof(BineFrameHostInfo, upscaler_backend) +
-                                      sizeof(state.host->upscaler_backend)) {
-        // The host resolves BINE_UPSCALER_BACKEND/profile itself. An empty string is the Insert
-        // menu's explicit "built-in temporal" choice and must not fall back to a stale
-        // environment value.
-        return state.host->upscaler_backend != nullptr && state.host->upscaler_backend[0] != '\0'
-                   ? state.host->upscaler_backend
-                   : nullptr;
+                                      sizeof(state.host->upscaler_backend) &&
+        state.host->upscaler_backend != nullptr) {
+        spec = state.host->upscaler_backend;
+    } else {
+        spec = std::getenv("BINE_UPSCALER_BACKEND");
     }
-    const char* environment = std::getenv("BINE_UPSCALER_BACKEND");
-    return environment != nullptr && environment[0] != '\0' ? environment : nullptr;
+    if (spec == nullptr) {
+        return "fsr3";
+    }
+    if (spec[0] == '\0' || EqualsNoCase(spec, "none") || EqualsNoCase(spec, "off") ||
+        EqualsNoCase(spec, "spatial")) {
+        return nullptr;
+    }
+    return spec;
 }
 
 std::string ResolveBackendLibraryPath(const char* spec) {
     if (spec == nullptr || spec[0] == '\0') {
         return {};
     }
-    if (std::strcmp(spec, "fsr3") == 0 || std::strcmp(spec, "FSR3") == 0) {
+    if (EqualsNoCase(spec, "fsr3")) {
         Dl_info info{};
         if (dladdr(reinterpret_cast<const void*>(&GetState), &info) != 0 &&
             info.dli_fname != nullptr) {
@@ -707,6 +723,7 @@ bool EnsureBackend(State* state) {
     backend.tried = true;
     const char* path_spec = HostBackendPath(*state);
     if (path_spec == nullptr) {
+        backend.failure = BackendFailure::kDisabled;
         return false;
     }
     backend.path = ResolveBackendLibraryPath(path_spec);
@@ -714,18 +731,22 @@ bool EnsureBackend(State* state) {
     backend.assets = assets != nullptr ? assets : "";
     backend.library = dlopen(backend.path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (backend.library == nullptr) {
-        Logf(*state, "bine_upscaler: backend dlopen failed: %s", dlerror());
+        backend.failure = BackendFailure::kLoadFailed;
+        Logf(*state, "bine_upscaler: backend dlopen failed (spatial fallback): %s", dlerror());
         return false;
     }
     const auto get = reinterpret_cast<bine_upscaler_backend_get_v1_fn_t>(
         reinterpret_cast<void (*)()>(dlsym(backend.library, BINE_UPSCALER_BACKEND_ENTRY_POINT)));
     if (get == nullptr) {
-        Logf(*state, "bine_upscaler: backend has no %s", BINE_UPSCALER_BACKEND_ENTRY_POINT);
+        backend.failure = BackendFailure::kLoadFailed;
+        Logf(*state, "bine_upscaler: backend has no %s (spatial fallback)",
+             BINE_UPSCALER_BACKEND_ENTRY_POINT);
         return false;
     }
     backend.api = get();
     if (!bine_upscaler_backend_usable(backend.api)) {
-        Logf(*state, "bine_upscaler: backend is not usable (ABI/status), built-in upscaler runs%s",
+        backend.failure = BackendFailure::kLoadFailed;
+        Logf(*state, "bine_upscaler: backend is not usable (ABI/status), spatial fallback runs%s",
              "");
         return false;
     }
@@ -743,10 +764,12 @@ bool EnsureBackend(State* state) {
     host.user_data = state->host->user_data;
     const VkResult result = backend.api->init(&host, backend.assets.c_str(), &backend.context);
     if (result != VK_SUCCESS) {
-        Logf(*state, "bine_upscaler: backend init failed, built-in upscaler runs%s", "");
+        backend.failure = BackendFailure::kInitFailed;
+        Logf(*state, "bine_upscaler: backend init failed, spatial fallback runs%s", "");
         return false;
     }
     backend.usable = true;
+    backend.failure = BackendFailure::kNone;
     Logf(*state, "bine_upscaler: external backend loaded: %s",
          backend.api->name != nullptr ? backend.api->name : "unnamed");
     return true;
@@ -844,58 +867,34 @@ bool UpdateReactiveSet(State* state, uint32_t slot, const BineFrameImage& color,
     return true;
 }
 
-bool UpdateTemporalSet(State* state, uint32_t slot, const BineFrameImage& color,
-                       const BineFrameImage& depth, VkImageView motion_view,
-                       VkImageView reactive_view, Image* history_read, Image* history_write,
-                       Image* prev_depth_read, Image* prev_depth_write,
-                       const BineFrameImage& output) {
+bool UpdateSpatialSet(State* state, uint32_t slot, const BineFrameImage& color,
+                      const BineFrameImage& output) {
     const VkDescriptorImageInfo color_info{state->sampler_linear, color.view,
                                            VK_IMAGE_LAYOUT_GENERAL};
-    const VkDescriptorImageInfo depth_info{state->sampler_nearest, depth.view,
-                                           VK_IMAGE_LAYOUT_GENERAL};
-    const VkDescriptorImageInfo motion_info{state->sampler_nearest, motion_view,
-                                            VK_IMAGE_LAYOUT_GENERAL};
-    const VkDescriptorImageInfo reactive_info{state->sampler_nearest, reactive_view,
-                                              VK_IMAGE_LAYOUT_GENERAL};
-    const VkDescriptorImageInfo history_info{state->sampler_linear, history_read->view,
-                                             VK_IMAGE_LAYOUT_GENERAL};
     const VkDescriptorImageInfo output_info{VK_NULL_HANDLE, output.view,
                                             VK_IMAGE_LAYOUT_GENERAL};
-    const VkDescriptorImageInfo history_write_info{VK_NULL_HANDLE, history_write->view,
-                                                   VK_IMAGE_LAYOUT_GENERAL};
-    const VkDescriptorImageInfo prev_depth_read_info{state->sampler_nearest, prev_depth_read->view,
-                                                     VK_IMAGE_LAYOUT_GENERAL};
-    const VkDescriptorImageInfo prev_depth_write_info{VK_NULL_HANDLE, prev_depth_write->view,
-                                                      VK_IMAGE_LAYOUT_GENERAL};
-    VkWriteDescriptorSet writes[9]{};
-    const VkDescriptorImageInfo* infos[9] = {
-        &color_info,   &depth_info,         &motion_info,
-        &reactive_info, &history_info,      &output_info,
-        &history_write_info, &prev_depth_read_info, &prev_depth_write_info};
-    for (uint32_t i = 0; i < 9; ++i) {
-        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[i].dstSet = state->temporal_sets[slot];
-        writes[i].dstBinding = i;
-        writes[i].descriptorCount = 1;
-        writes[i].descriptorType =
-            (i < 5 || i == 7) ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
-                              : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-        writes[i].pImageInfo = infos[i];
-    }
-    state->update_descriptor_sets(state->device, 9, writes, 0, nullptr);
+    VkWriteDescriptorSet writes[2]{};
+    writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[0].dstSet = state->spatial_sets[slot];
+    writes[0].dstBinding = 0;
+    writes[0].descriptorCount = 1;
+    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[0].pImageInfo = &color_info;
+    writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[1].dstSet = state->spatial_sets[slot];
+    writes[1].dstBinding = 1;
+    writes[1].descriptorCount = 1;
+    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    writes[1].pImageInfo = &output_info;
+    state->update_descriptor_sets(state->device, 2, writes, 0, nullptr);
     return true;
 }
 
-struct Push {
-    float p0[4];
-    float p1[4];
+struct SpatialPush {
+    float p0[4]; // display_w, display_h, render_w, render_h
+    float p1[4]; // jitter_x, jitter_y, rcas_strength, jitter_in_ndc
+    // x/y: output-region origin; z/w: output-region extent.
     float p2[4];
-    // x/y: motion-vector scale to texels (mv_scale, times the render extent for UV-space
-    // vectors); z/w: previous frame jitter in render pixels.
-    float p3[4];
-    // x/y: output-region origin; z/w: output-region extent. The whole output when the contract
-    // has no BINE_FRAME_FLAG_OUTPUT_REGION.
-    float p4[4];
 };
 
 void CollectRetiredFrames(State* state) {
@@ -988,8 +987,7 @@ int32_t QueryCaps(BineFramePluginCaps* caps) {
                               bine_frame_channel_bit(BINE_FRAME_CHANNEL_DEPTH) |
                               bine_frame_channel_bit(BINE_FRAME_CHANNEL_OUTPUT_COLOR);
     caps->desired_channels = bine_frame_channel_bit(BINE_FRAME_CHANNEL_MOTION_VECTORS) |
-                             bine_frame_channel_bit(BINE_FRAME_CHANNEL_REACTIVE_MASK) |
-                             bine_frame_channel_bit(BINE_FRAME_CHANNEL_HISTORY_COLOR);
+                             bine_frame_channel_bit(BINE_FRAME_CHANNEL_REACTIVE_MASK);
     // Camera matrices recovered from a bound UBO are an exact observation; an ESTIMATED matrix is
     // still usable for the depth reprojection (the plugin verifies the inversion itself).
     caps->accept_estimated = 1;
@@ -1029,7 +1027,7 @@ void Shutdown(void* /*user_ctx*/) {
         for (CameraBuffer& camera : state.cameras) {
             DestroyCameraBuffer(&state, &camera);
         }
-        for (VkPipeline& pipeline : state.temporal_pipelines) {
+        for (VkPipeline& pipeline : state.spatial_pipelines) {
             if (pipeline != VK_NULL_HANDLE) {
                 state.destroy_pipeline(state.device, pipeline, nullptr);
             }
@@ -1040,8 +1038,8 @@ void Shutdown(void* /*user_ctx*/) {
         if (state.reactive_pipeline != VK_NULL_HANDLE) {
             state.destroy_pipeline(state.device, state.reactive_pipeline, nullptr);
         }
-        if (state.temporal_pipeline_layout != VK_NULL_HANDLE) {
-            state.destroy_pipeline_layout(state.device, state.temporal_pipeline_layout, nullptr);
+        if (state.spatial_pipeline_layout != VK_NULL_HANDLE) {
+            state.destroy_pipeline_layout(state.device, state.spatial_pipeline_layout, nullptr);
         }
         if (state.reactive_pipeline_layout != VK_NULL_HANDLE) {
             state.destroy_pipeline_layout(state.device, state.reactive_pipeline_layout, nullptr);
@@ -1049,8 +1047,8 @@ void Shutdown(void* /*user_ctx*/) {
         if (state.camera_pipeline_layout != VK_NULL_HANDLE) {
             state.destroy_pipeline_layout(state.device, state.camera_pipeline_layout, nullptr);
         }
-        if (state.temporal_layout != VK_NULL_HANDLE) {
-            state.destroy_descriptor_set_layout(state.device, state.temporal_layout, nullptr);
+        if (state.spatial_layout != VK_NULL_HANDLE) {
+            state.destroy_descriptor_set_layout(state.device, state.spatial_layout, nullptr);
         }
         if (state.reactive_layout != VK_NULL_HANDLE) {
             state.destroy_descriptor_set_layout(state.device, state.reactive_layout, nullptr);
@@ -1159,19 +1157,38 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
                               SupportedReactive(static_cast<VkFormat>(reactive->format)) &&
                               reactive->width == render_width &&
                               reactive->height == render_height;
-    const uint32_t debug_mode = inputs.reserved <= 5u ? inputs.reserved : 0u;
     const int variant = OutputVariant(state, output_format);
-    bool backend = debug_mode == 0u && EnsureBackend(&state);
     const bool partial_region = output_x != 0 || output_y != 0 ||
                                 output_width != output->width ||
                                 output_height != output->height;
-    if (backend && partial_region) {
+    bool backend = false;
+    const char* spatial_reason = nullptr;
+    if (spatial_only) {
+        spatial_reason = "no camera";
+    } else if (partial_region) {
         if (!state.backend_region_warned) {
             state.backend_region_warned = true;
             Logf(state, "bine_upscaler: external backend skipped for a partial output region "
-                        "(built-in upscaler honours output_region)%s", "");
+                        "(built-in spatial honours output_region)%s", "");
         }
-        backend = false;
+        spatial_reason = "partial region";
+    } else if (!EnsureBackend(&state)) {
+        switch (state.backend.failure) {
+        case BackendFailure::kDisabled:
+            spatial_reason = "upscaler_backend=none";
+            break;
+        case BackendFailure::kLoadFailed:
+            spatial_reason = "backend load failed";
+            break;
+        case BackendFailure::kInitFailed:
+            spatial_reason = "backend init failed";
+            break;
+        default:
+            spatial_reason = "no backend";
+            break;
+        }
+    } else {
+        backend = true;
     }
     if (!backend && variant < 0) {
         return Fallback(state, "unsupported output format");
@@ -1190,7 +1207,7 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
         reactive_slot = MakeInternalSlot(frame.reactive, render_width, render_height);
         reactive = &reactive_slot;
     }
-    const bool run_aux_passes = !spatial_only || (backend && state.backend.usable);
+    const bool run_aux_passes = backend && state.backend.usable;
     if (run_aux_passes) {
         std::memcpy(state.cameras[slot].mapped, inputs.inv_view_proj,
                     sizeof(inputs.inv_view_proj));
@@ -1238,8 +1255,7 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
             return Fallback(state, "reactive descriptor update failed");
         }
     }
-    const bool reset = spatial_only ||
-                       !(backend ? frame.backend_history_valid : frame.history_valid) ||
+    const bool reset = spatial_only || !frame.backend_history_valid ||
                        (inputs.flags & BINE_FRAME_DISPATCH_CAMERA_CUT) != 0u;
     const auto restore_game_layouts = [&]() {
         std::vector<VkImageMemoryBarrier> restore;
@@ -1310,8 +1326,7 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
             reactive_before == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_SHADER_READ_BIT,
             VK_ACCESS_SHADER_READ_BIT);
     }
-    for (Image* internal : {&frame.motion, &frame.reactive, &frame.history[0], &frame.history[1],
-                            &frame.prev_depth[0], &frame.prev_depth[1]}) {
+    for (Image* internal : {&frame.motion, &frame.reactive}) {
         add(internal->image, VK_IMAGE_ASPECT_COLOR_BIT,
             frame.first_use ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL,
             VK_IMAGE_LAYOUT_GENERAL, frame.first_use ? 0 : VK_ACCESS_SHADER_WRITE_BIT,
@@ -1513,77 +1528,64 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
             BINE_UPSCALER_RESULT_EXECUTED) {
             state.external_ran = true;
             frame.backend_history_valid = true;
-            frame.history_valid = false; // the built-in history is not the backend's history
             frame.first_use = false;
+            const char* bname = state.backend.api->name;
+            if (bname != nullptr && std::strncmp(bname, "fsr3", 4) == 0) {
+                std::snprintf(state.active_path, sizeof(state.active_path), "FSR 3.1");
+            } else {
+                std::snprintf(state.active_path, sizeof(state.active_path), "%s",
+                              bname != nullptr && bname[0] != '\0' ? bname : "external backend");
+            }
             restore_game_layouts();
             ++state.frame_index;
             return BINE_FRAME_EVAL_EXECUTED;
         }
         frame.backend_history_valid = false;
-        Log(state, "bine_upscaler: backend fell back, built-in upscaler runs");
+        spatial_reason = "backend fallback";
+        Log(state, "bine_upscaler: backend fell back, built-in spatial upscaler runs");
     }
 
     if (variant < 0) {
+        std::snprintf(state.active_path, sizeof(state.active_path),
+                      "spatial (unsupported format)");
         restore_game_layouts();
         return Fallback(state, "unsupported output format");
     }
-    const uint32_t write_index = static_cast<uint32_t>(state.frame_index % 2u);
-    const uint32_t read_index = 1u - write_index;
-    if (!UpdateTemporalSet(&state, slot, *color, *depth, motion->view, reactive->view,
-                           &frame.history[read_index], &frame.history[write_index],
-                           &frame.prev_depth[read_index], &frame.prev_depth[write_index],
-                           *output)) {
+    if (!UpdateSpatialSet(&state, slot, *color, *output)) {
         restore_game_layouts();
-        return Fallback(state, "temporal descriptor update failed");
+        return Fallback(state, "spatial descriptor update failed");
     }
-    Push push{};
+    SpatialPush push{};
     push.p0[0] = static_cast<float>(output->width);
     push.p0[1] = static_cast<float>(output->height);
     push.p0[2] = static_cast<float>(render_width);
     push.p0[3] = static_cast<float>(render_height);
     push.p1[0] = inputs.jitter_x;
     push.p1[1] = inputs.jitter_y;
-    push.p1[2] = reset ? 1.0f : 0.0f;
-    push.p1[3] = 1.0f;
-    push.p2[0] = spatial_only ? 2.0f : 3.0f; // depth (+ motion when available)
-    if ((inputs.flags & BINE_FRAME_DISPATCH_SKINNING_HINT) != 0u) {
-        push.p2[0] += 4.0f;
-    }
-    if ((inputs.flags & BINE_FRAME_DISPATCH_CEL_SHADING_HINT) != 0u) {
-        push.p2[0] += 8.0f;
-    }
-    if (debug_mode != 0u) {
-        push.p2[0] += static_cast<float>(debug_mode * 16u);
-    }
-    push.p2[1] = spatial_only ? 0.0f : 0.88f;
-    push.p2[2] = rcas_strength;
-    push.p2[3] = (inputs.flags & BINE_FRAME_DISPATCH_JITTER_IN_NDC) != 0u ? 1.0f : 0.0f;
-    push.p3[0] = use_game_motion ? inputs.mv_scale_x : 1.0f;
-    push.p3[1] = use_game_motion ? inputs.mv_scale_y : 1.0f;
-    if (use_game_motion && (inputs.flags & BINE_FRAME_DISPATCH_MV_PIXEL_SPACE) == 0u) {
-        push.p3[0] *= static_cast<float>(render_width);
-        push.p3[1] *= static_cast<float>(render_height);
-    }
-    push.p3[2] = inputs.prev_jitter_x;
-    push.p3[3] = inputs.prev_jitter_y;
-    push.p4[0] = static_cast<float>(output_x);
-    push.p4[1] = static_cast<float>(output_y);
-    push.p4[2] = static_cast<float>(output_width);
-    push.p4[3] = static_cast<float>(output_height);
+    push.p1[2] = rcas_strength;
+    push.p1[3] = (inputs.flags & BINE_FRAME_DISPATCH_JITTER_IN_NDC) != 0u ? 1.0f : 0.0f;
+    push.p2[0] = static_cast<float>(output_x);
+    push.p2[1] = static_cast<float>(output_y);
+    push.p2[2] = static_cast<float>(output_width);
+    push.p2[3] = static_cast<float>(output_height);
     const uint32_t display_groups_x = (output_width + 7) / 8;
     const uint32_t display_groups_y = (output_height + 7) / 8;
-    state.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, state.temporal_pipelines[variant]);
+    state.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, state.spatial_pipelines[variant]);
     state.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-                                   state.temporal_pipeline_layout, 0, 1,
-                                   &state.temporal_sets[slot], 0, nullptr);
-    state.cmd_push_constants(cmd, state.temporal_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                   state.spatial_pipeline_layout, 0, 1,
+                                   &state.spatial_sets[slot], 0, nullptr);
+    state.cmd_push_constants(cmd, state.spatial_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                              sizeof(push), &push);
     state.cmd_dispatch(cmd, display_groups_x, display_groups_y, 1);
 
+    if (spatial_reason != nullptr) {
+        std::snprintf(state.active_path, sizeof(state.active_path), "spatial (%s)", spatial_reason);
+    } else {
+        std::snprintf(state.active_path, sizeof(state.active_path), "spatial");
+    }
     restore_game_layouts();
 
     frame.first_use = false;
-    frame.history_valid = !spatial_only;
     frame.backend_history_valid = false;
     ++state.frame_index;
     return BINE_FRAME_EVAL_EXECUTED;
@@ -1609,4 +1611,9 @@ const BineFramePluginVtable& Vtable() {
 
 extern "C" BINE_FRAME_PLUGIN_EXPORT const BineFramePluginVtable* BineFramePluginGetVtable(void) {
     return &Vtable();
+}
+
+extern "C" BINE_FRAME_PLUGIN_EXPORT const char* BineUpscalerActivePath(void* user_ctx) {
+    const State& state = *static_cast<const State*>(user_ctx != nullptr ? user_ctx : &GetState());
+    return state.active_path[0] != '\0' ? state.active_path : nullptr;
 }

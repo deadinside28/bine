@@ -86,9 +86,9 @@ nix-shell -p gcc glslang python3 vulkan-headers --run "
     g++ $flags $include -I'$spv_dir' '$plugin_dir/rt_denoiser_plugin.cpp' \
         -o '$out/libbine_rt_denoiser.so'"
 echo "built $out/libbine_rt_denoiser.so"
-# The Scenario 4 upscaler is also an independent MIT frame plugin. It carries an open temporal
-# upscaler plus the bridge to an external backend (include/bine/upscaler_backend_abi.h); all SPIR-V
-# is embedded so the layer only loads one file per plugin.
+# The Scenario 4 upscaler is also an independent MIT frame plugin. It carries a spatial
+# Catmull-Rom + RCAS fallback plus the bridge to an external temporal backend (FSR 3.1 / FSR4
+# via include/bine/upscaler_backend_abi.h); all SPIR-V is embedded so the layer only loads one file.
 scaler_dir="$here/plugins/upscaler"
 scaler_spv="$out/upscaler"
 nix-shell -p gcc glslang python3 vulkan-headers --run "
@@ -97,20 +97,20 @@ nix-shell -p gcc glslang python3 vulkan-headers --run "
         -o '$scaler_spv/camera_mv.spv' >/dev/null &&
     glslangValidator -V '$scaler_dir/shaders/reactive_mask.comp' \
         -o '$scaler_spv/reactive_mask.spv' >/dev/null &&
-    glslangValidator -V -DOUT_FORMAT=rgba16f '$scaler_dir/shaders/temporal_upscale.comp' \
-        -o '$scaler_spv/temporal_upscale16.spv' >/dev/null &&
-    glslangValidator -V -DOUT_FORMAT=rgba8 '$scaler_dir/shaders/temporal_upscale.comp' \
-        -o '$scaler_spv/temporal_upscale8.spv' >/dev/null &&
+    glslangValidator -V -DOUT_FORMAT=rgba16f '$scaler_dir/shaders/spatial_upscale.comp' \
+        -o '$scaler_spv/spatial_upscale16.spv' >/dev/null &&
+    glslangValidator -V -DOUT_FORMAT=rgba8 '$scaler_dir/shaders/spatial_upscale.comp' \
+        -o '$scaler_spv/spatial_upscale8.spv' >/dev/null &&
     python3 '$scaler_dir/embed_spirv.py' '$scaler_spv/upscaler_spirv.h' \
         CameraMv '$scaler_spv/camera_mv.spv' \
         ReactiveMask '$scaler_spv/reactive_mask.spv' \
-        Temporal16 '$scaler_spv/temporal_upscale16.spv' \
-        Temporal8 '$scaler_spv/temporal_upscale8.spv' &&
+        Spatial16 '$scaler_spv/spatial_upscale16.spv' \
+        Spatial8 '$scaler_spv/spatial_upscale8.spv' &&
     g++ $flags $include -I'$scaler_spv' '$scaler_dir/upscaler_plugin.cpp' \
         -o '$out/libbine_upscaler.so' -ldl"
 echo "built $out/libbine_upscaler.so"
-# FidelityFX FSR 3.1.4 external upscaler backend (MIT, 64-bit). Loaded on demand when
-# upscaler_backend=fsr3 (BINE_UPSCALER_BACKEND=fsr3); 32-bit x86 builds fall back to TAAU.
+# FidelityFX FSR 3.1.4 external upscaler backend (MIT, 64-bit). Default when camera is available;
+# 32-bit x86 builds fall back to spatial.
 fsr_root="$here/../../gpu/third_party/fsr-vulkan"
 ffx_sdk="$fsr_root/upstream/ffx-1.1.4/sdk"
 fsr_obj="$out/fsr3_obj"

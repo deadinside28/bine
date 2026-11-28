@@ -367,6 +367,9 @@ bine_upscaler_result_t Dispatch(void* user_ctx, const bine_upscaler_dispatch_t* 
     info.reset = dispatch->reset != 0u ? VK_TRUE : VK_FALSE;
     info.frameId = bine_upscaler_dispatch_frame_index(dispatch);
 
+    // upscaler_plugin.cpp hands us inputs in VK_IMAGE_LAYOUT_GENERAL (matching
+    // FFX_VK_PORTABLE_RESOURCE_STATE_GENERIC_READ), and FFX restores them to GENERIC_READ
+    // (GENERAL) before returning, so no extra layout barrier is needed here.
     const FfxVkPortableResult res = ffxVkPortableUpscaleContextRecordDispatch(state.context, &info);
     if (res != FFX_VK_PORTABLE_OK) {
         char msg[160];
@@ -375,42 +378,6 @@ bine_upscaler_result_t Dispatch(void* user_ctx, const bine_upscaler_dispatch_t* 
                       static_cast<int>(res));
         Log(state, msg);
         return BINE_UPSCALER_RESULT_FALLBACK;
-    }
-
-    // Restore read-only inputs from SHADER_READ_ONLY_OPTIMAL (FFX_RESOURCE_STATE_COMPUTE_READ)
-    // back to VK_IMAGE_LAYOUT_GENERAL so upscaler_plugin.cpp's restore_game_layouts() sees the
-    // exact layout it expects.
-    const auto cmd_barrier = GetDeviceProc<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
-    if (cmd_barrier != nullptr) {
-        VkImageMemoryBarrier barriers[4]{};
-        uint32_t count = 0;
-        const auto add_restore = [&](const bine_upscaler_image_t& img) {
-            for (uint32_t i = 0; i < count; ++i) {
-                if (barriers[i].image == img.image) {
-                    return;
-                }
-            }
-            VkImageMemoryBarrier b{};
-            b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-            b.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-            b.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-            b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            b.image = img.image;
-            b.subresourceRange = {AspectOf(img.format), 0, 1, 0, 1};
-            barriers[count++] = b;
-        };
-        add_restore(dispatch->color);
-        add_restore(dispatch->depth);
-        add_restore(dispatch->motion);
-        if (has_reactive) {
-            add_restore(dispatch->reactive);
-        }
-        cmd_barrier(dispatch->command_buffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, count,
-                    barriers);
     }
 
     ++state.dispatch_count;

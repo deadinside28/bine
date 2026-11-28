@@ -503,7 +503,7 @@ PY
 
 # 6. Safety vkCmdBlitImage fallback in TryRunSynthesizedUpscalerBeforeUi when the plugin returns
 #    FALLBACK_NATIVE before recording any command (BINE_UPSCALER_TEST_FORCE_FALLBACK test hook).
-#    Unlike plugin_mode=observe this isolates the blit path: no temporal_upscale compute may run.
+#    Unlike plugin_mode=observe this isolates the blit path: no spatial_upscale compute may run.
 cat > "$work/conf/exe_test_drs_viewport.conf" <<CONF
 enabled=1
 plugin=$plugin
