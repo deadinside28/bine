@@ -50,10 +50,43 @@ struct CachedBindingLayout {
     std::vector<MatrixSlot> slots;
 };
 
+/// What the layer last wrote into one matrix slot. A constant buffer the game does not re-upload
+/// (static camera) keeps the layer's previous write; the patch must start from the original then,
+/// or the jitter accumulates frame after frame.
+struct SavedSlot {
+    float original[16];
+    float written[16];
+};
+
 struct DeviceCache {
     std::mutex mutex;
     std::unordered_map<PipeBindingKey, CachedBindingLayout, PipeBindingKeyHash> layouts;
+    std::unordered_map<uint64_t, SavedSlot> saved;
 };
+
+uint64_t SavedSlotKey(VkBuffer buffer, VkDeviceSize offset, uint32_t byte_offset) {
+    return (reinterpret_cast<uint64_t>(buffer) * 0x9E3779B97F4A7C15ull) ^
+           (static_cast<uint64_t>(offset) + byte_offset);
+}
+
+/// Returns the unpatched matrix: the game's current data, or the saved original when the slot
+/// still holds exactly what the layer wrote last time.
+void OriginalOf(DeviceCache& cache, uint64_t key, float m[16]) {
+    const auto it = cache.saved.find(key);
+    if (it != cache.saved.end() && std::memcmp(it->second.written, m, 64) == 0) {
+        std::memcpy(m, it->second.original, 64);
+    }
+}
+
+void RememberWrite(DeviceCache& cache, uint64_t key, const float original[16],
+                   const float written[16]) {
+    if (cache.saved.size() > 4096) {
+        cache.saved.clear();
+    }
+    SavedSlot& s = cache.saved[key];
+    std::memcpy(s.original, original, 64);
+    std::memcpy(s.written, written, 64);
+}
 
 std::mutex g_devices_mutex;
 std::unordered_map<VkDevice, std::unique_ptr<DeviceCache>> g_devices;
@@ -487,6 +520,10 @@ void SubmitAndPatch(VkDevice device, uint64_t frame, const std::vector<DrawUboRe
             }
             alignas(16) float local_m[16];
             std::memcpy(local_m, ubo.mapped_ptr + slot.byte_offset, 64);
+            const uint64_t saved_key = SavedSlotKey(ubo.buffer, ubo.offset, slot.byte_offset);
+            OriginalOf(*cache, saved_key, local_m);
+            alignas(16) float out_m[16];
+            std::memcpy(out_m, local_m, 64);
             if (slot.is_inv_proj) {
                 // invP' = T^-1 . invP (row-vector convention): row3 -= jx*row0 + jy*row1. Memory may
                 // hold it transposed; pick the form whose w-structure matches, never guess.
@@ -494,33 +531,36 @@ void SubmitAndPatch(VkDevice device, uint64_t frame, const std::vector<DrawUboRe
                     std::fabs(local_m[5] * slice_p[5] - 1.0f) > 0.02f) {
                     continue;
                 }
-                float* m = reinterpret_cast<float*>(ubo.mapped_ptr + slot.byte_offset);
                 if (std::fabs(std::fabs(local_m[14]) - 1.0f) <= 0.05f) {
                     for (int j = 0; j < 4; ++j) {
-                        m[12 + j] = local_m[12 + j] - cached_jx_ndc * local_m[j] -
-                                    cached_jy_ndc * local_m[4 + j];
+                        out_m[12 + j] = local_m[12 + j] - cached_jx_ndc * local_m[j] -
+                                        cached_jy_ndc * local_m[4 + j];
                     }
                 } else if (std::fabs(std::fabs(local_m[11]) - 1.0f) <= 0.05f) {
                     for (int j = 0; j < 4; ++j) {
-                        m[j * 4 + 3] = local_m[j * 4 + 3] - cached_jx_ndc * local_m[j * 4 + 0] -
-                                       cached_jy_ndc * local_m[j * 4 + 1];
+                        out_m[j * 4 + 3] = local_m[j * 4 + 3] - cached_jx_ndc * local_m[j * 4 + 0] -
+                                           cached_jy_ndc * local_m[j * 4 + 1];
+                    }
+                } else {
+                    continue;
+                }
+            } else {
+                if (!RevalidatePerspectiveSlot(local_m, slot.is_proj)) {
+                    continue;
+                }
+                // Identical in memory for row-major (M'[i][0..1] += M[i][3]*j) and column-major
+                // (M'[0..1][c] += M[3][c]*j): m[i*4+3] is the clip.w contribution in both
+                // conventions.
+                for (int row = 0; row < 4; ++row) {
+                    const float w = local_m[row * 4 + 3];
+                    if (w != 0.0f) {
+                        out_m[row * 4 + 0] = local_m[row * 4 + 0] + w * cached_jx_ndc;
+                        out_m[row * 4 + 1] = local_m[row * 4 + 1] + w * cached_jy_ndc;
                     }
                 }
-                continue;
             }
-            if (!RevalidatePerspectiveSlot(local_m, slot.is_proj)) {
-                continue;
-            }
-            // Identical in memory for row-major (M'[i][0..1] += M[i][3]*j) and column-major
-            // (M'[0..1][c] += M[3][c]*j): m[i*4+3] is the clip.w contribution in both conventions.
-            float* m = reinterpret_cast<float*>(ubo.mapped_ptr + slot.byte_offset);
-            for (int row = 0; row < 4; ++row) {
-                const float w = local_m[row * 4 + 3];
-                if (w != 0.0f) {
-                    m[row * 4 + 0] = local_m[row * 4 + 0] + w * cached_jx_ndc;
-                    m[row * 4 + 1] = local_m[row * 4 + 1] + w * cached_jy_ndc;
-                }
-            }
+            std::memcpy(ubo.mapped_ptr + slot.byte_offset, out_m, 64);
+            RememberWrite(*cache, saved_key, local_m, out_m);
         }
     }
 }

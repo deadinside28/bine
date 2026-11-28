@@ -355,7 +355,20 @@ BineFrameEvalStatus DispatchVtable(const PluginState& state, VkCommandBuffer com
         desc.inputs.flags = contract.flags;
         desc.inputs.jitter_quality = contract.jitter_quality;
         desc.inputs.camera_quality = contract.camera_quality;
-        desc.inputs.reserved = DrsProfile::UpscalerDebug();
+        {
+            // Debug 6/7: feed the upscaler a sign-flipped jitter (6: x and y, 7: y only) to check
+            // the jitter convention live; the shader itself runs in normal mode then.
+            const uint32_t dbg = DrsProfile::UpscalerDebug();
+            if (dbg == 6u || dbg == 7u) {
+                if (dbg == 6u) {
+                    desc.inputs.jitter_x = -desc.inputs.jitter_x;
+                    desc.inputs.prev_jitter_x = -desc.inputs.prev_jitter_x;
+                }
+                desc.inputs.jitter_y = -desc.inputs.jitter_y;
+                desc.inputs.prev_jitter_y = -desc.inputs.prev_jitter_y;
+            }
+            desc.inputs.reserved = dbg <= 5u ? dbg : 0u;
+        }
         std::memcpy(desc.inputs.camera_view, contract.camera_view, sizeof(desc.inputs.camera_view));
         std::memcpy(desc.inputs.camera_proj, contract.camera_proj, sizeof(desc.inputs.camera_proj));
         std::memcpy(desc.inputs.inv_view_proj, contract.inv_view_proj,
