@@ -246,7 +246,7 @@ void PollForceOff() {
     uint32_t udebug = 0;
     if (FILE* f = std::fopen(upscaler_debug_path.c_str(), "r"); f != nullptr) {
         unsigned int parsed = 0;
-        if (std::fscanf(f, "%u", &parsed) == 1 && parsed <= 5u) {
+        if (std::fscanf(f, "%u", &parsed) == 1 && parsed <= 7u) {
             udebug = parsed;
         }
         std::fclose(f);
