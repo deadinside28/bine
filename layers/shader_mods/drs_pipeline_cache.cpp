@@ -1295,6 +1295,18 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
                     break;
                 }
             }
+            {
+                static std::atomic<uint32_t> vs_found{0};
+                static std::atomic<uint32_t> vs_missing{0};
+                const bool found = pre_rast_idx != UINT32_MAX && pre_rast_idx < stage_has_code.size() &&
+                                   stage_has_code[pre_rast_idx] && stage_code[pre_rast_idx] != nullptr;
+                const uint32_t f = found ? vs_found.fetch_add(1) + 1 : vs_found.load();
+                const uint32_t m = found ? vs_missing.load() : vs_missing.fetch_add(1) + 1;
+                if (((f + m) & 63u) == 0u) {
+                    Log("bine-shader-mods: vs jitter variants: with_vs=%u without_vs=%u (stages=%u)\n", f, m,
+                        info.stageCount);
+                }
+            }
             if (pre_rast_idx != UINT32_MAX && pre_rast_idx < stage_has_code.size() &&
                 stage_has_code[pre_rast_idx] && stage_code[pre_rast_idx] != nullptr) {
                 DrsSpirv::VertexJitterRewriteResult jrw = DrsSpirv::RewritePreRastPositionJitter(

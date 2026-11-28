@@ -41,6 +41,8 @@ struct PipeBindingKeyHash {
 struct MatrixSlot {
     uint32_t byte_offset = 0;
     bool is_proj = false;
+    /// Inverse projection (screen-space passes reconstruct positions with it): patched with T^-1.
+    bool is_inv_proj = false;
 };
 
 struct CachedBindingLayout {
@@ -304,6 +306,7 @@ bool ScanSliceForPerspectiveMatrices(const uint8_t* data, size_t bytes,
             }
             if (is_inv) {
                 claimed.push_back(uoff);
+                out_slots->push_back(MatrixSlot{uoff, false, true});
             }
         }
     }
@@ -468,12 +471,43 @@ void SubmitAndPatch(VkDevice device, uint64_t frame, const std::vector<DrawUboRe
             continue;
         }
 
+        // The slice's unpatched projection, to validate its inverse before patching that.
+        alignas(16) float slice_p[16] = {};
+        bool have_slice_p = false;
+        for (const MatrixSlot& slot : layout.slots) {
+            if (slot.is_proj && static_cast<VkDeviceSize>(slot.byte_offset) + 64 <= avail_bytes) {
+                std::memcpy(slice_p, ubo.mapped_ptr + slot.byte_offset, 64);
+                have_slice_p = true;
+                break;
+            }
+        }
         for (const MatrixSlot& slot : layout.slots) {
             if (static_cast<VkDeviceSize>(slot.byte_offset) + 64 > avail_bytes) {
                 continue;
             }
             alignas(16) float local_m[16];
             std::memcpy(local_m, ubo.mapped_ptr + slot.byte_offset, 64);
+            if (slot.is_inv_proj) {
+                // invP' = T^-1 . invP (row-vector convention): row3 -= jx*row0 + jy*row1. Memory may
+                // hold it transposed; pick the form whose w-structure matches, never guess.
+                if (!have_slice_p || std::fabs(local_m[0] * slice_p[0] - 1.0f) > 0.02f ||
+                    std::fabs(local_m[5] * slice_p[5] - 1.0f) > 0.02f) {
+                    continue;
+                }
+                float* m = reinterpret_cast<float*>(ubo.mapped_ptr + slot.byte_offset);
+                if (std::fabs(std::fabs(local_m[14]) - 1.0f) <= 0.05f) {
+                    for (int j = 0; j < 4; ++j) {
+                        m[12 + j] = local_m[12 + j] - cached_jx_ndc * local_m[j] -
+                                    cached_jy_ndc * local_m[4 + j];
+                    }
+                } else if (std::fabs(std::fabs(local_m[11]) - 1.0f) <= 0.05f) {
+                    for (int j = 0; j < 4; ++j) {
+                        m[j * 4 + 3] = local_m[j * 4 + 3] - cached_jx_ndc * local_m[j * 4 + 0] -
+                                       cached_jy_ndc * local_m[j * 4 + 1];
+                    }
+                }
+                continue;
+            }
             if (!RevalidatePerspectiveSlot(local_m, slot.is_proj)) {
                 continue;
             }
