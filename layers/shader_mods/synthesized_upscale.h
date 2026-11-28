@@ -198,6 +198,8 @@ struct Camera {
     float proj[16] = {0.0f};
     float inv_view_proj[16] = {0.0f};
     float prev_view_proj[16] = {0.0f};
+    bool has_current_vp = false;
+    float current_vp[16] = {0.0f};
     float near_plane = 0.1f;
     float far_plane = 1000.0f;
 };

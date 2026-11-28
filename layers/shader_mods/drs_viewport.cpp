@@ -314,6 +314,8 @@ void ForgetImage(VkDevice /*device*/, VkImage image) {
         if (ds.last_drs_depth.image == image) {
             ds.last_drs_depth = Frames::FrameImage{};
         }
+        std::erase_if(ds.drs_depth_candidates,
+                      [image](const DepthCandidate& c) { return c.image.image == image; });
     }
     for (size_t i = 0; i < kDrsCmdShardCount; ++i) {
         std::scoped_lock shard_guard{state.cmd_shards[i].mutex};
@@ -329,6 +331,12 @@ void ForgetImage(VkDevice /*device*/, VkImage image) {
             if (cs.last_drs_depth.image == image) {
                 cs.last_drs_depth = Frames::FrameImage{};
             }
+            if (cs.current_pass_depth.image == image) {
+                cs.current_pass_depth = Frames::FrameImage{};
+                cs.current_pass_depth_writes = 0;
+            }
+            std::erase_if(cs.drs_depth_candidates,
+                          [image](const DepthCandidate& c) { return c.image.image == image; });
         }
     }
 }
@@ -349,6 +357,11 @@ void ForgetImageView(VkImageView view) {
         if (ds.last_drs_depth.view == view) {
             ds.last_drs_depth.view = VK_NULL_HANDLE;
         }
+        for (DepthCandidate& c : ds.drs_depth_candidates) {
+            if (c.image.view == view) {
+                c.image.view = VK_NULL_HANDLE;
+            }
+        }
     }
     for (size_t i = 0; i < kDrsCmdShardCount; ++i) {
         std::scoped_lock shard_guard{state.cmd_shards[i].mutex};
@@ -362,6 +375,14 @@ void ForgetImageView(VkImageView view) {
             }
             if (cs.last_drs_depth.view == view) {
                 cs.last_drs_depth.view = VK_NULL_HANDLE;
+            }
+            if (cs.current_pass_depth.view == view) {
+                cs.current_pass_depth.view = VK_NULL_HANDLE;
+            }
+            for (DepthCandidate& c : cs.drs_depth_candidates) {
+                if (c.image.view == view) {
+                    c.image.view = VK_NULL_HANDLE;
+                }
             }
         }
     }
@@ -451,6 +472,7 @@ void BeginCommandBuffer(VkCommandBuffer cmd) {
     SyncFrameNumberLocked(ds, dev);
     auto cs = std::make_unique<CommandState>();
     cs->device = dev;
+    cs->recorded_jitter_frame = ds.scene_jitter_index;
     cs->began_after_swapchain = ds.saw_swapchain_pass_in_frame || ds.swapchain_submitted_in_frame;
     // If an earlier command buffer in the same frame recorded a 3D scene pass without yet reaching
     // the pre-UI upscaler boundary, inherit its pending scene state.
@@ -814,8 +836,9 @@ void ComputeLayerJitterPushLocked(const GlobalState& state, VkDevice dev, const 
     }
     const auto ds_it = state.device_frames.find(dev);
     const DeviceFrameState* ds = ds_it != state.device_frames.end() ? &ds_it->second : nullptr;
-    const uint64_t frame =
-        cs.recorded_frame != 0 ? cs.recorded_frame : (ds != nullptr ? ds->current_frame : 0);
+    const uint64_t frame = cs.recorded_jitter_frame != 0
+                               ? cs.recorded_jitter_frame
+                               : (ds != nullptr ? ds->scene_jitter_index : 0);
     const bool y_flipped =
         cs.viewport_y_flipped || (ds != nullptr && ds->viewport_y_flipped_in_frame);
     const uint32_t phases =
@@ -881,6 +904,7 @@ void AfterBeginRenderPass(VkCommandBuffer cmd) {
                 cs->bound_pipe_push_ubos = pit->second.push_address_ubos;
                 cs->bound_pipe_is_ui = pit->second.is_ui;
                 cs->bound_pipe_depth_test_off = pit->second.depth_test_off;
+                cs->bound_pipe_depth_write_off = pit->second.depth_write_off;
                 cs->bound_pipe_fs_hash = pit->second.fs_hash;
                 if (heap_mode && pit->second.is_descriptor_heap) {
                     to_bind = ChooseHeapGraphicsPipelineLocked(
@@ -915,6 +939,7 @@ void AfterBeginRenderPass(VkCommandBuffer cmd) {
                 }
                 cs->bound_pipe_is_ui = false;
                 cs->bound_pipe_depth_test_off = false;
+                cs->bound_pipe_depth_write_off = false;
                 cs->bound_pipe_has_push_ubos = false;
                 cs->bound_pipe_push_ubos.clear();
                 cs->bound_pipe_fs_hash = 0;
@@ -1115,6 +1140,7 @@ VkPipeline OnBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipe
                 cs->bound_pipe_push_ubos = pit->second.push_address_ubos;
                 cs->bound_pipe_is_ui = pit->second.is_ui;
                 cs->bound_pipe_depth_test_off = pit->second.depth_test_off;
+                cs->bound_pipe_depth_write_off = pit->second.depth_write_off;
                 cs->bound_pipe_fs_hash = pit->second.fs_hash;
                 if (cs->device == VK_NULL_HANDLE) {
                     cs->device = pit->second.device;
@@ -1152,6 +1178,7 @@ VkPipeline OnBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipe
                 cs->bound_pipe_push_ubos.clear();
                 cs->bound_pipe_is_ui = false;
                 cs->bound_pipe_depth_test_off = false;
+                cs->bound_pipe_depth_write_off = false;
                 cs->bound_pipe_has_push_ubos = false;
                 cs->bound_pipe_push_ubos.clear();
                 cs->bound_pipe_fs_hash = 0;
@@ -1280,7 +1307,7 @@ void CmdSetViewport(VkCommandBuffer cmd, uint32_t first, uint32_t count,
         want_jitter = in_drs && is_3d_scene && !jitter_suppressed &&
                       !cs->bound_pipe_depth_test_off &&
                       FramePipeline::Synthesized::ViewportJitterInjection();
-        eff_frame = cs->recorded_frame;
+        eff_frame = cs->recorded_jitter_frame;
         device = cs->device;
         if (in_drs) {
             if (cs->pass_display_w != 0 && cs->pass_display_h != 0 && cs->pass_render_w != 0 &&
@@ -1478,7 +1505,7 @@ void CmdSetViewportWithCount(VkCommandBuffer cmd, uint32_t count, const VkViewpo
         want_jitter = in_drs && is_3d_scene && !jitter_suppressed &&
                       !cs->bound_pipe_depth_test_off &&
                       FramePipeline::Synthesized::ViewportJitterInjection();
-        eff_frame = cs->recorded_frame;
+        eff_frame = cs->recorded_jitter_frame;
         device = cs->device;
         if (in_drs) {
             if (cs->pass_display_w != 0 && cs->pass_display_h != 0 && cs->pass_render_w != 0 &&
@@ -1645,6 +1672,11 @@ void BeforeDraw(VkCommandBuffer cmd) {
         }
         if (TraceEnabled() && cs->in_pass) {
             RecordPassDrawDiag(*cs);
+        }
+        if (cs->in_pass && cs->in_drs_pass && cs->pass_is_3d_scene &&
+            cs->current_pass_depth.image != VK_NULL_HANDLE && !cs->bound_pipe_is_ui &&
+            !cs->bound_pipe_depth_test_off && !cs->bound_pipe_depth_write_off) {
+            ++cs->current_pass_depth_writes;
         }
         if (cs->in_pass && cs->in_drs_pass && cs->pass_diag.pipe_blend0_on &&
             cs->pass_diag.pipe_depth_write_off && !cs->pass_diag.pipe_is_ui) {
@@ -1888,6 +1920,9 @@ void BeforeDraw(VkCommandBuffer cmd) {
                                             cs_after->last_drs_color = Frames::FrameImage{};
                                             cs_after->last_drs_any_color = Frames::FrameImage{};
                                             cs_after->last_drs_depth = Frames::FrameImage{};
+                                            cs_after->current_pass_depth = Frames::FrameImage{};
+                                            cs_after->current_pass_depth_writes = 0;
+                                            cs_after->drs_depth_candidates.clear();
                                         }
                                         if (ds_it != state.device_frames.end()) {
                                             if (ds_it->second.drs_passes_in_frame > 0) {
@@ -1900,6 +1935,7 @@ void BeforeDraw(VkCommandBuffer cmd) {
                                                 ds_it->second.last_drs_any_color =
                                                     Frames::FrameImage{};
                                                 ds_it->second.last_drs_depth = Frames::FrameImage{};
+                                                ds_it->second.drs_depth_candidates.clear();
                                             }
                                             FramePipeline::Synthesized::SetDrsPassesInFrame(
                                                 ds_it->second.drs_passes_in_frame,
@@ -2972,8 +3008,9 @@ void MergeSubmittedCommandStateLocked(GlobalState& state, VkCommandBuffer cmd, b
         DrsProjJitter::SharedCameraSnapshot shared_cam;
         {
             DrsProfile::Scope prof_proj{DrsProfile::kProjJitter};
-            const uint64_t patch_frame =
-                cs.recorded_frame != 0 ? cs.recorded_frame : ds.current_frame;
+            const uint64_t patch_frame = cs.recorded_jitter_frame != 0
+                                             ? cs.recorded_jitter_frame
+                                             : ds.scene_jitter_index;
             const bool cmd_y_flipped = cs.viewport_y_flipped || ds.viewport_y_flipped_in_frame;
             DrsProjJitter::SubmitAndPatch(device, patch_frame, cs.proj_jitter_refs, cmd_y_flipped,
                                           &ds.proj_jitter_state, shared_only, apply_patch,
@@ -3052,6 +3089,23 @@ void MergeSubmittedCommandStateLocked(GlobalState& state, VkCommandBuffer cmd, b
         }
         if (cs.last_drs_depth.image != VK_NULL_HANDLE) {
             ds.last_drs_depth = cs.last_drs_depth;
+        }
+        for (const DepthCandidate& cand : cs.drs_depth_candidates) {
+            bool found = false;
+            for (DepthCandidate& dst : ds.drs_depth_candidates) {
+                if (dst.image.image == cand.image.image) {
+                    dst.depth_writes += cand.depth_writes;
+                    if (cand.image.view != VK_NULL_HANDLE) {
+                        dst.image = cand.image;
+                    }
+                    dst.pass_index = std::max(dst.pass_index, cand.pass_index);
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                ds.drs_depth_candidates.push_back(cand);
+            }
         }
         if (cs.saw_transparent_drs_draws) {
             ds.saw_transparent_drs_draws = true;
@@ -3184,6 +3238,9 @@ void OnPresent(VkDevice device) {
     uint64_t presented_frame = 0;
     uint32_t cam_quality = BINE_CHANNEL_MISSING;
     bool spatial_only = true;
+    VkImage depth_src_image = VK_NULL_HANDLE;
+    uint32_t depth_src_writes = 0;
+    uint64_t dup_frames = 0;
     {
         GlobalState& state = State();
         std::scoped_lock guard{state.mutex};
@@ -3213,6 +3270,9 @@ void OnPresent(VkDevice device) {
                 drs_passes += pv.drs_passes;
                 cam_quality = pv.cam_quality;
                 spatial_only = pv.spatial_only;
+                depth_src_image = pv.depth_src_image;
+                depth_src_writes = pv.depth_src_writes;
+                dup_frames = ds.duplicate_frames_count;
                 if (scene_w == 0 && pv.scene_w != 0) {
                     scene_w = pv.scene_w;
                     scene_h = pv.scene_h;
@@ -3229,6 +3289,23 @@ void OnPresent(VkDevice device) {
             drs_passes += ds.drs_passes_in_frame;
             cam_quality = ds.prev_frame_cam_quality;
             spatial_only = ds.prev_frame_spatial_only;
+            depth_src_image = ds.prev_frame_depth_src_image;
+            depth_src_writes = ds.prev_frame_depth_src_writes;
+            dup_frames = ds.duplicate_frames_count;
+            if (!ds.jitter_advanced_in_frame) {
+                bool had_writes = false;
+                for (const DepthCandidate& dc : ds.drs_depth_candidates) {
+                    if (dc.depth_writes > 0) {
+                        had_writes = true;
+                        break;
+                    }
+                }
+                if (had_writes) {
+                    ds.ever_saw_depth_writes = true;
+                    ds.last_scene_jitter_index = ds.scene_jitter_index;
+                    ++ds.scene_jitter_index;
+                }
+            }
             if (scene_w == 0 && ds.scene_display_w_in_frame != 0) {
                 scene_w = ds.scene_display_w_in_frame;
                 scene_h = ds.scene_display_h_in_frame;
@@ -3294,7 +3371,8 @@ void OnPresent(VkDevice device) {
                        vetoed, veto_reason,
                        swapchain_display_w != 0 ? swapchain_display_w : display_w,
                        swapchain_display_h != 0 ? swapchain_display_h : display_h,
-                       scene_w != 0 ? scene_w : display_w, scene_h != 0 ? scene_h : display_h);
+                       scene_w != 0 ? scene_w : display_w, scene_h != 0 ? scene_h : display_h,
+                       depth_src_image, depth_src_writes, dup_frames);
 }
 
 void NoteSwapchain(VkDevice device, uint32_t width, uint32_t height) {

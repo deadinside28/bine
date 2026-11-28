@@ -200,4 +200,102 @@ if ! grep -q "UI split skipped (offscreen target" "$work/layer_split.log"; then
     cat "$work/layer_split.log"
     exit 1
 fi
-echo "test_drs_heap: PASS (0 VUID, hash=${expected_hash} recorded & synced, ui_split fs=${ui_fs_hash} & skip_fs OK)"
+
+# Verify stage 9c: (a) depth selection prefers geometry pass depth with most writes over later
+# cleared depth, and (b) duplicate frames (0 depth writes) do not advance jitter and keep output stable.
+mkdir -p "$work/cap_depth" "$work/cap_dup"
+nix-shell -p vulkan-loader vulkan-validation-layers python3 --run "
+    vvl_dir=\$(echo \"\$buildInputs\" | tr ' ' '\n' | grep 'vulkan-validation-layers' | head -1) &&
+    vvl_layer_dir=\"\${vvl_dir}/share/vulkan/explicit_layer.d\" &&
+    env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
+        -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATALOG \
+        -u BINE_SHADER_FRAMES -u BINE_SHADER_MODS -u BINE_DRS_HIDE_DESCRIPTOR_HEAP \
+        -u BINE_DRS_UI_FRAGMENT_SHADERS \
+        HOME='$work/home' XDG_DATA_HOME='$work/data' XDG_RUNTIME_DIR='$work/runtime' \
+        DISABLE_MANGOHUD=1 MANGOHUD=0 \
+        VK_ADD_IMPLICIT_LAYER_PATH='$work/implicit' \
+        VK_LAYER_PATH=\"\$vvl_layer_dir\" \
+        VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
+        BINE_FRAME_PIPELINE_PLUGIN='$out/libbine_upscaler.so' \
+        BINE_SCALE_MODE=drs_viewport \
+        BINE_RENDER_SCALE=0.5 \
+        BINE_UPSCALER_JITTER_MODE=projection \
+        BINE_UPSCALER_DIAGNOSTICS=1 \
+        BINE_FSR_CAPTURE_DIR='$work/cap_depth' \
+        BINE_FSR_CAPTURE=1 \
+        BINE_SHADER_MODS_LOG='$work/layer_depth.log' \
+        BINE_MODS_CONFIG_DIR='$work/conf' \
+        '$work/test_drs_heap' '$work/tri.vert.spv' '$work/plain.frag.spv' '$work/grad.frag.spv' '$work/consumer.frag.spv' '$work/ui_pattern.frag.spv' '$work/cam.vert.spv' --depth-select > '$work/app_depth.out' 2> '$work/vvl_depth.err' &&
+    env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
+        -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATALOG \
+        -u BINE_SHADER_FRAMES -u BINE_SHADER_MODS -u BINE_DRS_HIDE_DESCRIPTOR_HEAP \
+        -u BINE_DRS_UI_FRAGMENT_SHADERS \
+        HOME='$work/home' XDG_DATA_HOME='$work/data' XDG_RUNTIME_DIR='$work/runtime' \
+        DISABLE_MANGOHUD=1 MANGOHUD=0 \
+        VK_ADD_IMPLICIT_LAYER_PATH='$work/implicit' \
+        VK_LAYER_PATH=\"\$vvl_layer_dir\" \
+        VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
+        BINE_FRAME_PIPELINE_PLUGIN='$out/libbine_upscaler.so' \
+        BINE_SCALE_MODE=drs_viewport \
+        BINE_RENDER_SCALE=0.5 \
+        BINE_UPSCALER_JITTER_MODE=projection \
+        BINE_UPSCALER_DIAGNOSTICS=1 \
+        BINE_FSR_CAPTURE_DIR='$work/cap_dup' \
+        BINE_FSR_CAPTURE=4 \
+        BINE_SHADER_MODS_LOG='$work/layer_dup.log' \
+        BINE_MODS_CONFIG_DIR='$work/conf' \
+        '$work/test_drs_heap' '$work/tri.vert.spv' '$work/plain.frag.spv' '$work/grad.frag.spv' '$work/consumer.frag.spv' '$work/ui_pattern.frag.spv' '$work/cam.vert.spv' --dup-frames > '$work/app_dup.out' 2> '$work/vvl_dup.err' &&
+    python3 - '$work/cap_depth' '$work/cap_dup' '$work/layer_depth.log' '$work/layer_dup.log' <<'PY'
+import glob, json, math, os, struct, sys
+
+cap_depth, cap_dup, log_depth, log_dup = sys.argv[1:5]
+
+ld = open(log_depth).read()
+assert 'fsr_depth_census' in ld and 'reason=most_depth_writes' in ld and '(w=4)' in ld, f'missing depth census in {ld}'
+# Verify captured depth from --depth-select frame (last fsr_* dir) has real geometry depth (< 1.0), not all 1.0.
+depth_dirs = sorted(glob.glob(f'{cap_depth}/fsr_*'))
+assert depth_dirs, 'no depth capture dirs'
+d_bytes = open(f'{depth_dirs[-1]}/depth.raw', 'rb').read()
+d_floats = struct.unpack(f'<{len(d_bytes)//4}f', d_bytes)
+non_one = sum(1 for v in d_floats if v < 0.999)
+print(f'depth_select: non_one_pixels={non_one}/{len(d_floats)}')
+assert non_one > 0, 'depth.raw is 1.0 everywhere; cleared dummy depth was selected!'
+
+ldup = open(log_dup).read()
+assert 'reason=duplicate_no_depth_writes' in ldup, f'missing duplicate_no_depth_writes in {ldup}'
+dup_dirs = sorted(glob.glob(f'{cap_dup}/fsr_*'))
+assert len(dup_dirs) == 4, f'expected 4 dup-sequence captures, got {len(dup_dirs)}: {dup_dirs}'
+metas = [json.load(open(f'{d}/meta.json')) for d in dup_dirs]
+jits = [m['vs_jitter_px'] for m in metas]
+cjits = [m['contract_jitter_px'] for m in metas]
+print(f'dup_frames: vs_jitters={jits}')
+assert jits[1] != jits[0], f'expected f1 jitter != f0 jitter: {jits}'
+assert jits[2] == jits[1], f'expected duplicate f2 jitter == f1 (no advance): {jits}'
+assert cjits[2] == cjits[1], f'expected duplicate f2 contract_jitter == f1: {cjits}'
+assert jits[3] != jits[1] and jits[3] != jits[0], f'expected f3 jitter to advance: {jits}'
+vp_diff = max(abs(a - b) for a, b in zip(metas[2]['prev_view_proj'], metas[2]['current_vp']))
+assert vp_diff < 1e-3, f'expected zero camera motion on duplicate frame, vp_diff={vp_diff}'
+
+# Replay-like output stability metric between frame 1 and duplicate frame 2.
+b1 = open(f'{dup_dirs[1]}/output.raw', 'rb').read()
+b2 = open(f'{dup_dirs[2]}/output.raw', 'rb').read()
+if metas[1]['output_plane']['format'] == 'R16G16B16A16_SFLOAT':
+    n_half = len(b1) // 2
+    o1 = struct.unpack(f'<{n_half}e', b1)
+    o2 = struct.unpack(f'<{n_half}e', b2)
+    sq = sum((a - b) * (a - b) for a, b in zip(o1[::16], o2[::16]))
+    n_cnt = len(o1[::16])
+else:
+    sq = sum(((a - b) / 255.0) ** 2 for a, b in zip(b1[::16], b2[::16]))
+    n_cnt = len(b1[::16])
+rmse = math.sqrt(sq / max(1, n_cnt))
+print(f'dup_frames: output_stability_rmse={rmse:.6f}')
+assert rmse < 0.01, f'duplicate frame output drifted: rmse={rmse}'
+PY
+"
+if grep -qiE "VUID-|Validation Error" "$work/app_depth.out" "$work/vvl_depth.err" "$work/app_dup.out" "$work/vvl_dup.err"; then
+    echo "ERROR: Validation errors detected in depth-select/dup-frames runs:"
+    head -30 "$work/app_depth.out" "$work/app_dup.out"
+    exit 1
+fi
+echo "test_drs_heap: PASS (0 VUID, hash=${expected_hash} recorded & synced, ui_split fs=${ui_fs_hash} & skip_fs OK, depth_select & dup_frames OK)"
