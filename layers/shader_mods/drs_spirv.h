@@ -105,4 +105,33 @@ FragTransparentMaskRewriteResult RewriteFragTransparentMask(const uint32_t* code
                                                             size_t size_bytes, uint64_t mask_bda,
                                                             uint64_t stride_bda);
 
+struct PreRastObjectMvRewriteResult {
+    std::vector<uint32_t> words;
+    uint32_t loc_cur_clip = 0;
+    uint32_t loc_prev_clip = 0;
+    bool modified = false;
+};
+
+/// Rewrites a Vertex SPIR-V module to compute unjittered `cur_clip` (`gl_Position`) and
+/// `prev_clip = M_prev * inverse(M_cur) * cur_clip` from the UBO at `(ubo_set, ubo_binding)` at
+/// `cur_byte_offset` and `prev_byte_offset`, exporting them at `loc_cur_clip` and `loc_prev_clip`.
+PreRastObjectMvRewriteResult RewritePreRastObjectMv(const uint32_t* code, size_t size_bytes,
+                                                    uint32_t ubo_set, uint32_t ubo_binding,
+                                                    uint32_t cur_byte_offset,
+                                                    uint32_t prev_byte_offset, bool transposed);
+
+struct FragObjectMvRewriteResult {
+    std::vector<uint32_t> words;
+    bool modified = false;
+};
+
+/// Rewrites a Fragment SPIR-V module to read `loc_cur_clip` / `loc_prev_clip`, compute
+/// `(cur_ndc - prev_ndc) * 0.5 * vec2(render_w, y_sign * render_h)` packed as `packHalf2x16`,
+/// and store it into `obj_mv_bda + idx * 4` (with `render_w` at `info_bda + 8` and
+/// `(render_h | (y_flipped << 31))` at `info_bda + 12`) before every `OpReturn`.
+FragObjectMvRewriteResult RewriteFragObjectMv(const uint32_t* code, size_t size_bytes,
+                                              uint32_t loc_cur_clip, uint32_t loc_prev_clip,
+                                              uint64_t obj_mv_bda, uint64_t info_bda,
+                                              uint32_t max_pixels);
+
 } // namespace BineShaderMods::DrsSpirv

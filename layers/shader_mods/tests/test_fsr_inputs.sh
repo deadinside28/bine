@@ -59,7 +59,54 @@ nix-shell -p gcc glslang spirv-tools vulkan-loader vulkan-validation-layers pyth
     run_case auto auto '$work/spv_dump'
     run_case forced R16G16_SFLOAT@1
     run_case mismatch R16G16_SNORM@1
-    run_case off off
+    BINE_FSR_OBJECT_MV=0 run_case off off
+
+    mkdir -p '$work/cap_obj_mv'
+    BINE_FSR_CAPTURE_DIR='$work/cap_obj_mv' BINE_FSR_CAPTURE=16 \
+        BINE_FSR_OBJECT_MV=1 run_case obj_mv off '$work/spv_dump'
+    python3 - '$work/cap_obj_mv' <<'PY'
+import glob, os, struct, sys
+
+def half_to_float(h):
+    s = (h & 0x8000) << 16
+    e = (h >> 10) & 0x1f
+    m = h & 0x3ff
+    if e == 0:
+        if m == 0:
+            f = s
+        else:
+            mm = m << 13
+            ee = 127 - 14
+            while (mm & 0x00800000) == 0:
+                mm <<= 1
+                ee -= 1
+            f = s | (ee << 23) | (mm & 0x007fffff)
+    elif e == 31:
+        f = s | 0x7f800000 | (m << 13)
+    else:
+        f = s | ((e + 127 - 15) << 23) | (m << 13)
+    return struct.unpack('<f', struct.pack('<I', f))[0]
+
+dirs = sorted(glob.glob(os.path.join(sys.argv[1], 'fsr_*')))
+assert len(dirs) >= 4, f'expected >=4 capture dirs in {sys.argv[1]}, got {len(dirs)}'
+raw = open(os.path.join(dirs[-1], 'motion.raw'), 'rb').read()
+w, h = 320, 180
+assert len(raw) == w * h * 4, f'unexpected motion.raw size {len(raw)}'
+def mv_at(x, y):
+    off = (y * w + x) * 4
+    hx, hy = struct.unpack_from('<HH', raw, off)
+    return half_to_float(hx), half_to_float(hy)
+
+# Frame 15: box center ~(187, 90) has net +3.60 px/frame; static floor (30, 30) has -0.36 px/frame.
+box_mx, box_my = mv_at(187, 90)
+flr_mx, flr_my = mv_at(30, 30)
+print(f'layer_object_mv capture: box_mv=({box_mx:.3f},{box_my:.3f}) floor_mv=({flr_mx:.3f},{flr_my:.3f})')
+assert abs(box_mx - 3.60) < 0.25 and abs(box_my) < 0.15, f'unexpected box MV: ({box_mx},{box_my})'
+assert abs(flr_mx - (-0.36)) < 0.25 and abs(flr_my) < 0.15, f'unexpected floor MV: ({flr_mx},{flr_my})'
+PY
+    '$out/bine-fsr-replay' --capture '$work/cap_obj_mv' --mode replay --use-captured-mv --jitter-scale 1 \
+        > '$work/replay_obj_mv.txt'
+    cat '$work/replay_obj_mv.txt'
 
     # P0.1: Pre-clear scene depth copy before 0-draw LOAD_OP_CLEAR pass.
     mkdir -p '$work/cap_preclear'
@@ -130,7 +177,7 @@ PY
     grep -q 'fsr_motion_census.*selected=none reason=forced_not_found' \"$work/layer_mismatch.log\" || {
         echo 'ERROR: mismatch motion census did not reject wrong format'; cat \"$work/layer_mismatch.log\"; exit 1; }
 
-    python3 - \"$work/out_auto.txt\" \"$work/out_forced.txt\" \"$work/out_off.txt\" <<'PY'
+    python3 - \"$work/out_auto.txt\" \"$work/out_forced.txt\" \"$work/out_off.txt\" \"$work/out_obj_mv.txt\" <<'PY'
 import re, sys
 
 def parse(path):
@@ -142,12 +189,16 @@ def parse(path):
 auto_max, auto_mean = parse(sys.argv[1])
 forced_max, forced_mean = parse(sys.argv[2])
 off_max, off_mean = parse(sys.argv[3])
+obj_max, obj_mean = parse(sys.argv[4])
 print(f'fsr_inputs e2e: auto(max={auto_max:.6f}, mean={auto_mean:.6f}) '
       f'forced(max={forced_max:.6f}, mean={forced_mean:.6f}) '
+      f'layer_obj_mv(max={obj_max:.6f}, mean={obj_mean:.6f}) '
       f'camera_only(max={off_max:.6f}, mean={off_mean:.6f}) (0 VUID)')
 assert auto_max < 0.08, f'auto object MV trail too high: {auto_max}'
 assert forced_max < 0.08, f'forced object MV trail too high: {forced_max}'
+assert obj_max < 0.08, f'layer object MV trail too high: {obj_max}'
 assert off_mean > auto_mean * 1.25, f'camera-only mean error ({off_mean}) not noticeably worse than object MV ({auto_mean})'
+assert off_mean > obj_mean * 1.25, f'camera-only mean error ({off_mean}) not noticeably worse than layer object MV ({obj_mean})'
 PY
 "
 echo "test_fsr_inputs: OK"

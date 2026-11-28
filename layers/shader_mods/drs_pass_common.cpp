@@ -716,6 +716,8 @@ void ResetDeviceFrameStateLocked(DeviceFrameState& ds, VkDevice device, bool pre
     ds.drs_scaled_images.clear();
     ds.motion_candidates.clear();
     ds.saw_transparent_drs_draws = false;
+    ds.obj_mv_cleared_in_frame = false;
+    ds.obj_mv_wrote_in_frame = false;
     ds.fullres_images.clear();
     ds.mixed_in_frame = false;
     ds.mixed_kind = kMixedNone;
@@ -1429,6 +1431,7 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
     bool use_staging_blit = false;
     bool can_blit_depth = false;
     bool has_transparent_draws = false;
+    bool has_obj_mv_writes = false;
     bool is_duplicate_frame = false;
     bool using_saved_depth = false;
     VkDevice device = VK_NULL_HANDLE;
@@ -1650,6 +1653,7 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
         drs_passes = std::max(cs.drs_passes, ds.drs_passes_in_frame);
         had_hdr = cs.had_hdr || ds.had_hdr_in_frame;
         has_transparent_draws = cs.saw_transparent_drs_draws || ds.saw_transparent_drs_draws;
+        has_obj_mv_writes = cs.obj_mv_wrote_in_cb || ds.obj_mv_wrote_in_frame;
     }
     if (!record_cam_refs.empty()) {
         DrsProjJitter::SharedCameraSnapshot record_cam;
@@ -1687,14 +1691,20 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
     const bool has_motion_src =
         can_run_plugin && !is_duplicate_frame && motion_src.image != VK_NULL_HANDLE &&
         motion_src.view != VK_NULL_HANDLE;
+    const VkBuffer obj_mv_buf = DrsHeap::ObjectMvBuffer(device);
+    const bool has_obj_mv_override =
+        can_run_plugin && !is_duplicate_frame && !has_motion_src && has_obj_mv_writes &&
+        obj_mv_buf != VK_NULL_HANDLE && d.cmd_copy_buffer_to_image != nullptr;
+    const VkFormat acquire_motion_fmt =
+        has_motion_src ? motion_src.format
+                       : (has_obj_mv_override ? VK_FORMAT_R16G16_SFLOAT : VK_FORMAT_UNDEFINED);
     const bool has_transparent_mask =
         can_run_plugin && has_transparent_draws &&
         DrsHeap::TransparentMaskBuffer(device) != VK_NULL_HANDLE;
     InternalPair cropped;
     if (!AcquireCroppedPair(device, render_w, render_h, display_w, display_h, internal_color_fmt,
                             depth_src.format, need_display_staging, &cropped,
-                            has_motion_src ? motion_src.format : VK_FORMAT_UNDEFINED,
-                            has_transparent_mask)) {
+                            acquire_motion_fmt, has_transparent_mask)) {
         return;
     }
 
@@ -1751,10 +1761,34 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
         pre_barriers[5].image = cropped.motion.image;
         pre_barriers[5].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         pre_count = 6;
+    } else if (has_obj_mv_override) {
+        pre_barriers[4].srcAccessMask = 0;
+        pre_barriers[4].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        pre_barriers[4].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        pre_barriers[4].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        pre_barriers[4].image = cropped.motion.image;
+        pre_barriers[4].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        pre_count = 5;
+    }
+
+    VkBufferMemoryBarrier obj_mv_pre_barrier{};
+    if (has_obj_mv_override) {
+        obj_mv_pre_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        obj_mv_pre_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        obj_mv_pre_barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        obj_mv_pre_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        obj_mv_pre_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        obj_mv_pre_barrier.buffer = obj_mv_buf;
+        obj_mv_pre_barrier.offset = 0;
+        obj_mv_pre_barrier.size = std::min<VkDeviceSize>(
+            static_cast<VkDeviceSize>(render_w) * render_h * sizeof(uint32_t),
+            DrsHeap::ObjectMvSize(device));
     }
 
     d.cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                           0, 0, nullptr, 0, nullptr, pre_count, pre_barriers);
+                           0, 0, nullptr, has_obj_mv_override ? 1u : 0u,
+                           has_obj_mv_override ? &obj_mv_pre_barrier : nullptr, pre_count,
+                           pre_barriers);
 
     // 2. Copy/blit the (0, 0, render_w, render_h) DRS subregion into the render-sized inputs.
     if (use_blit_input) {
@@ -1802,6 +1836,16 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
         d.cmd_copy_image(cmd, motion_src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                          cropped.motion.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
                          &motion_copy);
+    } else if (has_obj_mv_override) {
+        VkBufferImageCopy obj_copy{};
+        obj_copy.bufferOffset = 0;
+        obj_copy.bufferRowLength = render_w;
+        obj_copy.bufferImageHeight = render_h;
+        obj_copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        obj_copy.imageOffset = {0, 0, 0};
+        obj_copy.imageExtent = {render_w, render_h, 1};
+        d.cmd_copy_buffer_to_image(cmd, obj_mv_buf, cropped.motion.image,
+                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &obj_copy);
     }
 
     // 3. Transition cropped colour/depth(/motion) to SHADER_READ_ONLY_OPTIMAL and restore source layouts.
@@ -1855,6 +1899,14 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
         post_barriers[5].image = motion_src.image;
         post_barriers[5].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         post_count = 6;
+    } else if (has_obj_mv_override) {
+        post_barriers[4].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        post_barriers[4].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        post_barriers[4].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        post_barriers[4].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        post_barriers[4].image = cropped.motion.image;
+        post_barriers[4].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        post_count = 5;
     }
 
     d.cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
@@ -1931,7 +1983,7 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
 
         input.sampled.push_back(cropped_color_slot);
         input.sampled.push_back(cropped_depth_slot);
-        if (has_motion_src) {
+        if (has_motion_src || has_obj_mv_override) {
             Frames::FrameImage cropped_motion_slot;
             cropped_motion_slot.image = cropped.motion.image;
             cropped_motion_slot.view = cropped.motion.view;
@@ -1940,6 +1992,7 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
             cropped_motion_slot.height = render_h;
             cropped_motion_slot.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             input.has_scene_motion = true;
+            input.scene_motion_is_object_override = has_obj_mv_override;
             input.scene_motion = cropped_motion_slot;
         }
         if (has_transparent_mask &&
@@ -2685,7 +2738,7 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
         cs.pass_render_w = pass_render_w;
         cs.pass_render_h = pass_render_h;
         if (pass_render_w != 0) {
-            DrsHeap::SetTransparentMaskStride(device, pass_render_w);
+            DrsHeap::SetObjectMvInfo(device, pass_render_w, pass_render_h, cs.viewport_y_flipped);
         }
         // Only a scene-sized pass can consume the DRS scene through an untracked binding: an
         // atlas / portrait / reflection pass (e.g. 2048x2048) renders its own content.
@@ -2866,6 +2919,36 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                                       : scale_y;
             *render_area = ScaleRect(*render_area, pass_sx, pass_sy, pass_render_w, pass_render_h,
                                      pass_display_w, pass_display_h);
+            if (cs.pass_is_3d_scene && !cs.obj_mv_cleared_in_cb && !ds.obj_mv_cleared_in_frame &&
+                DrsHeap::HeapMode(device)) {
+                const VkBuffer obj_mv_buf = DrsHeap::ObjectMvBuffer(device);
+                const DeviceData& dev_data = Device(cmd);
+                if (obj_mv_buf != VK_NULL_HANDLE && dev_data.cmd_fill_buffer != nullptr &&
+                    dev_data.cmd_pipeline_barrier != nullptr && pass_render_w != 0 &&
+                    pass_render_h != 0) {
+                    const VkDeviceSize clear_bytes = std::min<VkDeviceSize>(
+                        static_cast<VkDeviceSize>(pass_render_w) * pass_render_h * sizeof(uint32_t),
+                        DrsHeap::ObjectMvSize(device));
+                    if (clear_bytes > 0) {
+                        dev_data.cmd_fill_buffer(cmd, obj_mv_buf, 0, clear_bytes, 0xFFFFFFFFu);
+                        VkBufferMemoryBarrier b{};
+                        b.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+                        b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                        b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+                        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                        b.buffer = obj_mv_buf;
+                        b.offset = 0;
+                        b.size = clear_bytes;
+                        dev_data.cmd_pipeline_barrier(
+                            cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 1, &b, 0,
+                            nullptr);
+                        cs.obj_mv_cleared_in_cb = true;
+                        ds.obj_mv_cleared_in_frame = true;
+                    }
+                }
+            }
             cs.drs_scaled_images.insert(inputs.depth_target.image);
             ds.drs_scaled_images.insert(inputs.depth_target.image);
             cs.last_drs_depth = inputs.depth_target;
@@ -2910,6 +2993,36 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                                       : scale_y;
             *render_area = ScaleRect(*render_area, pass_sx, pass_sy, pass_render_w, pass_render_h,
                                      pass_display_w, pass_display_h);
+            if (cs.pass_is_3d_scene && !cs.obj_mv_cleared_in_cb && !ds.obj_mv_cleared_in_frame &&
+                DrsHeap::HeapMode(device)) {
+                const VkBuffer obj_mv_buf = DrsHeap::ObjectMvBuffer(device);
+                const DeviceData& dev_data = Device(cmd);
+                if (obj_mv_buf != VK_NULL_HANDLE && dev_data.cmd_fill_buffer != nullptr &&
+                    dev_data.cmd_pipeline_barrier != nullptr && pass_render_w != 0 &&
+                    pass_render_h != 0) {
+                    const VkDeviceSize clear_bytes = std::min<VkDeviceSize>(
+                        static_cast<VkDeviceSize>(pass_render_w) * pass_render_h * sizeof(uint32_t),
+                        DrsHeap::ObjectMvSize(device));
+                    if (clear_bytes > 0) {
+                        dev_data.cmd_fill_buffer(cmd, obj_mv_buf, 0, clear_bytes, 0xFFFFFFFFu);
+                        VkBufferMemoryBarrier b{};
+                        b.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+                        b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                        b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+                        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                        b.buffer = obj_mv_buf;
+                        b.offset = 0;
+                        b.size = clear_bytes;
+                        dev_data.cmd_pipeline_barrier(
+                            cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 1, &b, 0,
+                            nullptr);
+                        cs.obj_mv_cleared_in_cb = true;
+                        ds.obj_mv_cleared_in_frame = true;
+                    }
+                }
+            }
             for (const Frames::FrameImage& col : inputs.color_targets) {
                 if (col.image != VK_NULL_HANDLE &&
                     IsImageEligibleForDrsLocked(state, col.image, false)) {

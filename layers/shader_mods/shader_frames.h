@@ -303,6 +303,7 @@ struct FrameInterceptInput {
     bool has_scene_depth = false;
     FrameImage scene_depth;
     bool has_scene_motion = false;
+    bool scene_motion_is_object_override = false;
     FrameImage scene_motion;
     bool has_scene_transparency_compose = false;
     FrameImage scene_transparency_compose;

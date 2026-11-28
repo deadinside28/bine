@@ -191,9 +191,11 @@ struct GraphicsPipelineRecord {
     std::unordered_map<DrsBindingMask, VkPipeline, DrsBindingMaskHash> scaled_variants;
     std::unordered_map<DrsBindingMask, VkPipeline, DrsBindingMaskHash> unscaled_variants;
     VkPipeline heap_scaled_variant = VK_NULL_HANDLE;
+    VkPipeline heap_scaled_obj_mv_variant = VK_NULL_HANDLE;
     VkPipeline heap_unscaled_variant = VK_NULL_HANDLE;
     VkPipeline heap_post_variant = VK_NULL_HANDLE;
     bool heap_scaled_attempted = false;
+    bool heap_scaled_obj_mv_attempted = false;
     bool heap_unscaled_attempted = false;
     bool heap_post_attempted = false;
     bool is_descriptor_heap = false;
@@ -329,6 +331,11 @@ struct CommandState {
     uint32_t scene_color_writes = 0;
     std::vector<DepthCandidate> drs_depth_candidates;
     bool saw_transparent_drs_draws = false;
+    bool obj_mv_cleared_in_frame = false;
+    bool obj_mv_wrote_in_frame = false;
+    bool obj_mv_cleared_in_cb = false;
+    bool obj_mv_wrote_in_cb = false;
+    std::unordered_set<uint64_t> obj_mv_probed_pipes;
     std::vector<MotionCandidate> current_pass_motion_candidates;
     std::vector<MotionCandidate> motion_candidates;
     std::vector<Frames::FrameUniform> last_scene_uniforms;
@@ -605,6 +612,11 @@ struct DeviceFrameState {
     uint64_t depth_census_last_frame = 0;
     bool depth_census_has_logged = false;
     bool saw_transparent_drs_draws = false;
+    bool obj_mv_cleared_in_frame = false;
+    bool obj_mv_wrote_in_frame = false;
+    bool obj_mv_cleared_in_cb = false;
+    bool obj_mv_wrote_in_cb = false;
+    std::unordered_set<uint64_t> obj_mv_probed_pipes;
     std::vector<MotionCandidate> current_pass_motion_candidates;
     std::vector<MotionCandidate> motion_candidates;
     std::vector<Frames::FrameUniform> last_scene_uniforms;
@@ -735,7 +747,15 @@ VkPipeline GetOrCreateMaskedGraphicsVariant(VkPipeline original, const DrsBindin
 VkPipeline GetOrCreateMaskedComputeVariant(VkPipeline original, const DrsBindingMask& mask);
 VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewport,
                                           bool post_upscale, float pass_scale_x = 0.0f,
-                                          float pass_scale_y = 0.0f);
+                                          float pass_scale_y = 0.0f,
+                                          bool with_object_mv = false);
+inline bool ObjectMvEnabled() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("BINE_FSR_OBJECT_MV");
+        return env == nullptr || std::strcmp(env, "0") != 0;
+    }();
+    return enabled;
+}
 VkPipeline GetOrCreateHeapComputeVariant(VkPipeline original, bool post_upscale = false);
 std::vector<uint64_t> FindEligibleHeapImageBindings(
     const std::vector<VkDescriptorSetAndBindingMappingEXT>& mappings);

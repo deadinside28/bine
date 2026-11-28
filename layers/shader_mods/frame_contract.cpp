@@ -423,6 +423,9 @@ void MapChannels(const FrameInterceptInput& input, const char* role, BuiltContra
             input.has_scene_motion) {
             SetSlot(&contract, BINE_FRAME_CHANNEL_MOTION_VECTORS, input.scene_motion,
                     BINE_CHANNEL_EXACT, BINE_FRAME_SLOT_READ);
+            if (input.scene_motion_is_object_override) {
+                contract.flags |= BINE_FRAME_FLAG_MV_OBJECT_OVERRIDE;
+            }
         }
         if (!bine_frame_contract_has_channel(&contract,
                                              BINE_FRAME_CHANNEL_TRANSPARENCY_COMPOSE_MASK) &&

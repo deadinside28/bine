@@ -31,6 +31,16 @@ struct DrawUboRef {
     uint32_t render_h = 0;
     uint32_t display_w = 0;
     bool y_flipped = false;
+    bool for_object_mv_probe = false;
+};
+
+struct ObjectMvLayout {
+    bool valid = false;
+    uint32_t set = 0;
+    uint32_t binding = 0;
+    uint32_t cur_byte_offset = 0;
+    uint32_t prev_byte_offset = 0;
+    bool transposed = false;
 };
 
 struct SliceKey {
@@ -118,6 +128,9 @@ void SubmitAndPatch(VkDevice device, uint64_t frame, const std::vector<DrawUboRe
                     bool cmd_y_flipped, FramePatchState* frame_state,
                     bool shared_camera_only = false, bool apply_patch = true,
                     SharedCameraSnapshot* out_shared_cam = nullptr);
+
+bool GetObjectMvLayout(VkDevice device, VkPipeline pipeline, ObjectMvLayout* out);
+bool IsObjectMvProbed(VkDevice device, VkPipeline pipeline);
 
 void ForgetPipeline(VkDevice device, VkPipeline pipeline);
 void ForgetDevice(VkDevice device);

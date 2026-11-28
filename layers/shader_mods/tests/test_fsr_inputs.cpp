@@ -948,13 +948,14 @@ int main(int argc, char** argv) {
         VkSampler samp = VK_NULL_HANDLE;
         VK_CHECK(vkCreateSampler(dev, &sci2, nullptr, &samp));
 
-        VkDescriptorSetLayoutBinding bindings[3]{};
+        VkDescriptorSetLayoutBinding bindings[4]{};
         bindings[0] = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         bindings[1] = {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         bindings[2] = {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        bindings[3] = {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
         VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        dslci.bindingCount = 3;
+        dslci.bindingCount = 4;
         dslci.pBindings = bindings;
         VK_CHECK(vkCreateDescriptorSetLayout(dev, &dslci, nullptr, &dsl));
         VkPipelineLayout pl = VK_NULL_HANDLE;
@@ -975,7 +976,7 @@ int main(int argc, char** argv) {
         VkPipeline cmv_pipe = VK_NULL_HANDLE;
         VK_CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpci2, nullptr, &cmv_pipe));
 
-        VkDescriptorPoolSize psizes[3] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1},
+        VkDescriptorPoolSize psizes[3] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2},
                                           {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
                                           {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1}};
         VkDescriptorPool dp = VK_NULL_HANDLE;
@@ -994,14 +995,17 @@ int main(int argc, char** argv) {
         VkDescriptorImageInfo di0{samp, d_view, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorBufferInfo db1{cmv_ubo, 0, sizeof(CmvUbo)};
         VkDescriptorImageInfo di2{VK_NULL_HANDLE, m_view, VK_IMAGE_LAYOUT_GENERAL};
-        VkWriteDescriptorSet wds[3]{};
+        VkDescriptorImageInfo di3{samp, d_view, VK_IMAGE_LAYOUT_GENERAL};
+        VkWriteDescriptorSet wds[4]{};
         wds[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds_set, 0, 0, 1,
                   VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &di0, nullptr, nullptr};
         wds[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds_set, 1, 0, 1,
                   VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &db1, nullptr};
         wds[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds_set, 2, 0, 1,
                   VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &di2, nullptr, nullptr};
-        vkUpdateDescriptorSets(dev, 3, wds, 0, nullptr);
+        wds[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds_set, 3, 0, 1,
+                  VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &di3, nullptr, nullptr};
+        vkUpdateDescriptorSets(dev, 4, wds, 0, nullptr);
 
         VK_CHECK(vkResetCommandBuffer(cmd, 0));
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};

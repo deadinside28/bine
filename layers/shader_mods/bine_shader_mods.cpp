@@ -3497,6 +3497,8 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical,
     data.allocate_memory = reinterpret_cast<PFN_vkAllocateMemory>(get("vkAllocateMemory"));
     data.bind_image_memory = reinterpret_cast<PFN_vkBindImageMemory>(get("vkBindImageMemory"));
     data.cmd_copy_image = reinterpret_cast<PFN_vkCmdCopyImage>(get("vkCmdCopyImage"));
+    data.cmd_copy_buffer_to_image =
+        reinterpret_cast<PFN_vkCmdCopyBufferToImage>(get("vkCmdCopyBufferToImage"));
     data.cmd_blit_image = reinterpret_cast<PFN_vkCmdBlitImage>(get("vkCmdBlitImage"));
     data.cmd_clear_attachments =
         reinterpret_cast<PFN_vkCmdClearAttachments>(get("vkCmdClearAttachments"));
