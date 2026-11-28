@@ -27,6 +27,10 @@ uint32_t FloatToBits(float f) {
 
 void DumpPatchedSpirv(const char* tag, const std::vector<uint32_t>& words) {
     const char* dump_dir = ImplicitProfile::Lookup("BINE_SHADER_DUMP", "shader_dump");
+    if ((dump_dir == nullptr || dump_dir[0] == '\0') &&
+        std::strcmp(tag, "heap_vs_jitter") == 0) {
+        dump_dir = ImplicitProfile::Lookup("BINE_DRS_DUMP_JITTER_SPV", "drs_dump_jitter_spv");
+    }
     if (dump_dir == nullptr || dump_dir[0] == '\0' || words.empty()) {
         return;
     }
@@ -37,6 +41,25 @@ void DumpPatchedSpirv(const char* tag, const std::vector<uint32_t>& words) {
         std::fwrite(words.data(), sizeof(uint32_t), words.size(), file);
         std::fclose(file);
     }
+}
+
+bool SpirvHasMatrixType(const std::vector<uint32_t>& words) {
+    if (words.size() < 5 || words[0] != 0x07230203u) {
+        return false;
+    }
+    constexpr uint32_t kOpTypeMatrix = 24u;
+    for (size_t at = 5; at < words.size();) {
+        const uint32_t len = words[at] >> 16;
+        const uint32_t op = words[at] & 0xffffu;
+        if (len == 0 || at + len > words.size()) {
+            break;
+        }
+        if (op == kOpTypeMatrix) {
+            return true;
+        }
+        at += len;
+    }
+    return false;
 }
 
 bool ExtractStageSpirvLocked(const GlobalState& state, const VkPipelineShaderStageCreateInfo& stage,
@@ -1113,7 +1136,7 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
     uint32_t render_w = 0, render_h = 0, display_w = 0, display_h = 0;
     bool need_dynamic_scaled_vp = false;
     bool has_dyn_vp = false, has_dyn_sc = false, has_dyn_vp_wc = false, has_dyn_sc_wc = false;
-    bool depth_test_off = false;
+    bool skip_vs_jitter = false;
     bool is_transparent_scene = false;
     VkDevice device = VK_NULL_HANDLE;
     {
@@ -1168,7 +1191,7 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
         has_dyn_sc = rec.has_dynamic_scissor;
         has_dyn_vp_wc = rec.has_dynamic_viewport_with_count;
         has_dyn_sc_wc = rec.has_dynamic_scissor_with_count;
-        depth_test_off = rec.depth_test_off;
+        skip_vs_jitter = rec.depth_test_off || rec.skip_vs_jitter;
         is_transparent_scene =
             rec.blend0_on && rec.depth_write_off && !rec.is_ui && !rec.is_shadow;
         info_copy = std::make_unique<vku::safe_VkGraphicsPipelineCreateInfo>(*src);
@@ -1313,7 +1336,7 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
                 }
             }
         }
-        if (scaled_viewport && !post_upscale && !depth_test_off &&
+        if (scaled_viewport && !post_upscale && !skip_vs_jitter &&
             FramePipeline::Synthesized::ConfiguredProjectionVsJitter() &&
             DrsHeap::SupportsLayerJitterPush(device) && d.create_shader_module != nullptr) {
             constexpr VkShaderStageFlagBits kPreRastStages[] = {
@@ -1884,6 +1907,33 @@ void NoteGraphicsPipelines(VkDevice device, uint32_t count,
             }
             rec.stage_code = std::move(stage_shared);
             rec.stage_has_code = std::move(has_stage_code);
+            // Fullscreen/post-process passes with depth test enabled (e.g. ALWAYS or skybox mask)
+            // sample an already-jittered scene target via VS-interpolated UVs; jittering their
+            // VS shifts the image a second time (2x).
+            if (rec.depth_test_off ||
+                (rec.has_sampled_image_bindings && rec.depth_compare_known &&
+                 rec.depth_compare == VK_COMPARE_OP_ALWAYS)) {
+                rec.skip_vs_jitter = true;
+            } else if (!roles.empty() && roles[0].confidence >= 0.70f &&
+                       (roles[0].role == "lighting_composite" || roles[0].role == "tonemap" ||
+                        roles[0].role == "postfx" || roles[0].role == "ui_2d" ||
+                        roles[0].role == "upscaler" || roles[0].role == "taa")) {
+                rec.skip_vs_jitter = true;
+            } else if (known && snapshot.facts.fullscreen_vertex &&
+                       rec.has_sampled_image_bindings) {
+                bool vs_has_matrix = false;
+                for (uint32_t s = 0; s < infos[i].stageCount; ++s) {
+                    if (infos[i].pStages != nullptr &&
+                        infos[i].pStages[s].stage == VK_SHADER_STAGE_VERTEX_BIT &&
+                        s < rec.stage_code.size() && rec.stage_code[s] != nullptr) {
+                        vs_has_matrix = SpirvHasMatrixType(*rec.stage_code[s]);
+                        break;
+                    }
+                }
+                if (!vs_has_matrix) {
+                    rec.skip_vs_jitter = true;
+                }
+            }
 
             if (has_scale && d.create_graphics_pipelines != nullptr) {
                 VkGraphicsPipelineCreateInfo drs_info = infos[i];

@@ -271,6 +271,73 @@ assert rc < 0.065, f'constant jitter blurred FSR output: rmse={rc}'
 assert rh < rz, f'Halton FSR did not beat zero jitter: rmse={rh} vs {rz}'
 PY
 
+    # Regression: a fullscreen pass with depthTestEnable=VK_TRUE + sampled image + VS-interpolated
+    # UV must NOT get VS jittered (otherwise sampling a jittered scene target shifts 2x).
+    cat > '$work/fs_uv.vert' << 'GLSL'
+#version 460
+layout(location = 0) out vec2 out_uv;
+void main() {
+    vec2 pos = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2) * 2.0 - 1.0;
+    gl_Position = vec4(pos, 0.0, 1.0);
+    out_uv = pos * 0.5 + 0.5;
+}
+GLSL
+    cat > '$work/fs_uv.frag' << 'GLSL'
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+layout(set = 2, binding = 0) uniform texture2D scene_tex;
+layout(location = 0) in vec2 in_uv;
+layout(location = 0) out vec4 out_color;
+void main() {
+    vec2 ndc = in_uv * 2.0 - 1.0;
+    vec4 t = vec4(0.0);
+    if (in_uv.x < -10.0) {
+        t = texelFetch(scene_tex, ivec2(0), 0);
+    }
+    out_color = vec4(ndc, t.x * 0.0, 1.0);
+}
+GLSL
+    glslangValidator -V --target-env vulkan1.3 -o '$work/fs_uv.vert.spv' '$work/fs_uv.vert'
+    glslangValidator -V --target-env vulkan1.3 -o '$work/fs_uv.frag.spv' '$work/fs_uv.frag'
+    mkdir -p '$work/spv_jitter_dump'
+    env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
+        -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATALOG \
+        -u BINE_SHADER_FRAMES -u BINE_SHADER_MODS -u BINE_DRS_HIDE_DESCRIPTOR_HEAP \
+        -u BINE_DRS_UI_FRAGMENT_SHADERS \
+        HOME='$work/home' XDG_DATA_HOME='$work/data' XDG_RUNTIME_DIR='$work/runtime' \
+        DISABLE_MANGOHUD=1 MANGOHUD=0 \
+        VK_ADD_IMPLICIT_LAYER_PATH='$work/implicit' \
+        VK_LAYER_PATH=\"\$vvl_layer_dir\" \
+        VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
+        BINE_FRAME_PIPELINE_PLUGIN='$out/libbine_upscaler.so' \
+        BINE_SCALE_MODE=drs_viewport \
+        BINE_RENDER_SCALE=0.5 \
+        BINE_UPSCALER_JITTER_MODE=projection \
+        BINE_DRS_DUMP_JITTER_SPV='$work/spv_jitter_dump' \
+        BINE_SHADER_MODS_LOG='$work/layer_fs_dt.log' \
+        BINE_MODS_CONFIG_DIR='$work/conf' \
+        '$work/test_drs_proj_jitter' \
+        '$work/scene.vert.spv' '$work/scene.frag.spv' '$work/fs_uv.vert.spv' '$work/fs_uv.frag.spv' \
+        --fs-depth-test > '$work/out_fs_dt.txt' 2> '$work/vvl_fs_dt.err'
+    if grep -qiE 'VUID-|Validation Error' '$work/out_fs_dt.txt' '$work/vvl_fs_dt.err'; then
+        echo 'ERROR: Validation errors in fs_depth_test:'
+        cat '$work/out_fs_dt.txt' '$work/vvl_fs_dt.err'
+        exit 1
+    fi
+    python3 - '$work/out_fs_dt.txt' '$work/spv_jitter_dump' << 'PY'
+import glob, os, re, sys
+txt = open(sys.argv[1]).read()
+m = re.search(r'recon_px=\(([^,]+),([^,]+),', txt)
+assert m, f'missing recon_px: {txt}'
+rx, ry = float(m.group(1)), float(m.group(2))
+assert abs(rx - 1.0 / 640.0) < 0.0004 and abs(ry - 1.0 / 360.0) < 0.0004, (
+    f'fullscreen pass with depthTestEnable=TRUE was VS-jittered! recon_px=({rx}, {ry})'
+)
+spvs = glob.glob(os.path.join(sys.argv[2], 'drs_patched_heap_vs_jitter_*.spv'))
+assert len(spvs) == 1, f'expected exactly 1 VS jitter dump (scene_pipe only), got {spvs}'
+print(f'fs_depth_test regression OK: recon_px=({rx:.6f},{ry:.6f}) jitter_dumps={len(spvs)} (0 VUID)')
+PY
+
     # 1600-draw CPU cost benchmark (no VVL).
     env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
         -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATALOG \
