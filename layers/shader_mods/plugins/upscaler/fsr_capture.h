@@ -6,8 +6,12 @@
 
 #pragma once
 
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
+#include <mutex>
 #include <string>
+#include <thread>
 
 #define BINE_FRAME_PLUGIN_INCLUDE_VULKAN
 #include "bine/frame_plugin.h"
@@ -30,6 +34,7 @@ struct VulkanFns {
     PFN_vkUnmapMemory unmap_memory = nullptr;
     PFN_vkCmdPipelineBarrier cmd_pipeline_barrier = nullptr;
     PFN_vkCmdCopyImageToBuffer cmd_copy_image_to_buffer = nullptr;
+    PFN_vkCmdUpdateBuffer cmd_update_buffer = nullptr;
     PFN_vkQueueWaitIdle queue_wait_idle = nullptr;
     PFN_vkDeviceWaitIdle device_wait_idle = nullptr;
     void (*log_fn)(void*, int, const char*) = nullptr;
@@ -122,18 +127,46 @@ class CaptureState {
     void Destroy(const VulkanFns& fns);
 
   private:
-    bool EnsureStaging(const VulkanFns& fns, VkDeviceSize needed);
+    static constexpr size_t kRingSlots = 8;
+
+    enum class SlotState {
+        kFree,
+        kRecording,
+        kRecorded,
+        kWriting,
+    };
+
+    struct CaptureSlot {
+        SlotState state = SlotState::kFree;
+        VkBuffer staging_buf = VK_NULL_HANDLE;
+        VkDeviceMemory staging_mem = VK_NULL_HANDLE;
+        void* staging_mapped = nullptr;
+        VkDeviceSize staging_size = 0;
+        VkDeviceSize marker_offset = 0;
+        PendingFrame pending{};
+    };
+
+    bool EnsureSlotStaging(const VulkanFns& fns, CaptureSlot& slot, VkDeviceSize needed);
+    void DestroySlot(const VulkanFns& fns, CaptureSlot& slot);
     void PollTrigger(const VulkanFns& fns);
+    bool IsSlotGpuDoneLocked(const CaptureSlot& slot) const;
+    void EnqueueCompletedLocked(size_t slot_idx);
+    void WriterLoop();
+    void WriteSlotToDisk(CaptureSlot& slot);
+
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::thread writer_thread_;
+    std::deque<size_t> write_queue_;
+    bool stop_writer_ = false;
+    bool writer_started_ = false;
+    size_t next_slot_ = 0;
+    CaptureSlot slots_[kRingSlots]{};
 
     Meta meta_{};
     uint32_t remaining_ = 0;
     bool env_checked_ = false;
     std::string out_root_;
-    VkBuffer staging_buf_ = VK_NULL_HANDLE;
-    VkDeviceMemory staging_mem_ = VK_NULL_HANDLE;
-    void* staging_mapped_ = nullptr;
-    VkDeviceSize staging_size_ = 0;
-    PendingFrame pending_{};
 };
 
 } // namespace BineUpscalerCapture

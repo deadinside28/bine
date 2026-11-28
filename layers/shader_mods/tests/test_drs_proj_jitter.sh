@@ -14,6 +14,7 @@ nix-shell -p gcc glslang spirv-tools vulkan-loader vulkan-validation-layers pyth
     set -euo pipefail
     glslangValidator -V --target-env vulkan1.3 -o '$work/scene.vert.spv' '$here/shaders/proj_jitter_scene.vert' &&
     glslangValidator -V --target-env vulkan1.3 -o '$work/scene.frag.spv' '$here/shaders/proj_jitter_scene.frag' &&
+    glslangValidator -V --target-env vulkan1.3 -o '$work/hf.frag.spv' '$here/shaders/proj_jitter_hf.frag' &&
     glslangValidator -V --target-env vulkan1.3 -o '$work/fs.vert.spv' '$here/shaders/proj_jitter_fs.vert' &&
     glslangValidator -V --target-env vulkan1.3 -o '$work/fs.frag.spv' '$here/shaders/proj_jitter_fs.frag' &&
     g++ -std=c++20 -O2 -Wall -Wextra -Wno-missing-field-initializers \
@@ -155,6 +156,120 @@ PY
         exit 1
     fi
     echo 'P0.3 transposed P*invP==I and P0.5 split-CB record-time camera snapshot OK'
+
+    # E2E jitter registration through the layer -> FSR 3.1 on a static high-frequency pattern:
+    # (1) constant jitter must produce an unshifted, sharp FSR output matching zero jitter;
+    # (2) Halton sequence must produce a sharper / lower-RMSE output than zero jitter (spatial).
+    run_hf_fsr() {
+        local tag=\$1 jmode=\$2 cap_dir=\$3
+        shift 3
+        mkdir -p \"\$cap_dir\"
+        env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
+            -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATALOG \
+            -u BINE_SHADER_FRAMES -u BINE_SHADER_MODS -u BINE_DRS_HIDE_DESCRIPTOR_HEAP \
+            -u BINE_DRS_UI_FRAGMENT_SHADERS \
+            HOME='$work/home' XDG_DATA_HOME='$work/data' XDG_RUNTIME_DIR='$work/runtime' \
+            DISABLE_MANGOHUD=1 MANGOHUD=0 \
+            VK_ADD_IMPLICIT_LAYER_PATH='$work/implicit' \
+            BINE_FRAME_PIPELINE_PLUGIN='$out/libbine_upscaler.so' \
+            BINE_UPSCALER_BACKEND=fsr3 \
+            BINE_SCALE_MODE=drs_viewport \
+            BINE_RENDER_SCALE=0.5 \
+            BINE_UPSCALER_JITTER_MODE=\"\$jmode\" \
+            BINE_FSR_CAPTURE=16 \
+            BINE_FSR_CAPTURE_DIR=\"\$cap_dir\" \
+            BINE_SHADER_MODS_LOG=\"$work/layer_\${tag}.log\" \
+            BINE_MODS_CONFIG_DIR='$work/conf' \
+            '$work/test_drs_proj_jitter' \
+            '$work/scene.vert.spv' '$work/hf.frag.spv' '$work/fs.vert.spv' '$work/fs.frag.spv' \
+            --frames 16 --skip-mem-check --scene-only > \"$work/out_\${tag}.txt\"
+    }
+    echo 100 > '$work/runtime/bine/jitter_debug'
+    run_hf_fsr e2e_zero projection '$work/cap_zero'
+    echo 3 > '$work/runtime/bine/jitter_debug'
+    run_hf_fsr e2e_const projection '$work/cap_const'
+    rm -f '$work/runtime/bine/jitter_debug'
+    run_hf_fsr e2e_halton projection '$work/cap_halton'
+
+    python3 - '$work/cap_zero' '$work/cap_const' '$work/cap_halton' <<'PY'
+import glob, json, math, os, struct, sys
+
+def load_out(cap_dir):
+    dirs = sorted(glob.glob(os.path.join(cap_dir, 'fsr_*')))
+    assert len(dirs) >= 12, f'expected >=12 captured frames in {cap_dir}, got {len(dirs)}: {dirs}'
+    d = dirs[-1]
+    m = json.load(open(os.path.join(d, 'meta.json')))
+    w, h = m['display_width'], m['display_height']
+    raw = open(os.path.join(d, 'output.raw'), 'rb').read()
+    vals = struct.unpack(f'<{len(raw)//2}e', raw)
+    # Luminance-like R channel on central crop [160:560, 240:1040]
+    img = [[vals[(y * w + x) * 4] for x in range(240, 1040)] for y in range(160, 560)]
+    return img, m
+
+def lap_energy(img):
+    s = 0.0
+    n = 0
+    for y in range(1, len(img) - 1):
+        row_m, row_0, row_p = img[y - 1], img[y], img[y + 1]
+        for x in range(1, len(row_0) - 1):
+            l = 4.0 * row_0[x] - row_0[x - 1] - row_0[x + 1] - row_m[x] - row_p[x]
+            s += l * l
+            n += 1
+    return math.sqrt(s / n)
+
+def subpixel_shift_lk(a, b):
+    # Estimate shift d = (dx, dy) such that a(p) ≈ b(p - d)
+    axx = axy = ayy = bx = by = 0.0
+    for y in range(2, len(a) - 2):
+        for x in range(2, len(a[0]) - 2):
+            gx = 0.5 * (b[y][x + 1] - b[y][x - 1])
+            gy = 0.5 * (b[y + 1][x] - b[y - 1][x])
+            dt = a[y][x] - b[y][x]
+            axx += gx * gx
+            axy += gx * gy
+            ayy += gy * gy
+            bx -= gx * dt
+            by -= gy * dt
+    det = axx * ayy - axy * axy
+    dx = (ayy * bx - axy * by) / det
+    dy = (axx * by - axy * bx) / det
+    return dx, dy
+
+def make_gt():
+    g = []
+    for y in range(160, 560):
+        py = (((y + 0.5) / 720.0) * 2.0 - 1.0) * 180.0
+        row = []
+        for x in range(240, 1040):
+            px = (((x + 0.5) / 1280.0) * 2.0 - 1.0) * 320.0
+            rings = 0.5 + 0.5 * math.sin(math.hypot(px, py) * 1.15)
+            grid = 0.5 + 0.5 * math.sin(px * 1.35) * math.cos(py * 1.35)
+            row.append(0.1 + 0.8 * (0.6 * rings + 0.4 * grid))
+        g.append(row)
+    return g
+
+def rmse(a, b):
+    s = n = 0
+    for y in range(len(a)):
+        for x in range(len(a[0])):
+            d = a[y][x] - b[y][x]
+            s += d * d
+            n += 1
+    return math.sqrt(s / n)
+
+img_z, mz = load_out(sys.argv[1])
+img_c, mc = load_out(sys.argv[2])
+img_h, mh = load_out(sys.argv[3])
+gt = make_gt()
+
+assert mc['vs_jitter_px'] == mc['fsr_jitter_offset'], f'jitter sign mismatch: {mc}'
+dx, dy = subpixel_shift_lk(img_c, gt)
+rz, rc, rh = rmse(img_z, gt), rmse(img_c, gt), rmse(img_h, gt)
+print(f'e2e_fsr_reg: const_shift_vs_gt=({dx:+.4f},{dy:+.4f})px gt_rmse=(z={rz:.5f}, c={rc:.5f}, h={rh:.5f})')
+assert abs(dx) < 0.35 and abs(dy) < 0.35, f'constant jitter shifted FSR output vs GT: ({dx}, {dy})'
+assert rc < 0.065, f'constant jitter blurred FSR output: rmse={rc}'
+assert rh < rz, f'Halton FSR did not beat zero jitter: rmse={rh} vs {rz}'
+PY
 
     # 1600-draw CPU cost benchmark (no VVL).
     env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \

@@ -840,13 +840,13 @@ int main(int argc, char** argv) {
     }
 
     if (camera_mv_spv_path != nullptr) {
-        // P0.4: Numeric GPU test of camera_mv.comp jitter sign (+cur_jitter) and FSR MV sign (-1.0f).
+        // Numeric GPU test of camera_mv.comp jitter sign (-cur_jitter) and FSR MV sign (-1.0f).
         const std::vector<uint32_t> cmv_code = ReadSpv(camera_mv_spv_path);
         const uint32_t cw = 320, ch = 180;
         const uint32_t px_x = 100, px_y = 80;
         const float z_val = 0.5f;
         const float vs_jx = 0.375f, vs_jy = -0.25f;
-        const float cur_jx = -vs_jx, cur_jy = -vs_jy;
+        const float cur_jx = vs_jx, cur_jy = vs_jy;
 
         // Column-major perspective P: clip = P * view_pt; view_z > 0 -> clip.w = view_z, ndc_z = 1 - 0.5/view_z.
         float P[16]{};
