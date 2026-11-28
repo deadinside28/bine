@@ -878,9 +878,7 @@ void AfterBeginRenderPass(VkCommandBuffer cmd) {
                     pit->second.is_depth_only || pit->second.is_shadow;
                 cs->bound_pipe_has_sampled_images = pit->second.has_sampled_image_bindings;
                 cs->bound_pipe_has_push_ubos = !pit->second.push_address_ubos.empty();
-                if (FramePipeline::Synthesized::ProjectionJitterInjection()) {
-                    cs->bound_pipe_push_ubos = pit->second.push_address_ubos;
-                }
+                cs->bound_pipe_push_ubos = pit->second.push_address_ubos;
                 cs->bound_pipe_is_ui = pit->second.is_ui;
                 cs->bound_pipe_depth_test_off = pit->second.depth_test_off;
                 cs->bound_pipe_fs_hash = pit->second.fs_hash;
@@ -1114,9 +1112,7 @@ VkPipeline OnBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipe
                     pit->second.is_depth_only || pit->second.is_shadow;
                 cs->bound_pipe_has_sampled_images = pit->second.has_sampled_image_bindings;
                 cs->bound_pipe_has_push_ubos = !pit->second.push_address_ubos.empty();
-                if (FramePipeline::Synthesized::ProjectionJitterInjection()) {
-                    cs->bound_pipe_push_ubos = pit->second.push_address_ubos;
-                }
+                cs->bound_pipe_push_ubos = pit->second.push_address_ubos;
                 cs->bound_pipe_is_ui = pit->second.is_ui;
                 cs->bound_pipe_depth_test_off = pit->second.depth_test_off;
                 cs->bound_pipe_fs_hash = pit->second.fs_hash;
@@ -2041,8 +2037,7 @@ void BeforeDraw(VkCommandBuffer cmd) {
         }
         const bool record_proj_ubos =
             FramePipeline::Synthesized::ProjectionCpuJitterInjection() ||
-            (FramePipeline::Synthesized::ProjectionVsJitterInjection() &&
-             (!cs->pass_is_3d_scene || cs->bound_pipe_depth_test_off));
+            !cs->pass_is_3d_scene || cs->bound_pipe_depth_test_off;
         if (heap_mode && record_proj_ubos &&
             !DrsProfile::ForceOff() && cs->in_drs_pass &&
             cs->bound_graphics != VK_NULL_HANDLE && !cs->bound_pipe_push_ubos.empty() &&
@@ -2966,14 +2961,23 @@ void MergeSubmittedCommandStateLocked(GlobalState& state, VkCommandBuffer cmd, b
         return;
     }
     DeviceFrameState& ds = FrameStateForLocked(state, device);
-    if (!cs.proj_jitter_refs.empty() &&
-        FramePipeline::Synthesized::ProjectionJitterInjection() && !DrsProfile::ForceOff()) {
-        DrsProfile::Scope prof_proj{DrsProfile::kProjJitter};
-        const uint64_t patch_frame = cs.recorded_frame != 0 ? cs.recorded_frame : ds.current_frame;
-        const bool cmd_y_flipped = cs.viewport_y_flipped || ds.viewport_y_flipped_in_frame;
-        DrsProjJitter::SubmitAndPatch(
-            device, patch_frame, cs.proj_jitter_refs, cmd_y_flipped, &ds.proj_jitter_state,
-            FramePipeline::Synthesized::ProjectionVsJitterInjection());
+    if (!cs.proj_jitter_refs.empty() && !DrsProfile::ForceOff()) {
+        const bool apply_patch = FramePipeline::Synthesized::ProjectionJitterInjection();
+        const bool shared_only =
+            FramePipeline::Synthesized::ProjectionVsJitterInjection() || !apply_patch;
+        DrsProjJitter::SharedCameraSnapshot shared_cam;
+        {
+            DrsProfile::Scope prof_proj{DrsProfile::kProjJitter};
+            const uint64_t patch_frame =
+                cs.recorded_frame != 0 ? cs.recorded_frame : ds.current_frame;
+            const bool cmd_y_flipped = cs.viewport_y_flipped || ds.viewport_y_flipped_in_frame;
+            DrsProjJitter::SubmitAndPatch(device, patch_frame, cs.proj_jitter_refs, cmd_y_flipped,
+                                          &ds.proj_jitter_state, shared_only, apply_patch,
+                                          &shared_cam);
+        }
+        if (shared_cam.valid) {
+            ds.shared_heap_camera = shared_cam;
+        }
     }
     TraceEvent(kTraceSubmit, cmd, cs.recorded_frame, ds.current_frame, cs.scene_display_w,
                cs.scene_display_h, VK_FORMAT_UNDEFINED,

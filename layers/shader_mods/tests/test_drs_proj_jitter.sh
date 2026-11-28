@@ -24,6 +24,7 @@ nix-shell -p gcc glslang spirv-tools vulkan-loader vulkan-validation-layers pyth
 
     run_case() {
         local tag=\$1 jmode=\$2 dump_dir=\${3:-}
+        shift 3 || true
         env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
             -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATALOG \
             -u BINE_SHADER_FRAMES -u BINE_SHADER_MODS -u BINE_DRS_HIDE_DESCRIPTOR_HEAP \
@@ -37,11 +38,13 @@ nix-shell -p gcc glslang spirv-tools vulkan-loader vulkan-validation-layers pyth
             BINE_SCALE_MODE=drs_viewport \
             BINE_RENDER_SCALE=0.5 \
             BINE_UPSCALER_JITTER_MODE=\"\$jmode\" \
+            BINE_UPSCALER_DIAGNOSTICS=1 \
             BINE_SHADER_DUMP=\"\$dump_dir\" \
             BINE_SHADER_MODS_LOG=\"$work/layer_\${tag}.log\" \
             BINE_MODS_CONFIG_DIR='$work/conf' \
             '$work/test_drs_proj_jitter' \
             '$work/scene.vert.spv' '$work/scene.frag.spv' '$work/fs.vert.spv' '$work/fs.frag.spv' \
+            \"\$@\" \
             > \"$work/out_\${tag}.txt\" 2> \"$work/vvl_\${tag}.err\" || {
                 cat \"$work/out_\${tag}.txt\" \"$work/vvl_\${tag}.err\"
                 cat \"$work/layer_\${tag}.log\" || true
@@ -78,6 +81,19 @@ nix-shell -p gcc glslang spirv-tools vulkan-loader vulkan-validation-layers pyth
     touch '$work/runtime/bine/drs_force_off'
     run_case foff projection
     rm -f '$work/runtime/bine/drs_force_off' '$work/runtime/bine/jitter_debug'
+
+    # Stage 6d: stable shared camera CBV across 122 frames with per-frame changing object MVPs,
+    # both with viewport jitter and with projection jitter (unjittered VP handed to upscaler).
+    run_case cam_vp viewport '' --frames 122 --vary-obj --skip-mem-check
+    run_case cam_proj projection '' --frames 122 --vary-obj --skip-mem-check
+    for tag in cam_vp cam_proj; do
+        if ! grep -qE 'diag .*cam_ubo=s2:b3:.*cam_src=shared vp_d=0 stuck=1 pos_d=0' \"$work/layer_\${tag}.log\"; then
+            echo \"ERROR: stable shared camera check failed in \$tag:\"
+            grep 'diag ' \"$work/layer_\${tag}.log\" || cat \"$work/layer_\${tag}.log\"
+            exit 1
+        fi
+    done
+    echo 'stage 6d stable shared camera OK (cam_src=shared vp_d=0 stuck=1 for viewport & projection)'
 
     python3 - \"$work/out_vp.txt\" \"$work/out_proj.txt\" \"$work/out_proj_cpu.txt\" \"$work/out_joff.txt\" \"$work/out_foff.txt\" <<'PY'
 import re, sys

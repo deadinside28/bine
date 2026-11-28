@@ -211,6 +211,19 @@ struct FrameUniform {
     bool dynamic = false;
 };
 
+struct SharedCameraData {
+    bool valid = false;
+    bool has_view = false;
+    bool has_proj = false;
+    uint32_t set = 0;
+    uint32_t binding = 0;
+    uint64_t buffer = 0;
+    uint64_t offset = 0;
+    float view[16] = {0.0f};
+    float proj[16] = {0.0f};
+    float vp[16] = {0.0f};
+};
+
 /// Everything one recorded pass/dispatch tells the frame pipeline: where it sits in the frame,
 /// its pipeline roles, its attachments and its bound images. Built under the recorder's lock and
 /// handed to frame_intercept.h.
@@ -273,6 +286,7 @@ struct FrameInterceptInput {
     std::vector<FrameImage> sampled;
     std::vector<FrameImage> storage;
     std::vector<FrameUniform> uniforms;
+    SharedCameraData shared_camera;
     FrameDeviceInfo device;
 };
 
