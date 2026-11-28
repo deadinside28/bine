@@ -9,6 +9,7 @@
 #include "spirv_info.h"
 
 #include <algorithm>
+#include <sys/stat.h>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -1138,6 +1139,8 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
     bool has_dyn_vp = false, has_dyn_sc = false, has_dyn_vp_wc = false, has_dyn_sc_wc = false;
     bool skip_vs_jitter = false;
     bool is_transparent_scene = false;
+    uint64_t dbg_vs_hash = 0, dbg_fs_hash = 0;
+    bool dbg_dw_off = false, dbg_sampled = false;
     VkDevice device = VK_NULL_HANDLE;
     {
         GlobalState& state = State();
@@ -1191,7 +1194,16 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
         has_dyn_sc = rec.has_dynamic_scissor;
         has_dyn_vp_wc = rec.has_dynamic_viewport_with_count;
         has_dyn_sc_wc = rec.has_dynamic_scissor_with_count;
-        skip_vs_jitter = rec.depth_test_off || rec.skip_vs_jitter;
+        static const bool jitter_dw_only = [] {
+            struct stat st {};
+            return ::stat(DrsProfile::RuntimeFilePath("jitter_dw_only").c_str(), &st) == 0;
+        }();
+        dbg_vs_hash = rec.vs_hash;
+        dbg_fs_hash = rec.fs_hash;
+        dbg_dw_off = rec.depth_write_off;
+        dbg_sampled = rec.has_sampled_image_bindings;
+        skip_vs_jitter = rec.depth_test_off || rec.skip_vs_jitter ||
+                         (jitter_dw_only && rec.depth_write_off);
         is_transparent_scene =
             rec.blend0_on && rec.depth_write_off && !rec.is_ui && !rec.is_shadow;
         info_copy = std::make_unique<vku::safe_VkGraphicsPipelineCreateInfo>(*src);
@@ -1339,6 +1351,9 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
         if (scaled_viewport && !post_upscale && !skip_vs_jitter &&
             FramePipeline::Synthesized::ConfiguredProjectionVsJitter() &&
             DrsHeap::SupportsLayerJitterPush(device) && d.create_shader_module != nullptr) {
+            Log("bine-shader-mods: vs_jitter_pipe vs=%016llx fs=%016llx depth_att=%d dw_off=%d sampled=%d\n",
+                static_cast<unsigned long long>(dbg_vs_hash), static_cast<unsigned long long>(dbg_fs_hash),
+                HasDepthAttachment(info.pNext) ? 1 : 0, dbg_dw_off ? 1 : 0, dbg_sampled ? 1 : 0);
             constexpr VkShaderStageFlagBits kPreRastStages[] = {
                 VK_SHADER_STAGE_GEOMETRY_BIT,
                 VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
@@ -1910,7 +1925,11 @@ void NoteGraphicsPipelines(VkDevice device, uint32_t count,
             // Fullscreen/post-process passes with depth test enabled (e.g. ALWAYS or skybox mask)
             // sample an already-jittered scene target via VS-interpolated UVs; jittering their
             // VS shifts the image a second time (2x).
-            if (rec.depth_test_off ||
+            // Only geometry rendered against a depth attachment is jittered. D3D11 leaves the
+            // default depth state (test+write on) on fullscreen/post passes that bind no depth;
+            // jittering those shifts their fullscreen triangle, so they resample an already
+            // jittered scene between texels (live Metaphor: input sharpness 1622 -> 721).
+            if (!HasDepthAttachment(infos[i].pNext) || rec.depth_test_off ||
                 (rec.has_sampled_image_bindings && rec.depth_compare_known &&
                  rec.depth_compare == VK_COMPARE_OP_ALWAYS)) {
                 rec.skip_vs_jitter = true;
