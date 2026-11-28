@@ -427,6 +427,7 @@ void ApplyActiveViewportScissor(VkCommandBuffer cmd) {
     bool in_drs = false;
     bool is_3d_scene = false;
     bool jitter_suppressed = false;
+    bool want_jitter = false;
     uint64_t eff_frame = 0;
     uint32_t render_w = 0;
     uint32_t render_h = 0;
@@ -474,6 +475,10 @@ void ApplyActiveViewportScissor(VkCommandBuffer cmd) {
             return;
         }
         const GraphicsPipelineRecord& pipe = pipe_it->second;
+        want_jitter = in_drs && is_3d_scene && !jitter_suppressed && !pipe.depth_test_off &&
+                      FramePipeline::Synthesized::JitterInjection() &&
+                      render_w != 0 && display_w != 0;
+        cs->viewport_jitter_applied = want_jitter;
         const bool using_drs_clone =
             cs->active_hw_graphics != VK_NULL_HANDLE && cs->active_hw_graphics != pipe.original;
 
@@ -617,8 +622,7 @@ void ApplyActiveViewportScissor(VkCommandBuffer cmd) {
     if (in_drs) {
         float jitter[2] = {0.0f, 0.0f};
         float prev_jitter[2] = {0.0f, 0.0f};
-        if (is_3d_scene && !jitter_suppressed && FramePipeline::Synthesized::JitterInjection() &&
-            render_w != 0 && display_w != 0) {
+        if (want_jitter) {
             const uint32_t phases =
                 FramePipeline::Synthesized::JitterPhases(render_w, display_w);
             FramePipeline::Synthesized::JitterPixels(
@@ -1541,6 +1545,7 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
             cs.drs_scaled_images.clear();
             cs.has_samplable_drs_images = false;
             cs.vp_sc_dirty = true;
+            cs.viewport_jitter_applied = false;
             ++cs.descriptor_generation;
             cs.mask_cache_valid = false;
             ResetPassDiagCounters(cs);
@@ -1707,6 +1712,7 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
         }
         cs.had_pass_or_dispatch = true;
         cs.vp_sc_dirty = true;
+        cs.viewport_jitter_applied = false;
         ++cs.descriptor_generation;
         cs.mask_cache_valid = false;
         if (inputs.render_pass != VK_NULL_HANDLE) {

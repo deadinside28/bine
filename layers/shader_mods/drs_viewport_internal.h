@@ -316,6 +316,8 @@ struct CommandState {
     bool bound_pipe_skip_non_drs = false;
     bool bound_pipe_has_sampled_images = true;
     bool bound_pipe_is_ui = false;
+    bool bound_pipe_depth_test_off = false;
+    bool viewport_jitter_applied = false;
     uint64_t bound_pipe_fs_hash = 0;
     bool has_samplable_drs_images = false;
     bool jitter_suppressed = false;

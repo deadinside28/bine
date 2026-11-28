@@ -29,6 +29,10 @@ using namespace BineShaderMods::FramePipeline;
 using BineShaderMods::Frames::FrameImage;
 using BineShaderMods::Frames::FrameInterceptInput;
 
+namespace BineShaderMods::DrsProfile {
+bool JitterOff() { return false; }
+} // namespace BineShaderMods::DrsProfile
+
 namespace {
 
 int Fail(const char* what) {

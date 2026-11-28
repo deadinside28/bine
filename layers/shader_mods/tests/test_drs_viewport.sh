@@ -238,11 +238,19 @@ check_no_vuid "$work/jitter.err" "jitter stderr"
 python3 - "$work/jitter.out" "$work/jitter.jsonl" <<'PY'
 import json, re, sys
 out_text = open(sys.argv[1]).read()
-m1 = re.search(r'jitter frame1: vp_jitter=([-0-9.]+),([-0-9.]+)', out_text)
-m2 = re.search(r'jitter frame2: vp_jitter=([-0-9.]+),([-0-9.]+)', out_text)
+pat = r'jitter frame%d: vp_jitter=([-0-9.]+),([-0-9.]+) nodepth=([-0-9.]+),([-0-9.]+) alt_depth=([-0-9.]+),([-0-9.]+) alt_nodepth=([-0-9.]+),([-0-9.]+)'
+m1 = re.search(pat % 1, out_text)
+m2 = re.search(pat % 2, out_text)
 assert m1 and m2, out_text
 vp1 = (float(m1.group(1)), float(m1.group(2)))
 vp2 = (float(m2.group(1)), float(m2.group(2)))
+for m, vp in ((m1, vp1), (m2, vp2)):
+    nd1 = (float(m.group(3)), float(m.group(4)))
+    d2 = (float(m.group(5)), float(m.group(6)))
+    nd2 = (float(m.group(7)), float(m.group(8)))
+    assert abs(nd1[0]) < 1e-3 and abs(nd1[1]) < 1e-3, ('depth_test_off draw1 got jittered', nd1)
+    assert abs(d2[0] - vp[0]) < 1e-3 and abs(d2[1] - vp[1]) < 1e-3, ('alternating depth draw2 mismatch', d2, vp)
+    assert abs(nd2[0]) < 1e-3 and abs(nd2[1]) < 1e-3, ('alternating depth_test_off draw3 got jittered', nd2)
 assert -0.5 <= vp1[0] <= 0.5 and -0.5 <= vp1[1] <= 0.5, vp1
 assert -0.5 <= vp2[0] <= 0.5 and -0.5 <= vp2[1] <= 0.5, vp2
 assert (abs(vp1[0]) > 1e-3 or abs(vp1[1]) > 1e-3), vp1
@@ -261,7 +269,7 @@ c1_jitter = pre_ui[0].get('jitter_px', [0.0, 0.0])
 c2_jitter = pre_ui[1].get('jitter_px', [0.0, 0.0])
 assert abs(vp1[0] - c1_jitter[0]) < 5e-3 and abs(vp1[1] - c1_jitter[1]) < 5e-3, (vp1, c1_jitter)
 assert abs(vp2[0] - c2_jitter[0]) < 5e-3 and abs(vp2[1] - c2_jitter[1]) < 5e-3, (vp2, c2_jitter)
-print(f'drs_viewport: Halton(2,3) viewport jitter frame1={vp1} frame2={vp2} matches contract OK')
+print(f'drs_viewport: Halton(2,3) viewport jitter frame1={vp1} frame2={vp2} (depth_test_off=0, alternating OK) matches contract OK')
 PY
 
 # 3. Smoke test of scale_mode=swapchain_upscale + render_scale=0.5
