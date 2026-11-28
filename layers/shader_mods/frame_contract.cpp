@@ -676,6 +676,13 @@ BuiltContract Build(const FrameInterceptInput& input, const char* active_role,
             Synthesized::JitterPhases(extents.render_width, extents.display_width);
         Synthesized::JitterPixels(input.frame, jitter_phases, contract.jitter_px,
                                   contract.prev_jitter_px);
+        // The layer shifts geometry (viewport offset, or the projection / vertex jitter) by -j in the
+        // upscaler's convention: measured live in Metaphor (sharpness A/B with sign-flip debug modes:
+        // both axes flipped = sharp, as-is = blurrier than no jitter). Report the jitter as applied.
+        contract.jitter_px[0] = -contract.jitter_px[0];
+        contract.jitter_px[1] = -contract.jitter_px[1];
+        contract.prev_jitter_px[0] = -contract.prev_jitter_px[0];
+        contract.prev_jitter_px[1] = -contract.prev_jitter_px[1];
         contract.flags &= ~static_cast<uint32_t>(BINE_FRAME_FLAG_JITTER_IN_NDC);
     }
     contract.mv_scale[0] = meta.mv_scale_set ? meta.mv_scale[0] : 1.0f;
