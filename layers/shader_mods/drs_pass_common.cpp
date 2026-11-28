@@ -1332,7 +1332,7 @@ void MaybeSnapshotPassDepthEnd(VkCommandBuffer cmd, VkDevice pass_dev, uint64_t 
                                const Frames::FrameImage& pass_depth, uint32_t pass_depth_writes) {
     if (pass_dev == VK_NULL_HANDLE || pass_depth.image == VK_NULL_HANDLE ||
         pass_depth_writes < kMinDepthSnapshotDraws ||
-        !IsSupportedUpscalerDepthFormat(pass_depth.format)) {
+        !IsSupportedUpscalerDepthFormat(pass_depth.format) || DrsProfile::DepthSnapOff()) {
         return;
     }
     VkImageLayout old_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
@@ -1391,6 +1391,15 @@ void MaybeSnapshotPassDepthEnd(VkCommandBuffer cmd, VkDevice pass_dev, uint64_t 
             old_layout = lit->second;
         } else if (pass_depth.layout != VK_IMAGE_LAYOUT_UNDEFINED) {
             old_layout = pass_depth.layout;
+        }
+    }
+    {
+        static std::atomic<uint32_t> logged{0};
+        if (logged.fetch_add(1, std::memory_order_relaxed) % 2000 == 0) {
+            Log("bine-shader-mods: drs_viewport: depth_snap_end img=%llx fmt=%u %ux%u snap=%ux%u old_layout=%d pass_layout=%d writes=%u\n",
+                (unsigned long long)(uint64_t)(pass_depth.image) & 0xfffffull,
+                static_cast<unsigned>(pass_depth.format), pass_depth.width, pass_depth.height, snap_w,
+                snap_h, static_cast<int>(old_layout), static_cast<int>(pass_depth.layout), this_writes);
         }
     }
     CopySceneDepthSnapshot(cmd, pass_dev, pass_depth, old_layout, snap_w, snap_h, this_writes);

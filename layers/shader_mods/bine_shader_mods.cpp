@@ -958,7 +958,9 @@ VKAPI_ATTR void VKAPI_CALL CmdClearAttachments(VkCommandBuffer cmdbuf, uint32_t 
         DrsViewport::OnClearAttachments(cmdbuf, attachment_count, attachments, rect_count, rects,
                                         &clamped_rects);
     }
-    const VkClearRect* use_rects = clamped_rects.empty() ? rects : clamped_rects.data();
+    // Clear rects pass through unchanged: rewriting them shrank the post-split HUD pass clears and
+    // left HUD targets uncleared (garbage in Metaphor). DrsViewport only counts depth clears here.
+    const VkClearRect* use_rects = rects;
     Device(cmdbuf).cmd_clear_attachments(cmdbuf, attachment_count, attachments, rect_count,
                                          use_rects);
 }

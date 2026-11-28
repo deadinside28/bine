@@ -117,6 +117,8 @@ std::atomic<bool> g_jitter_off{false};
 std::atomic<int32_t> g_jitter_debug{-1};
 int32_t JitterDebug() { return g_jitter_debug.load(std::memory_order_relaxed); }
 bool JitterOff() { return g_jitter_off.load(std::memory_order_relaxed); }
+std::atomic<bool> g_depth_snap_off{false};
+bool DepthSnapOff() { return g_depth_snap_off.load(std::memory_order_relaxed); }
 bool UiSplitOff() { return g_ui_split_off.load(std::memory_order_relaxed); }
 std::atomic<int32_t> g_skip_pass{-1};
 int32_t SkipPass() { return g_skip_pass.load(std::memory_order_relaxed); }
@@ -217,6 +219,14 @@ void PollForceOff() {
                 }
                 if (g_jitter_debug.exchange(jd, std::memory_order_relaxed) != jd) {
                     Log("bine-shader-mods: drs_viewport: debug jitter_debug=%d\n", jd);
+                }
+            }
+            {
+                static const std::string dso_path = RuntimeFilePath("depth_snap_off");
+                struct stat dst {};
+                const bool dso = ::stat(dso_path.c_str(), &dst) == 0;
+                if (g_depth_snap_off.exchange(dso, std::memory_order_relaxed) != dso) {
+                    Log("bine-shader-mods: drs_viewport: debug depth_snap_off=%d\n", dso ? 1 : 0);
                 }
             }
             static const std::string jitter_off_path = RuntimeFilePath("jitter_off");
