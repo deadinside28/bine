@@ -63,6 +63,36 @@ bool SpirvHasMatrixType(const std::vector<uint32_t>& words) {
     return false;
 }
 
+// True when a shader declares no buffer/descriptor/push-constant inputs at all: such a vertex
+// shader cannot apply a camera, so its positions are already in clip/screen space (screen quads,
+// pre-transformed 2D) and it must not get projection jitter.
+bool SpirvReadsNoResources(const std::vector<uint32_t>& words) {
+    if (words.size() < 5 || words[0] != 0x07230203u) {
+        return false;
+    }
+    constexpr uint32_t kOpVariable = 59u;
+    constexpr uint32_t kOpUntypedVariableKHR = 4417u;
+    for (size_t at = 5; at < words.size();) {
+        const uint32_t len = words[at] >> 16;
+        const uint32_t op = words[at] & 0xffffu;
+        if (len == 0 || at + len > words.size()) {
+            return false;
+        }
+        if (op == kOpUntypedVariableKHR) {
+            return false;
+        }
+        if (op == kOpVariable && len >= 4) {
+            const uint32_t storage = words[at + 3];
+            // UniformConstant 0, Uniform 2, PushConstant 9, StorageBuffer 12
+            if (storage == 0u || storage == 2u || storage == 9u || storage == 12u) {
+                return false;
+            }
+        }
+        at += len;
+    }
+    return true;
+}
+
 bool ExtractStageSpirvLocked(const GlobalState& state, const VkPipelineShaderStageCreateInfo& stage,
                              std::vector<uint32_t>* out,
                              std::shared_ptr<const std::vector<uint32_t>>* shared_out) {
@@ -1202,7 +1232,24 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
         dbg_fs_hash = rec.fs_hash;
         dbg_dw_off = rec.depth_write_off;
         dbg_sampled = rec.has_sampled_image_bindings;
-        skip_vs_jitter = rec.depth_test_off || rec.skip_vs_jitter ||
+        // Debug: $HOME/.cache/bine/jitter_exclude lists VS hashes (hex, one per line) whose
+        // pipelines get no VS jitter (bisecting which pass resamples the jittered scene).
+        static const std::unordered_set<uint64_t> jitter_exclude = [] {
+            std::unordered_set<uint64_t> set;
+            if (const char* home = std::getenv("HOME"); home != nullptr) {
+                const std::string path = std::string(home) + "/.cache/bine/jitter_exclude";
+                if (FILE* f = std::fopen(path.c_str(), "r"); f != nullptr) {
+                    unsigned long long v = 0;
+                    while (std::fscanf(f, "%llx", &v) == 1) {
+                        set.insert(static_cast<uint64_t>(v));
+                    }
+                    std::fclose(f);
+                }
+            }
+            return set;
+        }();
+        const bool jitter_excluded = jitter_exclude.count(rec.vs_hash) != 0;
+        skip_vs_jitter = jitter_excluded || rec.depth_test_off || rec.skip_vs_jitter ||
                          (jitter_dw_only && rec.depth_write_off);
         is_transparent_scene =
             rec.blend0_on && rec.depth_write_off && !rec.is_ui && !rec.is_shadow;
@@ -1376,6 +1423,37 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
                 static std::atomic<uint32_t> vs_missing{0};
                 const bool found = pre_rast_idx != UINT32_MAX && pre_rast_idx < stage_has_code.size() &&
                                    stage_has_code[pre_rast_idx] && stage_code[pre_rast_idx] != nullptr;
+                if (found) {
+                    // Debug: dump each jittered VS (and its FS) once to $HOME/.cache/bine/jspv/<hash>.spv
+                    // when that directory exists.
+                    if (const char* home = std::getenv("HOME"); home != nullptr) {
+                        const std::string dir = std::string(home) + "/.cache/bine/jspv";
+                        char path[600];
+                        std::snprintf(path, sizeof(path), "%s/vs_%016llx.spv", dir.c_str(),
+                                      static_cast<unsigned long long>(dbg_vs_hash));
+                        struct stat dst {};
+                        if (::stat(dir.c_str(), &dst) == 0 && ::stat(path, &dst) != 0) {
+                            if (FILE* fo = std::fopen(path, "wb"); fo != nullptr) {
+                                const auto& code = *stage_code[pre_rast_idx];
+                                std::fwrite(code.data(), sizeof(uint32_t), code.size(), fo);
+                                std::fclose(fo);
+                            }
+                            for (uint32_t s2 = 0; s2 < info.stageCount; ++s2) {
+                                if (stages[s2].stage == VK_SHADER_STAGE_FRAGMENT_BIT &&
+                                    s2 < stage_code.size() && stage_code[s2] != nullptr) {
+                                    std::snprintf(path, sizeof(path), "%s/fs_%016llx_%016llx.spv", dir.c_str(),
+                                                  static_cast<unsigned long long>(dbg_vs_hash),
+                                                  static_cast<unsigned long long>(dbg_fs_hash));
+                                    if (FILE* fo = std::fopen(path, "wb"); fo != nullptr) {
+                                        const auto& code = *stage_code[s2];
+                                        std::fwrite(code.data(), sizeof(uint32_t), code.size(), fo);
+                                        std::fclose(fo);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 const uint32_t f = found ? vs_found.fetch_add(1) + 1 : vs_found.load();
                 const uint32_t m = found ? vs_missing.load() : vs_missing.fetch_add(1) + 1;
                 if (((f + m) & 63u) == 0u) {
@@ -1925,6 +2003,20 @@ void NoteGraphicsPipelines(VkDevice device, uint32_t count,
             // Fullscreen/post-process passes with depth test enabled (e.g. ALWAYS or skybox mask)
             // sample an already-jittered scene target via VS-interpolated UVs; jittering their
             // VS shifts the image a second time (2x).
+            bool vs_reads_nothing = false;
+            for (uint32_t s = 0; s < infos[i].stageCount; ++s) {
+                if (infos[i].pStages != nullptr &&
+                    infos[i].pStages[s].stage == VK_SHADER_STAGE_VERTEX_BIT &&
+                    s < rec.stage_code.size() && rec.stage_code[s] != nullptr) {
+                    vs_reads_nothing = SpirvReadsNoResources(*rec.stage_code[s]);
+                    break;
+                }
+            }
+            if (vs_reads_nothing) {
+                // Live Metaphor: a pass-through VS (position straight from the vertex buffer, w=1,
+                // depth write on) resampled the jittered scene and blurred every frame.
+                rec.skip_vs_jitter = true;
+            }
             // Only geometry rendered against a depth attachment is jittered. D3D11 leaves the
             // default depth state (test+write on) on fullscreen/post passes that bind no depth;
             // jittering those shifts their fullscreen triangle, so they resample an already
