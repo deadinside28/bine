@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // bbport: pixel and structural image comparison for the headless validation gate. No external
 // image library: PPM (P6) and PAM (P7) are the formats, and the metrics are plain C++20.
 //

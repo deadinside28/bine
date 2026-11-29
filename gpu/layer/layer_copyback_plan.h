@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 
 // bbport BB_LAYER_MEMORY: the pure parts of copy-back and promotion, split out so a test can
 // check them without a GPU (tests/test_layer_copyback_plan.cpp). [from, from + size) is the GPU's

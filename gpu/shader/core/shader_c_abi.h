@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // Monorepo C++ unwrap/convert helpers over `BineShaderCoreApi` (`bine/shader_frontend_abi.h`).
 // Strictly owned by `bine_shader_core`: NOT included by `gpu/platforms/ps4/`.
 #pragma once

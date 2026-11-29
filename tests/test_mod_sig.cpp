@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // The mods SDK's byte signatures (shim/bbport_mod_sig.cpp): wildcards, offsets, ambiguity.
 #include "shim/bbport_mod_sig.h"
 

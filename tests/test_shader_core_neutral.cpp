@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // Platform-neutral test for the v2 translator core (`v2/cfg/` + `v2/ir/`): constructs a synthetic
 // 32-lane non-GCN RegisterModel and neutral Cfg::FlowInst program (if/else + natural loop +
 // EXEC masking) without including or calling anything from `v2/decode/`.
