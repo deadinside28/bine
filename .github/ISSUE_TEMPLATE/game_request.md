@@ -9,8 +9,8 @@ assignees: ''
 > **Official builds only.** Check the first log line:
 > `bine <version> (<commit>) official build` or `... unofficial build (fork/self-built)`.
 > A request tested only on an unofficial build is not a supported report; reproduce it on an
-> official build first. Read [docs/KNOWN_ISSUES.md](../../docs/KNOWN_ISSUES.md) and the games
-> list in [games/](../../games) before opening this.
+> official build first. Check [bine-ps4](https://github.com/deadinside28/bine-ps4) and
+> [STATUS_AND_CAPABILITIES.md](../../docs/STATUS_AND_CAPABILITIES.md) before opening this.
 
 ## Game
 

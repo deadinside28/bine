@@ -15,6 +15,17 @@ separators and the entry count. Attribution notices for the upstream projects ar
 |---|---|---|---|
 | deadinside28 | deadinside28 | Project author and maintainer: PS4/Orbis compatibility runtime (src/), shader translator v2 (gpu/shader/v2/), libGnm (gpu/gnm_lib/), command processor (gpu/cp/), renderer (gpu/render/), upscalers (gpu/upscale/), tools and build | bine and bbport (GitHub deadinside28) |
 
+## AI coding assistants
+
+Significant parts of engineering, optimization, refactoring, testing, and documentation were performed with AI coding models working under human architecture and review (see `AI_WORKFLOW.md` in `bine` for commit statistics and methodology):
+
+| Assistant | Commits / Co-authored scope |
+|---|---|
+| DeepSeek (`noreply@deepseek.com`) | Implementation, optimization passes, and test suites |
+| Gemini 4 (`noreply@google.com`) | Orchestration, implementation, GPU/CPU tuning, SDK examples, and verification |
+| Claude Opus 5.5 / Sonnet 5.5 (`noreply@anthropic.com`) | Architecture design, deep audits, code review, and shader translator v2 |
+| OpenAI Codex (`noreply@openai.com`) | Implementation and tooling |
+
 ## Pull requests and community forks
 
 | Handle | Name | Scope | Origin |
@@ -47,7 +58,8 @@ separators and the entry count. Attribution notices for the upstream projects ar
 | maiconjsv | maiconjsv | test_online takes the module path (PR #339) | bbport/bine pull request or community fork |
 | iannitram | iannitram | FSR 3.1 never in protected memory (PR #293) | bbport/bine pull request or community fork |
 | adds39939 | adds39939 | DLSS Frame Generation and NVIDIA Reflex (PR #260) | bbport/bine pull request or community fork |
-| ArenaMMORPG | ArenaMMORPG | Mouse auto-rotation NOPs (PR #352/#353) | bbport/bine pull request or community fork |
+| ArenaMMORPG | ArenaMMORPG | Mouse auto-rotation NOPs |
+| lapothecary | lapothecary | Sticky GpuDirty, layer cache leaks, HLE copy shader fixes (PR #353) | bbport/bine pull request or community fork |
 | guutol | Luís Gustavo P. Bomfim | Trophies runtime and trophies.jsonl | bbport/bine pull request or community fork |
 | redditor69 | redditor69 (Discord) | GT-VBAO archive (bbport-vbao; Discord, no GitHub account known) | bbport/bine pull request or community fork |
 | SrShadowy | SrShadowy | Fork engine and BBSC fixes: play-time carry, hit collector cap, CharaId guard, light grid, video skip, touchpad, mouse X invert, shader catalog, BBSC relay and Linux fixes; probe --help/argc checks; buffer cache guards | bbport/bine pull request or community fork |
