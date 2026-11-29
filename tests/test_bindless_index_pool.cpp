@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // bine: the set-1 slot rules (gpu/render/bindless_index_pool.h). A slot is reused only after the
 // GPU passed the tick at which its key was released: a command buffer recorded earlier may still
 // name it, and the descriptor is cleared before the index is handed out again.

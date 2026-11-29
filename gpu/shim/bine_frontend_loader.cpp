@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: Copyright 2026 bine contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 #include "shim/bine_frontend_loader.h"
 
 #ifdef _WIN32

@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // bine BB_CHUNK_COHERENCE: the 64 KiB chunk epochs (gpu/memory/chunk_epoch.h): a bump moves the
 // digest of exactly the ranges that touch its chunks, at chunk boundaries and for ranges
 // straddling two or three chunks. No GPU, no runtime: the two runtime calls are stubbed.

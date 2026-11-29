@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // The `.btrace` telemetry container, the image compare and the headless replay path: a
 // roundtrip of every section, refusals on truncated/corrupted/oversized files, the pixel metrics
 // on shifts/noise/inversion, PPM/PAM I/O, and the bine-replay CLI on a synthetic trace.

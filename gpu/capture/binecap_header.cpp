@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // The `.binecap` header: its fields, the magic/version checks and the payload checksum. Split
 // from the record codec so each translation unit stays small and the header can be inspected
 // before a payload allocation.

@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // bbport: byte signatures for the mods' Lua SDK (docs/MODDING.md). A signature is hex bytes
 // separated by spaces, `??` for a wildcard byte, and an optional `+0x...` offset added to the
 // match. The image is the loaded game executable; scanning happens once at start-up.

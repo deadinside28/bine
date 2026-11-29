@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // bbport translator v2: lift canonical divergent mask patterns (if, if/else, early demote, loops)
 // into structured per-lane control flow over neutral FlowInst summaries.
 #pragma once

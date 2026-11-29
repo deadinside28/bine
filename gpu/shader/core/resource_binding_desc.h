@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // Platform-neutral resource binding descriptors for the shader translator core.
 // Zero platform/ISA dependencies (no GCN, PS4, or guest descriptor layouts).
 #pragma once
