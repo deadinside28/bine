@@ -70,10 +70,14 @@ struct DeviceHeapState {
     VkDevice device = VK_NULL_HANDLE;
     VkBuffer table_buffer = VK_NULL_HANDLE;
     VkDeviceMemory table_memory = VK_NULL_HANDLE;
-    // Single buffer holding [0] = PRE table and [1] = POST table (PRE minus upscaled_sources).
+    // Single buffer holding [0] = PRE table, [1] = POST table, and 16-byte trailing extra slot
+    // (offset sizeof(TableBuffer)*2) for the dynamic float mip_lod_bias.
     TableBuffer* mapped = nullptr;
     uint64_t table_address = 0;
     uint64_t post_table_address = 0;
+    uint64_t mip_bias_address = 0;
+    float max_sampler_lod_bias = 16.0f;
+    float last_mip_lod_bias = 0.0f;
     VkBuffer transparent_mask_buffer = VK_NULL_HANDLE;
     VkDeviceMemory transparent_mask_memory = VK_NULL_HANDLE;
     uint64_t transparent_mask_address = 0;
@@ -490,6 +494,53 @@ uint64_t TableAddress(VkDevice device, bool post_upscale) {
     return post_upscale ? it->second->post_table_address : it->second->table_address;
 }
 
+uint64_t MipBiasAddress(VkDevice device) {
+    if (device == VK_NULL_HANDLE) {
+        return 0;
+    }
+    GlobalHeapState& gs = State();
+    std::shared_lock guard{gs.mutex};
+    const auto it = gs.devices.find(device);
+    if (it == gs.devices.end()) {
+        return 0;
+    }
+    return it->second->mip_bias_address;
+}
+
+void SetMipLodBias(VkDevice device, float bias) {
+    if (device == VK_NULL_HANDLE) {
+        return;
+    }
+    DeviceHeapState* dev = nullptr;
+    {
+        GlobalHeapState& gs = State();
+        std::shared_lock guard{gs.mutex};
+        const auto it = gs.devices.find(device);
+        if (it == gs.devices.end()) {
+            return;
+        }
+        dev = it->second.get();
+    }
+    std::scoped_lock dev_guard{dev->mutex};
+    if (dev->mapped == nullptr) {
+        return;
+    }
+    float clamped = std::isfinite(bias) ? bias : 0.0f;
+    const float limit = dev->max_sampler_lod_bias;
+    if (clamped < -limit) {
+        clamped = -limit;
+    } else if (clamped > limit) {
+        clamped = limit;
+    }
+    if (clamped == dev->last_mip_lod_bias) {
+        return;
+    }
+    dev->last_mip_lod_bias = clamped;
+    auto* slot = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(dev->mapped) +
+                                          sizeof(TableBuffer) * 2);
+    std::memcpy(slot, &clamped, sizeof(clamped));
+}
+
 uint32_t DescriptorWords(VkDevice device, VkDescriptorType type) {
     if (device == VK_NULL_HANDLE) {
         return 0;
@@ -576,12 +627,17 @@ void NoteDevice(VkDevice device, VkPhysicalDevice physical, VkInstance instance,
         if (heap_props.maxPushDataSize > 0 && heap_props.maxPushDataSize <= UINT32_MAX) {
             state->max_push_data_size = static_cast<uint32_t>(heap_props.maxPushDataSize);
         }
+        if (props2.properties.limits.maxSamplerLodBias >= 0.0f &&
+            std::isfinite(props2.properties.limits.maxSamplerLodBias)) {
+            state->max_sampler_lod_bias = props2.properties.limits.maxSamplerLodBias;
+        }
     }
 #endif
 
+    constexpr VkDeviceSize kTableBufBytes = sizeof(TableBuffer) * 2 + 16;
     VkBufferCreateInfo bci{};
     bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bci.size = sizeof(TableBuffer) * 2;
+    bci.size = kTableBufBytes;
     bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     if (create_buffer(device, &bci, nullptr, &state->table_buffer) != VK_SUCCESS) {
@@ -623,7 +679,7 @@ void NoteDevice(VkDevice device, VkPhysicalDevice physical, VkInstance instance,
     }
 
     void* mapped = nullptr;
-    if (map_memory(device, state->table_memory, 0, sizeof(TableBuffer) * 2, 0, &mapped) !=
+    if (map_memory(device, state->table_memory, 0, kTableBufBytes, 0, &mapped) !=
             VK_SUCCESS ||
         mapped == nullptr) {
         Log("bine-shader-mods: drs-heap: vkMapMemory failed\n");
@@ -636,7 +692,7 @@ void NoteDevice(VkDevice device, VkPhysicalDevice physical, VkInstance instance,
         return;
     }
     state->mapped = static_cast<TableBuffer*>(mapped);
-    std::memset(state->mapped, 0, sizeof(TableBuffer) * 2);
+    std::memset(state->mapped, 0, kTableBufBytes);
 
     VkBufferDeviceAddressInfo bdai{};
     bdai.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
@@ -644,6 +700,8 @@ void NoteDevice(VkDevice device, VkPhysicalDevice physical, VkInstance instance,
     state->table_address = get_buffer_device_address(device, &bdai);
     state->post_table_address =
         state->table_address != 0 ? state->table_address + sizeof(TableBuffer) : 0;
+    state->mip_bias_address =
+        state->table_address != 0 ? state->table_address + sizeof(TableBuffer) * 2 : 0;
 
     if (HeapLogEnabled()) {
         Log("bine-shader-mods: drs-heap: device=%p enabled (sampled_words=%u storage_words=%u "

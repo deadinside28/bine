@@ -110,11 +110,13 @@ enum : uint32_t {
     OpFDiv = 136,
     OpVectorTimesScalar = 142,
     OpMatrixTimesVector = 145,
+    OpLogicalOr = 166,
     OpLogicalAnd = 167,
     OpSelect = 169,
     OpIEqual = 170,
     OpUGreaterThan = 172,
     OpULessThan = 176,
+    OpFOrdLessThan = 184,
     OpFOrdGreaterThan = 186,
     OpShiftRightLogical = 194,
     OpShiftLeftLogical = 196,
@@ -383,6 +385,52 @@ bool IsQuerySizeOpcode(uint32_t opcode) {
 }
 
 bool IsFetchOpcode(uint32_t opcode) { return opcode == OpImageFetch; }
+
+bool IsSampleImplicitOpcode(uint32_t opcode) {
+    return opcode == OpImageSampleImplicitLod || opcode == OpImageSampleProjImplicitLod;
+}
+
+void EmitBiasedSampleInstruction(std::vector<uint32_t>& out, const uint32_t* w, uint32_t length,
+                                 uint32_t coord_id, uint32_t float32_type, uint32_t bias_id,
+                                 uint32_t* next_id) {
+    constexpr uint32_t kImageOperandBiasMask = 0x0001u;
+    const uint32_t opcode = w[0] & 0xffffu;
+    if (length == 5) {
+        out.push_back((7u << 16) | opcode);
+        out.push_back(w[1]);
+        out.push_back(w[2]);
+        out.push_back(w[3]);
+        out.push_back(coord_id);
+        out.push_back(kImageOperandBiasMask);
+        out.push_back(bias_id);
+        return;
+    }
+    const uint32_t operands_mask = w[5];
+    if ((operands_mask & kImageOperandBiasMask) != 0 && length >= 7) {
+        const uint32_t combined_id = (*next_id)++;
+        out.push_back((5u << 16) | OpFAdd);
+        out.push_back(float32_type);
+        out.push_back(combined_id);
+        out.push_back(w[6]);
+        out.push_back(bias_id);
+
+        const size_t pos = out.size();
+        out.insert(out.end(), w, w + length);
+        out[pos + 4] = coord_id;
+        out[pos + 6] = combined_id;
+        return;
+    }
+    out.push_back(((length + 1u) << 16) | opcode);
+    out.push_back(w[1]);
+    out.push_back(w[2]);
+    out.push_back(w[3]);
+    out.push_back(coord_id);
+    out.push_back(operands_mask | kImageOperandBiasMask);
+    out.push_back(bias_id);
+    for (uint32_t i = 6; i < length; ++i) {
+        out.push_back(w[i]);
+    }
+}
 
 } // namespace
 
@@ -1288,7 +1336,7 @@ HeapRewriteResult RewriteHeapTable(const uint32_t* code, size_t size_bytes, uint
                                    uint32_t synth_binding_base,
                                    const std::vector<uint64_t>* eligible_bindings,
                                    bool frag_coord_is_render_space, bool scalarize_subgroup,
-                                   bool use_hash64) {
+                                   bool use_hash64, uint64_t mip_bias_bda) {
     HeapRewriteResult result;
     if (code == nullptr || size_bytes < 20 || (size_bytes % 4) != 0) {
         return result;
@@ -1335,6 +1383,7 @@ HeapRewriteResult RewriteHeapTable(const uint32_t* code, size_t size_bytes, uint
     uint32_t vec4_float16_type = 0;
 
     bool has_frag_or_comp = false;
+    bool has_frag = false;
     bool has_other_stage = false;
     bool has_cap_int64 = false;
     bool has_cap_psb = false;
@@ -1503,6 +1552,9 @@ HeapRewriteResult RewriteHeapTable(const uint32_t* code, size_t size_bytes, uint
             if (length >= 3) {
                 if (w[1] == ExecutionModelFragment || w[1] == ExecutionModelGLCompute) {
                     has_frag_or_comp = true;
+                    if (w[1] == ExecutionModelFragment) {
+                        has_frag = true;
+                    }
                 } else {
                     has_other_stage = true;
                 }
@@ -1720,6 +1772,31 @@ HeapRewriteResult RewriteHeapTable(const uint32_t* code, size_t size_bytes, uint
         return img.dim == 1 && depth_ok && !img.arrayed && !img.ms;
     };
 
+    const auto is_biasable_image_operand = [&](uint32_t operand_id) -> bool {
+        const auto val_it = value_types.find(operand_id);
+        if (val_it == value_types.end()) {
+            return false;
+        }
+        uint32_t type_id = val_it->second;
+        const auto type_it = types.find(type_id);
+        if (type_it == types.end()) {
+            return false;
+        }
+        if (type_it->second.kind == TypeDesc::kSampledImage) {
+            type_id = type_it->second.elem;
+        }
+        const auto img_it = types.find(type_id);
+        if (img_it == types.end() || img_it->second.kind != TypeDesc::kImage) {
+            return false;
+        }
+        const TypeDesc& img = img_it->second;
+        if (img.depth == 1 || img.ms || img.dim == 5 || img.dim == 6 || img.dim == 7) {
+            return false;
+        }
+        const auto elem_it = types.find(img.elem);
+        return elem_it != types.end() && elem_it->second.kind == TypeDesc::kFloat;
+    };
+
     const auto is_int32_vec2_type = [&](uint32_t type_id, bool* out_signed) -> bool {
         const auto vec_it = types.find(type_id);
         if (vec_it == types.end() || vec_it->second.kind != TypeDesc::kVector ||
@@ -1853,6 +1930,7 @@ HeapRewriteResult RewriteHeapTable(const uint32_t* code, size_t size_bytes, uint
     std::unordered_map<uint64_t, uint32_t> key_to_binding_idx;
     std::unordered_map<uint32_t, std::vector<uint32_t>> func_bindings;
     std::unordered_map<uint32_t, std::unordered_set<uint32_t>> func_bindings_seen;
+    std::unordered_set<uint32_t> funcs_with_biasable_sample;
 
     const auto record_binding_use = [&](uint32_t func_id, uint64_t key) {
         auto [it, inserted] = key_to_binding_idx.try_emplace(key, static_cast<uint32_t>(patched_keys.size()));
@@ -1877,6 +1955,10 @@ HeapRewriteResult RewriteHeapTable(const uint32_t* code, size_t size_bytes, uint
         } else if (opcode == OpFunctionEnd) {
             cur_func_id = 0;
         } else if (cur_func_id != 0 && func_insert_at.count(cur_func_id) != 0) {
+            if (mip_bias_bda != 0 && has_frag && IsSampleImplicitOpcode(opcode) && length >= 5 &&
+                is_biasable_image_operand(w[3])) {
+                funcs_with_biasable_sample.insert(cur_func_id);
+            }
             uint64_t bkey = 0;
             if (IsSampleUvOpcode(opcode) && length >= 5 && is_eligible_2d_image_operand(w[3]) &&
                 sample_needs_scale(w, &bkey)) {
@@ -1990,6 +2072,18 @@ HeapRewriteResult RewriteHeapTable(const uint32_t* code, size_t size_bytes, uint
     const uint32_t const_u64_table_bda = next_id++;
     const uint32_t const_f32_1 = next_id++;
     const uint32_t const_vec2_one = next_id++;
+    const bool apply_mip_bias =
+        (mip_bias_bda != 0 && has_frag && !has_other_stage && !funcs_with_biasable_sample.empty());
+    uint32_t const_u64_mip_bias_bda = 0;
+    uint32_t const_f32_0 = 0;
+    uint32_t const_f32_thresh = 0;
+    uint32_t ptr_psb_f32 = 0;
+    if (apply_mip_bias) {
+        const_u64_mip_bias_bda = next_id++;
+        const_f32_0 = next_id++;
+        const_f32_thresh = next_id++;
+        ptr_psb_f32 = next_id++;
+    }
     uint32_t half_vec2_id = 0;
     uint32_t const_f32_half = 0;
     if (need_query_scale) {
@@ -2265,6 +2359,29 @@ HeapRewriteResult RewriteHeapTable(const uint32_t* code, size_t size_bytes, uint
         result.words.push_back(const_f32_half);
     }
 
+    if (apply_mip_bias) {
+        result.words.push_back((5u << 16) | OpConstant);
+        result.words.push_back(uint64_type);
+        result.words.push_back(const_u64_mip_bias_bda);
+        result.words.push_back(static_cast<uint32_t>(mip_bias_bda & 0xffffffffu));
+        result.words.push_back(static_cast<uint32_t>(mip_bias_bda >> 32));
+
+        result.words.push_back((4u << 16) | OpConstant);
+        result.words.push_back(float32_type);
+        result.words.push_back(const_f32_0);
+        result.words.push_back(FloatBits(0.0f));
+
+        result.words.push_back((4u << 16) | OpConstant);
+        result.words.push_back(float32_type);
+        result.words.push_back(const_f32_thresh);
+        result.words.push_back(FloatBits(0.9999f));
+
+        result.words.push_back((4u << 16) | OpTypePointer);
+        result.words.push_back(ptr_psb_f32);
+        result.words.push_back(StorageClassPhysicalStorageBuffer);
+        result.words.push_back(float32_type);
+    }
+
     // Synthetic UBO types & variables
     result.words.push_back((4u << 16) | OpTypeArray);
     result.words.push_back(arr_uvec4_type);
@@ -2322,10 +2439,29 @@ HeapRewriteResult RewriteHeapTable(const uint32_t* code, size_t size_bytes, uint
     cur_func_id = 0;
     uint32_t cur_orig_entry_label = 0;
     uint32_t cur_exit_label = 0;
+    uint32_t func_mip_bias_id = 0;
     std::unordered_map<uint32_t, uint32_t> binding_scale_vec2_id;
+    std::unordered_map<uint32_t, uint32_t> binding_mip_bias_id;
 
     const auto emit_func_lookups = [&](uint32_t func_id) {
         binding_scale_vec2_id.clear();
+        binding_mip_bias_id.clear();
+        func_mip_bias_id = 0;
+        if (apply_mip_bias && funcs_with_biasable_sample.count(func_id) != 0) {
+            const uint32_t bias_ptr_id = next_id++;
+            result.words.push_back((4u << 16) | OpConvertUToPtr);
+            result.words.push_back(ptr_psb_f32);
+            result.words.push_back(bias_ptr_id);
+            result.words.push_back(const_u64_mip_bias_bda);
+
+            func_mip_bias_id = next_id++;
+            result.words.push_back((6u << 16) | OpLoad);
+            result.words.push_back(float32_type);
+            result.words.push_back(func_mip_bias_id);
+            result.words.push_back(bias_ptr_id);
+            result.words.push_back(MemoryAccessAligned);
+            result.words.push_back(4u);
+        }
         const auto fit = func_bindings.find(func_id);
         if (fit == func_bindings.end() || fit->second.empty()) {
             return;
@@ -2653,6 +2789,51 @@ HeapRewriteResult RewriteHeapTable(const uint32_t* code, size_t size_bytes, uint
             result.words.push_back(match_blk);
 
             binding_scale_vec2_id[bidx] = scale_res;
+            if (func_mip_bias_id != 0) {
+                const uint32_t sx_ext = next_id++;
+                result.words.push_back((5u << 16) | OpCompositeExtract);
+                result.words.push_back(float32_type);
+                result.words.push_back(sx_ext);
+                result.words.push_back(scale_res);
+                result.words.push_back(0u);
+
+                const uint32_t sy_ext = next_id++;
+                result.words.push_back((5u << 16) | OpCompositeExtract);
+                result.words.push_back(float32_type);
+                result.words.push_back(sy_ext);
+                result.words.push_back(scale_res);
+                result.words.push_back(1u);
+
+                const uint32_t sx_lt = next_id++;
+                result.words.push_back((5u << 16) | OpFOrdLessThan);
+                result.words.push_back(bool_type);
+                result.words.push_back(sx_lt);
+                result.words.push_back(sx_ext);
+                result.words.push_back(const_f32_thresh);
+
+                const uint32_t sy_lt = next_id++;
+                result.words.push_back((5u << 16) | OpFOrdLessThan);
+                result.words.push_back(bool_type);
+                result.words.push_back(sy_lt);
+                result.words.push_back(sy_ext);
+                result.words.push_back(const_f32_thresh);
+
+                const uint32_t is_drs = next_id++;
+                result.words.push_back((5u << 16) | OpLogicalOr);
+                result.words.push_back(bool_type);
+                result.words.push_back(is_drs);
+                result.words.push_back(sx_lt);
+                result.words.push_back(sy_lt);
+
+                const uint32_t b_bias = next_id++;
+                result.words.push_back((6u << 16) | OpSelect);
+                result.words.push_back(float32_type);
+                result.words.push_back(b_bias);
+                result.words.push_back(is_drs);
+                result.words.push_back(const_f32_0);
+                result.words.push_back(func_mip_bias_id);
+                binding_mip_bias_id[bidx] = b_bias;
+            }
             cur_blk = loop_merge;
         }
         cur_exit_label = cur_blk;
@@ -2765,12 +2946,16 @@ HeapRewriteResult RewriteHeapTable(const uint32_t* code, size_t size_bytes, uint
             cur_func_id = w[2];
             cur_orig_entry_label = 0;
             cur_exit_label = 0;
+            func_mip_bias_id = 0;
             binding_scale_vec2_id.clear();
+            binding_mip_bias_id.clear();
         } else if (opcode == OpFunctionEnd) {
             cur_func_id = 0;
             cur_orig_entry_label = 0;
             cur_exit_label = 0;
+            func_mip_bias_id = 0;
             binding_scale_vec2_id.clear();
+            binding_mip_bias_id.clear();
         }
 
         if (cur_func_id != 0) {
@@ -2823,15 +3008,33 @@ HeapRewriteResult RewriteHeapTable(const uint32_t* code, size_t size_bytes, uint
                         scaled_coord_id = converted_id;
                     }
 
-                    const size_t sample_pos = result.words.size();
-                    result.words.insert(result.words.end(), w, w + length);
-                    result.words[sample_pos + 4] = scaled_coord_id;
+                    if (func_mip_bias_id != 0 && IsSampleImplicitOpcode(opcode) &&
+                        is_biasable_image_operand(w[3])) {
+                        const auto mit = binding_mip_bias_id.find(bit->second);
+                        const uint32_t bias_id = mit != binding_mip_bias_id.end()
+                                                     ? mit->second
+                                                     : func_mip_bias_id;
+                        EmitBiasedSampleInstruction(result.words, w, length, scaled_coord_id,
+                                                    float32_type, bias_id, &next_id);
+                    } else {
+                        const size_t sample_pos = result.words.size();
+                        result.words.insert(result.words.end(), w, w + length);
+                        result.words[sample_pos + 4] = scaled_coord_id;
+                    }
                     ++result.patched_samples;
                     result.modified = true;
                     at += length;
                     continue;
                 }
             }
+        } else if (func_mip_bias_id != 0 && IsSampleImplicitOpcode(opcode) && length >= 5 &&
+                   is_biasable_image_operand(w[3])) {
+            EmitBiasedSampleInstruction(result.words, w, length, w[4], float32_type,
+                                        func_mip_bias_id, &next_id);
+            ++result.patched_samples;
+            result.modified = true;
+            at += length;
+            continue;
         } else if (IsQuerySizeOpcode(opcode) && length >= 4 &&
                    is_eligible_2d_image_operand(w[3]) &&
                    binding_is_eligible(descriptor_variable(w[3]), &bkey)) {
@@ -5164,6 +5367,374 @@ FragObjectMvRewriteResult RewriteFragObjectMv(const uint32_t* code, size_t size_
         } else if (cur_func_is_frag && opcode == OpReturn) {
             emit_obj_mv_store();
         }
+        result.words.insert(result.words.end(), w, w + length);
+        at += length;
+    }
+
+    if (!result.modified) {
+        result.words.clear();
+        return result;
+    }
+    result.words[3] = next_id;
+    return result;
+}
+
+FragMipBiasRewriteResult RewriteFragMipBias(const uint32_t* code, size_t size_bytes,
+                                            uint64_t mip_bias_bda) {
+    FragMipBiasRewriteResult result;
+    if (code == nullptr || size_bytes < 20 || (size_bytes % 4) != 0 || mip_bias_bda == 0) {
+        return result;
+    }
+    if (code[0] != kSpirvMagic || code[3] == 0) {
+        return result;
+    }
+
+    const size_t word_count = size_bytes / 4;
+    std::unordered_map<uint32_t, TypeDesc> types;
+    std::unordered_map<uint32_t, uint32_t> value_types;
+    std::unordered_map<uint32_t, size_t> func_insert_at;
+    std::unordered_set<uint32_t> funcs_with_biasable;
+
+    bool has_frag = false;
+    bool has_other_stage = false;
+    bool has_cap_int64 = false;
+    bool has_cap_psb = false;
+    bool has_ext_psb = false;
+    uint32_t uint64_type = 0;
+    uint32_t float32_type = 0;
+
+    size_t last_cap_end = 5;
+    size_t last_ext_end = 5;
+    size_t last_anno_end = 0;
+    size_t first_type_at = 0;
+    size_t first_function_at = 0;
+    size_t pending_line_at = 0;
+
+    uint32_t cur_func_id = 0;
+    bool in_func_entry_block = false;
+    size_t cur_func_last_var_end = 0;
+
+    for (size_t at = 5; at < word_count;) {
+        const uint32_t head = code[at];
+        const uint32_t length = head >> 16;
+        const uint32_t opcode = head & 0xffffu;
+        if (length == 0 || at + length > word_count) {
+            return result;
+        }
+        const uint32_t* w = &code[at];
+
+        if (first_function_at == 0) {
+            if (opcode == OpLine) {
+                if (pending_line_at == 0) {
+                    pending_line_at = at;
+                }
+            } else if (opcode == OpFunction) {
+                first_function_at = pending_line_at != 0 ? pending_line_at : at;
+            } else {
+                pending_line_at = 0;
+            }
+        }
+        switch (opcode) {
+        case OpCapability:
+            last_cap_end = at + length;
+            if (length >= 2) {
+                if (w[1] == CapabilityInt64) {
+                    has_cap_int64 = true;
+                } else if (w[1] == CapabilityPhysicalStorageBufferAddresses) {
+                    has_cap_psb = true;
+                }
+            }
+            break;
+        case OpExtension:
+            last_ext_end = at + length;
+            if (ExtensionEquals(w, length, "SPV_KHR_physical_storage_buffer")) {
+                has_ext_psb = true;
+            }
+            break;
+        case OpEntryPoint:
+            if (length >= 3) {
+                if (w[1] == ExecutionModelFragment) {
+                    has_frag = true;
+                } else {
+                    has_other_stage = true;
+                }
+            }
+            break;
+        case OpDecorate:
+        case OpMemberDecorate:
+        case OpDecorationGroup:
+        case OpGroupDecorate:
+        case OpGroupMemberDecorate:
+        case OpDecorateId:
+        case OpDecorateString:
+        case OpMemberDecorateString:
+            last_anno_end = at + length;
+            break;
+        case OpTypeInt:
+            if (first_type_at == 0) {
+                first_type_at = at;
+            }
+            if (length >= 4) {
+                types[w[1]].kind = TypeDesc::kInt;
+                types[w[1]].width = w[2];
+                types[w[1]].is_signed = w[3] != 0;
+                if (w[2] == 64 && w[3] == 0 && uint64_type == 0) {
+                    uint64_type = w[1];
+                }
+            }
+            break;
+        case OpTypeFloat:
+            if (first_type_at == 0) {
+                first_type_at = at;
+            }
+            if (length >= 3) {
+                types[w[1]].kind = TypeDesc::kFloat;
+                types[w[1]].width = w[2];
+                if (w[2] == 32 && float32_type == 0) {
+                    float32_type = w[1];
+                }
+            }
+            break;
+        case OpTypeImage:
+            if (first_type_at == 0) {
+                first_type_at = at;
+            }
+            if (length >= 9) {
+                TypeDesc& t = types[w[1]];
+                t.kind = TypeDesc::kImage;
+                t.elem = w[2];
+                t.dim = w[3];
+                t.depth = w[4];
+                t.arrayed = w[5] != 0;
+                t.ms = w[6] != 0;
+                t.sampled = w[7];
+            }
+            break;
+        case OpTypeSampledImage:
+            if (first_type_at == 0) {
+                first_type_at = at;
+            }
+            if (length >= 3) {
+                TypeDesc& t = types[w[1]];
+                t.kind = TypeDesc::kSampledImage;
+                t.elem = w[2];
+            }
+            break;
+        case OpFunction:
+            if (length >= 3) {
+                cur_func_id = w[2];
+                in_func_entry_block = false;
+                cur_func_last_var_end = 0;
+            }
+            break;
+        case OpFunctionEnd:
+            if (cur_func_id != 0 && cur_func_last_var_end != 0) {
+                func_insert_at[cur_func_id] = cur_func_last_var_end;
+            }
+            cur_func_id = 0;
+            in_func_entry_block = false;
+            break;
+        case OpLabel:
+            if (cur_func_id != 0 && cur_func_last_var_end == 0) {
+                in_func_entry_block = true;
+                cur_func_last_var_end = at + length;
+            } else {
+                in_func_entry_block = false;
+            }
+            break;
+        case OpVariable:
+            if (in_func_entry_block && length >= 4 && w[3] == StorageClassFunction) {
+                cur_func_last_var_end = at + length;
+            }
+            break;
+        default:
+            if (first_type_at == 0 && opcode >= OpTypeVoid && opcode <= OpTypeFunction) {
+                first_type_at = at;
+            }
+            break;
+        }
+        if (length >= 3 && HasResultTypeAndId(opcode)) {
+            value_types[w[2]] = w[1];
+        }
+        at += length;
+    }
+
+    if (!has_frag || has_other_stage || first_function_at == 0) {
+        return result;
+    }
+    if (last_ext_end < last_cap_end) {
+        last_ext_end = last_cap_end;
+    }
+    if (last_anno_end == 0) {
+        last_anno_end = first_type_at != 0 ? first_type_at : first_function_at;
+    }
+
+    const auto is_biasable = [&](uint32_t operand_id) -> bool {
+        const auto vit = value_types.find(operand_id);
+        if (vit == value_types.end()) {
+            return false;
+        }
+        uint32_t tid = vit->second;
+        const auto tit = types.find(tid);
+        if (tit == types.end()) {
+            return false;
+        }
+        if (tit->second.kind == TypeDesc::kSampledImage) {
+            tid = tit->second.elem;
+        }
+        const auto iit = types.find(tid);
+        if (iit == types.end() || iit->second.kind != TypeDesc::kImage) {
+            return false;
+        }
+        const TypeDesc& img = iit->second;
+        if (img.depth == 1 || img.ms || img.dim == 5 || img.dim == 6 || img.dim == 7) {
+            return false;
+        }
+        const auto eit = types.find(img.elem);
+        return eit != types.end() && eit->second.kind == TypeDesc::kFloat;
+    };
+
+    cur_func_id = 0;
+    for (size_t at = first_function_at; at < word_count;) {
+        const uint32_t head = code[at];
+        const uint32_t length = head >> 16;
+        const uint32_t opcode = head & 0xffffu;
+        const uint32_t* w = &code[at];
+        if (opcode == OpFunction && length >= 3) {
+            cur_func_id = w[2];
+        } else if (opcode == OpFunctionEnd) {
+            cur_func_id = 0;
+        } else if (cur_func_id != 0 && func_insert_at.count(cur_func_id) != 0 &&
+                   IsSampleImplicitOpcode(opcode) && length >= 5 && is_biasable(w[3])) {
+            funcs_with_biasable.insert(cur_func_id);
+        }
+        at += length;
+    }
+
+    if (funcs_with_biasable.empty()) {
+        return result;
+    }
+
+    uint32_t next_id = code[3];
+    const bool emit_u64 = (uint64_type == 0);
+    if (emit_u64) {
+        uint64_type = next_id++;
+    }
+    const bool emit_f32 = (float32_type == 0);
+    if (emit_f32) {
+        float32_type = next_id++;
+    }
+    const uint32_t const_u64_bda = next_id++;
+    const uint32_t ptr_psb_f32 = next_id++;
+
+    result.words.reserve(word_count + 64);
+    result.words.insert(result.words.end(), code, code + 5);
+
+    result.words.insert(result.words.end(), code + 5, code + last_cap_end);
+    if (!has_cap_int64) {
+        result.words.push_back((2u << 16) | OpCapability);
+        result.words.push_back(CapabilityInt64);
+    }
+    if (!has_cap_psb) {
+        result.words.push_back((2u << 16) | OpCapability);
+        result.words.push_back(CapabilityPhysicalStorageBufferAddresses);
+    }
+
+    result.words.insert(result.words.end(), code + last_cap_end, code + last_ext_end);
+    if (!has_ext_psb) {
+        const size_t ext_pos = result.words.size();
+        result.words.push_back(0);
+        AppendSpirvString(result.words, "SPV_KHR_physical_storage_buffer");
+        const uint32_t ext_len = static_cast<uint32_t>(result.words.size() - ext_pos);
+        result.words[ext_pos] = (ext_len << 16) | OpExtension;
+    }
+
+    for (size_t at = last_ext_end; at < last_anno_end;) {
+        const uint32_t head = code[at];
+        const uint32_t length = head >> 16;
+        const uint32_t opcode = head & 0xffffu;
+        const uint32_t* w = &code[at];
+        if (opcode == OpMemoryModel && length >= 3) {
+            result.words.insert(result.words.end(), w, w + length);
+            if (w[1] == AddressingModelLogical) {
+                result.words[result.words.size() - length + 1] =
+                    AddressingModelPhysicalStorageBuffer64;
+            }
+        } else {
+            result.words.insert(result.words.end(), w, w + length);
+        }
+        at += length;
+    }
+
+    result.words.insert(result.words.end(), code + last_anno_end, code + first_function_at);
+
+    if (emit_u64) {
+        result.words.push_back((4u << 16) | OpTypeInt);
+        result.words.push_back(uint64_type);
+        result.words.push_back(64u);
+        result.words.push_back(0u);
+    }
+    if (emit_f32) {
+        result.words.push_back((3u << 16) | OpTypeFloat);
+        result.words.push_back(float32_type);
+        result.words.push_back(32u);
+    }
+    result.words.push_back((5u << 16) | OpConstant);
+    result.words.push_back(uint64_type);
+    result.words.push_back(const_u64_bda);
+    result.words.push_back(static_cast<uint32_t>(mip_bias_bda & 0xffffffffu));
+    result.words.push_back(static_cast<uint32_t>(mip_bias_bda >> 32));
+
+    result.words.push_back((4u << 16) | OpTypePointer);
+    result.words.push_back(ptr_psb_f32);
+    result.words.push_back(StorageClassPhysicalStorageBuffer);
+    result.words.push_back(float32_type);
+
+    cur_func_id = 0;
+    uint32_t func_bias_id = 0;
+    for (size_t at = first_function_at; at < word_count;) {
+        const uint32_t head = code[at];
+        const uint32_t length = head >> 16;
+        const uint32_t opcode = head & 0xffffu;
+        const uint32_t* w = &code[at];
+
+        if (opcode == OpFunction && length >= 3) {
+            cur_func_id = w[2];
+            func_bias_id = 0;
+        } else if (opcode == OpFunctionEnd) {
+            cur_func_id = 0;
+            func_bias_id = 0;
+        }
+
+        if (cur_func_id != 0 && funcs_with_biasable.count(cur_func_id) != 0) {
+            const auto ins_it = func_insert_at.find(cur_func_id);
+            if (ins_it != func_insert_at.end() && at == ins_it->second) {
+                const uint32_t ptr_id = next_id++;
+                result.words.push_back((4u << 16) | OpConvertUToPtr);
+                result.words.push_back(ptr_psb_f32);
+                result.words.push_back(ptr_id);
+                result.words.push_back(const_u64_bda);
+
+                func_bias_id = next_id++;
+                result.words.push_back((6u << 16) | OpLoad);
+                result.words.push_back(float32_type);
+                result.words.push_back(func_bias_id);
+                result.words.push_back(ptr_id);
+                result.words.push_back(MemoryAccessAligned);
+                result.words.push_back(4u);
+            }
+        }
+
+        if (func_bias_id != 0 && IsSampleImplicitOpcode(opcode) && length >= 5 &&
+            is_biasable(w[3])) {
+            EmitBiasedSampleInstruction(result.words, w, length, w[4], float32_type, func_bias_id,
+                                        &next_id);
+            ++result.patched_samples;
+            result.modified = true;
+            at += length;
+            continue;
+        }
+
         result.words.insert(result.words.end(), w, w + length);
         at += length;
     }

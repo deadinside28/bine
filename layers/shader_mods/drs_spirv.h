@@ -72,13 +72,29 @@ struct HeapRewriteResult {
 /// `descriptor_words` uint32 words, computes its FNV-1a hash at function entry, and scans the
 /// DRS descriptor table at `table_bda` via `PhysicalStorageBuffer` to obtain the runtime `vec2`
 /// scale (falling back to `(1.0, 1.0)` if not found).
+/// When `mip_bias_bda != 0` (fragment shaders only), also adds `Bias` from `mip_bias_bda` to
+/// implicit-LOD `OpImageSample*` calls on non-depth/non-MS textures, skipping DRS render targets
+/// (`scale < 1.0`).
 HeapRewriteResult RewriteHeapTable(const uint32_t* code, size_t size_bytes, uint64_t table_bda,
                                    uint32_t descriptor_words, uint32_t synth_set,
                                    uint32_t synth_binding_base = 0,
                                    const std::vector<uint64_t>* eligible_bindings = nullptr,
                                    bool frag_coord_is_render_space = true,
                                    bool scalarize_subgroup = false,
-                                   bool use_hash64 = true);
+                                   bool use_hash64 = true,
+                                   uint64_t mip_bias_bda = 0);
+
+struct FragMipBiasRewriteResult {
+    std::vector<uint32_t> words;
+    uint32_t patched_samples = 0;
+    bool modified = false;
+};
+
+/// Standalone fragment-shader mip-LOD bias rewriter for 3D scene shaders that have no eligible
+/// 2D bindings for `RewriteHeapTable` (e.g. only 2DArray/Cube/3D textures). Loads `float` bias
+/// from `mip_bias_bda` via `PhysicalStorageBuffer` and adds `Bias` to implicit-LOD samples.
+FragMipBiasRewriteResult RewriteFragMipBias(const uint32_t* code, size_t size_bytes,
+                                            uint64_t mip_bias_bda);
 
 struct VertexJitterRewriteResult {
     std::vector<uint32_t> words;

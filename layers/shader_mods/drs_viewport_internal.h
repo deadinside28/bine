@@ -197,10 +197,12 @@ struct GraphicsPipelineRecord {
     std::unordered_map<DrsBindingMask, VkPipeline, DrsBindingMaskHash> unscaled_variants;
     VkPipeline heap_scaled_variant = VK_NULL_HANDLE;
     VkPipeline heap_scaled_obj_mv_variant = VK_NULL_HANDLE;
+    VkPipeline heap_scaled_mip_variant = VK_NULL_HANDLE;
     VkPipeline heap_unscaled_variant = VK_NULL_HANDLE;
     VkPipeline heap_post_variant = VK_NULL_HANDLE;
     bool heap_scaled_attempted = false;
     bool heap_scaled_obj_mv_attempted = false;
+    bool heap_scaled_mip_attempted = false;
     bool heap_unscaled_attempted = false;
     bool heap_post_attempted = false;
     bool is_descriptor_heap = false;
@@ -759,7 +761,10 @@ VkPipeline GetOrCreateMaskedComputeVariant(VkPipeline original, const DrsBinding
 VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewport,
                                           bool post_upscale, float pass_scale_x = 0.0f,
                                           float pass_scale_y = 0.0f,
-                                          bool with_object_mv = false);
+                                          bool with_object_mv = false,
+                                          bool with_mip_bias = false);
+bool DrsMipBiasEnabled();
+float DrsMipBiasExtra();
 inline bool ObjectMvEnabled() {
     static const bool enabled = [] {
         const char* env = std::getenv("BINE_FSR_OBJECT_MV");

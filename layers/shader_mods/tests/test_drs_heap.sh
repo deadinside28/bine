@@ -17,6 +17,7 @@ nix-shell -p gcc glslang vulkan-loader vulkan-validation-layers --run "
     glslangValidator -V --target-env vulkan1.3 -o '$work/consumer.frag.spv' '$here/shaders/drs_heap_consumer.frag' &&
     glslangValidator -V --target-env vulkan1.3 -o '$work/ui_pattern.frag.spv' '$here/shaders/drs_heap_ui_pattern.frag' &&
     glslangValidator -V --target-env vulkan1.3 -o '$work/cam.vert.spv' '$here/shaders/drs_heap_cam.vert' &&
+    glslangValidator -V --target-env vulkan1.3 -o '$work/mip.frag.spv' '$here/shaders/drs_heap_mip.frag' &&
     g++ -std=c++20 -O2 -Wall -Wextra -Wno-missing-field-initializers \
         -I'$DXVK_VK_INC' '$here/test_drs_heap.cpp' -lvulkan -o '$work/test_drs_heap' &&
     vvl_dir=\$(echo \"\$buildInputs\" | tr ' ' '\n' | grep 'vulkan-validation-layers' | head -1) &&
@@ -384,4 +385,72 @@ if grep -qiE "VUID-|Validation Error" "$work/app_depth.out" "$work/vvl_depth.err
     head -30 "$work/app_depth.out" "$work/vvl_depth.err" "$work/app_dup.out" "$work/vvl_dup.err" "$work/app_multi_cb.out" "$work/vvl_multi_cb.err"
     exit 1
 fi
-echo "test_drs_heap: PASS (0 VUID, hash=${expected_hash} recorded & synced, ui_split fs=${ui_fs_hash} & skip_fs OK, depth_select & dup_frames OK)"
+
+# Verify DRS scene mip-LOD bias (on + live preset switch 0.5->0.33, off, extra=-1.0) with 0 VUID.
+touch "$work/mip.ctl"
+nix-shell -p vulkan-loader vulkan-validation-layers --run "
+    vvl_dir=\$(echo \"\$buildInputs\" | tr ' ' '\n' | grep 'vulkan-validation-layers' | head -1) &&
+    vvl_layer_dir=\"\${vvl_dir}/share/vulkan/explicit_layer.d\" &&
+    env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
+        -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATALOG \
+        -u BINE_SHADER_FRAMES -u BINE_SHADER_MODS -u BINE_DRS_HIDE_DESCRIPTOR_HEAP \
+        HOME='$work/home' XDG_DATA_HOME='$work/data' XDG_RUNTIME_DIR='$work/runtime' \
+        DISABLE_MANGOHUD=1 MANGOHUD=0 \
+        VK_ADD_IMPLICIT_LAYER_PATH='$work/implicit' \
+        VK_LAYER_PATH=\"\$vvl_layer_dir\" \
+        VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
+        BINE_FRAME_PIPELINE_PLUGIN='$out/libbine_upscaler.so' \
+        BINE_SCALE_MODE=drs_viewport \
+        BINE_RENDER_SCALE=0.5 \
+        BINE_OVERLAY=1 \
+        BINE_OVERLAY_CTL='$work/mip.ctl' \
+        BINE_DRS_HEAP_LOG=1 \
+        BINE_UPSCALER_DIAGNOSTICS=1 \
+        BINE_SHADER_MODS_LOG='$work/layer_mip_on.log' \
+        BINE_MODS_CONFIG_DIR='$work/conf' \
+        '$work/test_drs_heap' '$work/tri.vert.spv' '$work/plain.frag.spv' '$work/grad.frag.spv' '$work/consumer.frag.spv' '$work/ui_pattern.frag.spv' '$work/cam.vert.spv' --mip-bias '$work/mip.frag.spv' > '$work/app_mip_on.out' 2> '$work/vvl_mip_on.err' || { cat '$work/app_mip_on.out' '$work/vvl_mip_on.err'; tail -n 40 '$work/layer_mip_on.log'; exit 1; } &&
+    env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
+        -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATALOG \
+        -u BINE_SHADER_FRAMES -u BINE_SHADER_MODS -u BINE_DRS_HIDE_DESCRIPTOR_HEAP \
+        -u BINE_OVERLAY_CTL \
+        HOME='$work/home' XDG_DATA_HOME='$work/data' XDG_RUNTIME_DIR='$work/runtime' \
+        DISABLE_MANGOHUD=1 MANGOHUD=0 \
+        VK_ADD_IMPLICIT_LAYER_PATH='$work/implicit' \
+        VK_LAYER_PATH=\"\$vvl_layer_dir\" \
+        VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
+        BINE_FRAME_PIPELINE_PLUGIN='$out/libbine_upscaler.so' \
+        BINE_SCALE_MODE=drs_viewport \
+        BINE_RENDER_SCALE=0.5 \
+        BINE_DRS_MIP_BIAS=off \
+        BINE_SHADER_MODS_LOG='$work/layer_mip_off.log' \
+        BINE_MODS_CONFIG_DIR='$work/conf' \
+        '$work/test_drs_heap' '$work/tri.vert.spv' '$work/plain.frag.spv' '$work/grad.frag.spv' '$work/consumer.frag.spv' '$work/ui_pattern.frag.spv' '$work/cam.vert.spv' --mip-bias '$work/mip.frag.spv' > '$work/app_mip_off.out' 2> '$work/vvl_mip_off.err' || { cat '$work/app_mip_off.out' '$work/vvl_mip_off.err'; exit 1; } &&
+    env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
+        -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATALOG \
+        -u BINE_SHADER_FRAMES -u BINE_SHADER_MODS -u BINE_DRS_HIDE_DESCRIPTOR_HEAP \
+        -u BINE_OVERLAY_CTL \
+        HOME='$work/home' XDG_DATA_HOME='$work/data' XDG_RUNTIME_DIR='$work/runtime' \
+        DISABLE_MANGOHUD=1 MANGOHUD=0 \
+        VK_ADD_IMPLICIT_LAYER_PATH='$work/implicit' \
+        VK_LAYER_PATH=\"\$vvl_layer_dir\" \
+        VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
+        BINE_FRAME_PIPELINE_PLUGIN='$out/libbine_upscaler.so' \
+        BINE_SCALE_MODE=drs_viewport \
+        BINE_RENDER_SCALE=0.5 \
+        BINE_DRS_MIP_BIAS=on \
+        BINE_DRS_MIP_BIAS_EXTRA=-1.0 \
+        BINE_SHADER_MODS_LOG='$work/layer_mip_extra.log' \
+        BINE_MODS_CONFIG_DIR='$work/conf' \
+        '$work/test_drs_heap' '$work/tri.vert.spv' '$work/plain.frag.spv' '$work/grad.frag.spv' '$work/consumer.frag.spv' '$work/ui_pattern.frag.spv' '$work/cam.vert.spv' --mip-bias '$work/mip.frag.spv' > '$work/app_mip_extra.out' 2> '$work/vvl_mip_extra.err' || { cat '$work/app_mip_extra.out' '$work/vvl_mip_extra.err'; exit 1; }
+"
+cat "$work/app_mip_on.out" "$work/app_mip_off.out" "$work/app_mip_extra.out"
+grep -qE "mip_bias frame1: scene=\(0,255,0\)" "$work/app_mip_on.out"
+grep -qE "mip_bias preset_0\.33: scene=\(2(20|55),0,0\)" "$work/app_mip_on.out"
+grep -qE "mip_bias frame1: scene=\(0,0,255\)" "$work/app_mip_off.out"
+grep -qE "mip_bias frame1: scene=\(2(20|55),0,0\)" "$work/app_mip_extra.out"
+if grep -qiE "VUID-|Validation Error" "$work/vvl_mip_on.err" "$work/vvl_mip_off.err" "$work/vvl_mip_extra.err"; then
+    echo "ERROR: Validation errors detected in mip-bias runs:"
+    cat "$work/vvl_mip_on.err" "$work/vvl_mip_off.err" "$work/vvl_mip_extra.err"
+    exit 1
+fi
+echo "test_drs_heap: PASS (0 VUID, hash=${expected_hash} recorded & synced, ui_split fs=${ui_fs_hash} & skip_fs OK, depth_select & dup_frames & mip_bias OK)"
