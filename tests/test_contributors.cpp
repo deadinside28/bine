@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // bbport: the contributor table's compile-time and runtime digests, and the load-bearing
 // constants derived from them. No GPU, no game files.
 #include "shim/bbport_contributors.h"

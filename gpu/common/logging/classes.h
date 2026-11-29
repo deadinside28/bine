@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // bine core: the log classes the core itself emits. The list is built from the LOG_* call sites
 // in this repository, not from another emulator's class table; a frontend or module that logs
 // more categories keeps its own list next to its own logger.

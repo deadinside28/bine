@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // bine game knowledge profiles: one TOML file per game says what the game's content means to a
 // mod (docs/MODDING.md). The mechanism is the port's; the knowledge is the game's, so it lives
 // in profiles/<game>.toml and not in this code. A file is data only: no addresses, no PS4
