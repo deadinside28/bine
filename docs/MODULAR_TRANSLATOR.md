@@ -52,7 +52,7 @@ flowchart LR
 | **`v2 Ready` shader compression (2026-11-26)** | `ps bb10e440`: **`6,633 → 1,154`** instr (`29.0 → 6.3 KiB`, branches **`319 → 2`**); 309 PS: **`801k → 255k`** instr (**`−68%`**); `>32 KiB` shaders: **`54 → 3`** |
 | **Runtime `DIRECT=verify` (Bloodborne)** | `165,530` pipeline checks, `0` mismatches; `flat_mismatch=0` |
 
-### Honest State of the Physical Boundary
+### State of the Physical Boundary
 
 At the current stage of the 3-repository split:
 - **Already isolated:** `decode/` (GCN ISA table-driven decoder) and `gpu/gcn/` are structurally separate, and `cfg/` (except `exec.*`), SSA `ir/` (except `var.cpp`), `spirv/` ALU/control/interface/inject/motion are already ~35% platform-neutral (~21,895 lines in `gpu/shader/`).

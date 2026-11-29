@@ -2,11 +2,11 @@
 
 > **English version:** [STATUS_AND_CAPABILITIES.md](STATUS_AND_CAPABILITIES.md)
 
-Честный инженерный срез состояния `bine` на ноябрь 2026 года: что уже работает, что не оправдало ожиданий или остаётся под экспериментальными флагами, и что поддерживается прямо сейчас.
+Инженерный срез состояния `bine` на ноябрь 2026 года: что работает, что не оправдало ожиданий или остаётся под экспериментальными флагами, и что поддерживается сейчас.
 
 ---
 
-## 1. Что получилось и работает сейчас
+## 1. Что работает сейчас
 
 ### Bloodborne на Steam Deck (15 Вт TDP, от сети, 26.11.2026)
 - **Производительность (`640×400 → 1280×800`, 11 оптимизаций в `default 1`):**
@@ -35,7 +35,7 @@
 ### Универсальный Vulkan-слой для ПК-игр (`VkLayer_bine_shader_mods`, не-PS4 — *WIP*)
 - **Подмена и инъекция апскейлеров (`libbine_upscaler.so`, *в активной разработке*):** работает независимо от PS4-фронтенда в обычных ПК-играх на Vulkan / DXVK / VKD3D-Proton. Поддерживает моды шейдеров, переписывание DRS viewport/UV, отрицательную высоту viewport DXVK `(0, H, W, -H)`, `VK_EXT_graphics_pipeline_library` (вложенные и смешанные пайплайны), `VK_KHR_maintenance5` (inline `VkShaderModuleCreateInfo`), `vkCmdPushDescriptorSetWithTemplate*`, fail-safe вето кадра (`BINE_DRS_UNRESOLVED_VETO=1`) и скрытие `VK_EXT_descriptor_heap` при DRS.
 - **Подмена RT-денойзеров (`libbine_rt_denoiser.so`, *в активной разработке*):** использует тот же конвейер плагинов кадра и каталогизации шейдеров (`bine-shader-catalog` / `intercept_roles`) для перехвата и замены встроенных денойзеров трассировки лучей в ПК-играх.
-- **Проверка:** все регрессионные тесты слоя (`test_drs_viewport` включая режим `verdict`, `test_classify`, `test_layer_catalog`, `test_descriptor_advanced`, `test_upscaler_metaphor`, `test_frame_pipeline_sdk`) проходят под `VK_LAYER_KHRONOS_validation` с **`0` VUID**; живая доводка на реальных DXVK/VKD3D-играх идёт прямо сейчас.
+- **Проверка:** все регрессионные тесты слоя (`test_drs_viewport` включая режим `verdict`, `test_classify`, `test_layer_catalog`, `test_descriptor_advanced`, `test_upscaler_metaphor`, `test_frame_pipeline_sdk`) проходят под `VK_LAYER_KHRONOS_validation` с **`0` VUID**; стабилизация на реальных DXVK/VKD3D-играх продолжается.
 
 ### Прекомпиляция шейдеров на GPL (`VK_EXT_graphics_pipeline_library`, `BB_SHADER_PRECOMPILE_GPL=1` по умолчанию)
 - **Без `shader_recipes.bin`:** 4-частные библиотеки `GplManager` (`LinkFast ~5,5–9,3 мкс`), `V2FrontEndCache`, game-agnostic синтез `v2_stage_synth` и сканер `ShaderScanner` с кэшами `gpl_spirv_cache.bin` + `gpl_states.bin` (периодический неблокирующий flush каждые 5 с).
@@ -49,12 +49,12 @@
 
 ## 2. Что НЕ получилось и текущие ограничения
 
-| Область | Честный статус / ограничение |
+| Область | Статус / ограничение |
 |---|---|
 | **Выборочный `Wave32` на RDNA2 (Steam Deck)** | `BB_V2_STRUCTURED_EXEC` + `BB_V2_STRUCTURED_EXEC_LOOP` + `BB_V2_AUTO_WAVE32_SELECTIVE` дают 100 % валидный SPIR-V на 20 221 шейдере, но на RDNA2 Deck (Bloodborne, `1600 МГц`) `Wave32` всё ещё на **−1,36 %** медленнее (`36,80 → 36,30 FPS`). Оставлен `default 0` для RDNA2; полезен для NVIDIA (`subgroup_size=32`). |
 | **Optical Flow в Frame Generation** | FSR 3.1 Optical Flow забирал значительную часть бюджета FG (до **~44 %** бюджета FG в ранних замерах; `~0,39 мс/кадр` на ПК 720p→1080p). Отключён через `BB_FG_OPTICAL_FLOW=0` без визуальных потерь; для FG нужны векторы движения частиц/прозрачных и HUD-less вывод. |
 | **Compute и `DrawIndexIndirect` в D1** | Пока не переведены на прямой путь D1. Compute-диспатчи (~920/кадр на мосту inFAMOUS) и `DrawIndexIndirect` (`rec_indirect = 31k` за 120 кадров на мосту inFAMOUS) уходят в Stage B fallback. |
-| **`HOOK_DIRECT` (`BB_GAME_VK_DIRECT_HOOK_DIRECT`)** | Отлично работает в Bloodborne (`100 %` direct, `−51,4 п.п.` `TOTAL CPU`, `−0,45 Вт`), а на inFAMOUS `no_ab` восстановлен до `94,0 %`; оставлен **`default 0`** до проверки на большем числе игр. |
+| **`HOOK_DIRECT` (`BB_GAME_VK_DIRECT_HOOK_DIRECT`)** | Работает без ошибок в Bloodborne (`100 %` direct, `−51,4 п.п.` `TOTAL CPU`, `−0,45 Вт`), а на inFAMOUS `no_ab` восстановлен до `94,0 %`; оставлен **`default 0`** до проверки на большем числе игр. |
 | **Универсальный ПК-слой (апскейлеры и RT-денойзеры — *WIP*)** | Идёт активная стабилизация на реальных DXVK/VKD3D-играх. При неотслеженных дескрипторах (`sampled.empty()`) 2D-выборки не масштабируются, а `BINE_DRS_UNRESOLVED_VETO=1` чисто откатывает кадр в натив; полные MRT/R11G11B10 DRS-цепочки и профили подмены RT-денойзеров находятся в активной доработке. |
 | **Прекомпиляция шейдеров (GPL)** | Включена по умолчанию (`BB_SHADER_PRECOMPILE_GPL=1`) для драйверов с `VK_EXT_graphics_pipeline_library` (тёплый прогрев `1,28 с`, `0` компиляций в уровне). На самом первом холодном запуске фоновый скан занимает ~53–56 с на Steam Deck; путь на `VK_EXT_shader_object` для драйверов без GPL остаётся в роадмапе. |
 

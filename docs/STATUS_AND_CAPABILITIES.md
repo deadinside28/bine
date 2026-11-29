@@ -2,7 +2,7 @@
 
 > **Russian version:** [STATUS_AND_CAPABILITIES.ru.md](STATUS_AND_CAPABILITIES.ru.md)
 
-This document provides an honest engineering snapshot of `bine` as of November 2026: what works today, what did not pan out or remains gated behind experimental flags, and what the runtime supports out of the box.
+This document is an engineering snapshot of `bine` as of November 2026: what works today, what did not pan out or remains gated behind experimental flags, and what the runtime supports out of the box.
 
 ---
 
@@ -35,7 +35,7 @@ This document provides an honest engineering snapshot of `bine` as of November 2
 ### Universal PC Vulkan Layer (`VkLayer_bine_shader_mods`, non-PS4 games — *WIP*)
 - **Upscaler replacement & injection (`libbine_upscaler.so`, *in active development*):** Works independently of PS4 frontends on regular Vulkan / DXVK / VKD3D-Proton PC games. Supports shader mods, Dynamic Resolution Scaling (DRS) viewport/UV rewriting, negative DXVK viewport heights `(0, H, W, -H)`, `VK_EXT_graphics_pipeline_library` (nested and mixed stage/library pipelines), `VK_KHR_maintenance5` inline `VkShaderModuleCreateInfo`, `vkCmdPushDescriptorSetWithTemplate*`, fail-safe frame verdict veto (`BINE_DRS_UNRESOLVED_VETO=1`), and hiding `VK_EXT_descriptor_heap` during DRS.
 - **RT Denoiser replacement (`libbine_rt_denoiser.so`, *in active development*):** Built on the same frame-plugin and shader-catalog (`bine-shader-catalog` / `intercept_roles`) pipeline to intercept ray-tracing denoising passes in non-PS4 PC games and swap them with custom/lighter denoisers.
-- **Verification:** All layer regression suites (`test_drs_viewport` including `verdict` mode, `test_classify`, `test_layer_catalog`, `test_descriptor_advanced`, `test_upscaler_metaphor`, `test_frame_pipeline_sdk`) pass under `VK_LAYER_KHRONOS_validation` with **`0` VUIDs**; live stabilization across real DXVK/VKD3D titles is in active progress.
+- **Verification:** All layer regression suites (`test_drs_viewport` including `verdict` mode, `test_classify`, `test_layer_catalog`, `test_descriptor_advanced`, `test_upscaler_metaphor`, `test_frame_pipeline_sdk`) pass under `VK_LAYER_KHRONOS_validation` with **`0` VUIDs**; stabilization on real DXVK/VKD3D titles continues.
 
 ### GPL Shader Precompilation (`VK_EXT_graphics_pipeline_library`, `BB_SHADER_PRECOMPILE_GPL=1` by default)
 - **Recipe-free pipeline:** 4-part `GplManager` libraries (`LinkFast ~5.5–9.3 µs`), `V2FrontEndCache`, game-agnostic `v2_stage_synth`, and `ShaderScanner` backed by `gpl_spirv_cache.bin` + `gpl_states.bin` (non-blocking 5 s periodic flush) without `shader_recipes.bin`.
@@ -49,7 +49,7 @@ This document provides an honest engineering snapshot of `bine` as of November 2
 
 ## 2. What Did NOT Pan Out & Current Limitations
 
-| Area | Honest Status / Limitation |
+| Area | Status / limitation |
 |---|---|
 | **Selective `Wave32` on RDNA2 (Steam Deck)** | `BB_V2_STRUCTURED_EXEC` + `BB_V2_STRUCTURED_EXEC_LOOP` + `BB_V2_AUTO_WAVE32_SELECTIVE` produce 100% valid SPIR-V across 20,221 shaders, but on RDNA2 Deck (Bloodborne, `1600 MHz`) `Wave32` is still **−1.36%** slower (`36.80 → 36.30 FPS`). Kept `default 0` on RDNA2; remains valuable for NVIDIA (`subgroup_size=32`). |
 | **Optical Flow in Frame Generation** | FSR 3.1 Optical Flow consumed a major share of the FG budget (up to **~44%** of FG time in earlier profiling; `~0.39 ms/frame` on PC 720p→1080p). Disabled via `BB_FG_OPTICAL_FLOW=0` without visual degradation; FG needs particle/translucent motion vectors and HUD-less output instead. |
