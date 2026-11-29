@@ -229,6 +229,36 @@ uint32_t MinSceneDepthWrites() {
     return value;
 }
 
+bool DrsMipBiasEnabled() {
+    static const bool enabled = [] {
+        const char* v = ImplicitProfile::Lookup("BINE_DRS_MIP_BIAS", "drs_mip_bias");
+        if (v == nullptr || v[0] == '\0') {
+            return true;
+        }
+        return std::strcmp(v, "0") != 0 && std::strcmp(v, "off") != 0 &&
+               std::strcmp(v, "false") != 0 && std::strcmp(v, "no") != 0;
+    }();
+    return enabled;
+}
+
+float DrsMipBiasExtra() {
+    static const float extra = [] {
+        const char* v =
+            ImplicitProfile::Lookup("BINE_DRS_MIP_BIAS_EXTRA", "drs_mip_bias_extra");
+        if (v == nullptr || v[0] == '\0') {
+            return 0.0f;
+        }
+        char* end = nullptr;
+        const float parsed = std::strtof(v, &end);
+        if (end == v || !std::isfinite(parsed)) {
+            Log("bine-shader-mods: invalid drs_mip_bias_extra=%s, using 0.0\n", v);
+            return 0.0f;
+        }
+        return parsed;
+    }();
+    return extra;
+}
+
 VkImageAspectFlags AspectMaskForBarrier(VkFormat format) {
     if (format == VK_FORMAT_S8_UINT) {
         return VK_IMAGE_ASPECT_STENCIL_BIT;
@@ -3451,6 +3481,12 @@ void SyncHeapTableLocked(const GlobalState& state, VkDevice device, const Device
         }
     }
     DrsHeap::NoteDrsRenderTargets(device, ds.drs_scaled_images, sx, sy);
+    float mip_bias = 0.0f;
+    if (DrsMipBiasEnabled() && !Verdict::Vetoed(device) && !DrsProfile::ForceOff() &&
+        sx > 0.0f && sx < 1.0f) {
+        mip_bias = std::log2(sx) + DrsMipBiasExtra();
+    }
+    DrsHeap::SetMipLodBias(device, mip_bias);
 }
 
 void ResetPassDiagCounters(CommandState& cs) {

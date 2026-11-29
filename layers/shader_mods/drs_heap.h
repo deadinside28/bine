@@ -58,6 +58,9 @@ static_assert(sizeof(TableBuffer) == 16 + kMaxTableEntries * 16);
 // post_upscale=false returns the PRE table (all DRS render targets);
 // post_upscale=true returns the POST table (PRE minus pre-UI upscale sources).
 uint64_t TableAddress(VkDevice device, bool post_upscale = false);
+/// BDA of the per-device 32-bit float mip LOD bias slot (0.0 when DRS/mip-bias is off).
+uint64_t MipBiasAddress(VkDevice device);
+void SetMipLodBias(VkDevice device, float bias);
 uint32_t DescriptorWords(VkDevice device, VkDescriptorType type);
 bool HeapMode(VkDevice device);
 bool UseHash64(VkDevice device);
