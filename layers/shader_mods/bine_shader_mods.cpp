@@ -31,6 +31,8 @@
 #include "hot_reload.h"
 #include "hidden_extensions.h"
 #include "frame_plugin_host.h"
+#include "drs_profile.h"
+#include "drs_heap.h"
 #include "drs_viewport.h"
 #include "descriptor_buffer_tracker.h"
 #include "overlay_model.h"
@@ -88,7 +90,6 @@ struct InstanceData {
 
 std::shared_mutex lock;
 std::mutex dump_lock;
-std::atomic<uint64_t> device_map_epoch{1};
 // Per-dispatch-key state indexed by manifest entry slot (0 = explicit VK_LAYER_BINE_shader_mods,
 // 1 = implicit VK_LAYER_BINE_implicit via its own vkGet*ProcAddr exports). Keeping explicit and
 // implicit dispatch tables in separate slots means even if the loader sandwiches another layer
@@ -99,13 +100,6 @@ std::unordered_map<void*, std::unique_ptr<DeviceData>> devices[kLayerSlotCount];
 std::unordered_set<std::string> dumped; // dump file names written
 thread_local int instance_create_depth = 0;
 thread_local int device_create_depth = 0;
-
-struct DeviceTlsCache {
-    void* key = nullptr;
-    DeviceData* ptr = nullptr;
-    uint64_t epoch = 0;
-};
-thread_local DeviceTlsCache cached_device;
 
 struct DepthGuard {
     int& depth;
@@ -149,25 +143,26 @@ std::string FileName(uint64_t hash) {
 
 } // namespace
 
-DeviceData& Device(const void* handle) {
-    void* const key = Key(handle);
-    const uint64_t epoch = device_map_epoch.load(std::memory_order_acquire);
-    if (cached_device.epoch == epoch && cached_device.key == key &&
-        cached_device.ptr != nullptr) {
-        return *cached_device.ptr;
-    }
+namespace detail {
+
+thread_local DeviceTlsCache g_device_cache;
+std::atomic<uint64_t> g_device_epoch{1};
+
+DeviceData& DeviceSlow(void* key) {
     std::shared_lock guard{lock};
-    const uint64_t cur_epoch = device_map_epoch.load(std::memory_order_acquire);
+    const uint64_t epoch = g_device_epoch.load(std::memory_order_acquire);
     for (size_t slot = 0; slot < kLayerSlotCount; ++slot) {
         const auto it = devices[slot].find(key);
         if (it != devices[slot].end()) {
-            cached_device = DeviceTlsCache{key, it->second.get(), cur_epoch};
+            g_device_cache = DeviceTlsCache{key, it->second.get(), epoch};
             return *it->second;
         }
     }
     static DeviceData none; // a lookup during/after teardown: callers check the pointers
     return none;
 }
+
+} // namespace detail
 
 uint64_t HashCode(const uint32_t* code, size_t bytes) {
     return XXH3_64bits(code, bytes);
@@ -305,7 +300,8 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateShaderModule(VkDevice device,
             HotReload::NoteModule(*module, info->pCode, info->codeSize); // by the original code
         }
         if (DrsViewport::Active()) {
-            DrsViewport::NoteShaderModule(device, *module, replaced.pCode, replaced.codeSize);
+            DrsViewport::NoteShaderModule(device, *module, replaced.pCode, replaced.codeSize,
+                                          replaced.pNext);
         }
     }
     return result;
@@ -761,12 +757,16 @@ VKAPI_ATTR void VKAPI_CALL DestroyPipeline(VkDevice device, VkPipeline pipeline,
 
 VKAPI_ATTR void VKAPI_CALL CmdBindPipeline(VkCommandBuffer cmdbuf, VkPipelineBindPoint point,
                                            VkPipeline pipeline) {
+    VkPipeline actual = pipeline;
+    {
+    DrsProfile::Scope prof_scope{DrsProfile::kBindPipeline};
     if (Frames::Enabled()) {
         Frames::BindPipeline(cmdbuf, point, pipeline);
     }
-    VkPipeline actual = HotReload::Enabled() ? HotReload::Current(pipeline) : pipeline;
+    actual = HotReload::Enabled() ? HotReload::Current(pipeline) : pipeline;
     if (DrsViewport::Active()) {
         actual = DrsViewport::OnBindPipeline(cmdbuf, point, actual);
+    }
     }
     const PFN_vkCmdBindPipeline next = Device(cmdbuf).cmd_bind_pipeline;
     next(cmdbuf, point, actual);
@@ -950,6 +950,41 @@ VKAPI_ATTR void VKAPI_CALL CmdEndRenderingKHR(VkCommandBuffer cmdbuf) {
     }
 }
 
+VKAPI_ATTR void VKAPI_CALL CmdClearAttachments(VkCommandBuffer cmdbuf, uint32_t attachment_count,
+                                               const VkClearAttachment* attachments,
+                                               uint32_t rect_count, const VkClearRect* rects) {
+    std::vector<VkClearRect> clamped_rects;
+    if (DrsViewport::Active()) {
+        DrsViewport::OnClearAttachments(cmdbuf, attachment_count, attachments, rect_count, rects,
+                                        &clamped_rects);
+    }
+    // Clear rects map into the shrunk render area by default for passes the layer actually shrank;
+    // BINE_CLEAR_RECT_MAP=0 or clear_passthrough forces pass-through.
+    static const bool map_rects = [] {
+        const char* v = std::getenv("BINE_CLEAR_RECT_MAP");
+        // Opt-in (=1): offscreen HUD-element passes are still shrunk live in Metaphor and keep
+        // garbage when their clears are mapped (29.11, after 92d6d554).
+        return v != nullptr && v[0] == '1';
+    }();
+    const VkClearRect* use_rects =
+        (!map_rects || clamped_rects.empty() || DrsProfile::ClearPassthrough())
+            ? rects
+            : clamped_rects.data();
+    Device(cmdbuf).cmd_clear_attachments(cmdbuf, attachment_count, attachments, rect_count,
+                                         use_rects);
+}
+
+VKAPI_ATTR void VKAPI_CALL CmdClearDepthStencilImage(
+    VkCommandBuffer cmdbuf, VkImage image, VkImageLayout image_layout,
+    const VkClearDepthStencilValue* depth_stencil, uint32_t range_count,
+    const VkImageSubresourceRange* ranges) {
+    if (DrsViewport::Active()) {
+        DrsViewport::OnClearDepthStencilImage(cmdbuf, image, range_count, ranges);
+    }
+    Device(cmdbuf).cmd_clear_depth_stencil_image(cmdbuf, image, image_layout, depth_stencil,
+                                                 range_count, ranges);
+}
+
 VKAPI_ATTR void VKAPI_CALL CmdBindVertexBuffers(VkCommandBuffer cmdbuf, uint32_t first,
                                                 uint32_t count, const VkBuffer* buffers,
                                                 const VkDeviceSize* offsets) {
@@ -989,6 +1024,9 @@ VKAPI_ATTR void VKAPI_CALL CmdDraw(VkCommandBuffer cmdbuf, uint32_t vertex_count
     if (DrsViewport::Active()) {
         DrsViewport::BeforeDraw(cmdbuf);
     }
+    if (DrsViewport::Active() && DrsViewport::SkipDraw(cmdbuf)) {
+        return;
+    }
     if (Frames::Enabled() &&
         Frames::Draw(cmdbuf, vertex_count, instance_count, false)) {
         return; // a frame plugin replaced this pass
@@ -1001,6 +1039,9 @@ VKAPI_ATTR void VKAPI_CALL CmdDrawIndexed(VkCommandBuffer cmdbuf, uint32_t index
                                           int32_t vertex_offset, uint32_t first_instance) {
     if (DrsViewport::Active()) {
         DrsViewport::BeforeDraw(cmdbuf);
+    }
+    if (DrsViewport::Active() && DrsViewport::SkipDraw(cmdbuf)) {
+        return;
     }
     if (Frames::Enabled() && Frames::Draw(cmdbuf, index_count, instance_count, true)) {
         return;
@@ -1348,6 +1389,7 @@ VKAPI_ATTR VkResult VKAPI_CALL BeginCommandBuffer(VkCommandBuffer cmdbuf,
         if (SwapchainUpscale::Active()) {
             SwapchainUpscale::BeginCommandBuffer(cmdbuf);
         }
+        DrsHeap::BeginCommandBuffer(cmdbuf);
     }
     return result;
 }
@@ -1365,6 +1407,7 @@ VKAPI_ATTR VkResult VKAPI_CALL ResetCommandBuffer(VkCommandBuffer cmdbuf,
         if (SwapchainUpscale::Active()) {
             SwapchainUpscale::ResetCommandBuffer(cmdbuf);
         }
+        DrsHeap::ResetCommandBuffer(cmdbuf);
     }
     return result;
 }
@@ -1384,6 +1427,7 @@ VKAPI_ATTR VkResult VKAPI_CALL AllocateCommandBuffers(VkDevice device,
             SwapchainUpscale::NoteCommandBuffers(info->commandPool, info->commandBufferCount,
                                                  buffers);
         }
+        DrsHeap::NoteCommandBuffers(info->commandPool, info->commandBufferCount, buffers);
     }
     return result;
 }
@@ -1401,6 +1445,7 @@ VKAPI_ATTR VkResult VKAPI_CALL ResetCommandPool(VkDevice device, VkCommandPool p
         if (SwapchainUpscale::Active()) {
             SwapchainUpscale::ResetCommandPool(pool);
         }
+        DrsHeap::ResetCommandPool(pool);
     }
     return result;
 }
@@ -1416,6 +1461,7 @@ VKAPI_ATTR void VKAPI_CALL DestroyCommandPool(VkDevice device, VkCommandPool poo
     if (SwapchainUpscale::Active()) {
         SwapchainUpscale::ForgetCommandPool(pool);
     }
+    DrsHeap::ForgetCommandPool(pool);
     Device(device).destroy_command_pool(device, pool, allocator);
 }
 
@@ -1429,6 +1475,9 @@ VKAPI_ATTR void VKAPI_CALL FreeCommandBuffers(VkDevice device, VkCommandPool poo
     }
     if (SwapchainUpscale::Active() && buffers != nullptr) {
         SwapchainUpscale::ReleaseCommandBuffers(pool, count, buffers);
+    }
+    if (buffers != nullptr) {
+        DrsHeap::ReleaseCommandBuffers(pool, count, buffers);
     }
     Device(device).free_command_buffers(device, pool, count, buffers);
 }
@@ -1543,6 +1592,10 @@ VKAPI_ATTR void VKAPI_CALL DestroyImage(VkDevice device, VkImage image,
     if (DrsViewport::Active()) {
         DrsViewport::ForgetImage(device, image);
     }
+    // The descriptor-hash prefilter outlives DRS activity: it classifies images while the
+    // upscaler is on and can be cleared while it is off, so a recycled VkImage handle must not
+    // inherit a stale "never a DRS target" tag. ForgetImage exits cheaply without heap state.
+    DrsHeap::ForgetImage(device, image);
     Device(device).destroy_image(device, image, allocator);
 }
 
@@ -1665,9 +1718,12 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateBuffer(VkDevice device, const VkBufferCreat
         return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
     const VkResult result = create(device, info, allocator, buffer);
-    if (result == VK_SUCCESS && buffer != nullptr && Frames::Enabled()) {
-        Descriptors::NoteBuffer(device, *buffer, info);
-        FramePipeline::Synthesized::NoteBuffer(device, *buffer, info != nullptr ? info->size : 0);
+    if (result == VK_SUCCESS && buffer != nullptr) {
+        DrsHeap::NoteBuffer(device, *buffer, info != nullptr ? info->size : 0);
+        if (Frames::Enabled()) {
+            Descriptors::NoteBuffer(device, *buffer, info);
+            FramePipeline::Synthesized::NoteBuffer(device, *buffer, info != nullptr ? info->size : 0);
+        }
     }
     return result;
 }
@@ -1678,6 +1734,7 @@ VKAPI_ATTR void VKAPI_CALL DestroyBuffer(VkDevice device, VkBuffer buffer,
     if (destroy == nullptr) {
         return;
     }
+    DrsHeap::ForgetBuffer(device, buffer);
     if (Frames::Enabled()) {
         Descriptors::ForgetBuffer(buffer);
         FramePipeline::Synthesized::ForgetBuffer(buffer);
@@ -1693,9 +1750,12 @@ VKAPI_ATTR VkResult VKAPI_CALL BindBufferMemory(VkDevice device, VkBuffer buffer
         return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
     const VkResult result = bind(device, buffer, memory, memory_offset);
-    if (result == VK_SUCCESS && Frames::Enabled()) {
-        Descriptors::NoteBufferMemory(buffer, memory, memory_offset);
-        FramePipeline::Synthesized::NoteBufferMemory(device, buffer, memory, memory_offset);
+    if (result == VK_SUCCESS) {
+        DrsHeap::NoteBufferMemory(device, buffer, memory, memory_offset);
+        if (Frames::Enabled()) {
+            Descriptors::NoteBufferMemory(buffer, memory, memory_offset);
+            FramePipeline::Synthesized::NoteBufferMemory(device, buffer, memory, memory_offset);
+        }
     }
     return result;
 }
@@ -1707,12 +1767,17 @@ VKAPI_ATTR VkResult VKAPI_CALL BindBufferMemory2(VkDevice device, uint32_t count
         return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
     const VkResult result = bind(device, count, infos);
-    if (result == VK_SUCCESS && infos != nullptr && Frames::Enabled()) {
+    if (result == VK_SUCCESS && infos != nullptr) {
         for (uint32_t i = 0; i < count; ++i) {
-            Descriptors::NoteBufferMemory(infos[i].buffer, infos[i].memory,
-                                          infos[i].memoryOffset);
-            FramePipeline::Synthesized::NoteBufferMemory(device, infos[i].buffer, infos[i].memory,
-                                          infos[i].memoryOffset);
+            DrsHeap::NoteBufferMemory(device, infos[i].buffer, infos[i].memory,
+                                      infos[i].memoryOffset);
+            if (Frames::Enabled()) {
+                Descriptors::NoteBufferMemory(infos[i].buffer, infos[i].memory,
+                                              infos[i].memoryOffset);
+                FramePipeline::Synthesized::NoteBufferMemory(device, infos[i].buffer,
+                                                             infos[i].memory,
+                                                             infos[i].memoryOffset);
+            }
         }
     }
     return result;
@@ -1725,8 +1790,11 @@ VKAPI_ATTR VkDeviceAddress VKAPI_CALL GetBufferDeviceAddress(
         return 0;
     }
     const VkDeviceAddress address = get(device, info);
-    if (address != 0 && info != nullptr && Frames::Enabled()) {
-        Descriptors::NoteBufferAddress(info->buffer, address);
+    if (address != 0 && info != nullptr) {
+        DrsHeap::NoteBufferAddress(device, info->buffer, address);
+        if (Frames::Enabled()) {
+            Descriptors::NoteBufferAddress(info->buffer, address);
+        }
     }
     return address;
 }
@@ -1738,8 +1806,11 @@ VKAPI_ATTR VkDeviceAddress VKAPI_CALL GetBufferDeviceAddressKHR(
         return 0;
     }
     const VkDeviceAddress address = get(device, info);
-    if (address != 0 && info != nullptr && Frames::Enabled()) {
-        Descriptors::NoteBufferAddress(info->buffer, address);
+    if (address != 0 && info != nullptr) {
+        DrsHeap::NoteBufferAddress(device, info->buffer, address);
+        if (Frames::Enabled()) {
+            Descriptors::NoteBufferAddress(info->buffer, address);
+        }
     }
     return address;
 }
@@ -1751,8 +1822,11 @@ VKAPI_ATTR VkDeviceAddress VKAPI_CALL GetBufferDeviceAddressEXT(
         return 0;
     }
     const VkDeviceAddress address = get(device, info);
-    if (address != 0 && info != nullptr && Frames::Enabled()) {
-        Descriptors::NoteBufferAddress(info->buffer, address);
+    if (address != 0 && info != nullptr) {
+        DrsHeap::NoteBufferAddress(device, info->buffer, address);
+        if (Frames::Enabled()) {
+            Descriptors::NoteBufferAddress(info->buffer, address);
+        }
     }
     return address;
 }
@@ -1765,9 +1839,12 @@ VKAPI_ATTR VkResult VKAPI_CALL MapMemory(VkDevice device, VkDeviceMemory memory,
         return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
     const VkResult result = map(device, memory, offset, size, flags, data);
-    if (result == VK_SUCCESS && data != nullptr && *data != nullptr && Frames::Enabled()) {
-        Descriptors::NoteMemoryMap(memory, *data, offset, size);
-        FramePipeline::Synthesized::NoteMemoryMap(device, memory, *data, offset, size);
+    if (result == VK_SUCCESS && data != nullptr && *data != nullptr) {
+        DrsHeap::NoteMemoryMap(device, memory, *data, offset, size);
+        if (Frames::Enabled()) {
+            Descriptors::NoteMemoryMap(memory, *data, offset, size);
+            FramePipeline::Synthesized::NoteMemoryMap(device, memory, *data, offset, size);
+        }
     }
     return result;
 }
@@ -1779,10 +1856,12 @@ VKAPI_ATTR VkResult VKAPI_CALL MapMemory2(VkDevice device, const VkMemoryMapInfo
         return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
     const VkResult result = map(device, info, data);
-    if (result == VK_SUCCESS && info != nullptr && data != nullptr && *data != nullptr &&
-        Frames::Enabled()) {
-        Descriptors::NoteMemoryMap(info->memory, *data, info->offset, info->size);
-        FramePipeline::Synthesized::NoteMemoryMap(device, info->memory, *data, info->offset, info->size);
+    if (result == VK_SUCCESS && info != nullptr && data != nullptr && *data != nullptr) {
+        DrsHeap::NoteMemoryMap(device, info->memory, *data, info->offset, info->size);
+        if (Frames::Enabled()) {
+            Descriptors::NoteMemoryMap(info->memory, *data, info->offset, info->size);
+            FramePipeline::Synthesized::NoteMemoryMap(device, info->memory, *data, info->offset, info->size);
+        }
     }
     return result;
 }
@@ -1794,10 +1873,12 @@ VKAPI_ATTR VkResult VKAPI_CALL MapMemory2KHR(VkDevice device, const VkMemoryMapI
         return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
     const VkResult result = map(device, info, data);
-    if (result == VK_SUCCESS && info != nullptr && data != nullptr && *data != nullptr &&
-        Frames::Enabled()) {
-        Descriptors::NoteMemoryMap(info->memory, *data, info->offset, info->size);
-        FramePipeline::Synthesized::NoteMemoryMap(device, info->memory, *data, info->offset, info->size);
+    if (result == VK_SUCCESS && info != nullptr && data != nullptr && *data != nullptr) {
+        DrsHeap::NoteMemoryMap(device, info->memory, *data, info->offset, info->size);
+        if (Frames::Enabled()) {
+            Descriptors::NoteMemoryMap(info->memory, *data, info->offset, info->size);
+            FramePipeline::Synthesized::NoteMemoryMap(device, info->memory, *data, info->offset, info->size);
+        }
     }
     return result;
 }
@@ -1807,6 +1888,7 @@ VKAPI_ATTR void VKAPI_CALL UnmapMemory(VkDevice device, VkDeviceMemory memory) {
     if (unmap == nullptr) {
         return;
     }
+    DrsHeap::ForgetMemoryMap(device, memory);
     if (Frames::Enabled()) {
         Descriptors::ForgetMemoryMap(memory);
         FramePipeline::Synthesized::ForgetMemoryMap(memory);
@@ -1821,9 +1903,12 @@ VKAPI_ATTR VkResult VKAPI_CALL UnmapMemory2(VkDevice device, const VkMemoryUnmap
     }
     // Forget before the driver unmaps the pages: another thread resolving descriptor-buffer bytes
     // holds Descriptors::mutex and would otherwise read host memory that has just been released.
-    if (info != nullptr && Frames::Enabled()) {
-        Descriptors::ForgetMemoryMap(info->memory);
-        FramePipeline::Synthesized::ForgetMemoryMap(info->memory);
+    if (info != nullptr) {
+        DrsHeap::ForgetMemoryMap(device, info->memory);
+        if (Frames::Enabled()) {
+            Descriptors::ForgetMemoryMap(info->memory);
+            FramePipeline::Synthesized::ForgetMemoryMap(info->memory);
+        }
     }
     return unmap(device, info);
 }
@@ -1833,9 +1918,12 @@ VKAPI_ATTR VkResult VKAPI_CALL UnmapMemory2KHR(VkDevice device, const VkMemoryUn
     if (unmap == nullptr) {
         return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
-    if (info != nullptr && Frames::Enabled()) {
-        Descriptors::ForgetMemoryMap(info->memory);
-        FramePipeline::Synthesized::ForgetMemoryMap(info->memory);
+    if (info != nullptr) {
+        DrsHeap::ForgetMemoryMap(device, info->memory);
+        if (Frames::Enabled()) {
+            Descriptors::ForgetMemoryMap(info->memory);
+            FramePipeline::Synthesized::ForgetMemoryMap(info->memory);
+        }
     }
     return unmap(device, info);
 }
@@ -1866,6 +1954,7 @@ VKAPI_ATTR void VKAPI_CALL FreeMemory(VkDevice device, VkDeviceMemory memory,
     }
     // Vulkan implicitly unmaps a still-mapped VkDeviceMemory on vkFreeMemory; the tracked host
     // pointer would dangle afterwards.
+    DrsHeap::ForgetMemoryMap(device, memory);
     if (Frames::Enabled()) {
         Descriptors::ForgetMemoryMap(memory);
         FramePipeline::Synthesized::ForgetMemoryMap(memory);
@@ -1974,6 +2063,59 @@ VKAPI_ATTR void VKAPI_CALL GetDescriptorEXT(VkDevice device,
     }
     Descriptors::NoteDescriptor(info->type, descriptor, data_size, view, layout);
 }
+
+#ifdef VK_EXT_descriptor_heap
+VKAPI_ATTR VkResult VKAPI_CALL WriteResourceDescriptorsEXT(
+    VkDevice device, uint32_t resource_count, const VkResourceDescriptorInfoEXT* resources,
+    const VkHostAddressRangeEXT* descriptors) {
+    const auto write = Device(device).write_resource_descriptors_ext;
+    if (write == nullptr) {
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+    const VkResult result = write(device, resource_count, resources, descriptors);
+    if (result == VK_SUCCESS && DrsViewport::Active() && DrsHeap::HeapMode(device)) {
+        DrsHeap::NoteWrittenResourceDescriptors(device, resource_count, resources, descriptors);
+    }
+    return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL WriteSamplerDescriptorsEXT(
+    VkDevice device, uint32_t sampler_count, const VkSamplerCreateInfo* samplers,
+    const VkHostAddressRangeEXT* descriptors) {
+    const auto write = Device(device).write_sampler_descriptors_ext;
+    if (write == nullptr) {
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+    return write(device, sampler_count, samplers, descriptors);
+}
+
+VKAPI_ATTR void VKAPI_CALL CmdBindResourceHeapEXT(VkCommandBuffer command_buffer,
+                                                  const VkBindHeapInfoEXT* bind_info) {
+    const auto bind = Device(command_buffer).cmd_bind_resource_heap_ext;
+    if (bind != nullptr) {
+        bind(command_buffer, bind_info);
+    }
+    DrsHeap::NoteBindResourceHeap(command_buffer, bind_info);
+}
+
+VKAPI_ATTR void VKAPI_CALL CmdBindSamplerHeapEXT(VkCommandBuffer command_buffer,
+                                                 const VkBindHeapInfoEXT* bind_info) {
+    const auto bind = Device(command_buffer).cmd_bind_sampler_heap_ext;
+    if (bind != nullptr) {
+        bind(command_buffer, bind_info);
+    }
+    DrsHeap::NoteBindSamplerHeap(command_buffer, bind_info);
+}
+
+VKAPI_ATTR void VKAPI_CALL CmdPushDataEXT(VkCommandBuffer command_buffer,
+                                          const VkPushDataInfoEXT* push_data_info) {
+    const auto push = Device(command_buffer).cmd_push_data_ext;
+    if (push != nullptr) {
+        push(command_buffer, push_data_info);
+    }
+    DrsHeap::NotePushData(command_buffer, push_data_info);
+}
+#endif
 
 VKAPI_ATTR void VKAPI_CALL CmdBindDescriptorBuffersEXT(
     VkCommandBuffer command_buffer, uint32_t count,
@@ -2095,12 +2237,15 @@ VKAPI_ATTR void VKAPI_CALL CmdBindDescriptorSets(VkCommandBuffer cmdbuf,
                                                  uint32_t count, const VkDescriptorSet* sets,
                                                  uint32_t dynamic_count,
                                                  const uint32_t* dynamic_offsets) {
+    {
+    DrsProfile::Scope prof_scope{DrsProfile::kBindSets};
     if (Frames::Enabled()) {
         Frames::BindDescriptorSets(cmdbuf, bind_point, layout, first_set, count, sets,
                                    dynamic_count, dynamic_offsets);
     }
     if (DrsViewport::Active()) {
         DrsViewport::OnBindDescriptorSets(cmdbuf, bind_point);
+    }
     }
     Device(cmdbuf).cmd_bind_descriptor_sets(cmdbuf, bind_point, layout, first_set, count, sets,
                                             dynamic_count, dynamic_offsets);
@@ -2161,11 +2306,14 @@ VKAPI_ATTR void VKAPI_CALL CmdPushDescriptorSetKHR(VkCommandBuffer cmdbuf,
                                                    VkPipelineLayout layout, uint32_t set,
                                                    uint32_t count,
                                                    const VkWriteDescriptorSet* writes) {
+    {
+    DrsProfile::Scope prof_scope{DrsProfile::kPushSet};
     if (Frames::Enabled()) {
         Frames::PushDescriptorSet(cmdbuf, bind_point, layout, set, count, writes);
     }
     if (DrsViewport::Active()) {
         DrsViewport::OnBindDescriptorSets(cmdbuf, bind_point);
+    }
     }
     Device(cmdbuf).cmd_push_descriptor_set_khr(cmdbuf, bind_point, layout, set, count, writes);
 }
@@ -2186,6 +2334,8 @@ VKAPI_ATTR void VKAPI_CALL CmdPushDescriptorSetWithTemplateKHR(
     if (push == nullptr) {
         return;
     }
+    {
+    DrsProfile::Scope prof_scope{DrsProfile::kPushTemplate};
     const VkPipelineBindPoint bind_point = PushTemplateBindPoint(descriptor_template);
     bool image_changed = true;
     if (Frames::Enabled()) {
@@ -2194,6 +2344,7 @@ VKAPI_ATTR void VKAPI_CALL CmdPushDescriptorSetWithTemplateKHR(
     }
     if (DrsViewport::Active() && image_changed) {
         DrsViewport::OnBindDescriptorSets(cmdbuf, bind_point);
+    }
     }
     push(cmdbuf, descriptor_template, layout, set, data);
 }
@@ -2206,6 +2357,8 @@ VKAPI_ATTR void VKAPI_CALL CmdPushDescriptorSetWithTemplate(
     if (push == nullptr) {
         return;
     }
+    {
+    DrsProfile::Scope prof_scope{DrsProfile::kPushTemplate};
     const VkPipelineBindPoint bind_point = PushTemplateBindPoint(descriptor_template);
     bool image_changed = true;
     if (Frames::Enabled()) {
@@ -2214,6 +2367,7 @@ VKAPI_ATTR void VKAPI_CALL CmdPushDescriptorSetWithTemplate(
     }
     if (DrsViewport::Active() && image_changed) {
         DrsViewport::OnBindDescriptorSets(cmdbuf, bind_point);
+    }
     }
     push(cmdbuf, descriptor_template, layout, set, data);
 }
@@ -2743,6 +2897,15 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical,
                 has_ext("VK_EXT_mutable_descriptor_type"));
         }
     }
+    if (info != nullptr) {
+        for (uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
+            const char* name = info->ppEnabledExtensionNames[i];
+            if (name != nullptr && (std::strcmp(name, "VK_EXT_mutable_descriptor_type") == 0 ||
+                                     std::strcmp(name, "VK_VALVE_mutable_descriptor_type") == 0)) {
+                FramePipeline::Synthesized::SetMutableDescriptorsPossible(true);
+            }
+        }
+    }
     std::vector<const char*> extensions;
     VkDeviceCreateInfo stripped = *info;
     if (active_before) {
@@ -2836,7 +2999,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical,
         data.destroy = reinterpret_cast<PFN_vkDestroyDevice>(get("vkDestroyDevice"));
         std::unique_lock guard{lock};
         devices[Slot][Key(*device)] = std::make_unique<DeviceData>(std::move(data));
-        device_map_epoch.fetch_add(1, std::memory_order_acq_rel);
+        detail::g_device_epoch.fetch_add(1, std::memory_order_acq_rel);
         return VK_SUCCESS;
     }
     // Pick a queue family that can actually take the frame plugin's commands: the first created
@@ -3050,6 +3213,19 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical,
         reinterpret_cast<PFN_vkCmdSetDescriptorBufferOffsets2EXT>(
             get("vkCmdSetDescriptorBufferOffsets2EXT"));
 #endif
+    data.get_buffer_memory_requirements =
+        reinterpret_cast<PFN_vkGetBufferMemoryRequirements>(get("vkGetBufferMemoryRequirements"));
+#ifdef VK_EXT_descriptor_heap
+    data.write_resource_descriptors_ext =
+        reinterpret_cast<PFN_vkWriteResourceDescriptorsEXT>(get("vkWriteResourceDescriptorsEXT"));
+    data.write_sampler_descriptors_ext =
+        reinterpret_cast<PFN_vkWriteSamplerDescriptorsEXT>(get("vkWriteSamplerDescriptorsEXT"));
+    data.cmd_bind_resource_heap_ext =
+        reinterpret_cast<PFN_vkCmdBindResourceHeapEXT>(get("vkCmdBindResourceHeapEXT"));
+    data.cmd_bind_sampler_heap_ext =
+        reinterpret_cast<PFN_vkCmdBindSamplerHeapEXT>(get("vkCmdBindSamplerHeapEXT"));
+    data.cmd_push_data_ext = reinterpret_cast<PFN_vkCmdPushDataEXT>(get("vkCmdPushDataEXT"));
+#endif
     Descriptors::Dispatch descriptor_dispatch;
     descriptor_dispatch.get_layout_size = data.get_descriptor_set_layout_size_ext;
     descriptor_dispatch.get_binding_offset = data.get_descriptor_set_layout_binding_offset_ext;
@@ -3069,6 +3245,8 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical,
             Descriptors::NoteDescriptorSizes(properties);
         }
     }
+    data.create_descriptor_pool =
+        reinterpret_cast<PFN_vkCreateDescriptorPool>(get("vkCreateDescriptorPool"));
     data.reset_descriptor_pool =
         reinterpret_cast<PFN_vkResetDescriptorPool>(get("vkResetDescriptorPool"));
     data.destroy_descriptor_pool =
@@ -3298,12 +3476,34 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical,
         reinterpret_cast<PFN_vkCmdTraceRaysIndirect2KHR>(get("vkCmdTraceRaysIndirect2KHR"));
     data.cmd_update_buffer =
         reinterpret_cast<PFN_vkCmdUpdateBuffer>(get("vkCmdUpdateBuffer"));
+    data.cmd_fill_buffer = reinterpret_cast<PFN_vkCmdFillBuffer>(get("vkCmdFillBuffer"));
+    data.fragment_stores_and_atomics = false;
+    if (info->pEnabledFeatures != nullptr && info->pEnabledFeatures->fragmentStoresAndAtomics) {
+        data.fragment_stores_and_atomics = true;
+    } else {
+        for (const auto* ext = reinterpret_cast<const VkBaseInStructure*>(info->pNext);
+             ext != nullptr; ext = ext->pNext) {
+            if (ext->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) {
+                const auto* f2 = reinterpret_cast<const VkPhysicalDeviceFeatures2*>(ext);
+                if (f2->features.fragmentStoresAndAtomics) {
+                    data.fragment_stores_and_atomics = true;
+                }
+                break;
+            }
+        }
+    }
     data.get_image_memory_requirements = reinterpret_cast<PFN_vkGetImageMemoryRequirements>(
         get("vkGetImageMemoryRequirements"));
     data.allocate_memory = reinterpret_cast<PFN_vkAllocateMemory>(get("vkAllocateMemory"));
     data.bind_image_memory = reinterpret_cast<PFN_vkBindImageMemory>(get("vkBindImageMemory"));
     data.cmd_copy_image = reinterpret_cast<PFN_vkCmdCopyImage>(get("vkCmdCopyImage"));
+    data.cmd_copy_buffer_to_image =
+        reinterpret_cast<PFN_vkCmdCopyBufferToImage>(get("vkCmdCopyBufferToImage"));
     data.cmd_blit_image = reinterpret_cast<PFN_vkCmdBlitImage>(get("vkCmdBlitImage"));
+    data.cmd_clear_attachments =
+        reinterpret_cast<PFN_vkCmdClearAttachments>(get("vkCmdClearAttachments"));
+    data.cmd_clear_depth_stencil_image =
+        reinterpret_cast<PFN_vkCmdClearDepthStencilImage>(get("vkCmdClearDepthStencilImage"));
     data.create_semaphore = reinterpret_cast<PFN_vkCreateSemaphore>(get("vkCreateSemaphore"));
     data.destroy_semaphore =
         reinterpret_cast<PFN_vkDestroySemaphore>(get("vkDestroySemaphore"));
@@ -3319,9 +3519,59 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical,
         data.queue_submit2_khr =
             reinterpret_cast<PFN_vkQueueSubmit2KHR>(data.queue_submit2);
     }
+#ifdef VK_EXT_descriptor_heap
+    if (outer && active_before && DrsViewport::Active() && info != nullptr) {
+        bool has_heap_ext = false;
+        for (const char* ext : extensions) {
+            if (ext != nullptr && std::strcmp(ext, VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME) == 0) {
+                has_heap_ext = true;
+                break;
+            }
+        }
+        bool has_heap_feat = false;
+        for (const auto* node = static_cast<const VkBaseInStructure*>(info->pNext); node != nullptr;
+             node = node->pNext) {
+            if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_HEAP_FEATURES_EXT) {
+                has_heap_feat =
+                    reinterpret_cast<const VkPhysicalDeviceDescriptorHeapFeaturesEXT*>(node)
+                        ->descriptorHeap == VK_TRUE;
+                break;
+            }
+        }
+        if (has_heap_ext && has_heap_feat) {
+            auto get_bda = data.get_buffer_device_address;
+            if (get_bda == nullptr) {
+                get_bda = reinterpret_cast<PFN_vkGetBufferDeviceAddress>(
+                    data.get_buffer_device_address_khr);
+            }
+            if (get_bda == nullptr) {
+                get_bda = reinterpret_cast<PFN_vkGetBufferDeviceAddress>(
+                    data.get_buffer_device_address_ext);
+            }
+            bool has_shader_int64 =
+                (info->pEnabledFeatures != nullptr &&
+                 info->pEnabledFeatures->shaderInt64 == VK_TRUE);
+            if (!has_shader_int64) {
+                for (const auto* node = static_cast<const VkBaseInStructure*>(info->pNext);
+                     node != nullptr; node = node->pNext) {
+                    if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) {
+                        has_shader_int64 =
+                            reinterpret_cast<const VkPhysicalDeviceFeatures2*>(node)
+                                ->features.shaderInt64 == VK_TRUE;
+                        break;
+                    }
+                }
+            }
+            DrsHeap::NoteDevice(*device, physical, instance, next_gipa, data.create_buffer,
+                                data.destroy_buffer, data.get_buffer_memory_requirements,
+                                data.allocate_memory, data.free_memory, data.bind_buffer_memory,
+                                data.map_memory, data.unmap_memory, get_bda, has_shader_int64);
+        }
+    }
+#endif
     std::unique_lock guard{lock};
     devices[Slot][Key(*device)] = std::make_unique<DeviceData>(std::move(data));
-    device_map_epoch.fetch_add(1, std::memory_order_acq_rel);
+    detail::g_device_epoch.fetch_add(1, std::memory_order_acq_rel);
     return VK_SUCCESS;
 }
 
@@ -3353,13 +3603,14 @@ VKAPI_ATTR void VKAPI_CALL DestroyDevice(VkDevice device, const VkAllocationCall
         // Vulkan resources are destroyed.
         Descriptors::PrintStats();
         Overlay::ForgetDevice(device);
+        DrsHeap::ForgetDevice(device);
         DrsViewport::ForgetDevice(device);
         Frames::ForgetDevice(device);
         Descriptors::ForgetDevice(device);
     }
     {
         std::unique_lock guard{lock};
-        device_map_epoch.fetch_add(1, std::memory_order_acq_rel);
+        detail::g_device_epoch.fetch_add(1, std::memory_order_acq_rel);
         devices[Slot].erase(key);
         last_device = true;
         for (size_t s = 0; s < kLayerSlotCount; ++s) {
@@ -3398,7 +3649,8 @@ bool IsFrameHook(const char* name) {
         "vkCmdEndRenderPass2",        "vkCmdBeginRenderPass2KHR",
         "vkCmdEndRenderPass2KHR",     "vkCmdBeginRendering",
         "vkCmdEndRendering",          "vkCmdBeginRenderingKHR",
-        "vkCmdEndRenderingKHR",       "vkCmdSetViewport",
+        "vkCmdEndRenderingKHR",       "vkCmdClearAttachments",
+        "vkCmdClearDepthStencilImage", "vkCmdSetViewport",
         "vkCmdSetScissor",            "vkCmdSetViewportWithCount",
         "vkCmdSetViewportWithCountEXT", "vkCmdSetScissorWithCount",
         "vkCmdSetScissorWithCountEXT", "vkCmdPipelineBarrier",
@@ -3510,6 +3762,9 @@ PFN_vkVoidFunction Own(const char* name) {
         {"vkCmdEndRendering", reinterpret_cast<PFN_vkVoidFunction>(&CmdEndRendering)},
         {"vkCmdBeginRenderingKHR", reinterpret_cast<PFN_vkVoidFunction>(&CmdBeginRenderingKHR)},
         {"vkCmdEndRenderingKHR", reinterpret_cast<PFN_vkVoidFunction>(&CmdEndRenderingKHR)},
+        {"vkCmdClearAttachments", reinterpret_cast<PFN_vkVoidFunction>(&CmdClearAttachments)},
+        {"vkCmdClearDepthStencilImage",
+         reinterpret_cast<PFN_vkVoidFunction>(&CmdClearDepthStencilImage)},
         {"vkCmdSetViewport", reinterpret_cast<PFN_vkVoidFunction>(&CmdSetViewport)},
         {"vkCmdSetScissor", reinterpret_cast<PFN_vkVoidFunction>(&CmdSetScissor)},
         {"vkCmdSetViewportWithCount",
@@ -3620,6 +3875,17 @@ PFN_vkVoidFunction Own(const char* name) {
         {"vkCmdSetDescriptorBufferOffsets2EXT",
          reinterpret_cast<PFN_vkVoidFunction>(&CmdSetDescriptorBufferOffsets2EXT)},
 #endif
+#ifdef VK_EXT_descriptor_heap
+        {"vkWriteResourceDescriptorsEXT",
+         reinterpret_cast<PFN_vkVoidFunction>(&WriteResourceDescriptorsEXT)},
+        {"vkWriteSamplerDescriptorsEXT",
+         reinterpret_cast<PFN_vkVoidFunction>(&WriteSamplerDescriptorsEXT)},
+        {"vkCmdBindResourceHeapEXT",
+         reinterpret_cast<PFN_vkVoidFunction>(&CmdBindResourceHeapEXT)},
+        {"vkCmdBindSamplerHeapEXT",
+         reinterpret_cast<PFN_vkVoidFunction>(&CmdBindSamplerHeapEXT)},
+        {"vkCmdPushDataEXT", reinterpret_cast<PFN_vkVoidFunction>(&CmdPushDataEXT)},
+#endif
         {"vkCmdBindDescriptorSets",
          reinterpret_cast<PFN_vkVoidFunction>(&CmdBindDescriptorSets)},
 #ifdef VK_VERSION_1_4
@@ -3677,6 +3943,26 @@ PFN_vkVoidFunction Own(const char* name) {
     return nullptr;
 }
 
+bool IsDescriptorHeapHook(const char* name) {
+#ifdef VK_EXT_descriptor_heap
+    static const char* const names[] = {
+        "vkWriteResourceDescriptorsEXT",
+        "vkWriteSamplerDescriptorsEXT",
+        "vkCmdBindResourceHeapEXT",
+        "vkCmdBindSamplerHeapEXT",
+        "vkCmdPushDataEXT",
+    };
+    for (const char* candidate : names) {
+        if (std::strcmp(name, candidate) == 0) {
+            return true;
+        }
+    }
+#else
+    (void)name;
+#endif
+    return false;
+}
+
 template <size_t Slot>
 PFN_vkVoidFunction GetDeviceProcAddrImpl(VkDevice device, const char* name) {
     if (name == nullptr) {
@@ -3702,6 +3988,11 @@ PFN_vkVoidFunction GetDeviceProcAddrImpl(VkDevice device, const char* name) {
             const PFN_vkVoidFunction next = ResolveGdpa<Slot>(device, name);
             const bool overlay_needs = IsOverlayHook(name) && Overlay::Enabled();
             if (next == nullptr || (!Frames::Enabled() && !overlay_needs)) {
+                return next;
+            }
+        } else if (IsDescriptorHeapHook(name)) {
+            const PFN_vkVoidFunction next = ResolveGdpa<Slot>(device, name);
+            if (next == nullptr || !DrsViewport::Active() || !DrsHeap::HeapMode(device)) {
                 return next;
             }
         } else if (std::strcmp(name, "vkCreateRayTracingPipelinesKHR") == 0) {
@@ -3766,6 +4057,14 @@ PFN_vkVoidFunction GetInstanceProcAddrImpl(VkInstance instance, const char* name
             const PFN_vkVoidFunction next_fn = ResolveGipa<Slot>(instance, name);
             const bool overlay_needs = IsOverlayHook(name) && Overlay::Enabled();
             if (next_fn == nullptr || (!Frames::Enabled() && !overlay_needs)) {
+                return next_fn;
+            }
+        } else if (IsDescriptorHeapHook(name)) {
+            if (instance == VK_NULL_HANDLE) {
+                return nullptr;
+            }
+            const PFN_vkVoidFunction next_fn = ResolveGipa<Slot>(instance, name);
+            if (next_fn == nullptr || !DrsViewport::Active()) {
                 return next_fn;
             }
         } else if (std::strcmp(name, "vkCreateRayTracingPipelinesKHR") == 0) {

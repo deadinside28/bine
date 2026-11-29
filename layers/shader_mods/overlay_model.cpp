@@ -51,8 +51,8 @@ struct MenuState {
     std::string key = "Insert";
     std::string plugin_profile;  // plugin= from the profile (never replaced unless explicit)
     std::string plugin_builtin; // bundled libbine_upscaler.so (or the profile's upscaler plugin)
-    std::string backend;        // upscaler_backend= from the profile
-    std::string empty_backend;  // "" forces the plugin's built-in temporal path
+    std::string backend;        // upscaler_backend= from the profile (default: fsr3 if present)
+    std::string empty_backend = "none"; // forces the plugin's built-in spatial path
     std::string ctl_path;
     std::string status_path;
     std::string status_text;
@@ -62,14 +62,32 @@ struct MenuState {
 
 std::mutex g_mutex;
 MenuState g;
+
+} // namespace
+
+namespace detail {
 std::atomic<bool> g_initialized_atomic{false};
-std::vector<std::unique_ptr<std::string>> g_stable_strings;
 std::atomic<bool> g_enabled_atomic{false};
-std::atomic<bool> g_open_atomic{false};
 std::atomic<int> g_upscaler_atomic{0};
+std::atomic<bool> g_explicit_upscaler_atomic{false};
+std::atomic<const char*> g_plugin_atomic{nullptr};
+/// SuppressFramePlugin() for the hot path (every command checks DrsViewport::Active()).
+std::atomic<bool> g_suppress_plugin_atomic{false};
+} // namespace detail
+
+namespace {
+
+using detail::g_enabled_atomic;
+using detail::g_explicit_upscaler_atomic;
+using detail::g_initialized_atomic;
+using detail::g_plugin_atomic;
+using detail::g_suppress_plugin_atomic;
+using detail::g_upscaler_atomic;
+
+std::vector<std::unique_ptr<std::string>> g_stable_strings;
+std::atomic<bool> g_open_atomic{false};
 std::atomic<float> g_sharpness_atomic{0.0f};
 std::atomic<float> g_render_scale_atomic{0.0f};
-std::atomic<const char*> g_plugin_atomic{nullptr};
 std::atomic<const char*> g_backend_atomic{nullptr};
 void (*g_plugin_reset_hook)() = nullptr;
 
@@ -204,10 +222,11 @@ UpscalerMode UpscalerFromName(const char* name) {
         return UpscalerMode::kOff;
     }
     if (EqualsNoCase(name, "builtin") || EqualsNoCase(name, "bine") ||
-        EqualsNoCase(name, "temporal")) {
+        EqualsNoCase(name, "spatial") || EqualsNoCase(name, "temporal")) {
         return UpscalerMode::kBuiltin;
     }
-    if (EqualsNoCase(name, "external") || EqualsNoCase(name, "backend")) {
+    if (EqualsNoCase(name, "external") || EqualsNoCase(name, "backend") ||
+        EqualsNoCase(name, "fsr3") || EqualsNoCase(name, "fsr")) {
         return UpscalerMode::kExternal;
     }
     return static_cast<UpscalerMode>(-1);
@@ -235,6 +254,17 @@ std::string SiblingUpscalerPath() {
     }
     const std::string directory = DirName(info.dli_fname);
     const std::string candidate = directory + "/libbine_upscaler.so";
+    return access(candidate.c_str(), R_OK) == 0 ? candidate : std::string{};
+}
+
+std::string SiblingFsr3BackendPath() {
+    Dl_info info{};
+    if (dladdr(reinterpret_cast<void*>(&SiblingFsr3BackendPath), &info) == 0 ||
+        info.dli_fname == nullptr) {
+        return {};
+    }
+    const std::string directory = DirName(info.dli_fname);
+    const std::string candidate = directory + "/libbine_upscaler_fsr3.so";
     return access(candidate.c_str(), R_OK) == 0 ? candidate : std::string{};
 }
 
@@ -288,6 +318,7 @@ void PublishLocked() {
     g_enabled_atomic.store(g.enabled, std::memory_order_release);
     g_open_atomic.store(g.enabled && g.open, std::memory_order_release);
     g_upscaler_atomic.store(static_cast<int>(g.upscaler), std::memory_order_release);
+    g_explicit_upscaler_atomic.store(g.explicit_upscaler, std::memory_order_release);
     g_sharpness_atomic.store(g.sharpness, std::memory_order_release);
     g_render_scale_atomic.store(g.render_scale_override, std::memory_order_release);
 
@@ -309,6 +340,11 @@ void PublishLocked() {
         }
     }
     StoreRuntimeString(g_plugin_atomic, runtime_plugin);
+    // "off" unloads the plugin the menu considers its upscaler. A profile that merely uses a
+    // non-upscaler frame plugin (denoiser etc.) or scale_mode without a plugin keeps it.
+    g_suppress_plugin_atomic.store(g.enabled && g.upscaler == UpscalerMode::kOff &&
+                                       g.configured_upscaler && !g.plugin_profile.empty(),
+                                   std::memory_order_release);
 
     const std::string* backend_override = nullptr;
     if (g.enabled) {
@@ -352,8 +388,14 @@ void InitializeLocked() {
     }
 
     const char* backend = ProfileOrEnv("BINE_UPSCALER_BACKEND", "upscaler_backend");
-    if (backend != nullptr && backend[0] != '\0') {
+    const bool backend_forced_none =
+        backend != nullptr &&
+        (backend[0] == '\0' || EqualsNoCase(backend, "none") ||
+         EqualsNoCase(backend, "off") || EqualsNoCase(backend, "spatial"));
+    if (backend != nullptr && !backend_forced_none) {
         g.backend = backend;
+    } else if (backend == nullptr && !SiblingFsr3BackendPath().empty()) {
+        g.backend = "fsr3";
     }
     const char* plugin = ProfileOrEnv("BINE_FRAME_PIPELINE_PLUGIN", "plugin");
     const std::string configured_plugin = plugin != nullptr ? plugin : std::string{};
@@ -383,7 +425,11 @@ void InitializeLocked() {
         g.upscaler = parsed_upscaler;
         g.explicit_upscaler = true;
     } else if (g.configured_upscaler) {
-        g.upscaler = g.external_available ? UpscalerMode::kExternal : UpscalerMode::kBuiltin;
+        if (backend_forced_none) {
+            g.upscaler = UpscalerMode::kBuiltin;
+        } else {
+            g.upscaler = g.external_available ? UpscalerMode::kExternal : UpscalerMode::kBuiltin;
+        }
     } else {
         g.upscaler = UpscalerMode::kOff;
     }
@@ -693,15 +739,12 @@ void ResetForTest() {
     g_enabled_atomic.store(false);
     g_open_atomic.store(false);
     g_upscaler_atomic.store(0);
+    g_explicit_upscaler_atomic.store(false);
     g_sharpness_atomic.store(0.0f);
     g_render_scale_atomic.store(0.0f);
     g_plugin_atomic.store(nullptr);
+    g_suppress_plugin_atomic.store(false);
     g_backend_atomic.store(nullptr);
-}
-
-bool Enabled() {
-    Initialize();
-    return g_enabled_atomic.load(std::memory_order_acquire);
 }
 
 bool IsOpen() {
@@ -1089,9 +1132,12 @@ MenuSnapshot Snapshot() {
 
     const char* upscaler_value = "off";
     if (g.upscaler == UpscalerMode::kBuiltin) {
-        upscaler_value = "bine temporal";
+        upscaler_value = "spatial";
     } else if (g.upscaler == UpscalerMode::kExternal) {
-        upscaler_value = "external backend";
+        upscaler_value = (EqualsNoCase(g.backend.c_str(), "fsr3") ||
+                          ContainsNoCase(g.backend, "fsr3"))
+                             ? "FSR 3.1"
+                             : "external backend";
     }
     set_item(0, "Upscaler", upscaler_value, true, false);
     set_item(1, "Scale mode", std::string{ScaleModeName(g.scale_mode)} + " (after restart)",
@@ -1128,12 +1174,6 @@ float RuntimeRenderScale() {
     return g_render_scale_atomic.load(std::memory_order_acquire);
 }
 
-UpscalerMode Upscaler() {
-    Initialize();
-    return static_cast<UpscalerMode>(
-        g_upscaler_atomic.load(std::memory_order_acquire));
-}
-
 bool ExternalAvailable() {
     std::scoped_lock guard{g_mutex};
     InitializeLocked();
@@ -1146,31 +1186,33 @@ const char* KeyName() {
     return g.key.c_str();
 }
 
-const char* RuntimePluginPath() {
-    Initialize();
-    return g_plugin_atomic.load(std::memory_order_acquire);
-}
-
 const char* HostBackendPath() {
     Initialize();
     return g_backend_atomic.load(std::memory_order_acquire);
 }
 
-bool SuppressFramePlugin() {
-    std::scoped_lock guard{g_mutex};
-    InitializeLocked();
-    if (!g.enabled || g.upscaler != UpscalerMode::kOff) {
-        return false;
+namespace {
+std::mutex g_active_path_mutex;
+char g_active_path[96]{};
+} // namespace
+
+void NoteActiveUpscalerPath(const char* path) {
+    std::scoped_lock guard{g_active_path_mutex};
+    if (path == nullptr || path[0] == '\0') {
+        g_active_path[0] = '\0';
+        return;
     }
-    // "off" unloads the plugin the menu considers its upscaler. A profile that merely uses a
-    // non-upscaler frame plugin (denoiser etc.) or scale_mode without a plugin keeps it.
-    return g.configured_upscaler && !g.plugin_profile.empty();
+    std::snprintf(g_active_path, sizeof(g_active_path), "%s", path);
 }
 
-bool UpscalerChoiceExplicit() {
-    std::scoped_lock guard{g_mutex};
-    InitializeLocked();
-    return g.explicit_upscaler;
+const char* ActiveUpscalerPath() {
+    thread_local char copy[96];
+    std::scoped_lock guard{g_active_path_mutex};
+    if (g_active_path[0] == '\0') {
+        return nullptr;
+    }
+    std::snprintf(copy, sizeof(copy), "%s", g_active_path);
+    return copy;
 }
 
 void SetPluginResetHook(void (*hook)()) {

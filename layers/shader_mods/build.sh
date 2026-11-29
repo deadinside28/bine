@@ -21,7 +21,7 @@ rm -f "$out/VkLayer_bine_implicit.json" "$out/VkLayer_bine_implicit.x86.json"
 include="-I'$here/../../include'"
 common="'$here/spirv_info.cpp' '$here/shader_roles.cpp' '$here/shader_json.cpp'"
 pipeline="'$here/frame_contract.cpp' '$here/frame_plugin_host.cpp' '$here/frame_intercept.cpp'"
-sources="$common $pipeline '$here/bine_shader_mods.cpp' '$here/shader_catalog.cpp' '$here/shader_frames.cpp' '$here/descriptor_buffer_tracker.cpp' '$here/synthesized_upscale.cpp' '$here/drs_spirv.cpp' '$here/drs_frame_verdict.cpp' '$here/drs_target_pool.cpp' '$here/drs_pipeline_cache.cpp' '$here/drs_pass_common.cpp' '$here/drs_viewport.cpp' '$here/swapchain_upscale.cpp' '$here/hot_reload.cpp' '$here/shader_names.cpp' '$here/hidden_extensions.cpp' '$here/implicit_profile.cpp' '$here/overlay_model.cpp' '$here/overlay_input.cpp' '$here/overlay_ui.cpp' '$here/overlay_render.cpp' '$here/log.cpp'"
+sources="$common $pipeline '$here/bine_shader_mods.cpp' '$here/shader_catalog.cpp' '$here/shader_frames.cpp' '$here/descriptor_buffer_tracker.cpp' '$here/synthesized_upscale.cpp' '$here/drs_spirv.cpp' '$here/drs_frame_verdict.cpp' '$here/drs_mixed_trace.cpp' '$here/drs_profile.cpp' '$here/drs_cbv_census.cpp' '$here/drs_proj_jitter.cpp' '$here/drs_heap.cpp' '$here/drs_target_pool.cpp' '$here/drs_pipeline_cache.cpp' '$here/drs_pass_common.cpp' '$here/drs_viewport.cpp' '$here/swapchain_upscale.cpp' '$here/hot_reload.cpp' '$here/shader_names.cpp' '$here/hidden_extensions.cpp' '$here/implicit_profile.cpp' '$here/overlay_model.cpp' '$here/overlay_input.cpp' '$here/overlay_ui.cpp' '$here/overlay_render.cpp' '$here/log.cpp'"
 tool_sources="$common '$here/catalog_main.cpp'"
 overlay_spv="$out/overlay"
 flags="-std=c++20 -O2 -fPIC -shared -fvisibility=hidden -Wall -Wextra $include -I'$overlay_spv'"
@@ -54,13 +54,20 @@ nix-shell -p gcc glslang python3 vulkan-headers --run "
         -o '$overlay_spv/overlay_frag.spv' >/dev/null &&
     glslangValidator -V '$here/overlay_shaders/sharpness.comp' \
         -o '$overlay_spv/sharpness_comp.spv' >/dev/null &&
+    glslangValidator -V '$here/overlay_shaders/transparent_unpack.comp' \
+        -o '$overlay_spv/transparent_unpack_comp.spv' >/dev/null &&
+    glslangValidator -V '$here/overlay_shaders/reactive_unpack.comp' \
+        -o '$overlay_spv/reactive_unpack_comp.spv' >/dev/null &&
     python3 '$here/overlay_embed.py' '$overlay_spv/overlay_spirv.h' \
         OverlayVert '$overlay_spv/overlay_vert.spv' \
         OverlayFrag '$overlay_spv/overlay_frag.spv' \
-        SharpnessComp '$overlay_spv/sharpness_comp.spv'"
-nix-shell -p gcc xxhash vulkan-headers vulkan-utility-libraries --run \
+        SharpnessComp '$overlay_spv/sharpness_comp.spv' \
+        TransparentUnpackComp '$overlay_spv/transparent_unpack_comp.spv' \
+        ReactiveUnpackComp '$overlay_spv/reactive_unpack_comp.spv'"
+nix-shell -p gcc xxhash vulkan-headers vulkan-utility-libraries vulkan-loader --run \
     "g++ $flags $sources -lxxhash -lVulkanSafeStruct -ldl -o '$out/libbine_shader_mods.so' && \
-     g++ -std=c++20 -O2 -Wall -Wextra $include $tool_sources -lxxhash -o '$out/bine-shader-catalog'"
+     g++ -std=c++20 -O2 -Wall -Wextra $include $tool_sources -lxxhash -o '$out/bine-shader-catalog' && \
+     g++ -std=c++20 -O2 -Wall -Wextra $include '$here/tools/fsr_replay.cpp' -lvulkan -ldl -o '$out/bine-fsr-replay'"
 sed "s|@LIBRARY@|$out/libbine_shader_mods.so|; s|@ARCH@|64|" "$here/VkLayer_bine_shader_mods.json.in" \
     > "$out/VkLayer_bine_shader_mods.json"
 sed "s|@LIBRARY@|$out/libbine_shader_mods.so|; s|@ARCH@|64|" "$here/VkLayer_bine_implicit.json.in" \
@@ -86,9 +93,9 @@ nix-shell -p gcc glslang python3 vulkan-headers --run "
     g++ $flags $include -I'$spv_dir' '$plugin_dir/rt_denoiser_plugin.cpp' \
         -o '$out/libbine_rt_denoiser.so'"
 echo "built $out/libbine_rt_denoiser.so"
-# The Scenario 4 upscaler is also an independent MIT frame plugin. It carries an open temporal
-# upscaler plus the bridge to an external backend (include/bine/upscaler_backend_abi.h); all SPIR-V
-# is embedded so the layer only loads one file per plugin.
+# The Scenario 4 upscaler is also an independent MIT frame plugin. It carries a spatial
+# Catmull-Rom + RCAS fallback plus the bridge to an external temporal backend (FSR 3.1 / FSR4
+# via include/bine/upscaler_backend_abi.h); all SPIR-V is embedded so the layer only loads one file.
 scaler_dir="$here/plugins/upscaler"
 scaler_spv="$out/upscaler"
 nix-shell -p gcc glslang python3 vulkan-headers --run "
@@ -97,18 +104,40 @@ nix-shell -p gcc glslang python3 vulkan-headers --run "
         -o '$scaler_spv/camera_mv.spv' >/dev/null &&
     glslangValidator -V '$scaler_dir/shaders/reactive_mask.comp' \
         -o '$scaler_spv/reactive_mask.spv' >/dev/null &&
-    glslangValidator -V -DOUT_FORMAT=rgba16f '$scaler_dir/shaders/temporal_upscale.comp' \
-        -o '$scaler_spv/temporal_upscale16.spv' >/dev/null &&
-    glslangValidator -V -DOUT_FORMAT=rgba8 '$scaler_dir/shaders/temporal_upscale.comp' \
-        -o '$scaler_spv/temporal_upscale8.spv' >/dev/null &&
+    glslangValidator -V -DOUT_FORMAT=rgba16f '$scaler_dir/shaders/spatial_upscale.comp' \
+        -o '$scaler_spv/spatial_upscale16.spv' >/dev/null &&
+    glslangValidator -V -DOUT_FORMAT=rgba8 '$scaler_dir/shaders/spatial_upscale.comp' \
+        -o '$scaler_spv/spatial_upscale8.spv' >/dev/null &&
     python3 '$scaler_dir/embed_spirv.py' '$scaler_spv/upscaler_spirv.h' \
         CameraMv '$scaler_spv/camera_mv.spv' \
         ReactiveMask '$scaler_spv/reactive_mask.spv' \
-        Temporal16 '$scaler_spv/temporal_upscale16.spv' \
-        Temporal8 '$scaler_spv/temporal_upscale8.spv' &&
-    g++ $flags $include -I'$scaler_spv' '$scaler_dir/upscaler_plugin.cpp' \
+        Spatial16 '$scaler_spv/spatial_upscale16.spv' \
+        Spatial8 '$scaler_spv/spatial_upscale8.spv' &&
+    g++ $flags $include -I'$scaler_spv' '$scaler_dir/upscaler_plugin.cpp' '$scaler_dir/fsr_capture.cpp' \
         -o '$out/libbine_upscaler.so' -ldl"
 echo "built $out/libbine_upscaler.so"
+# FidelityFX FSR 3.1.4 external upscaler backend (MIT, 64-bit). Default when camera is available;
+# 32-bit x86 builds fall back to spatial.
+fsr_root="$here/../../gpu/third_party/fsr-vulkan"
+ffx_sdk="$fsr_root/upstream/ffx-1.1.4/sdk"
+fsr_obj="$out/fsr3_obj"
+fsr_cflags="-O2 -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections -Wall -Wextra -Wno-missing-field-initializers -Wno-unused-parameter -DFFX_FSR3UPSCALER=1 -DFFX_VK_PORTABLE_HAS_FSR3_UPSCALER=1"
+fsr_inc="-I'$fsr_root/include' -I'$ffx_sdk/include' -I'$ffx_sdk/src/shared' -I'$ffx_sdk/src/components' -I'$ffx_sdk/src/backends/shared' -I'$ffx_sdk/src/backends/shared/blob_accessors' -I'$fsr_root/generated/ffx-1.1.4/vk/fsr3upscaler' -I'$fsr_root/generated/ffx-1.1.4/vk/fsr3framegeneration'"
+fsr_cxxflags="-std=c++17 $fsr_cflags -include '$fsr_root/src/ffx_1_1_4_portability.hpp'"
+nix-shell -p gcc vulkan-headers --run "
+    mkdir -p '$fsr_obj' &&
+    gcc -std=c11 $fsr_cflags -I'$fsr_root/include' -I'$fsr_root/generated/ffx-2.3.0/vk/fsr3upscaler' -c '$fsr_root/src/ffx_vk_portable.c' -o '$fsr_obj/ffx_vk_portable.o' &&
+    g++ $fsr_cxxflags $fsr_inc -c '$ffx_sdk/src/shared/ffx_assert.cpp' -o '$fsr_obj/ffx_assert.o' &&
+    g++ $fsr_cxxflags $fsr_inc -c '$ffx_sdk/src/shared/ffx_message.cpp' -o '$fsr_obj/ffx_message.o' &&
+    g++ $fsr_cxxflags $fsr_inc -c '$ffx_sdk/src/shared/ffx_object_management.cpp' -o '$fsr_obj/ffx_object_management.o' &&
+    g++ $fsr_cxxflags $fsr_inc -c '$ffx_sdk/src/shared/ffx_breadcrumbs_list.cpp' -o '$fsr_obj/ffx_breadcrumbs_list.o' &&
+    g++ $fsr_cxxflags $fsr_inc -c '$ffx_sdk/src/components/fsr3upscaler/ffx_fsr3upscaler.cpp' -o '$fsr_obj/ffx_fsr3upscaler.o' &&
+    g++ $fsr_cxxflags $fsr_inc -c '$ffx_sdk/src/backends/vk/ffx_vk.cpp' -o '$fsr_obj/ffx_vk.o' &&
+    g++ $fsr_cxxflags $fsr_inc -c '$ffx_sdk/src/backends/shared/ffx_shader_blobs.cpp' -o '$fsr_obj/ffx_shader_blobs.o' &&
+    g++ $fsr_cxxflags $fsr_inc -c '$ffx_sdk/src/backends/shared/blob_accessors/ffx_fsr3upscaler_shaderblobs.cpp' -o '$fsr_obj/ffx_fsr3upscaler_shaderblobs.o' &&
+    g++ $fsr_cxxflags $fsr_inc -c '$fsr_root/src/ffx_vk_fsr3_portable.cpp' -o '$fsr_obj/ffx_vk_fsr3_portable.o' &&
+    g++ $flags $include -I'$fsr_root/include' -ffunction-sections -fdata-sections '$scaler_dir/fsr3_backend.cpp' '$fsr_obj'/*.o -Wl,--gc-sections -Wl,--no-undefined -o '$out/libbine_upscaler_fsr3.so'"
+echo "built $out/libbine_upscaler_fsr3.so"
 if [[ ${BINE_LAYER_32:-1} = 1 ]]; then
     nix-shell -E 'with import <nixpkgs> {}; pkgsi686Linux.mkShell { buildInputs = with pkgsi686Linux;
         [ xxhash vulkan-headers vulkan-utility-libraries ]; }' --run \

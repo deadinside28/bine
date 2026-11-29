@@ -5,6 +5,8 @@
 
 #include "frame_contract.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -417,6 +419,25 @@ void MapChannels(const FrameInterceptInput& input, const char* role, BuiltContra
             SetSlot(&contract, BINE_FRAME_CHANNEL_DEPTH, input.scene_depth, BINE_CHANNEL_EXACT,
                     BINE_FRAME_SLOT_READ);
         }
+        if (!bine_frame_contract_has_channel(&contract, BINE_FRAME_CHANNEL_MOTION_VECTORS) &&
+            input.has_scene_motion) {
+            SetSlot(&contract, BINE_FRAME_CHANNEL_MOTION_VECTORS, input.scene_motion,
+                    BINE_CHANNEL_EXACT, BINE_FRAME_SLOT_READ);
+            if (input.scene_motion_is_object_override) {
+                contract.flags |= BINE_FRAME_FLAG_MV_OBJECT_OVERRIDE;
+            }
+        }
+        if (!bine_frame_contract_has_channel(&contract,
+                                             BINE_FRAME_CHANNEL_TRANSPARENCY_COMPOSE_MASK) &&
+            input.has_scene_transparency_compose) {
+            SetSlot(&contract, BINE_FRAME_CHANNEL_TRANSPARENCY_COMPOSE_MASK,
+                    input.scene_transparency_compose, BINE_CHANNEL_EXACT, BINE_FRAME_SLOT_READ);
+        }
+        if (!bine_frame_contract_has_channel(&contract, BINE_FRAME_CHANNEL_REACTIVE_MASK) &&
+            input.has_scene_reactive) {
+            SetSlot(&contract, BINE_FRAME_CHANNEL_REACTIVE_MASK, input.scene_reactive,
+                    BINE_CHANNEL_EXACT, BINE_FRAME_SLOT_READ);
+        }
         if (!bine_frame_contract_has_channel(&contract, BINE_FRAME_CHANNEL_OUTPUT_COLOR) &&
             !input.colors.empty()) {
             SetSlot(&contract, BINE_FRAME_CHANNEL_OUTPUT_COLOR, input.colors[0],
@@ -625,10 +646,29 @@ BuiltContract Build(const FrameInterceptInput& input, const char* active_role,
         // after EndRenderPass(2)/EndRendering in its own secondary command buffer.
         contract.flags |= BINE_FRAME_CONTRACT_IN_RENDER_PASS;
     }
-    contract.dt_seconds = meta.dt_set ? meta.dt : (1.0f / 60.0f);
     const bool synthesized = Synthesized::Active();
     const Synthesized::Extents extents =
         synthesized ? Synthesized::ResolveExtents(input) : Synthesized::Extents{};
+    if (meta.dt_set) {
+        contract.dt_seconds = meta.dt;
+    } else if (synthesized && extents.split) {
+        static std::chrono::steady_clock::time_point s_last_frame_tp{};
+        static uint64_t s_last_frame_idx = 0;
+        const auto now = std::chrono::steady_clock::now();
+        float dt_s = 1.0f / 60.0f;
+        if (s_last_frame_idx != 0 && input.frame > s_last_frame_idx) {
+            const float elapsed =
+                std::chrono::duration<float>(now - s_last_frame_tp).count();
+            dt_s = std::clamp(elapsed, 0.0005f, 0.25f);
+        }
+        if (input.frame != 0 && input.frame != s_last_frame_idx) {
+            s_last_frame_idx = input.frame;
+            s_last_frame_tp = now;
+        }
+        contract.dt_seconds = dt_s;
+    } else {
+        contract.dt_seconds = 1.0f / 60.0f;
+    }
     if (synthesized && extents.split) {
         // Scenario 4: the pass that reads a low-res colour writes at display size; the contract
         // must name both, not the pass extent twice.
@@ -671,11 +711,19 @@ BuiltContract Build(const FrameInterceptInput& input, const char* active_role,
     contract.prev_jitter_px[1] = meta.prev_jitter_set ? meta.prev_jitter[1] : contract.jitter_px[1];
     const bool injected_jitter =
         synthesized && extents.split && Synthesized::JitterInjection() && !meta.jitter_set;
+    if (input.duplicate_scene_frame) {
+        contract.flags |= BINE_FRAME_FLAG_DUPLICATE_FRAME;
+    }
     if (injected_jitter) {
         const uint32_t jitter_phases =
             Synthesized::JitterPhases(extents.render_width, extents.display_width);
-        Synthesized::JitterPixels(input.frame, jitter_phases, contract.jitter_px,
+        const uint64_t jitter_idx = input.has_jitter_frame ? input.jitter_frame : input.frame;
+        Synthesized::JitterPixels(jitter_idx, jitter_phases, contract.jitter_px,
                                   contract.prev_jitter_px);
+        // The layer shifts rendered geometry by +j in framebuffer pixels (both VS push-data
+        // jitter and CBV P/VP patch add +2*jx/rw, ±2*jy/rh in NDC). FSR3's jitterOffset is
+        // the subpixel offset applied to the rendered image (fSrcUnjitteredPos = p - Jitter()),
+        // so report +j directly.
         contract.flags &= ~static_cast<uint32_t>(BINE_FRAME_FLAG_JITTER_IN_NDC);
     }
     contract.mv_scale[0] = meta.mv_scale_set ? meta.mv_scale[0] : 1.0f;
@@ -705,13 +753,18 @@ BuiltContract Build(const FrameInterceptInput& input, const char* active_role,
             std::memcpy(contract.camera_proj, camera.proj, sizeof(camera.proj));
             std::memcpy(contract.inv_view_proj, camera.inv_view_proj,
                         sizeof(camera.inv_view_proj));
-            std::memcpy(contract.prev_view_proj, camera.prev_view_proj,
-                        sizeof(camera.prev_view_proj));
+            if (input.duplicate_scene_frame && camera.has_current_vp) {
+                std::memcpy(contract.prev_view_proj, camera.current_vp,
+                            sizeof(camera.current_vp));
+            } else {
+                std::memcpy(contract.prev_view_proj, camera.prev_view_proj,
+                            sizeof(camera.prev_view_proj));
+                if (camera.cut) {
+                    contract.flags |= BINE_FRAME_FLAG_CAMERA_CUT;
+                }
+            }
             contract.near_plane = camera.near_plane;
             contract.far_plane = camera.far_plane;
-            if (camera.cut) {
-                contract.flags |= BINE_FRAME_FLAG_CAMERA_CUT;
-            }
             if (camera.reversed_z) {
                 contract.flags |= BINE_FRAME_FLAG_REVERSED_Z;
             }

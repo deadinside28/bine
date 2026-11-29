@@ -21,10 +21,20 @@ enum class Reason {
     IneligibleChainBreak = 1,
     BlindConsumer = 2,
     BoundaryFailed = 3,
+    /// Full-resolution and DRS-scaled content met in one frame (see DrsViewport::MixedKind).
+    MixedResolution = 4,
+    /// Heap mode is active on the device, but a pipeline uses unsupported sampled-image mappings.
+    HeapUnsupported = 5,
 };
 
 void NoteUnresolved(VkDevice device, Reason reason, uint32_t w, uint32_t h, VkFormat fmt);
+void NotePermanentDisable(VkDevice device, Reason reason, uint32_t arg0 = 0, uint32_t arg1 = 0);
 bool Vetoed(VkDevice device);
+/// The active veto is a MixedResolution one (held while persistent full-resolution images are
+/// still sampled, see NoteMixedPersistentSeen).
+bool VetoedForMixed(VkDevice device);
+/// During a MixedResolution veto: this frame sampled a persistent full-resolution scene image.
+void NoteMixedPersistentSeen(VkDevice device);
 void OnPresent(VkDevice device, bool upscaled, bool had_drs_scene, uint32_t last_w = 0,
                uint32_t last_h = 0, VkFormat last_fmt = VK_FORMAT_UNDEFINED,
                bool passive_3d_scene_returned = false);

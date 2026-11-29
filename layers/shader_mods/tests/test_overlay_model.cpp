@@ -193,7 +193,7 @@ int main(int argc, char** argv) {
     Check(std::strcmp(BineShaderMods::Overlay::KeyName(), "F9") == 0, "overlay_key is read");
     Check(BineShaderMods::Overlay::Upscaler() ==
               BineShaderMods::Overlay::UpscalerMode::kBuiltin,
-          "upscaler_role=synthesized selects the bundled temporal upscaler");
+          "upscaler_role=synthesized selects the bundled spatial upscaler without fsr3 backend");
     Check(BineShaderMods::Overlay::RuntimeRenderScale() == 0.0f,
           "the profile's render_scale stays authoritative until the user changes it");
     Check(Nearly(BineShaderMods::Overlay::Sharpness(), 0.10f), "sharpness is read from profile");
@@ -258,7 +258,7 @@ int main(int argc, char** argv) {
     Check(BineShaderMods::Overlay::RuntimePluginPath() != nullptr,
           "builtin publishes a plugin path");
     Check(std::strstr(BineShaderMods::Overlay::HostBackendPath(), "libbine") == nullptr,
-          "builtin requests the plugin's temporal path");
+          "builtin requests the plugin's spatial path");
     Check(BineShaderMods::Overlay::HandleCommand("scale_mode=swapchain_upscale"),
           "scale_mode=swapchain_upscale is accepted");
     BineShaderMods::Overlay::MenuSnapshot restart = BineShaderMods::Overlay::Snapshot();
@@ -291,7 +291,7 @@ int main(int argc, char** argv) {
 
     // The draw list stays inside the swapchain and contains text and rectangles.
     BineShaderMods::Overlay::UiDrawList drawn;
-    const char* status[] = {"upscaler: bine temporal", "render 320x180 display 640x360",
+    const char* status[] = {"upscaler: spatial", "render 320x180 display 640x360",
                             "plugin: replaced", "fps 60.0"};
     BineShaderMods::Overlay::BuildUi(BineShaderMods::Overlay::Snapshot(), status, 4, 640, 360,
                                      &drawn);
