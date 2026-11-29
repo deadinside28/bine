@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // Platform-neutral sub-dword buffer access, execution guards, and format conversions.
 #include "shader/v2/spirv/spirv_builder.h"
 

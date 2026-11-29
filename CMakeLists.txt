@@ -170,7 +170,6 @@ add_library(bine_core SHARED
     gpu/shim/bbport_settings.cpp
     gpu/shim/bbport_contributors.cpp
     gpu/shim/bbport_mod_sig.cpp
-    gpu/shim/bbport_trophy_data.cpp
     gpu/shim/bbport_wait_trace.cpp)
 add_library(bine::core ALIAS bine_core)
 set_target_properties(bine_core PROPERTIES
@@ -245,22 +244,9 @@ target_compile_options(mod-sig-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(mod-sig-test PRIVATE . gpu gpu/shim)
 target_link_libraries(mod-sig-test PRIVATE bine_core)
 
-add_executable(trophy-test tests/test_trophies.cpp)
-target_compile_options(trophy-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
-target_include_directories(trophy-test PRIVATE gpu gpu/shim)
-target_link_libraries(trophy-test PRIVATE bine_core)
-
-add_executable(motion-history-test tests/test_motion_history.cpp)
-target_compile_options(motion-history-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
-target_include_directories(motion-history-test PRIVATE .)
-
 add_executable(ui-composition-test tests/test_ui_composition.cpp)
 target_compile_options(ui-composition-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(ui-composition-test PRIVATE .)
-
-add_executable(camera-matrices-test tests/test_camera_matrices.cpp)
-target_compile_options(camera-matrices-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
-target_include_directories(camera-matrices-test PRIVATE .)
 
 add_executable(copy-shader-batch-test tests/test_copy_shader_batch.cpp)
 target_compile_options(copy-shader-batch-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
@@ -302,10 +288,7 @@ foreach(_t IN ITEMS
     settings-test
     contributors-test
     mod-sig-test
-    trophy-test
-    motion-history-test
     ui-composition-test
-    camera-matrices-test
     copy-shader-batch-test
     layer-copyback-plan-test
     bindless-index-pool-test

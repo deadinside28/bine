@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: Copyright 2026 bine contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // Central C++ bridge over `include/bine/frontend.h`:
 //   - Eliminates direct `runtime_*` symbol imports from core `gpu/` subsystems.
 //   - Eliminates `#include "games/game_profile.h"` via `BineGameHints`.

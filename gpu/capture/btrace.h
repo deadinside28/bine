@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // bbport capture: the deterministic `.btrace` telemetry container. One file holds a slice of
 // what the port observed around a frame: the GPU/driver environment, the frame's timing and
 // queue counters, the shader draw records of a `.binecap` (gpu/capture/binecap.h) and optional

@@ -1,5 +1,5 @@
 # SPDX-FileCopyrightText: Copyright 2026 bbport contributors
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: LGPL-3.0-or-later
 """scripts/build_identity.py: the official mark's signature and the first log line."""
 from paths import ROOT
 import base64

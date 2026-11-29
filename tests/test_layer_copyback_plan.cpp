@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // bine BB_LAYER_MEMORY (findings 2, 3): the pure copy-back plan (gpu/layer/layer_copyback_plan.h):
 // a range crossing guest chunk boundaries is cut where a buffer to copy through ends, a piece
 // with no mapping stays marked, and only a block whole inside one writable mapping may be

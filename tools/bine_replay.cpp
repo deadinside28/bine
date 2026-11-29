@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // bine-replay: an offline reader for the compact captures (gpu/capture/binecap.h and
 // gpu/capture/btrace.h). It translates the captured GCN programs with the v2 compiler and prints
 // the resource/motion/upscale plan; a `.btrace` also gets its environment/frame summary and the

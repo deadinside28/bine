@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: Copyright 2026 bbport contributors
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // bbport capture: the compact, versioned `.binecap` container. One file holds one or more
 // records of what the game asked the GPU to run: a GCN program, its stage and hash, the packed
 // user data, the MRT formats, the V#/T#/S# descriptors the draw binds and small constant-buffer
