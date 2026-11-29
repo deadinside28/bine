@@ -58,14 +58,19 @@ run_tools_32() { # command
         nix-shell -E 'with import <nixpkgs> {}; pkgsi686Linux.mkShell { buildInputs = with pkgsi686Linux;
             [ xxhash vulkan-headers vulkan-utility-libraries ]; }' --run "$1"
     else
-        if ! printf "int main(void) { return 0; }\n" |
-                gcc -m32 -x c - -lxxhash -lVulkanSafeStruct -ldl -o "$out/.m32-check" 2>/dev/null; then
-            rm -f "$out/.m32-check"
-            echo "build.sh: BINE_LAYER_32=1, but the system has no 32-bit toolchain or 32-bit" >&2
-            echo "build.sh: libxxhash/libVulkanSafeStruct; install multilib packages or set BINE_LAYER_32=0" >&2
+        if ! {
+            printf "int main(void) { return 0; }\n" |
+                gcc -m32 -x c - -lxxhash -lVulkanSafeStruct -ldl -o "$out/.m32-check-c" &&
+            printf "int main() { return 0; }\n" |
+                g++ -m32 -x c++ - -lxxhash -lVulkanSafeStruct -ldl -o "$out/.m32-check-cxx"
+        } 2>/dev/null; then
+            rm -f "$out/.m32-check-c" "$out/.m32-check-cxx"
+            echo "build.sh: BINE_LAYER_32=1, but the system has no 32-bit toolchain (gcc/g++)," >&2
+            echo "build.sh: libstdc++, libxxhash or libVulkanSafeStruct; install multilib packages" >&2
+            echo "build.sh: or set BINE_LAYER_32=0" >&2
             exit 1
         fi
-        rm -f "$out/.m32-check"
+        rm -f "$out/.m32-check-c" "$out/.m32-check-cxx"
         bash -c "$1"
     fi
 }
