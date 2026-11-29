@@ -8,9 +8,11 @@ assignees: ''
 
 > **Official builds only.** The first log line says `bine <version> (<commit>) official build` or
 > `... unofficial build (fork/self-built)`. For an unofficial build ask its author; the mod SDK
-> here is supported on official builds. Read [docs/MODDING.md](../../docs/MODDING.md) and the
-> examples in [tests/mods/](../../tests/mods) first. Do not attach game files, the leaked SDK,
-> keys or saves.
+> here is supported on official builds. Read
+> [bine-sdk/docs/MODDING.md](https://github.com/deadinside28/bine-sdk/blob/main/docs/MODDING.md)
+> and the examples in
+> [bine-sdk/examples/mods/](https://github.com/deadinside28/bine-sdk/tree/main/examples/mods) first.
+> Do not attach game files, the leaked SDK, keys or saves.
 
 ## What you are trying to do
 

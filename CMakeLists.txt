@@ -1,0 +1,405 @@
+# SPDX-FileCopyrightText: Copyright 2026 bine contributors
+# SPDX-License-Identifier: LGPL-3.0-or-later
+# Standalone root build for `bine` (Core) without `bine-ps4`.
+cmake_minimum_required(VERSION 3.22)
+project(bine VERSION 0.1.0 LANGUAGES C CXX)
+
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+
+option(BINE_INSTALL "Install bine_core, bine_shader_core, and public shader core headers" ON)
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+find_package(Vulkan REQUIRED)
+find_package(fmt REQUIRED)
+find_package(Boost REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(XXHASH REQUIRED IMPORTED_TARGET libxxhash)
+pkg_check_modules(SDL3 REQUIRED IMPORTED_TARGET sdl3)
+find_package(miniz QUIET)
+if (NOT miniz_FOUND)
+    include(FetchContent)
+    FetchContent_Declare(miniz GIT_REPOSITORY https://github.com/richgel999/miniz.git GIT_TAG 3.1.2)
+    FetchContent_MakeAvailable(miniz)
+    if (NOT TARGET miniz::miniz)
+        add_library(miniz::miniz ALIAS miniz)
+    endif()
+endif()
+find_package(Threads REQUIRED)
+pkg_check_modules(SPIRV_TOOLS IMPORTED_TARGET SPIRV-Tools)
+
+find_package(SPIRV-Headers CONFIG QUIET)
+if (TARGET SPIRV-Headers::SPIRV-Headers)
+    set(SIRIT_USE_SYSTEM_SPIRV_HEADERS ON CACHE BOOL "" FORCE)
+else()
+    set(SIRIT_USE_SYSTEM_SPIRV_HEADERS OFF CACHE BOOL "" FORCE)
+endif()
+add_subdirectory(gpu/third_party/sirit EXCLUDE_FROM_ALL)
+set_target_properties(sirit PROPERTIES
+    INTERFACE_INCLUDE_DIRECTORIES
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/sirit/include>;$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/bine-core>"
+)
+if (TARGET SPIRV-Headers AND NOT SIRIT_USE_SYSTEM_SPIRV_HEADERS)
+    set_target_properties(SPIRV-Headers PROPERTIES
+        INTERFACE_INCLUDE_DIRECTORIES
+        "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/sirit/externals/SPIRV-Headers/include>;$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/bine-core>"
+    )
+endif()
+
+# Platform-neutral translator core + SPIR-V backend (`bine_shader_core`).
+set(SHADER_CORE_SOURCES
+    gpu/shader/core/resource_binding_desc.h
+    gpu/shader/core/shader_c_abi.cpp
+    gpu/shader/core/shader_c_abi.h
+    gpu/shader/core/shader_interfaces.h
+    gpu/shader/core/stage_interface_desc.h
+    gpu/shader/v2/host.cpp
+    gpu/shader/v2/host.h
+    gpu/shader/v2/inject.cpp
+    gpu/shader/v2/inject.h
+    gpu/shader/v2/inject_eval.cpp
+    gpu/shader/v2/validate.cpp
+    gpu/shader/v2/validate.h
+    gpu/shader/v2/plan/motion_plan.cpp
+    gpu/shader/v2/plan/motion_plan.h
+    gpu/shader/v2/plan/upscale_hints.cpp
+    gpu/shader/v2/plan/upscale_hints.h
+    gpu/shader/v2/cfg/build.cpp
+    gpu/shader/v2/cfg/cfg.h
+    gpu/shader/v2/cfg/dominators.cpp
+    gpu/shader/v2/cfg/dominators.h
+    gpu/shader/v2/cfg/exec.cpp
+    gpu/shader/v2/cfg/exec.h
+    gpu/shader/v2/cfg/exec_lift.cpp
+    gpu/shader/v2/cfg/exec_lift.h
+    gpu/shader/v2/cfg/flow_inst.h
+    gpu/shader/v2/cfg/loops.cpp
+    gpu/shader/v2/cfg/loops.h
+    gpu/shader/v2/cfg/natural_loops.cpp
+    gpu/shader/v2/cfg/natural_loops.h
+    gpu/shader/v2/cfg/scc.cpp
+    gpu/shader/v2/cfg/scc.h
+    gpu/shader/v2/cfg/state_machine.cpp
+    gpu/shader/v2/cfg/structure.cpp
+    gpu/shader/v2/cfg/structure.h
+    gpu/shader/v2/cfg/structure_internal.h
+    gpu/shader/v2/cfg/structure_tree.cpp
+    gpu/shader/v2/ir/convert.cpp
+    gpu/shader/v2/ir/dominance.cpp
+    gpu/shader/v2/ir/dominance.h
+    gpu/shader/v2/ir/dump.cpp
+    gpu/shader/v2/ir/dump.h
+    gpu/shader/v2/ir/integer_interpolation.cpp
+    gpu/shader/v2/ir/integer_interpolation.h
+    gpu/shader/v2/ir/local_predicate.cpp
+    gpu/shader/v2/ir/local_predicate.h
+    gpu/shader/v2/ir/mem.h
+    gpu/shader/v2/ir/op.cpp
+    gpu/shader/v2/ir/op.h
+    gpu/shader/v2/ir/order.cpp
+    gpu/shader/v2/ir/phi.cpp
+    gpu/shader/v2/ir/phi.h
+    gpu/shader/v2/ir/program.cpp
+    gpu/shader/v2/ir/program.h
+    gpu/shader/v2/ir/register_model.h
+    gpu/shader/v2/ir/rename.cpp
+    gpu/shader/v2/ir/rename.h
+    gpu/shader/v2/ir/type.cpp
+    gpu/shader/v2/ir/type.h
+    gpu/shader/v2/ir/uses.cpp
+    gpu/shader/v2/ir/uses.h
+    gpu/shader/v2/ir/var.cpp
+    gpu/shader/v2/spirv/spirv_alu.cpp
+    gpu/shader/v2/spirv/spirv_atomic.cpp
+    gpu/shader/v2/spirv/spirv_aux.cpp
+    gpu/shader/v2/spirv/spirv_aux.h
+    gpu/shader/v2/spirv/spirv_backend.h
+    gpu/shader/v2/spirv/spirv_builder.h
+    gpu/shader/v2/spirv/spirv_control.cpp
+    gpu/shader/v2/spirv/spirv_conv.cpp
+    gpu/shader/v2/spirv/spirv_generate.cpp
+    gpu/shader/v2/spirv/spirv_inject.cpp
+    gpu/shader/v2/spirv/spirv_interface.cpp
+    gpu/shader/v2/spirv/spirv_lane_region.cpp
+    gpu/shader/v2/spirv/spirv_memory.cpp
+    gpu/shader/v2/spirv/spirv_motion.cpp
+    gpu/shader/v2/spirv/spirv_resource.cpp
+    gpu/shader/v2/spirv/spirv_state_machine.cpp
+    gpu/shader/v2/spirv/spirv_value.cpp
+    gpu/shader/v2/spirv/spirv_wave.cpp
+    gpu/shader/v2/spirv/spirv_wave_sync.cpp)
+add_library(bine_shader_core STATIC ${SHADER_CORE_SOURCES})
+add_library(bine::shader_core ALIAS bine_shader_core)
+set_target_properties(bine_shader_core PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    EXPORT_NAME shader_core)
+target_include_directories(bine_shader_core PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/gpu>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/bine-core>)
+target_compile_definitions(bine_shader_core PRIVATE NDEBUG)
+target_link_libraries(bine_shader_core PUBLIC Vulkan::Headers fmt::fmt sirit)
+if (SPIRV_TOOLS_FOUND)
+    target_link_libraries(bine_shader_core PUBLIC PkgConfig::SPIRV_TOOLS)
+    target_compile_definitions(bine_shader_core PUBLIC BB_HAVE_SPIRV_TOOLS=1)
+endif()
+
+# Platform-neutral core runtime shared library (`libbine_core.so`).
+file(GLOB BINE_COMMON_SOURCES CONFIGURE_DEPENDS gpu/common/*.cpp gpu/common/logging/*.cpp)
+list(FILTER BINE_COMMON_SOURCES EXCLUDE REGEX "/gpu/common/(assert|decoder)\\.cpp$")
+set(BINE_CAPTURE_SOURCES
+    gpu/capture/binecap.cpp
+    gpu/capture/binecap_file.cpp
+    gpu/capture/binecap_header.cpp
+    gpu/capture/binecap_serialize.cpp
+    gpu/capture/btrace.cpp
+    gpu/capture/image_diff.cpp)
+add_library(bine_core SHARED
+    ${BINE_COMMON_SOURCES}
+    ${BINE_CAPTURE_SOURCES}
+    gpu/memory/chunk_epoch.cpp
+    gpu/render/bindless_index_pool.cpp
+    gpu/render/pass_journal_state.cpp
+    gpu/textures/image_content.cpp
+    gpu/shim/bine_host_bridge.cpp
+    gpu/shim/bine_frontend_loader.cpp
+    gpu/shim/bbport_settings.cpp
+    gpu/shim/bbport_contributors.cpp
+    gpu/shim/bbport_mod_sig.cpp
+    gpu/shim/bbport_trophy_data.cpp
+    gpu/shim/bbport_wait_trace.cpp)
+add_library(bine::core ALIAS bine_core)
+set_target_properties(bine_core PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    OUTPUT_NAME "bine_core"
+    EXPORT_NAME core)
+target_include_directories(bine_core PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/gpu>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/bine-core>)
+target_compile_definitions(bine_core PRIVATE NDEBUG)
+target_compile_options(bine_core PRIVATE -Wno-deprecated-declarations -Wno-missing-field-initializers)
+if (NOT WIN32)
+    target_link_options(bine_core PRIVATE -Wl,--no-undefined)
+endif()
+target_link_libraries(bine_core
+    PUBLIC bine_shader_core Vulkan::Headers fmt::fmt Threads::Threads
+    PRIVATE Boost::headers PkgConfig::XXHASH miniz::miniz ${CMAKE_DL_LIBS})
+
+# Neutral tools.
+add_executable(bine-host tools/bine_host.cpp)
+target_compile_options(bine-host PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(bine-host PRIVATE gpu gpu/shim include)
+target_link_libraries(bine-host PRIVATE bine_core ${CMAKE_DL_LIBS})
+
+add_executable(bine-replay tools/bine_replay.cpp)
+target_compile_options(bine-replay PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(bine-replay PRIVATE gpu gpu/shim include)
+target_link_libraries(bine-replay PRIVATE bine_core PkgConfig::XXHASH)
+if (SPIRV_TOOLS_FOUND)
+    target_link_libraries(bine-replay PRIVATE PkgConfig::SPIRV_TOOLS)
+    target_compile_definitions(bine-replay PRIVATE BB_HAVE_SPIRV_TOOLS=1)
+endif()
+
+add_executable(bb-gpu-capabilities tools/gpu_capabilities.c)
+set_target_properties(bb-gpu-capabilities PROPERTIES C_STANDARD 11 C_EXTENSIONS ON)
+target_compile_options(bb-gpu-capabilities PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(bb-gpu-capabilities PRIVATE Vulkan::Vulkan PkgConfig::SDL3)
+
+# Neutral tests (no PS4 frontend or Vulkan device required).
+add_executable(shader-core-neutral-test tests/test_shader_core_neutral.cpp
+    gpu/shader/v2/cfg/verify.cpp gpu/shader/v2/ir/interp.cpp)
+target_compile_options(shader-core-neutral-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(shader-core-neutral-test PRIVATE gpu)
+target_link_libraries(shader-core-neutral-test PRIVATE bine_shader_core sirit)
+
+add_executable(frontend-dlopen-test tests/test_frontend_dlopen.cpp)
+target_compile_options(frontend-dlopen-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_compile_definitions(frontend-dlopen-test PRIVATE BINE_PS4_MODULE_PATH="libbine_ps4.so")
+target_include_directories(frontend-dlopen-test PRIVATE gpu gpu/shim include)
+target_link_libraries(frontend-dlopen-test PRIVATE bine_core ${CMAKE_DL_LIBS})
+
+add_executable(chunk-epoch-test tests/test_chunk_epoch.cpp)
+target_compile_options(chunk-epoch-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(chunk-epoch-test PRIVATE gpu gpu/shim include)
+target_link_libraries(chunk-epoch-test PRIVATE bine_core)
+
+add_executable(settings-test tests/test_settings.cpp)
+target_compile_options(settings-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(settings-test PRIVATE . gpu gpu/shim)
+target_link_libraries(settings-test PRIVATE bine_core)
+
+add_executable(contributors-test tests/test_contributors.cpp)
+target_compile_options(contributors-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(contributors-test PRIVATE . gpu gpu/shim)
+target_link_libraries(contributors-test PRIVATE bine_core)
+
+add_executable(mod-sig-test tests/test_mod_sig.cpp)
+target_compile_options(mod-sig-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(mod-sig-test PRIVATE . gpu gpu/shim)
+target_link_libraries(mod-sig-test PRIVATE bine_core)
+
+add_executable(trophy-test tests/test_trophies.cpp)
+target_compile_options(trophy-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(trophy-test PRIVATE gpu gpu/shim)
+target_link_libraries(trophy-test PRIVATE bine_core)
+
+add_executable(motion-history-test tests/test_motion_history.cpp)
+target_compile_options(motion-history-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(motion-history-test PRIVATE .)
+
+add_executable(ui-composition-test tests/test_ui_composition.cpp)
+target_compile_options(ui-composition-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(ui-composition-test PRIVATE .)
+
+add_executable(camera-matrices-test tests/test_camera_matrices.cpp)
+target_compile_options(camera-matrices-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(camera-matrices-test PRIVATE .)
+
+add_executable(copy-shader-batch-test tests/test_copy_shader_batch.cpp)
+target_compile_options(copy-shader-batch-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(copy-shader-batch-test PRIVATE gpu)
+
+add_executable(layer-copyback-plan-test tests/test_layer_copyback_plan.cpp)
+target_compile_options(layer-copyback-plan-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(layer-copyback-plan-test PRIVATE gpu gpu/shim)
+
+add_executable(bindless-index-pool-test tests/test_bindless_index_pool.cpp)
+target_compile_options(bindless-index-pool-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(bindless-index-pool-test PRIVATE gpu gpu/shim)
+target_link_libraries(bindless-index-pool-test PRIVATE bine_core)
+
+add_executable(pass-journal-test tests/test_pass_journal.cpp)
+target_compile_options(pass-journal-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(pass-journal-test PRIVATE gpu)
+target_link_libraries(pass-journal-test PRIVATE bine_core)
+
+add_executable(image-content-test tests/test_image_content.cpp)
+target_compile_options(image-content-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(image-content-test PRIVATE gpu gpu/shim)
+target_link_libraries(image-content-test PRIVATE bine_core)
+
+add_executable(upscaler-support-test tests/test_upscaler_support.cpp)
+target_compile_options(upscaler-support-test PRIVATE -UNDEBUG)
+target_include_directories(upscaler-support-test PRIVATE gpu gpu/shim)
+target_link_libraries(upscaler-support-test PRIVATE bine_core)
+
+add_executable(btrace-test tests/test_btrace.cpp)
+target_compile_options(btrace-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(btrace-test PRIVATE gpu gpu/shim include)
+target_link_libraries(btrace-test PRIVATE bine_core PkgConfig::XXHASH)
+
+enable_testing()
+foreach(_t IN ITEMS
+    shader-core-neutral-test
+    chunk-epoch-test
+    settings-test
+    contributors-test
+    mod-sig-test
+    trophy-test
+    motion-history-test
+    ui-composition-test
+    camera-matrices-test
+    copy-shader-batch-test
+    layer-copyback-plan-test
+    bindless-index-pool-test
+    pass-journal-test
+    image-content-test
+    upscaler-support-test
+    btrace-test)
+    add_test(NAME ${_t} COMMAND ${_t})
+endforeach()
+
+if (BINE_INSTALL)
+    set(_bine_core_export_targets bine_shader_core sirit bine_core)
+    if (TARGET SPIRV-Headers AND NOT SIRIT_USE_SYSTEM_SPIRV_HEADERS)
+        list(APPEND _bine_core_export_targets SPIRV-Headers)
+    endif()
+    install(TARGETS ${_bine_core_export_targets}
+        EXPORT BineCoreTargets
+        ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+    install(EXPORT BineCoreTargets
+        FILE BineCoreTargets.cmake
+        NAMESPACE bine::
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/BineCore")
+
+    set(_bine_core_config_in "${CMAKE_CURRENT_SOURCE_DIR}/BineCoreConfig.cmake.in")
+    if (NOT EXISTS "${_bine_core_config_in}")
+        set(_bine_core_config_in "${CMAKE_CURRENT_BINARY_DIR}/BineCoreConfig.cmake.in")
+        file(WRITE "${_bine_core_config_in}"
+            "# SPDX-FileCopyrightText: Copyright 2026 bine contributors\n"
+            "# SPDX-License-Identifier: LGPL-3.0-or-later\n"
+            "@PACKAGE_INIT@\n\n"
+            "include(CMakeFindDependencyMacro)\n"
+            "find_dependency(Vulkan)\n"
+            "find_dependency(fmt)\n"
+            "find_dependency(Threads)\n"
+            "if(@SIRIT_USE_SYSTEM_SPIRV_HEADERS@)\n"
+            "    find_dependency(SPIRV-Headers)\n"
+            "endif()\n"
+            "if(@SPIRV_TOOLS_FOUND@)\n"
+            "    find_dependency(PkgConfig)\n"
+            "    pkg_check_modules(SPIRV_TOOLS IMPORTED_TARGET SPIRV-Tools)\n"
+            "endif()\n\n"
+            "include(\"\${CMAKE_CURRENT_LIST_DIR}/BineCoreTargets.cmake\")\n"
+            "check_required_components(BineCore)\n")
+    endif()
+
+    configure_package_config_file(
+        "${_bine_core_config_in}"
+        "${CMAKE_CURRENT_BINARY_DIR}/BineCoreConfig.cmake"
+        INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/BineCore")
+    write_basic_package_version_file(
+        "${CMAKE_CURRENT_BINARY_DIR}/BineCoreConfigVersion.cmake"
+        VERSION "${PROJECT_VERSION}"
+        COMPATIBILITY SameMinorVersion)
+    install(FILES
+        "${CMAKE_CURRENT_BINARY_DIR}/BineCoreConfig.cmake"
+        "${CMAKE_CURRENT_BINARY_DIR}/BineCoreConfigVersion.cmake"
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/BineCore")
+
+    install(FILES gpu/common/types.h
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/bine-core/common")
+    install(DIRECTORY gpu/shader/core/
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/bine-core/shader/core"
+        FILES_MATCHING PATTERN "*.h")
+    install(FILES
+        gpu/shader/v2/host.h
+        gpu/shader/v2/inject.h
+        gpu/shader/v2/validate.h
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/bine-core/shader/v2")
+    install(FILES
+        gpu/shader/v2/plan/motion_plan.h
+        gpu/shader/v2/plan/upscale_hints.h
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/bine-core/shader/v2/plan")
+    install(FILES
+        gpu/shader/v2/ir/dump.h
+        gpu/shader/v2/ir/program.h
+        gpu/shader/v2/ir/op.h
+        gpu/shader/v2/ir/type.h
+        gpu/shader/v2/ir/mem.h
+        gpu/shader/v2/ir/register_model.h
+        gpu/shader/v2/ir/uses.h
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/bine-core/shader/v2/ir")
+    install(DIRECTORY gpu/shader/v2/cfg/
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/bine-core/shader/v2/cfg"
+        FILES_MATCHING PATTERN "*.h")
+    install(FILES
+        gpu/shader/v2/spirv/spirv_aux.h
+        gpu/shader/v2/spirv/spirv_backend.h
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/bine-core/shader/v2/spirv")
+    install(DIRECTORY gpu/third_party/sirit/include/sirit
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/bine-core")
+    if (TARGET SPIRV-Headers AND NOT SIRIT_USE_SYSTEM_SPIRV_HEADERS)
+        install(DIRECTORY gpu/third_party/sirit/externals/SPIRV-Headers/include/spirv
+            DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/bine-core")
+    endif()
+endif()

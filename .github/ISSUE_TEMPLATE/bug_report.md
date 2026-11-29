@@ -9,7 +9,7 @@ assignees: ''
 > **Official builds only.** The first line of the log says either
 > `bine <version> (<commit>) official build` or `bine <version> (<commit>) unofficial build
 > (fork/self-built)`. Problems in an unofficial build are the fork author's to fix: report them
-> there, not here. Before opening an issue, read [docs/KNOWN_ISSUES.md](../../docs/KNOWN_ISSUES.md).
+> there, not here. Before opening an issue, check [STATUS_AND_CAPABILITIES.md](../../docs/STATUS_AND_CAPABILITIES.md).
 
 ## What happens
 

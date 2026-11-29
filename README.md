@@ -1,115 +1,154 @@
-# bine — blood is a not emulator
+# `bine` — Cross-Platform Vulkan Meta-Engine
 
-A private project: running PS4 games natively on PC (Linux, Windows) without emulating the CPU.
-The game's own x86-64 code runs directly; the PS4 system libraries are replaced by our runtime
-(`src/runtime_*.c`), and the game's libGnm calls / GPU command stream are translated to Vulkan
-(`gpu/`: own v2 GCN → SPIR-V translator, draws recorded on the game's own threads; the old
-shadPS4-derived command processor is still the fallback path).
+> **Russian version:** [README.ru.md](README.ru.md)
 
-It grew out of [bbport](https://github.com/deadinside28/bloodborne_pc) (the Bloodborne port, 0.7)
-and keeps its code and names for now (`bb-probe`, `BB_*` variables, `bbport.ini`).
+## 1. What is `bine`?
 
-**Players:** install and run the release AppImage with [README-PLAYER.md](README-PLAYER.md).
+`bine` is a cross-platform Vulkan **meta-engine**: a modular graphics runtime, shader translation core, universal upscaler/denoiser replacement layer, and modding platform. It operates across two complementary domains through a single architecture:
 
-## Games
+1. **Native Execution & Pluggable Frontends** (starting with PlayStation 4 via [`bine-ps4`](https://github.com/deadinside28/bine-ps4) over the `0BSD` C ABI in [`bine-sdk`](https://github.com/deadinside28/bine-sdk), extensible to other console/graphics frontends) — executing guest x86-64 binaries natively without CPU emulation.
+2. **Universal Vulkan Layer for Regular PC Games (non-PS4: Vulkan / DXVK / VKD3D-Proton — *in active development*):** an independent implicit Vulkan layer (`VkLayer_bine_shader_mods`) bringing `bine`'s frame-plugin architecture, **upscaler replacement/injection** (`libbine_upscaler.so`), **RT denoiser replacement** (`libbine_rt_denoiser.so`), shader mods, and live `Insert` overlay to ordinary PC titles without modifying game binaries.
 
-| Game | Title id | State | Start |
-|---|---|---|---|
-| Bloodborne 1.09 | CUSA03173 (+ other regions) | playable, the main target | `./run.sh` (`BB_GAME_DIR=...`) |
-| LEGO Dimensions | CUSA01176 | runs; Toy Pad emulated (menu), DLC packs mount | `games/run.sh lego-dimensions` |
-| inFAMOUS Second Son 1.07 | CUSA00004 | runs; work on it is paused until the bine release | `games/run.sh infamous-second-son` |
+Core subsystems provided by `bine`:
 
-Bloodborne has its own launcher, patches and game-specific hooks (`gpu/games/bloodborne*`,
-`gpu/shim/bbport_frame_rate.cpp`, `patches/Bloodborne.xml`). Other games run with
-`games/run.sh <game>`: `games/<game>/game.env` names the title id and the game's settings; saves
-and the prepared image live in `games/<game>/data/` (not in git).
+- **Guest Memory Import & Coherence Model:** Virtual memory tracking, chunked/paged host-import into Vulkan, buffer/texture caches, and write-trap/epoch coherence.
+- **Pass Pipeline & D1 Direct Executor:** High-throughput Vulkan command recording (`GameVkDirect`) with secondary command buffer pooling, flat descriptor preparation (`HostPrep` / `Ready`), and fallback compatibility.
+- **Universal PC Vulkan Layer (`layers/shader_mods/`, *WIP*):** (see [docs/FRAME_PIPELINE_AND_PLUGIN_API.md](docs/FRAME_PIPELINE_AND_PLUGIN_API.md))
+  - **Upscaler replacement & injection for non-PS4 PC games (`libbine_upscaler.so`):** replaces existing upscalers or injects a synthesized pre-UI temporal upscaler (FSR 3.1 / FSR 4 / DLSS) using dynamic resolution viewport/UV rewriting (`drs_viewport` / `swapchain_upscale`), viewport jitter, `VK_EXT_graphics_pipeline_library`, `VK_KHR_maintenance5`, and fail-safe frame verdict veto.
+  - **Ray-Tracing denoiser replacement (`libbine_rt_denoiser.so`, *WIP*):** intercepts RT denoiser passes in PC Vulkan/DXVK/VKD3D games via role classification (`intercept_roles`, `shader_catalog`, `bine-shader-catalog`) to swap built-in denoisers with alternative or lighter implementations.
+- **Integrated Upscalers & Frame Generation:** Built-in FSR 3.1, FSR 4.1.x (including INT8 Lite for handhelds), DLSS bridge, and Frame Generation.
+- **Modular Shader Translator (v2):** Platform-neutral SSA IR, control-flow structurizer, mod injection DSL, and pluggable backend code generation (currently Vulkan SPIR-V 1.3).
+- **Mod System, Overlay & Launcher:** TOML mod manifests, Lua scripting, Ed25519 package signatures, ImGui overlay with Frame Debugger (`F8`), and desktop launcher.
 
-## Where we are (2026-11-29)
+---
 
-**Frame path today (Bloodborne, default `BB_V2_READY=full BB_GAME_VK_DIRECT=1`, "D1"):**
+## 2. Three-Repository Architecture & Clean C ABI
 
-```
-game thread (GXWorker / GXRenderThread)
-  libGnm draw call → our hook → Vulkan secondary command buffer ("span"), right there
-  (libGnm still writes its PM4 into the DCB as usual)
-bb:GpuComm (command processor, the old "stage A")
-  walks the whole PM4 stream; on a covered range it takes the span and executes it into the
-  primary command buffer; everything else (dispatches, CE, events, labels, waits, DMA,
-  draws that missed a span, submits) it still does itself
-bb:VkRecorder → vkQueueSubmit → GPU
-```
+The project is split into three repositories with strict compile-time and runtime isolation:
 
-- Shaders read their own resources like GCN does (V2Ready); ~95 % of draws are recorded on game
-  threads; the old stage B thread is gone.
-- Done recently: Deck regression + perf fixes (TLS, IB range, fences), full LTO pipeline
-  precompile (cold start ~20 min → 211 s), CP/GpuComm/CPU profilers (all off by default),
-  Metaphor layer (DRS, FSR jitter/motion vectors/reactive mask).
+```mermaid
+flowchart LR
+    subgraph SDK["bine-sdk (0BSD)"]
+        H1["include/bine/sdk.h\ninclude/bine/mod_api.h"]
+        H2["include/bine/dev_inspector.h\ninclude/bine/dev_module.h"]
+        H3["include/bine/frame_plugin.h\ninclude/bine/upscaler_backend_abi.h"]
+        H4["include/bine/frontend.h\nframe_pipeline_sdk.h (legacy)"]
+    end
 
-**Measured CPU budget, Steam Deck, Bloodborne reference scene, D1 (~36.5 FPS, GPU ~1005 MHz):**
+    subgraph CORE["bine (LGPL-3.0-or-later)"]
+        R["Renderer & D1 Executor"]
+        M["Memory & Coherence"]
+        V["Vulkan Backend & Layer"]
+        U["Upscalers (FSR3/4, DLSS) & FG"]
+        T["Translator v2 Core & SPIR-V Backend"]
+        MOD["Mod Runtime & Overlay"]
+    end
 
-| Thread(s) | CPU ms / frame | cores |
-|---|---:|---:|
-| GXWorker ×5 (our hooks + draw recording) | 50.9 | 1.7 |
-| bb:GpuComm (command processor) | 24.6 | 0.83 |
-| game main thread | 21.0 | 0.7 |
-| GXRenderThread | 9.2 | 0.3 |
-| bb:VkRecorder (submit) | 5.8 | 0.2 |
-| rest of the game (physics, audio, characters…) | ~12 | 0.4 |
-| **total** | **126.5** | **4.2 of 4C/8T** |
+    subgraph PS4["bine-ps4 (MPL-2.0)"]
+        L["Orbis ELF/SELF Loader & HLE"]
+        G["libGnm (42/42) & PM4 CP"]
+        F["GCN Decoder, mem/ & SRT Plan"]
+        P["PS4 Game Profiles & Patches"]
+    end
 
-The Deck is CPU-full at its ~15 W budget, so the GPU stays at ~1000 MHz instead of 1300–1490.
-Inside the game-thread share: draw recording `record_draw` ~24 µs/draw = 36.6 ms/frame; the
-PM4 re-walk around it ~13 ms/frame. Inside GpuComm: PM4 switch, 137 span executions, 101
-dispatches, ~100 draws that missed a span, CE dump/waits, submits.
-
-## What's next: drop the command-processor thread
-
-Goal: libGnm hooks drive Vulkan directly; PM4 is only the automatic fallback and the verifier.
-Moving GpuComm's work onto game threads without removing work gains nothing (the Deck has no
-spare cores), so every step must cut total CPU, not just one thread. Full plan:
-[docs/ZERO_CP_PLAN.md](docs/repo-split/bine-ps4/ZERO_CP_PLAN.md).
-
-1. **Finish `BB_GAME_VK_DIRECT_HOOK_DIRECT`** (state from hook arguments, no PM4 re-walk: already
-   cuts the game-thread walk 10×, verify 0 mismatches) — hook coverage of DCB bytes to ≥ 99.9 %,
-   stop draws falling off spans onto the CP (upscaler scale check), then default on.
-2. **Non-draw records on game threads** (dispatch, events, end-of-pipe labels, waitOnAddress,
-   DMA, CE markers) as plain 32-byte records, shadow mode with verify against the CP.
-3. **Submit-hook assembler, dry run**: build the primary command buffer plan from spans +
-   records, compare with what the CP executed, measure its cost.
-4. **Switch**: the CP skips fully covered submissions; anything uncovered (unknown packet, IB,
-   CondExec) sends the whole submission to the CP.
-5. **Make the rest cheaper**: record draws cheaper (pipeline lookup on program change, cached
-   prep rows, more dynamic state), join spans at record time (≥ 10 draws per secondary).
-6. Fresh PGO, Deck measurement without a fixed GPU clock, port to bbport.
-
-Rules for every step: behind a `BB_*` flag (default 0), verify 0 mismatches, look at the frames
-(verify alone missed visual bugs before), A/B in interleaved pairs on the Deck, keep the code
-game-agnostic (game specifics only in profiles). Bloodborne is the only test game until the
-bine release.
-
-## Layout
-
-- `src/` — loader (`probe.c`) and the PS4 system runtime: kernel, files, memory, audio (AJM,
-  NGS2), pad, Toy Pad (USB), save data, trophies, net, compat stubs other games need.
-- `gpu/` — GCN shader recompiler, command processor, Vulkan renderer, upscalers (FSR/DLSS/XeSS),
-  overlay menu (`gpu/shim/bbport_overlay*.cpp`), per-game code in `gpu/games/`.
-- `scripts/` — game image preparation (`prepare.py`, `link_libc.py`, `link_modules.py`,
-  `content_profile.py`), patches, mods.
-- `launcher/`, `packaging/` — the Bloodborne launcher and release packages.
-- `recompiler/` — experimental static recompilation of the eboot (AArch64), not used by the port.
-- `docs/` — notes; `docs/bloodborne/README*.md` is the bbport user README, `docs/ENVIRONMENT.md`
-  lists every `BB_*` variable.
-
-## Build (Linux)
-
-```sh
-./build.sh            # nix-shell shell.nix is entered automatically when present
+    CORE -->|"compile-time #include"| SDK
+    PS4 -->|"compile-time #include ONLY"| SDK
+    CORE -.->|"dlopen / LoadLibrary\nBineFrontendGetModule()"| PS4
 ```
 
-Third-party code (imgui, LibAtrac9, sirit, FSR-Vulkan with our changes) is vendored in
-`third_party/` and `gpu/third_party/`: no submodules.
+### Boundary Rules
 
-Windows: `packaging/windows/` (MSYS2 CLANG64 native build or cross build).
+1. **`bine-sdk` (`0BSD`):** Contains only pure C99 headers (`<stdint.h>`, `<stddef.h>`, optional `vulkan.h`), a minimal frontend example, mod examples, and Ed25519 signing/packaging tools. It has zero dependencies on `bine` or `bine-ps4`.
+2. **`bine-ps4` (`MPL-2.0`):** At compile time, `bine-ps4` sees **only** `bine-sdk/include` and its own internal directories. Direct `#include` of `bine` C++ headers (`LGPL-3.0-or-later`) in `bine-ps4` is strictly forbidden.
+3. **`bine` (`LGPL-3.0-or-later`):** Builds standalone core targets (`libbine_core.so`, `bine_shader_core`, `bine-replay`, `bb-gpu-capabilities`, `VkLayer_bine_shader_mods`) without `bine-ps4` and loads `libbine_ps4.so` / `bine_ps4.dll` dynamically (`dlopen` / `LoadLibrary`) via `BineFrontendGetModule` from `include/bine/frontend.h` (while monorepo `build.sh` still builds `bb-probe` + `libbbgpu.so` alongside `libbine_ps4.so`).
 
-Game files are never in the repository: put dumps next to the checkout in `../game_files/<title id>`
-or point `BB_GAME_DIR` at them.
+> **`v0.1.0` Split Note:** In `v0.1.0`, `bine` ships the platform-neutral shader core (`BineCore`), `bine-host`, `bine-replay`, and `VkLayer_bine_shader_mods`, while the full PS4 runtime and GCN/Vulkan renderer (`libbbgpu.so` + `bb-probe`) live in `bine-ps4` linking against `BineCore` + `BineSdk`.
+
+---
+
+## 3. Licensing Model
+
+| Repository | License | Additional Terms & Governance |
+|---|---|---|
+| **`bine`** | `LGPL-3.0-or-later` | GPLv3 §7(b) attribution preservation (`AUTHORS.md` / contributor registry), GPLv3 §7(e) protection of the `bine` name, and an explicit **Mod Exception** permitting closed/proprietary or open mods using the documented Mod API (`bine-sdk`) to be distributed under any license. Contributions require **CLA + DCO**. |
+| **`bine-ps4`** | `MPL-2.0` | Mozilla Public License 2.0 (weak file-level copyleft). Independent PS4/Orbis frontend module connecting through `bine-sdk`. Plain `MPL-2.0` (no CLA/DCO required). |
+| **`bine-sdk`** | `0BSD` | Permissive zero-clause BSD (C99 ABI headers, minimal frontend example, mod examples) so mod authors, frontend integrators (e.g. DXVK/D3D), and proprietary/open plugins can include the headers without license friction. |
+
+*(Optional GPL-licensed modules, if used by third parties, remain in separate repositories and separate processes.)*
+
+---
+
+## 4. Core Module Map (Target Layout)
+
+| Area in `bine` | Responsibility |
+|---|---|
+| `gpu/layer/`, `gpu/memory/`, `gpu/buffers/` | Guest memory import, page-watch, chunk epochs, buffer cache, and coherence model |
+| `gpu/textures/`, `gpu/render/` | Texture cache, pass pipeline, `PipelineCache`, `Bindless`, `GameVkDirectory` / `GameVkExecute` |
+| `gpu/vulkan/`, `layers/shader_mods/` | Vulkan device/swapchain/command primitives and universal Vulkan mod/DRS layer |
+| `gpu/upscale/`, `gpu/dlss_bridge/`, `gpu/patches/fsr-vulkan/` | Temporal upscalers (FSR 3.1, FSR 4.1.1 Lite/Quality, DLSS) and Frame Generation |
+| `gpu/shader/v2/` (core + backends) | Neutral CFG structurizer, `exec_lift`, SSA IR (`Uniform`/`Varying`), optimizations, `inject`, and SPIR-V 1.3 backend |
+| `gpu/shim/` (core subset), `gpu/capture/`, `gpu/common/` | SDL3 window, ImGui overlay, Frame Debugger, `.binecap` capture, TOML knowledge profiles |
+| `frontends/frame_host/`, `launcher/`, `packaging/` | External Vulkan frontend host (`libbine_frame.so`), desktop launcher, AppImage / Windows packaging |
+
+---
+
+## 5. Key Architectural Principle: Clean C ABI
+
+Every cross-repository interaction goes through flat C99 POD structs and function-pointer tables in `bine-sdk`:
+
+- **Memory & Traps:** `BineGuestMemoryOps` abstracts guest memory read/write, VMA clamping, and page protection traps so `bine` never calls `runtime_memory_*` directly by linker symbol.
+- **Game Hints & Knowledge Profiles:** Platform-specific game profiles (`bine-ps4`) pass runtime hints via `BineCoreApi::set_game_hints`, while the generic TOML knowledge-profile parser (`Lookup`, `ResolveShaderAlias`) lives in `bine` so shader injections and Lua mods work across all frontends.
+- **Shader Translator Boundary:** Frontends decode guest ISA into a neutral IR + resource plan via the upcoming C ABI boundary (detailed in [docs/MODULAR_TRANSLATOR.md](docs/MODULAR_TRANSLATOR.md)).
+
+---
+
+## 6. Contributors & AI Attribution
+
+### Maintainer & AI Assistants
+
+| Contributor | Role |
+|---|---|
+| [@deadinside28](https://github.com/deadinside28) | Project author & lead maintainer |
+| [@claude](https://github.com/claude) (`Claude Opus 5.5 / Sonnet 5.5`) | Architecture, deep audits, shader translator v2, code review |
+| [Gemini 4](https://github.com/apps/gemini-code-assist) (`gemini-code-assist[bot]`) | Orchestration, GPU/CPU optimization, verification, SDK & packaging |
+| [DeepSeek](https://github.com/deepseek-ai) | Implementation, optimization passes, test suites |
+| [OpenAI Codex](https://github.com/apps/chatgpt-codex-connector) (`chatgpt-codex-connector[bot]`) | Implementation and tooling |
+
+*(Full AI methodology and real commit statistics: [docs/AI_WORKFLOW.md](docs/AI_WORKFLOW.md).)*
+
+### Community & `bbport` Contributors
+
+Many fixes, features, translations, and ideas from `bbport` pull requests and community forks directly shaped `bine`:
+
+| Contributor | Key contributions |
+|---|---|
+| [@AndiMajore](https://github.com/AndiMajore) | `fsr4cap`, private ImGui in `libbbgpu.so`, GX heap 1 MiB, FIFO Relaxed, SnormNz |
+| [@whp199](https://github.com/whp199) | Detiler VRAM tiling, swapchain-recreate submit guard, guest hooks, occlusion guard |
+| [@unTanana](https://github.com/unTanana) | Linux DLSS Super Resolution, add-on folder detection, FSR 4.1.1 AppImage, retail profiles |
+| [@SrShadowy](https://github.com/SrShadowy) | Engine & buffer-cache guards, shader catalog, input/UX and Linux fixes |
+| [@ayozetr](https://github.com/ayozetr) | Image checks, 60 FPS eboot, FPU state, high-FPS fixes, SRT walker zero-fill |
+| [@adds39939](https://github.com/adds39939) | DLSS Frame Generation and NVIDIA Reflex |
+| [@Supermedo](https://github.com/Supermedo) | Windows launcher package layout and Windows fork improvements |
+| [@Awakenchan](https://github.com/Awakenchan) | Async-pipeline ideas and upstream runtime research |
+| [@andrR89](https://github.com/andrR89) | Swapchain retirement via `oldSwapchain` (NVIDIA Wayland crash fix) |
+| [@msisovic](https://github.com/msisovic) | Guest thread handles `< 40 bits`, loading deadlock fixes |
+| [@axpico](https://github.com/axpico) | Evicted-texture wait before full-VRAM failure |
+| [@iannitram](https://github.com/iannitram) | Keep FSR 3.1 out of protected memory |
+| [@wheat32](https://github.com/wheat32) | Larger graphics heaps for texture packs |
+| [@Aryxa](https://github.com/Aryxa), [@Obrikash](https://github.com/Obrikash), [@guitaripod](https://github.com/guitaripod) | DLSS `libcuda` / optional-extensions fixes, FSR 4 stats pipeline |
+| [@SaeedShow](https://github.com/SaeedShow), [@Bainianzzz](https://github.com/Bainianzzz), [@ArenaMMORPG](https://github.com/ArenaMMORPG), [@lapothecary](https://github.com/lapothecary) | Native mouse look, Souls-like bindings, per-controller dead zones, mouse auto-rotation |
+| [@guutol](https://github.com/guutol) | Trophies runtime and `trophies.jsonl` |
+| [@SrDeTs](https://github.com/SrDeTs), [@IgorWarzocha](https://github.com/IgorWarzocha), [@Qiming-Liu](https://github.com/Qiming-Liu), [@AyrtonSanabio](https://github.com/AyrtonSanabio), [@Sarxzer](https://github.com/Sarxzer), [@hideoneric](https://github.com/hideoneric), [@JuanraCM](https://github.com/JuanraCM), [@itachi-re](https://github.com/itachi-re) | Launcher translations (PT-BR, ZH-CN, FR), language selector, log export, nix-shell fixes |
+| [@Teefpyre](https://github.com/Teefpyre), [@nick24051998](https://github.com/nick24051998), [@PabloVSouza](https://github.com/PabloVSouza), [@godlyfast](https://github.com/godlyfast), [@GoncaloLobo0](https://github.com/GoncaloLobo0), [@CharlExMachina](https://github.com/CharlExMachina), `ethan`, `Carlos Eduardo Pérez Villanueva`, `Tobias Winkler` | Community fork core/render, graphics/UX, and high-FPS fixes |
+
+See [AUTHORS.md](AUTHORS.md) for the complete contributor and upstream attribution table (`shadPS4`, `FreeBSD`, `yuzu`, `RPCS3`, `sirit`, `VMA`, `AMD FidelityFX`, `Khronos`).
+
+---
+
+## Support the Project
+
+If you would like to support ongoing development of `bine`:
+
+- **Boosty:** https://boosty.to/deadinside_28/donate
+- **Lava.top:** https://app.lava.top/1588995932?tabId=donate
+- **Tribute (Telegram):** https://web.tribute.tg/d/U8u
