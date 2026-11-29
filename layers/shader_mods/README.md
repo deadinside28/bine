@@ -18,7 +18,7 @@ vkd3d-proton (D3D12) и собственный PS4-путь bine. Слой не 
 | `BINE_SHADER_FRAMES=N[:K]` | записывает K кадров (по умолчанию 1), начиная с N-го `vkQueuePresentKHR`: строки `frame_pass`, `frame_pipeline`, `frame_dispatch` в файл `BINE_SHADER_CATALOG`; без плагина и без `BINE_SHADER_CATALOG` окно выключается |
 | `BINE_SHADER_FRAMES_SWAPCHAIN=last` | только для headless-теста: без swapchain последний проход считается финальным, кадр закрывается на `vkQueueSubmit` |
 | `BINE_DESC_BUFFER_STATS=1` | диагностика `VK_EXT_descriptor_buffer`: счётчики get/bind/offsets/push и причины промахов `DescriptorBufferImages` в stderr (или `BINE_SHADER_MODS_LOG`) в конце окна захвата или при destroy — итоговая строка плюс до 4 сэмплов push/mutable; по умолчанию выключено |
-| `BINE_FRAME_PIPELINE_PLUGIN=/path/plugin.so` | внешний плагин кадра: контракт на каждый распознанный проход, подмена `vkCmdDispatch`/`vkCmdDraw*` (см. `docs/FRAME_PIPELINE_SDK.md`) |
+| `BINE_FRAME_PIPELINE_PLUGIN=/path/plugin.so` | внешний плагин кадра: контракт на каждый распознанный проход, подмена `vkCmdDispatch`/`vkCmdDraw*` (см. `docs/FRAME_PIPELINE_AND_PLUGIN_API.md`) |
 | `BINE_FRAME_PLUGIN_MODE=replace\|observe\|off` | `replace` (по умолчанию при заданном плагине) подавляет оригинальный проход после `EXECUTED`; `observe` только показывает контракт (плагин не должен писать команды — слой их не отменяет); `off` не грузит плагин; неизвестное значение — `off` с предупреждением |
 | `BINE_FRAME_INTERCEPT_ROLES=denoiser,taa,...` | сузить роли, которые плагин перехватывает (по умолчанию — роли из его caps) |
 | `BINE_FRAME_SCENARIO_HINT=translator\|upscaler\|taa\|synthesized` | принудительный сценарий кадра для стенда |
@@ -545,7 +545,7 @@ out/layers/bine-shader-catalog --summary /tmp/catalog.jsonl
 необязательное тестовое окно. Строка `frame_contract` дописывается в `BINE_SHADER_CATALOG`
 только если файл действительно задан; в ней есть `scenario`, `role`, `plugin_status`, `replace`,
 `channel_quality`, `jitter_quality`/`camera_quality` и статистика `exact`/`estimated`/`missing`.
-Полная спецификация ABI, каналов, metadata-качеств и fallback — `docs/FRAME_PIPELINE_SDK.md`.
+Полная спецификация ABI, каналов, metadata-качеств и fallback — `docs/FRAME_PIPELINE_AND_PLUGIN_API.md`.
 
 Роль `denoiser` распознаётся отдельно от `taa`, `compute_upscaler` и `blur`: compute/fragment с
 набором вспомогательных входов (depth, normals/roughness, hit-distance, noisy colour, history,
@@ -597,7 +597,7 @@ layout'ов). Биндинги дескрипторов хранятся отс�
   Push descriptors обновляют только запушенные binding'и, остальные привязки набора сохраняются.
 - Подмена graphics-прохода ограничена compute-путём (`vkCmdDispatch`): контракт не отдаёт
   `VkRenderPass`/`VkFramebuffer`, а `evaluate` для draw вызывается внутри уже начатого pass'а
-  (подробнее — `docs/FRAME_PIPELINE_SDK.md`, раздел «Ограничения»).
+  (подробнее — `docs/FRAME_PIPELINE_AND_PLUGIN_API.md`, раздел «Ограничения»).
 - Render pass с несколькими subpass пока считается одним проходом: форматы и load/store берутся
   у subpass 0; `vkCmdNextSubpass` не переключает запись.
 - Форматы dynamic rendering берутся из `VkPipelineRenderingCreateInfo` graphics-pipeline,
