@@ -8,7 +8,7 @@ trap 'rm -rf "$work"' EXIT
 
 cp -r "$out/implicit" "$work/implicit"
 mkdir -p "$work/conf"
-DXVK_VK_INC=/home/deadinside/Games/dxvk-upstream/include/vulkan/include
+DXVK_VK_INC=${DXVK_UPSTREAM:-$HOME/Games/dxvk-upstream}/include/vulkan/include
 
 nix-shell -p gcc glslang vulkan-loader vulkan-validation-layers --run "
     glslangValidator -V --target-env vulkan1.3 -o '$work/tri.vert.spv' '$here/heap_proto/tri.vert' &&

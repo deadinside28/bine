@@ -8,7 +8,7 @@ trap 'rm -rf "$work"' EXIT
 
 cp -r "$out/implicit" "$work/implicit"
 mkdir -p "$work/conf" "$work/runtime/bine"
-DXVK_VK_INC=/home/deadinside/Games/dxvk-upstream/include/vulkan/include
+DXVK_VK_INC=${DXVK_UPSTREAM:-$HOME/Games/dxvk-upstream}/include/vulkan/include
 
 nix-shell -p gcc glslang spirv-tools vulkan-loader vulkan-validation-layers python3 --run "
     set -euo pipefail

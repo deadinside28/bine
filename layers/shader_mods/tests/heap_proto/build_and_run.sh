@@ -5,7 +5,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 out=${1:-/tmp/opencode/heap_proto}
 mkdir -p "$out"
 
-DXVK_VK_INC=/home/deadinside/Games/dxvk-upstream/include/vulkan/include
+DXVK_VK_INC=${DXVK_UPSTREAM:-$HOME/Games/dxvk-upstream}/include/vulkan/include
 
 nix-shell -p gcc glslang spirv-tools vulkan-loader vulkan-validation-layers --run "
     glslangValidator -V --target-env vulkan1.3 -o '$out/tri.vert.spv' '$here/tri.vert' &&

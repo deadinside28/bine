@@ -67,7 +67,7 @@ dispatches, ~100 draws that missed a span, CE dump/waits, submits.
 Goal: libGnm hooks drive Vulkan directly; PM4 is only the automatic fallback and the verifier.
 Moving GpuComm's work onto game threads without removing work gains nothing (the Deck has no
 spare cores), so every step must cut total CPU, not just one thread. Full plan:
-[docs/ZERO_CP_PLAN.md](docs/ZERO_CP_PLAN.md).
+[docs/ZERO_CP_PLAN.md](docs/repo-split/bine-ps4/ZERO_CP_PLAN.md).
 
 1. **Finish `BB_GAME_VK_DIRECT_HOOK_DIRECT`** (state from hook arguments, no PM4 re-walk: already
    cuts the game-thread walk 10×, verify 0 mismatches) — hook coverage of DCB bytes to ≥ 99.9 %,
