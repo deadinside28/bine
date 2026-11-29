@@ -28,7 +28,7 @@ assignees: ''
 ## How to verify
 
 <!-- A test, a reproducible scene, a log line, a screenshot, or a benchmark protocol.
-     For a performance change, say how the A/B will be measured (see CONTRIBUTING.md). -->
+     For a performance change, say how the A/B will be measured (see `.github/PULL_REQUEST_TEMPLATE.md`). -->
 
 ## Additional context
 
