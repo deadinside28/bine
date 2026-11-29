@@ -29,11 +29,12 @@
 - [ ] The commits are focused, and each has a `Signed-off-by` DCO line.
 - [ ] New source files carry the SPDX header; reused code keeps its original notice.
 - [ ] New behavior is behind a `BB_*` switch (off by default unless an A/B justifies it).
-- [ ] `gpu/shim/bb_env_vars.def` and `docs/ENVIRONMENT.md` are updated for a new variable
-      (`python3 scripts/env_vars.py --doc`).
+- [ ] An environment variable is documented in the owning repository
+      (`bine-ps4/gpu/shim/bb_env_vars.def` and its generated `docs/ENVIRONMENT.md`,
+      `python3 bine-ps4/scripts/env_vars.py --doc`).
 - [ ] No game data, keys, saves, generated build outputs/caches or personal paths are included.
-- [ ] Relevant docs are updated (for example `docs/TESTS.md` when a test moves in or out of
-      `build.sh --test`).
+- [ ] Relevant docs are updated (for example `docs/STATUS_AND_CAPABILITIES.md` when test
+      coverage changes, and the test list in `build.sh --test`).
 
 ## Related issues
 
