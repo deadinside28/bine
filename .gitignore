@@ -1,3 +1,13 @@
+# build output and local assets (never commit)
+out/
+dist/
+*.AppImage
+__pycache__/
+*.pyc
+fsr4_shaders/
+fsr4_411/
+user/
+.cache/
 # Builds and local data
 out/
 dist/
