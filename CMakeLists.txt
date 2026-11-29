@@ -331,6 +331,17 @@ if (BINE_INSTALL)
         NAMESPACE bine::
         DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/BineCore")
 
+    # Licence texts: packaging/collect-licenses.sh in bine-ps4 looks for
+    # share/licenses/bine first, so an installed prefix is self-contained.
+    install(FILES
+        "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
+        "${CMAKE_CURRENT_SOURCE_DIR}/COPYING"
+        "${CMAKE_CURRENT_SOURCE_DIR}/COPYING.LESSER"
+        "${CMAKE_CURRENT_SOURCE_DIR}/NOTICE"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ADDITIONAL_TERMS.md"
+        "${CMAKE_CURRENT_SOURCE_DIR}/AUTHORS.md"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/bine")
+
     set(_bine_core_config_in "${CMAKE_CURRENT_SOURCE_DIR}/BineCoreConfig.cmake.in")
     if (NOT EXISTS "${_bine_core_config_in}")
         set(_bine_core_config_in "${CMAKE_CURRENT_BINARY_DIR}/BineCoreConfig.cmake.in")
