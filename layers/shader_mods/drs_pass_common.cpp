@@ -3486,6 +3486,9 @@ void SyncHeapTableLocked(const GlobalState& state, VkDevice device, const Device
         sx > 0.0f && sx < 1.0f) {
         mip_bias = std::log2(sx) + DrsMipBiasExtra();
     }
+    if (const float ov = DrsProfile::MipBiasOverride(); !std::isnan(ov)) {
+        mip_bias = ov;
+    }
     DrsHeap::SetMipLodBias(device, mip_bias);
 }
 

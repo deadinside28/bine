@@ -99,6 +99,8 @@ bool JitterOff();
 bool DepthSnapOff();
 bool JitterCbvOff();
 bool ClearPassthrough();
+/// Debug: mip_bias_set file holds a float that replaces the computed DRS mip LOD bias (NaN = none).
+float MipBiasOverride();
 /// Debug: jitter_debug file (-1 none, 0..99 fixed Halton phase, 100 zero offset).
 int32_t JitterDebug();
 /// Debug: true when `$XDG_RUNTIME_DIR/bine/skip_fs` contains at least one fragment-shader hash.

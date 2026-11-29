@@ -3,6 +3,8 @@
 
 #include "drs_profile.h"
 
+#include <cmath>
+#include <limits>
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -123,6 +125,8 @@ std::atomic<bool> g_jitter_cbv_off{false};
 bool JitterCbvOff() { return g_jitter_cbv_off.load(std::memory_order_relaxed); }
 std::atomic<bool> g_clear_passthrough{false};
 bool ClearPassthrough() { return g_clear_passthrough.load(std::memory_order_relaxed); }
+std::atomic<float> g_mip_bias_override{std::numeric_limits<float>::quiet_NaN()};
+float MipBiasOverride() { return g_mip_bias_override.load(std::memory_order_relaxed); }
 bool UiSplitOff() { return g_ui_split_off.load(std::memory_order_relaxed); }
 std::atomic<int32_t> g_skip_pass{-1};
 int32_t SkipPass() { return g_skip_pass.load(std::memory_order_relaxed); }
@@ -227,6 +231,20 @@ void PollForceOff() {
             }
             {
                 {
+                    {
+                        static const std::string mbs_path = RuntimeFilePath("mip_bias_set");
+                        float mbs = std::numeric_limits<float>::quiet_NaN();
+                        if (FILE* f = std::fopen(mbs_path.c_str(), "r"); f != nullptr) {
+                            if (std::fscanf(f, "%f", &mbs) != 1) {
+                                mbs = std::numeric_limits<float>::quiet_NaN();
+                            }
+                            std::fclose(f);
+                        }
+                        const float prev = g_mip_bias_override.exchange(mbs, std::memory_order_relaxed);
+                        if (!(std::isnan(prev) && std::isnan(mbs)) && prev != mbs) {
+                            Log("bine-shader-mods: drs_viewport: debug mip_bias_set=%.3f\n", static_cast<double>(mbs));
+                        }
+                    }
                     {
                         static const std::string cpt_path = RuntimeFilePath("clear_passthrough");
                         struct stat cpst {};
