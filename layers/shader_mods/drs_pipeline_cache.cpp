@@ -1328,7 +1328,7 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
     bool any_modified = false;
     bool reactive_patched = false;
     DrsSpirv::ReactiveValueMode reactive_mode = DrsSpirv::ReactiveValueMode::kMaxAlphaLuma;
-    if (with_reactive && info.pColorBlendState != nullptr &&
+    if ((with_reactive || ReactiveMaskEnabled()) && info.pColorBlendState != nullptr &&
         info.pColorBlendState->attachmentCount > 0 &&
         info.pColorBlendState->pAttachments != nullptr) {
         const VkPipelineColorBlendAttachmentState& blend0 =
@@ -1416,13 +1416,25 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
     if (info.pStages != nullptr) {
         stages.assign(info.pStages, info.pStages + info.stageCount);
         const bool reactive_variant_ok =
-            with_reactive && is_transparent_scene && scaled_viewport && !post_upscale &&
+            (with_reactive || ReactiveMaskEnabled()) && is_transparent_scene && scaled_viewport && !post_upscale &&
             d.fragment_stores_and_atomics && DrsHeap::UseHash64(device) &&
             d.create_shader_module != nullptr;
         const uint64_t reactive_bda =
             reactive_variant_ok ? DrsHeap::ReactiveMaskAddress(device) : 0;
         const uint64_t reactive_info_bda =
             reactive_variant_ok ? DrsHeap::TableAddress(device, false) : 0;
+        if (with_reactive) {
+            static std::atomic<uint32_t> reactive_req_logs{0};
+            if (reactive_req_logs.fetch_add(1, std::memory_order_relaxed) < 64) {
+                Log("bine-shader-mods: reactive_req pipe=%p transparent=%d scaled=%d post=%d atomics=%d hash64=%d "
+                    "bda=0x%llx info=0x%llx\n",
+                    reinterpret_cast<void*>(original), is_transparent_scene ? 1 : 0,
+                    scaled_viewport ? 1 : 0, post_upscale ? 1 : 0,
+                    d.fragment_stores_and_atomics ? 1 : 0, DrsHeap::UseHash64(device) ? 1 : 0,
+                    static_cast<unsigned long long>(reactive_bda),
+                    static_cast<unsigned long long>(reactive_info_bda));
+            }
+        }
         DrsProjJitter::ObjectMvLayout obj_mv_layout{};
         uint64_t obj_mv_bda = 0;
         uint64_t obj_mv_info_bda = 0;
