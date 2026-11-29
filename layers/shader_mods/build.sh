@@ -7,6 +7,8 @@
 #
 # The frame pipeline SDK header (include/bine/frame_pipeline_sdk.h) is checked as pure C11 and as
 # C++20 on every build (BINE_FRAME_SDK_CHECK=0 skips it).
+# Nix is optional: with no nix-shell in PATH, or BINE_USE_NIX=0, the system
+# gcc/g++/glslangValidator/python3 are used.
 # Use: VK_ADD_IMPLICIT_LAYER_PATH=OUT/implicit <game> (zero launch options), or
 # VK_ADD_LAYER_PATH=OUT VK_INSTANCE_LAYERS=VK_LAYER_BINE_shader_mods <game> (classic env mode).
 # The explicit manifests stay in OUT and the implicit ones in OUT/implicit: one loader search path
@@ -18,6 +20,60 @@ mkdir -p "$out" "$out/implicit"
 # Pre-fix builds dropped the implicit manifests into OUT; a stale copy there would be picked up by
 # VK_ADD_IMPLICIT_LAYER_PATH=OUT and inserted twice. Remove them when upgrading in place.
 rm -f "$out/VkLayer_bine_implicit.json" "$out/VkLayer_bine_implicit.x86.json"
+
+# Nix is optional. Use it when nix-shell is available and BINE_USE_NIX is not 0; otherwise call
+# the system gcc/g++/glslangValidator/python3. An explicit BINE_USE_NIX=1 without nix-shell is an
+# error, so a machine set up for Nix never silently degrades to a partial system toolchain.
+use_nix=0
+if [[ ${BINE_USE_NIX:-auto} != 0 ]]; then
+    if command -v nix-shell >/dev/null 2>&1; then
+        use_nix=1
+    elif [[ ${BINE_USE_NIX:-auto} = 1 ]]; then
+        echo "build.sh: BINE_USE_NIX=1, but nix-shell is not in PATH" >&2
+        exit 1
+    fi
+fi
+if (( ! use_nix )); then
+    missing=()
+    for tool in gcc g++ glslangValidator python3; do
+        command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
+    done
+    if (( ${#missing[@]} )); then
+        echo "build.sh: missing system tools: ${missing[*]}" >&2
+        echo "build.sh: install gcc, g++, glslang (glslangValidator) and python3, or run under nix-shell (BINE_USE_NIX=1)" >&2
+        exit 1
+    fi
+fi
+run_tools() { # packages command
+    local -a packages
+    read -ra packages <<< "$1"
+    if (( use_nix )); then
+        nix-shell -p "${packages[@]}" --run "$2"
+    else
+        bash -c "$2"
+    fi
+}
+run_tools_32() { # command
+    if (( use_nix )); then
+        nix-shell -E 'with import <nixpkgs> {}; pkgsi686Linux.mkShell { buildInputs = with pkgsi686Linux;
+            [ xxhash vulkan-headers vulkan-utility-libraries ]; }' --run "$1"
+    else
+        if ! {
+            printf "int main(void) { return 0; }\n" |
+                gcc -m32 -x c - -lxxhash -lVulkanSafeStruct -ldl -o "$out/.m32-check-c" &&
+            printf "int main() { return 0; }\n" |
+                g++ -m32 -x c++ - -lxxhash -lVulkanSafeStruct -ldl -o "$out/.m32-check-cxx"
+        } 2>/dev/null; then
+            rm -f "$out/.m32-check-c" "$out/.m32-check-cxx"
+            echo "build.sh: BINE_LAYER_32=1, but the system has no 32-bit toolchain (gcc/g++)," >&2
+            echo "build.sh: libstdc++, libxxhash or libVulkanSafeStruct; install multilib packages" >&2
+            echo "build.sh: or set BINE_LAYER_32=0" >&2
+            exit 1
+        fi
+        rm -f "$out/.m32-check-c" "$out/.m32-check-cxx"
+        bash -c "$1"
+    fi
+}
 include="-I'$here/../../include'"
 common="'$here/spirv_info.cpp' '$here/shader_roles.cpp' '$here/shader_json.cpp'"
 pipeline="'$here/frame_contract.cpp' '$here/frame_plugin_host.cpp' '$here/frame_intercept.cpp'"
@@ -31,7 +87,7 @@ if [[ ${BINE_LAYER_PORTABLE:-0} = 1 ]]; then
     flags+=" -static-libstdc++ -static-libgcc"
 fi
 if [[ ${BINE_FRAME_SDK_CHECK:-1} = 1 ]]; then
-    nix-shell -p gcc vulkan-headers --run \
+    run_tools "gcc vulkan-headers" \
         "gcc -std=c99 -pedantic -Wall -Wextra -Werror $include -fsyntax-only -x c \
              '$here/../../include/bine/frame_plugin.h' && \
          g++ -std=c++20 -Wall -Wextra -Werror $include -fsyntax-only -x c++ \
@@ -46,7 +102,7 @@ if [[ ${BINE_FRAME_SDK_CHECK:-1} = 1 ]]; then
              '$here/../../include/bine/upscaler_backend_abi.h'"
     echo "checked include/bine/{frame_plugin,frame_pipeline_sdk,upscaler_backend_abi}.h as C99/C11 and C++20"
 fi
-nix-shell -p gcc glslang python3 vulkan-headers --run "
+run_tools "gcc glslang python3 vulkan-headers" "
     mkdir -p '$overlay_spv' &&
     glslangValidator -V '$here/overlay_shaders/overlay.vert' \
         -o '$overlay_spv/overlay_vert.spv' >/dev/null &&
@@ -64,7 +120,7 @@ nix-shell -p gcc glslang python3 vulkan-headers --run "
         SharpnessComp '$overlay_spv/sharpness_comp.spv' \
         TransparentUnpackComp '$overlay_spv/transparent_unpack_comp.spv' \
         ReactiveUnpackComp '$overlay_spv/reactive_unpack_comp.spv'"
-nix-shell -p gcc xxhash vulkan-headers vulkan-utility-libraries vulkan-loader --run \
+run_tools "gcc xxhash vulkan-headers vulkan-utility-libraries vulkan-loader" \
     "g++ $flags $sources -lxxhash -lVulkanSafeStruct -ldl -o '$out/libbine_shader_mods.so' && \
      g++ -std=c++20 -O2 -Wall -Wextra $include $tool_sources -lxxhash -o '$out/bine-shader-catalog' && \
      g++ -std=c++20 -O2 -Wall -Wextra $include '$here/tools/fsr_replay.cpp' -lvulkan -ldl -o '$out/bine-fsr-replay'"
@@ -77,7 +133,7 @@ echo "built $out/libbine_shader_mods.so and $out/bine-shader-catalog"
 # layer only ever loads one file, and its only exported symbol is bine_frame_plugin_get_v1.
 plugin_dir="$here/plugins/rt_denoiser"
 spv_dir="$out/rt_denoiser"
-nix-shell -p gcc glslang python3 vulkan-headers --run "
+run_tools "gcc glslang python3 vulkan-headers" "
     mkdir -p '$spv_dir' &&
     glslangValidator -V '$plugin_dir/shaders/rt_denoise_temporal.comp' \
         -o '$spv_dir/rt_denoise_temporal.spv' >/dev/null &&
@@ -98,7 +154,7 @@ echo "built $out/libbine_rt_denoiser.so"
 # via include/bine/upscaler_backend_abi.h); all SPIR-V is embedded so the layer only loads one file.
 scaler_dir="$here/plugins/upscaler"
 scaler_spv="$out/upscaler"
-nix-shell -p gcc glslang python3 vulkan-headers --run "
+run_tools "gcc glslang python3 vulkan-headers" "
     mkdir -p '$scaler_spv' &&
     glslangValidator -V '$scaler_dir/shaders/camera_mv.comp' \
         -o '$scaler_spv/camera_mv.spv' >/dev/null &&
@@ -124,7 +180,7 @@ fsr_obj="$out/fsr3_obj"
 fsr_cflags="-O2 -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections -Wall -Wextra -Wno-missing-field-initializers -Wno-unused-parameter -DFFX_FSR3UPSCALER=1 -DFFX_VK_PORTABLE_HAS_FSR3_UPSCALER=1"
 fsr_inc="-I'$fsr_root/include' -I'$ffx_sdk/include' -I'$ffx_sdk/src/shared' -I'$ffx_sdk/src/components' -I'$ffx_sdk/src/backends/shared' -I'$ffx_sdk/src/backends/shared/blob_accessors' -I'$fsr_root/generated/ffx-1.1.4/vk/fsr3upscaler' -I'$fsr_root/generated/ffx-1.1.4/vk/fsr3framegeneration'"
 fsr_cxxflags="-std=c++17 $fsr_cflags -include '$fsr_root/src/ffx_1_1_4_portability.hpp'"
-nix-shell -p gcc vulkan-headers --run "
+run_tools "gcc vulkan-headers" "
     mkdir -p '$fsr_obj' &&
     gcc -std=c11 $fsr_cflags -I'$fsr_root/include' -I'$fsr_root/generated/ffx-2.3.0/vk/fsr3upscaler' -c '$fsr_root/src/ffx_vk_portable.c' -o '$fsr_obj/ffx_vk_portable.o' &&
     g++ $fsr_cxxflags $fsr_inc -c '$ffx_sdk/src/shared/ffx_assert.cpp' -o '$fsr_obj/ffx_assert.o' &&
@@ -139,8 +195,7 @@ nix-shell -p gcc vulkan-headers --run "
     g++ $flags $include -I'$fsr_root/include' -ffunction-sections -fdata-sections '$scaler_dir/fsr3_backend.cpp' '$fsr_obj'/*.o -Wl,--gc-sections -Wl,--no-undefined -o '$out/libbine_upscaler_fsr3.so'"
 echo "built $out/libbine_upscaler_fsr3.so"
 if [[ ${BINE_LAYER_32:-1} = 1 ]]; then
-    nix-shell -E 'with import <nixpkgs> {}; pkgsi686Linux.mkShell { buildInputs = with pkgsi686Linux;
-        [ xxhash vulkan-headers vulkan-utility-libraries ]; }' --run \
+    run_tools_32 \
         "if [[ ${BINE_FRAME_SDK_CHECK:-1} = 1 ]]; then
              gcc -m32 -std=c99 -pedantic -Wall -Wextra -Werror $include -fsyntax-only -x c \
                  '$here/../../include/bine/frame_plugin.h' &&

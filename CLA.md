@@ -87,7 +87,7 @@ past Contributions continue.
 
 You accept this CLA by ticking the CLA checkbox in a pull request (or by another written
 statement the Owner accepts, such as a comment in the pull request saying that You accept the
-CLA in `docs/CLA.md`). Electronic acceptance has the same effect as a signature. A pull request
+CLA in this document). Electronic acceptance has the same effect as a signature. A pull request
 cannot be merged until its author has accepted the CLA.
 
 ## 9. General
