@@ -129,6 +129,7 @@ enum : uint32_t {
     OpControlBarrier = 224,
     OpMemoryBarrier = 225,
     OpAtomicStore = 228,
+    OpAtomicUMax = 239,
     OpAtomicOr = 241,
     OpAtomicFlagClear = 235,
     OpPhi = 245,
@@ -3690,12 +3691,23 @@ VertexJitterRewriteResult RewritePreRastPositionJitter(const uint32_t* code, siz
     return result;
 }
 
-FragTransparentMaskRewriteResult RewriteFragTransparentMask(const uint32_t* code,
-                                                            size_t size_bytes, uint64_t mask_bda,
-                                                            uint64_t stride_bda) {
+namespace {
+
+constexpr uint32_t kBlendMaskBitMode = 0xFFFFFFFFu;
+
+/// Shared implementation: `value_mode == kBlendMaskBitMode` sets one bit per pixel (the
+/// transparency/composition coverage mask); otherwise it stores a byte-per-pixel contribution
+/// (the reactive mask) with `OpAtomicUMax` before the fragment's `OpReturn`.
+FragTransparentMaskRewriteResult RewriteFragBlendMask(const uint32_t* code, size_t size_bytes,
+                                                      uint64_t mask_bda, uint64_t stride_bda,
+                                                      uint32_t value_mode, uint32_t max_pixels) {
     FragTransparentMaskRewriteResult result;
     if (code == nullptr || size_bytes < 20 || (size_bytes % 4) != 0 || mask_bda == 0 ||
         stride_bda == 0) {
+        return result;
+    }
+    const bool bit_mode = value_mode == kBlendMaskBitMode;
+    if (!bit_mode && max_pixels == 0) {
         return result;
     }
     if (code[0] != kSpirvMagic || code[3] == 0) {
@@ -3717,6 +3729,8 @@ FragTransparentMaskRewriteResult RewriteFragTransparentMask(const uint32_t* code
     std::unordered_map<uint64_t, uint32_t> ulong_consts;
     std::unordered_set<uint32_t> frag_entries;
     std::unordered_set<uint32_t> fragcoord_vars;
+    std::unordered_set<uint32_t> location0_vars;
+    std::unordered_map<uint32_t, uint32_t> f32_const_bits;
 
     bool has_cap_int64 = false;
     bool has_cap_psb = false;
@@ -3728,6 +3742,9 @@ FragTransparentMaskRewriteResult RewriteFragTransparentMask(const uint32_t* code
     uint32_t ptr_in_vec4 = 0;
     uint32_t ptr_psb_uint = 0;
     uint32_t fragcoord_var = 0;
+    uint32_t bool_type = 0;
+    uint32_t color_out_var = 0;
+    uint32_t color_out_var_type = 0;
 
     size_t last_cap_end = 5;
     size_t last_ext_end = 5;
@@ -3777,10 +3794,20 @@ FragTransparentMaskRewriteResult RewriteFragTransparentMask(const uint32_t* code
                    w[3] == BuiltInFragCoord) {
             fragcoord_vars.insert(w[1]);
             last_anno_end = at + length;
+        } else if (opcode == OpDecorate && length >= 4 && w[2] == DecorationLocation &&
+                   w[3] == 0) {
+            location0_vars.insert(w[1]);
+            last_anno_end = at + length;
         } else if (opcode == OpDecorate || opcode == OpMemberDecorate ||
                    opcode == OpDecorateId || opcode == OpDecorateString ||
                    opcode == OpMemberDecorateString) {
             last_anno_end = at + length;
+        } else if (opcode == OpTypeBool && length >= 2) {
+            if (first_type_at == 0) {
+                first_type_at = at;
+            }
+            bool_type = w[1];
+            types[w[1]] = {OpTypeBool, 0, 0, 0, 0};
         } else if (opcode == OpTypeFloat && length >= 3) {
             if (first_type_at == 0) {
                 first_type_at = at;
@@ -3833,12 +3860,30 @@ FragTransparentMaskRewriteResult RewriteFragTransparentMask(const uint32_t* code
         } else if (opcode == OpVariable && length >= 4 && w[3] == StorageClassInput &&
                    fragcoord_vars.count(w[2]) != 0) {
             fragcoord_var = w[2];
+        } else if (opcode == OpVariable && first_function_at == 0 && length >= 4 &&
+                   w[3] == StorageClassOutput && location0_vars.count(w[2]) != 0 &&
+                   color_out_var == 0) {
+            color_out_var = w[2];
+            color_out_var_type = w[1];
         }
         at += length;
     }
 
     if (frag_entries.empty() || first_function_at == 0) {
         return result;
+    }
+    if (!bit_mode) {
+        // The value is taken from the fragment's colour output; without a plain `vec4`
+        // Location 0 output there is nothing to quantise, so leave the module untouched.
+        if (color_out_var == 0 || vec4_type == 0) {
+            return result;
+        }
+        const auto out_type = types.find(color_out_var_type);
+        if (out_type == types.end() || out_type->second.opcode != OpTypePointer ||
+            out_type->second.storage != StorageClassOutput ||
+            out_type->second.elem != vec4_type) {
+            return result;
+        }
     }
 
     uint32_t next_id = code[3];
@@ -3883,6 +3928,15 @@ FragTransparentMaskRewriteResult RewriteFragTransparentMask(const uint32_t* code
         }
         return uint32_type;
     };
+    auto ensure_bool = [&]() -> uint32_t {
+        if (bool_type == 0) {
+            bool_type = alloc_id();
+            extra_types.push_back((2u << 16) | OpTypeBool);
+            extra_types.push_back(bool_type);
+        }
+        return bool_type;
+    };
+    auto alloc_bool_id = [&]() -> uint32_t { return ensure_bool(); };
     auto ensure_uint64 = [&]() -> uint32_t {
         if (uint64_type == 0) {
             uint64_type = alloc_id();
@@ -3942,6 +3996,22 @@ FragTransparentMaskRewriteResult RewriteFragTransparentMask(const uint32_t* code
         ulong_consts[val] = id;
         return id;
     };
+    auto ensure_f32_const = [&](float val) -> uint32_t {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &val, sizeof(bits));
+        const auto it = f32_const_bits.find(bits);
+        if (it != f32_const_bits.end()) {
+            return it->second;
+        }
+        const uint32_t f32 = ensure_float32();
+        const uint32_t id = alloc_id();
+        extra_types.push_back((4u << 16) | OpConstant);
+        extra_types.push_back(f32);
+        extra_types.push_back(id);
+        extra_types.push_back(bits);
+        f32_const_bits[bits] = id;
+        return id;
+    };
 
     const uint32_t u32_t = ensure_uint32();
     const uint32_t u64_t = ensure_uint64();
@@ -3963,6 +4033,7 @@ FragTransparentMaskRewriteResult RewriteFragTransparentMask(const uint32_t* code
     }
 
     const uint32_t c_1 = ensure_uint_const(1u);
+    const uint32_t c_0 = ensure_uint_const(0u);
     const uint32_t c_5 = ensure_uint_const(5u);
     const uint32_t c_31 = ensure_uint_const(31u);
     const uint32_t c_scope_dev = ensure_uint_const(ScopeDevice);
@@ -3970,6 +4041,15 @@ FragTransparentMaskRewriteResult RewriteFragTransparentMask(const uint32_t* code
     const uint32_t c_shift_2_u64 = ensure_ulong_const(2ull);
     const uint32_t c_mask_bda = ensure_ulong_const(mask_bda);
     const uint32_t c_stride_bda = ensure_ulong_const(stride_bda);
+    const uint32_t c_height_bda = ensure_ulong_const(stride_bda + 4u);
+    const uint32_t c_max_px = ensure_uint_const(max_pixels);
+    const uint32_t c_hmask = ensure_uint_const(0x7FFFu);
+    const uint32_t c_0f = ensure_f32_const(0.0f);
+    const uint32_t c_1f = ensure_f32_const(1.0f);
+    const uint32_t c_255f = ensure_f32_const(255.0f);
+    const uint32_t c_lr = ensure_f32_const(0.2126f);
+    const uint32_t c_lg = ensure_f32_const(0.7152f);
+    const uint32_t c_lb = ensure_f32_const(0.0722f);
 
     std::vector<uint32_t> extra_annos;
     const bool need_new_fc = (fragcoord_var == 0);
@@ -3985,6 +4065,9 @@ FragTransparentMaskRewriteResult RewriteFragTransparentMask(const uint32_t* code
         extra_types.push_back(fragcoord_var);
         extra_types.push_back(StorageClassInput);
     }
+    // Types must exist before the single `first_function_at` insertion point; the value path
+    // allocates its bool operands lazily inside the emitted block.
+    ensure_bool();
 
     result.words.reserve(word_count + 128);
     result.words.insert(result.words.end(), code, code + 5);
@@ -4032,6 +4115,122 @@ FragTransparentMaskRewriteResult RewriteFragTransparentMask(const uint32_t* code
         push({(5u << 16) | OpIAdd, u64_t, addr, c_mask_bda, byte_off});
         push({(4u << 16) | OpConvertUToPtr, ptr_psb_uint, ptr, addr});
         push({(7u << 16) | OpAtomicOr, u32_t, dummy, ptr, c_scope_dev, c_sem_none, bit_val});
+        result.modified = true;
+    };
+
+    auto emit_value_atomic = [&]() {
+        auto push = [&](std::initializer_list<uint32_t> inst) {
+            result.words.insert(result.words.end(), inst.begin(), inst.end());
+        };
+        const uint32_t out_v = alloc_id();
+        const uint32_t alpha = alloc_id();
+        push({(4u << 16) | OpLoad, v4_t, out_v, color_out_var});
+        push({(5u << 16) | OpCompositeExtract, f32_t, alpha, out_v, 3});
+        uint32_t value = alpha;
+        if (value_mode != static_cast<uint32_t>(ReactiveValueMode::kAlpha)) {
+            const uint32_t r = alloc_id();
+            const uint32_t g = alloc_id();
+            const uint32_t b = alloc_id();
+            const uint32_t lr = alloc_id();
+            const uint32_t lg = alloc_id();
+            const uint32_t lb = alloc_id();
+            const uint32_t lrg = alloc_id();
+            const uint32_t luma = alloc_id();
+            push({(5u << 16) | OpCompositeExtract, f32_t, r, out_v, 0});
+            push({(5u << 16) | OpCompositeExtract, f32_t, g, out_v, 1});
+            push({(5u << 16) | OpCompositeExtract, f32_t, b, out_v, 2});
+            push({(5u << 16) | OpFMul, f32_t, lr, r, c_lr});
+            push({(5u << 16) | OpFMul, f32_t, lg, g, c_lg});
+            push({(5u << 16) | OpFMul, f32_t, lb, b, c_lb});
+            push({(5u << 16) | OpFAdd, f32_t, lrg, lr, lg});
+            push({(5u << 16) | OpFAdd, f32_t, luma, lrg, lb});
+            if (value_mode == static_cast<uint32_t>(ReactiveValueMode::kLuminance)) {
+                value = luma;
+            } else if (value_mode ==
+                       static_cast<uint32_t>(ReactiveValueMode::kAlphaLuminance)) {
+                const uint32_t scaled_luma = alloc_id();
+                push({(5u << 16) | OpFMul, f32_t, scaled_luma, luma, alpha});
+                value = scaled_luma;
+            } else {
+                const uint32_t alpha_gt_luma = alloc_id();
+                const uint32_t max_value = alloc_id();
+                push({(5u << 16) | OpFOrdGreaterThan, alloc_bool_id(), alpha_gt_luma, alpha,
+                      luma});
+                push({(6u << 16) | OpSelect, f32_t, max_value, alpha_gt_luma, alpha, luma});
+                value = max_value;
+            }
+        }
+        // HDR additive draws can exceed 1.0; R8_UNORM keeps the low byte of the word, so an
+        // unclamped 256 would wrap to 0 and mark the brightest particles non-reactive.
+        const uint32_t neg = alloc_id();
+        const uint32_t clamped_lo = alloc_id();
+        const uint32_t hi = alloc_id();
+        const uint32_t clamped = alloc_id();
+        const uint32_t scaled = alloc_id();
+        const uint32_t quant = alloc_id();
+        push({(5u << 16) | OpFOrdGreaterThan, alloc_bool_id(), neg, c_0f, value});
+        push({(6u << 16) | OpSelect, f32_t, clamped_lo, neg, c_0f, value});
+        push({(5u << 16) | OpFOrdGreaterThan, alloc_bool_id(), hi, clamped_lo, c_1f});
+        push({(6u << 16) | OpSelect, f32_t, clamped, hi, c_1f, clamped_lo});
+        push({(5u << 16) | OpFMul, f32_t, scaled, clamped, c_255f});
+        push({(4u << 16) | OpConvertFToU, u32_t, quant, scaled});
+
+        const uint32_t fc = alloc_id();
+        const uint32_t fx = alloc_id();
+        const uint32_t fy = alloc_id();
+        const uint32_t x = alloc_id();
+        const uint32_t y = alloc_id();
+        const uint32_t stride_ptr = alloc_id();
+        const uint32_t stride = alloc_id();
+        const uint32_t height_ptr = alloc_id();
+        const uint32_t height_word = alloc_id();
+        const uint32_t height = alloc_id();
+        const uint32_t idx_row = alloc_id();
+        const uint32_t idx = alloc_id();
+        const uint32_t ok_s = alloc_id();
+        const uint32_t ok_x = alloc_id();
+        const uint32_t ok_y = alloc_id();
+        const uint32_t ok_idx = alloc_id();
+        const uint32_t ok_xy = alloc_id();
+        const uint32_t ok_0 = alloc_id();
+        const uint32_t in_bounds = alloc_id();
+        push({(4u << 16) | OpLoad, v4_t, fc, fragcoord_var});
+        push({(5u << 16) | OpCompositeExtract, f32_t, fx, fc, 0});
+        push({(5u << 16) | OpCompositeExtract, f32_t, fy, fc, 1});
+        push({(4u << 16) | OpConvertFToU, u32_t, x, fx});
+        push({(4u << 16) | OpConvertFToU, u32_t, y, fy});
+        push({(4u << 16) | OpConvertUToPtr, ptr_psb_uint, stride_ptr, c_stride_bda});
+        push({(6u << 16) | OpLoad, u32_t, stride, stride_ptr, MemoryAccessAligned, 4});
+        push({(4u << 16) | OpConvertUToPtr, ptr_psb_uint, height_ptr, c_height_bda});
+        push({(6u << 16) | OpLoad, u32_t, height_word, height_ptr, MemoryAccessAligned, 4});
+        push({(5u << 16) | OpBitwiseAnd, u32_t, height, height_word, c_hmask});
+        push({(5u << 16) | OpIMul, u32_t, idx_row, y, stride});
+        push({(5u << 16) | OpIAdd, u32_t, idx, idx_row, x});
+        push({(5u << 16) | OpUGreaterThan, alloc_bool_id(), ok_s, stride, c_0});
+        push({(5u << 16) | OpULessThan, alloc_bool_id(), ok_x, x, stride});
+        push({(5u << 16) | OpULessThan, alloc_bool_id(), ok_y, y, height});
+        push({(5u << 16) | OpULessThan, alloc_bool_id(), ok_idx, idx, c_max_px});
+        push({(5u << 16) | OpLogicalAnd, alloc_bool_id(), ok_xy, ok_x, ok_y});
+        push({(5u << 16) | OpLogicalAnd, alloc_bool_id(), ok_0, ok_s, ok_xy});
+        push({(5u << 16) | OpLogicalAnd, alloc_bool_id(), in_bounds, ok_0, ok_idx});
+
+        const uint32_t write_blk = alloc_id();
+        const uint32_t done_blk = alloc_id();
+        const uint32_t idx_u64 = alloc_id();
+        const uint32_t byte_off = alloc_id();
+        const uint32_t addr = alloc_id();
+        const uint32_t ptr = alloc_id();
+        const uint32_t dummy = alloc_id();
+        push({(3u << 16) | OpSelectionMerge, done_blk, 0});
+        push({(4u << 16) | OpBranchConditional, in_bounds, write_blk, done_blk});
+        push({(2u << 16) | OpLabel, write_blk});
+        push({(4u << 16) | OpUConvert, u64_t, idx_u64, idx});
+        push({(5u << 16) | OpShiftLeftLogical, u64_t, byte_off, idx_u64, c_shift_2_u64});
+        push({(5u << 16) | OpIAdd, u64_t, addr, c_mask_bda, byte_off});
+        push({(4u << 16) | OpConvertUToPtr, ptr_psb_uint, ptr, addr});
+        push({(7u << 16) | OpAtomicUMax, u32_t, dummy, ptr, c_scope_dev, c_sem_none, quant});
+        push({(2u << 16) | OpBranch, done_blk});
+        push({(2u << 16) | OpLabel, done_blk});
         result.modified = true;
     };
 
@@ -4087,7 +4286,11 @@ FragTransparentMaskRewriteResult RewriteFragTransparentMask(const uint32_t* code
             cur_func_id = 0;
             cur_func_is_frag = false;
         } else if (cur_func_is_frag && opcode == OpReturn) {
-            emit_mask_atomic();
+            if (bit_mode) {
+                emit_mask_atomic();
+            } else {
+                emit_value_atomic();
+            }
         }
 
         result.words.insert(result.words.end(), w, w + length);
@@ -4100,6 +4303,22 @@ FragTransparentMaskRewriteResult RewriteFragTransparentMask(const uint32_t* code
     }
     result.words[3] = next_id;
     return result;
+}
+
+} // namespace
+
+FragTransparentMaskRewriteResult RewriteFragTransparentMask(const uint32_t* code,
+                                                            size_t size_bytes, uint64_t mask_bda,
+                                                            uint64_t stride_bda) {
+    return RewriteFragBlendMask(code, size_bytes, mask_bda, stride_bda, kBlendMaskBitMode, 0);
+}
+
+FragTransparentMaskRewriteResult RewriteFragReactiveMask(const uint32_t* code, size_t size_bytes,
+                                                         uint64_t value_bda, uint64_t stride_bda,
+                                                         ReactiveValueMode mode,
+                                                         uint32_t max_pixels) {
+    return RewriteFragBlendMask(code, size_bytes, value_bda, stride_bda,
+                                static_cast<uint32_t>(mode), max_pixels);
 }
 
 PreRastObjectMvRewriteResult RewritePreRastObjectMv(const uint32_t* code, size_t size_bytes,

@@ -157,6 +157,7 @@ int main(int argc, char** argv) {
     bool preclear_depth = false;
     bool clear_attach_and_image = false;
     bool menu_clear_only = false;
+    bool reactive_probe = false;
     const char* camera_mv_spv_path = nullptr;
     for (int i = 4; i < argc; ++i) {
         if (std::strcmp(argv[i], "--preclear-depth") == 0) {
@@ -165,6 +166,8 @@ int main(int argc, char** argv) {
             clear_attach_and_image = true;
         } else if (std::strcmp(argv[i], "--menu-clear-only") == 0) {
             menu_clear_only = true;
+        } else if (std::strcmp(argv[i], "--reactive-probe") == 0) {
+            reactive_probe = true;
         } else if (std::strcmp(argv[i], "--camera-mv-sign") == 0 && i + 1 < argc) {
             camera_mv_spv_path = argv[++i];
         }
@@ -583,6 +586,15 @@ int main(int argc, char** argv) {
     VkPipeline trans_pipe = VK_NULL_HANDLE;
     VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &trans_pipe));
 
+    // Additive variant (ONE/ONE) for the generated reactive mask: the value is the added
+    // luminance contribution, so a non-zero mask may only appear on this quad.
+    VkPipeline add_pipe = VK_NULL_HANDLE;
+    if (reactive_probe) {
+        cba[0].srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        cba[0].dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &add_pipe));
+    }
+
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     cpci.queueFamilyIndex = qf_idx;
@@ -607,7 +619,8 @@ int main(int argc, char** argv) {
     }
 
     const uint32_t frame_count =
-        menu_clear_only ? 101u : ((preclear_depth || clear_attach_and_image) ? 4u : 16u);
+        menu_clear_only ? 101u
+                        : ((preclear_depth || clear_attach_and_image || reactive_probe) ? 4u : 16u);
     for (uint32_t frame = 0; frame < frame_count; ++frame) {
         uint32_t img_idx = 0;
         VK_CHECK(vkAcquireNextImageKHR(dev, swapchain, UINT64_MAX, img_avail, VK_NULL_HANDLE,
@@ -778,7 +791,8 @@ int main(int argc, char** argv) {
                 vkCmdBeginRendering(cmd, &ri);
                 vkCmdSetViewport(cmd, 0, 1, &vp);
                 vkCmdSetScissor(cmd, 0, 1, &sc);
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, trans_pipe);
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                  reactive_probe ? add_pipe : trans_pipe);
                 push_idx[0] = static_cast<uint32_t>(res_base_off + 2 * desc_stride);
                 pfn_push_data(cmd, &pdi);
                 vkCmdDraw(cmd, 6, 1, 0, 0);
@@ -1235,6 +1249,9 @@ int main(int argc, char** argv) {
     vkDestroySwapchainKHR(dev, swapchain, nullptr);
     vkDestroyCommandPool(dev, pool, nullptr);
     vkDestroyPipeline(dev, trans_pipe, nullptr);
+    if (add_pipe != VK_NULL_HANDLE) {
+        vkDestroyPipeline(dev, add_pipe, nullptr);
+    }
     vkDestroyPipeline(dev, mrt_pipe, nullptr);
     vkDestroyShaderModule(dev, trans_fs_mod, nullptr);
     vkDestroyShaderModule(dev, fs_mod, nullptr);

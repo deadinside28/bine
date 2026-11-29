@@ -241,8 +241,19 @@ bool DrsMipBiasEnabled() {
     return enabled;
 }
 
-float DrsMipBiasExtra() {
-    static const float extra = [] {
+bool ReactiveMaskEnabled() {
+    static const bool enabled = [] {
+        const char* v = ImplicitProfile::Lookup("BINE_FSR_REACTIVE", "fsr_reactive");
+        if (v == nullptr || v[0] == '\0') {
+            return true;
+        }
+        return std::strcmp(v, "0") != 0 && std::strcmp(v, "off") != 0 &&
+               std::strcmp(v, "false") != 0 && std::strcmp(v, "no") != 0;
+    }();
+    return enabled;
+}
+
+float DrsMipBiasExtra() {    static const float extra = [] {
         const char* v =
             ImplicitProfile::Lookup("BINE_DRS_MIP_BIAS_EXTRA", "drs_mip_bias_extra");
         if (v == nullptr || v[0] == '\0') {
@@ -1240,6 +1251,30 @@ Frames::FrameImage SelectSceneDepthLocked(DeviceFrameState& ds, const CommandSta
     return chosen;
 }
 
+/// Clears a per-frame DRS mask buffer and publishes the write to fragment shaders. The object-MV
+/// buffer uses `0xFFFFFFFF` as its "not written" sentinel; the reactive buffer is a byte value.
+bool ClearDrsMaskBuffer(VkCommandBuffer cmd, const DeviceData& d, VkBuffer buffer,
+                        VkDeviceSize clear_bytes, uint32_t fill_value) {
+    if (buffer == VK_NULL_HANDLE || clear_bytes == 0 || d.cmd_fill_buffer == nullptr ||
+        d.cmd_pipeline_barrier == nullptr) {
+        return false;
+    }
+    d.cmd_fill_buffer(cmd, buffer, 0, clear_bytes, fill_value);
+    VkBufferMemoryBarrier b{};
+    b.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.buffer = buffer;
+    b.offset = 0;
+    b.size = clear_bytes;
+    d.cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 1, &b, 0,
+                           nullptr);
+    return true;
+}
+
 } // namespace
 
 /// One-time diagnostic for an untracked sampling pass (see BeforeDraw/BeforeDispatch).
@@ -1762,10 +1797,13 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
     const bool has_transparent_mask =
         can_run_plugin && has_transparent_draws &&
         DrsHeap::TransparentMaskBuffer(device) != VK_NULL_HANDLE;
+    const bool has_reactive_mask =
+        can_run_plugin && has_transparent_draws && ReactiveMaskEnabled() &&
+        DrsHeap::ReactiveMaskBuffer(device) != VK_NULL_HANDLE;
     InternalPair cropped;
     if (!AcquireCroppedPair(device, render_w, render_h, display_w, display_h, internal_color_fmt,
                             depth_src.format, need_display_staging, &cropped,
-                            acquire_motion_fmt, has_transparent_mask)) {
+                            acquire_motion_fmt, has_transparent_mask, has_reactive_mask)) {
         return;
     }
 
@@ -2068,6 +2106,18 @@ void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth,
             cropped_trans_slot.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             input.has_scene_transparency_compose = true;
             input.scene_transparency_compose = cropped_trans_slot;
+        }
+        if (has_reactive_mask &&
+            UnpackReactiveMask(device, cmd, render_w, render_h, cropped.reactive)) {
+            Frames::FrameImage cropped_reactive_slot;
+            cropped_reactive_slot.image = cropped.reactive.image;
+            cropped_reactive_slot.view = cropped.reactive.view;
+            cropped_reactive_slot.format = cropped.reactive.format;
+            cropped_reactive_slot.width = render_w;
+            cropped_reactive_slot.height = render_h;
+            cropped_reactive_slot.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            input.has_scene_reactive = true;
+            input.scene_reactive = cropped_reactive_slot;
         }
         input.storage.push_back(output_color_slot);
         input.uniforms = !scene_uniforms.empty() ? scene_uniforms : bound_uniforms;
@@ -3033,29 +3083,28 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                                      pass_display_w, pass_display_h);
             if (cs.pass_is_3d_scene && !cs.obj_mv_cleared_in_cb && !ds.obj_mv_cleared_in_frame &&
                 DrsHeap::HeapMode(device)) {
-                const VkBuffer obj_mv_buf = DrsHeap::ObjectMvBuffer(device);
                 const DeviceData& dev_data = Device(cmd);
-                if (obj_mv_buf != VK_NULL_HANDLE && dev_data.cmd_fill_buffer != nullptr &&
+                if (dev_data.cmd_fill_buffer != nullptr &&
                     dev_data.cmd_pipeline_barrier != nullptr && pass_render_w != 0 &&
                     pass_render_h != 0) {
-                    const VkDeviceSize clear_bytes = std::min<VkDeviceSize>(
-                        static_cast<VkDeviceSize>(pass_render_w) * pass_render_h * sizeof(uint32_t),
-                        DrsHeap::ObjectMvSize(device));
-                    if (clear_bytes > 0) {
-                        dev_data.cmd_fill_buffer(cmd, obj_mv_buf, 0, clear_bytes, 0xFFFFFFFFu);
-                        VkBufferMemoryBarrier b{};
-                        b.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-                        b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-                        b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-                        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                        b.buffer = obj_mv_buf;
-                        b.offset = 0;
-                        b.size = clear_bytes;
-                        dev_data.cmd_pipeline_barrier(
-                            cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 1, &b, 0,
-                            nullptr);
+                    if (ReactiveMaskEnabled() && dev_data.fragment_stores_and_atomics &&
+                        DrsHeap::UseHash64(device) && dev_data.create_shader_module != nullptr) {
+                        // The buffer is normally allocated by the first reactive pipeline, which
+                        // is created on the first bind inside the pass - after this clear. Allocate
+                        // it here so the first frame is zeroed before any OpAtomicUMax writes.
+                        DrsHeap::ReactiveMaskAddress(device);
+                    }
+                    const VkDeviceSize mask_bytes =
+                        static_cast<VkDeviceSize>(pass_render_w) * pass_render_h * sizeof(uint32_t);
+                    const bool obj_mv_cleared = ClearDrsMaskBuffer(
+                        cmd, dev_data, DrsHeap::ObjectMvBuffer(device),
+                        std::min(mask_bytes, DrsHeap::ObjectMvSize(device)), 0xFFFFFFFFu);
+                    const bool reactive_cleared =
+                        ReactiveMaskEnabled() &&
+                        ClearDrsMaskBuffer(cmd, dev_data, DrsHeap::ReactiveMaskBuffer(device),
+                                           std::min(mask_bytes, DrsHeap::ReactiveMaskSize(device)),
+                                           0u);
+                    if (obj_mv_cleared || reactive_cleared) {
                         cs.obj_mv_cleared_in_cb = true;
                         ds.obj_mv_cleared_in_frame = true;
                     }
@@ -3110,29 +3159,28 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
                                      pass_display_w, pass_display_h);
             if (cs.pass_is_3d_scene && !cs.obj_mv_cleared_in_cb && !ds.obj_mv_cleared_in_frame &&
                 DrsHeap::HeapMode(device)) {
-                const VkBuffer obj_mv_buf = DrsHeap::ObjectMvBuffer(device);
                 const DeviceData& dev_data = Device(cmd);
-                if (obj_mv_buf != VK_NULL_HANDLE && dev_data.cmd_fill_buffer != nullptr &&
+                if (dev_data.cmd_fill_buffer != nullptr &&
                     dev_data.cmd_pipeline_barrier != nullptr && pass_render_w != 0 &&
                     pass_render_h != 0) {
-                    const VkDeviceSize clear_bytes = std::min<VkDeviceSize>(
-                        static_cast<VkDeviceSize>(pass_render_w) * pass_render_h * sizeof(uint32_t),
-                        DrsHeap::ObjectMvSize(device));
-                    if (clear_bytes > 0) {
-                        dev_data.cmd_fill_buffer(cmd, obj_mv_buf, 0, clear_bytes, 0xFFFFFFFFu);
-                        VkBufferMemoryBarrier b{};
-                        b.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-                        b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-                        b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-                        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                        b.buffer = obj_mv_buf;
-                        b.offset = 0;
-                        b.size = clear_bytes;
-                        dev_data.cmd_pipeline_barrier(
-                            cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 1, &b, 0,
-                            nullptr);
+                    if (ReactiveMaskEnabled() && dev_data.fragment_stores_and_atomics &&
+                        DrsHeap::UseHash64(device) && dev_data.create_shader_module != nullptr) {
+                        // The buffer is normally allocated by the first reactive pipeline, which
+                        // is created on the first bind inside the pass - after this clear. Allocate
+                        // it here so the first frame is zeroed before any OpAtomicUMax writes.
+                        DrsHeap::ReactiveMaskAddress(device);
+                    }
+                    const VkDeviceSize mask_bytes =
+                        static_cast<VkDeviceSize>(pass_render_w) * pass_render_h * sizeof(uint32_t);
+                    const bool obj_mv_cleared = ClearDrsMaskBuffer(
+                        cmd, dev_data, DrsHeap::ObjectMvBuffer(device),
+                        std::min(mask_bytes, DrsHeap::ObjectMvSize(device)), 0xFFFFFFFFu);
+                    const bool reactive_cleared =
+                        ReactiveMaskEnabled() &&
+                        ClearDrsMaskBuffer(cmd, dev_data, DrsHeap::ReactiveMaskBuffer(device),
+                                           std::min(mask_bytes, DrsHeap::ReactiveMaskSize(device)),
+                                           0u);
+                    if (obj_mv_cleared || reactive_cleared) {
                         cs.obj_mv_cleared_in_cb = true;
                         ds.obj_mv_cleared_in_frame = true;
                     }

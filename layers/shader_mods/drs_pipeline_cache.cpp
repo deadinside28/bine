@@ -1153,7 +1153,7 @@ void* BuildHeapExtendedStagePnext(
 VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewport,
                                           bool post_upscale, float pass_scale_x,
                                           float pass_scale_y, bool with_object_mv,
-                                          bool with_mip_bias) {
+                                          bool with_mip_bias, bool with_reactive) {
     std::unique_ptr<vku::safe_VkGraphicsPipelineCreateInfo> info_copy;
     std::vector<std::shared_ptr<const std::vector<uint32_t>>> stage_code;
     std::vector<bool> stage_has_code;
@@ -1188,13 +1188,19 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
             scaled_viewport
                 ? (with_object_mv
                        ? rec.heap_scaled_obj_mv_attempted
-                       : (with_mip_bias ? rec.heap_scaled_mip_attempted : rec.heap_scaled_attempted))
+                       : (with_reactive
+                              ? rec.heap_scaled_reactive_attempted
+                              : (with_mip_bias ? rec.heap_scaled_mip_attempted
+                                               : rec.heap_scaled_attempted)))
                 : (post_upscale ? rec.heap_post_attempted : rec.heap_unscaled_attempted);
         if (attempted) {
             return scaled_viewport
-                       ? (with_object_mv ? rec.heap_scaled_obj_mv_variant
-                                         : (with_mip_bias ? rec.heap_scaled_mip_variant
-                                                          : rec.heap_scaled_variant))
+                       ? (with_object_mv
+                              ? rec.heap_scaled_obj_mv_variant
+                              : (with_reactive
+                                     ? rec.heap_scaled_reactive_variant
+                                     : (with_mip_bias ? rec.heap_scaled_mip_variant
+                                                      : rec.heap_scaled_variant)))
                        : (post_upscale ? rec.heap_post_variant : rec.heap_unscaled_variant);
         }
     }
@@ -1213,13 +1219,19 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
             scaled_viewport
                 ? (with_object_mv
                        ? rec.heap_scaled_obj_mv_attempted
-                       : (with_mip_bias ? rec.heap_scaled_mip_attempted : rec.heap_scaled_attempted))
+                       : (with_reactive
+                              ? rec.heap_scaled_reactive_attempted
+                              : (with_mip_bias ? rec.heap_scaled_mip_attempted
+                                               : rec.heap_scaled_attempted)))
                 : (post_upscale ? rec.heap_post_attempted : rec.heap_unscaled_attempted);
         if (attempted) {
             return scaled_viewport
-                       ? (with_object_mv ? rec.heap_scaled_obj_mv_variant
-                                         : (with_mip_bias ? rec.heap_scaled_mip_variant
-                                                          : rec.heap_scaled_variant))
+                       ? (with_object_mv
+                              ? rec.heap_scaled_obj_mv_variant
+                              : (with_reactive
+                                     ? rec.heap_scaled_reactive_variant
+                                     : (with_mip_bias ? rec.heap_scaled_mip_variant
+                                                      : rec.heap_scaled_variant)))
                        : (post_upscale ? rec.heap_post_variant : rec.heap_unscaled_variant);
         }
         const vku::safe_VkGraphicsPipelineCreateInfo* src =
@@ -1314,6 +1326,26 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
     extended_mappings_storage.reserve(4);
     extended_map_infos.reserve(4);
     bool any_modified = false;
+    bool reactive_patched = false;
+    DrsSpirv::ReactiveValueMode reactive_mode = DrsSpirv::ReactiveValueMode::kMaxAlphaLuma;
+    if (with_reactive && info.pColorBlendState != nullptr &&
+        info.pColorBlendState->attachmentCount > 0 &&
+        info.pColorBlendState->pAttachments != nullptr) {
+        const VkPipelineColorBlendAttachmentState& blend0 =
+            info.pColorBlendState->pAttachments[0];
+        // The reactive value is the blended draw's contribution to the resolved colour, so it
+        // follows the source/destination factors rather than the shader's own output name.
+        if (blend0.srcColorBlendFactor == VK_BLEND_FACTOR_ONE &&
+            blend0.dstColorBlendFactor == VK_BLEND_FACTOR_ONE) {
+            reactive_mode = DrsSpirv::ReactiveValueMode::kLuminance;
+        } else if (blend0.srcColorBlendFactor == VK_BLEND_FACTOR_SRC_ALPHA &&
+                   blend0.dstColorBlendFactor == VK_BLEND_FACTOR_ONE) {
+            reactive_mode = DrsSpirv::ReactiveValueMode::kAlphaLuminance;
+        } else if (blend0.srcColorBlendFactor == VK_BLEND_FACTOR_SRC_ALPHA &&
+                   blend0.dstColorBlendFactor == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA) {
+            reactive_mode = DrsSpirv::ReactiveValueMode::kAlpha;
+        }
+    }
 
     const auto patch_stage = [&](VkPipelineShaderStageCreateInfo* st,
                                  const std::vector<uint32_t>& code,
@@ -1383,6 +1415,14 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
 
     if (info.pStages != nullptr) {
         stages.assign(info.pStages, info.pStages + info.stageCount);
+        const bool reactive_variant_ok =
+            with_reactive && is_transparent_scene && scaled_viewport && !post_upscale &&
+            d.fragment_stores_and_atomics && DrsHeap::UseHash64(device) &&
+            d.create_shader_module != nullptr;
+        const uint64_t reactive_bda =
+            reactive_variant_ok ? DrsHeap::ReactiveMaskAddress(device) : 0;
+        const uint64_t reactive_info_bda =
+            reactive_variant_ok ? DrsHeap::TableAddress(device, false) : 0;
         DrsProjJitter::ObjectMvLayout obj_mv_layout{};
         uint64_t obj_mv_bda = 0;
         uint64_t obj_mv_info_bda = 0;
@@ -1494,11 +1534,63 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
                             mod != VK_NULL_HANDLE) {
                             owned_modules.push_back(mod);
                             stages[s].module = mod;
+                            frag_words = std::move(trw.words);
                             any_modified = true;
                         }
                     }
                 }
             }
+            if (reactive_bda != 0 && reactive_info_bda != 0 && reactive_variant_ok) {
+                const std::vector<uint32_t>& src_words =
+                    !frag_words.empty() ? frag_words : *stage_code[s];
+                DrsSpirv::FragTransparentMaskRewriteResult rrw =
+                    DrsSpirv::RewriteFragReactiveMask(
+                        src_words.data(), src_words.size() * 4, reactive_bda,
+                        reactive_info_bda + 8u, reactive_mode, DrsHeap::kReactiveMaxPixels);
+                if (rrw.modified && !rrw.words.empty()) {
+                    Log("bine-shader-mods: frag_reactive pipe=%p mode=%u bda=0x%llx info=0x%llx\n",
+                        reinterpret_cast<void*>(original),
+                        static_cast<unsigned>(reactive_mode),
+                        static_cast<unsigned long long>(reactive_bda),
+                        static_cast<unsigned long long>(reactive_info_bda + 8u));
+                    DumpPatchedSpirv("heap_frag_reactive", rrw.words);
+                    VkShaderModuleCreateInfo module_info{};
+                    module_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+                    module_info.codeSize = rrw.words.size() * 4;
+                    module_info.pCode = rrw.words.data();
+                    VkShaderModule mod = VK_NULL_HANDLE;
+                    if (d.create_shader_module(device, &module_info, nullptr, &mod) ==
+                            VK_SUCCESS &&
+                        mod != VK_NULL_HANDLE) {
+                        owned_modules.push_back(mod);
+                        stages[s].module = mod;
+                        frag_words = std::move(rrw.words);
+                        any_modified = true;
+                        reactive_patched = true;
+                    }
+                }
+            }
+        }
+        if (with_reactive && !reactive_patched) {
+            // No fragment module accepted the reactive rewrite (no fragment stage, no Location 0
+            // vec4 output, or a library-only pipeline): remember the failure so Choose falls back
+            // to the plain scaled/mip variant instead of retrying every bind.
+            for (VkShaderModule mod : owned_modules) {
+                if (d.destroy_shader_module != nullptr) {
+                    d.destroy_shader_module(device, mod, nullptr);
+                }
+            }
+            for (void* chain : pnext_copies) {
+                vku::FreePnextChain(chain);
+            }
+            GlobalState& state = State();
+            std::scoped_lock guard{state.mutex};
+            if (auto it = state.graphics_pipelines.find(original);
+                it != state.graphics_pipelines.end()) {
+                it->second.heap_scaled_reactive_attempted = true;
+                it->second.heap_scaled_reactive_variant = VK_NULL_HANDLE;
+            }
+            return VK_NULL_HANDLE;
         }
         if (scaled_viewport && !post_upscale && !skip_vs_jitter &&
             FramePipeline::Synthesized::ConfiguredProjectionVsJitter() &&
@@ -1702,13 +1794,19 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
         scaled_viewport
             ? (with_object_mv
                    ? rec.heap_scaled_obj_mv_attempted
-                   : (with_mip_bias ? rec.heap_scaled_mip_attempted : rec.heap_scaled_attempted))
+                   : (with_reactive
+                          ? rec.heap_scaled_reactive_attempted
+                          : (with_mip_bias ? rec.heap_scaled_mip_attempted
+                                           : rec.heap_scaled_attempted)))
             : (post_upscale ? rec.heap_post_attempted : rec.heap_unscaled_attempted);
     VkPipeline& slot =
         scaled_viewport
             ? (with_object_mv
                    ? rec.heap_scaled_obj_mv_variant
-                   : (with_mip_bias ? rec.heap_scaled_mip_variant : rec.heap_scaled_variant))
+                   : (with_reactive
+                          ? rec.heap_scaled_reactive_variant
+                          : (with_mip_bias ? rec.heap_scaled_mip_variant
+                                           : rec.heap_scaled_variant)))
             : (post_upscale ? rec.heap_post_variant : rec.heap_unscaled_variant);
     if (attempted) {
         if (variant != VK_NULL_HANDLE && d.destroy_pipeline != nullptr) {
@@ -2369,6 +2467,10 @@ void ForgetPipeline(VkDevice device, VkPipeline pipeline) {
             if (git->second.heap_scaled_mip_variant != VK_NULL_HANDLE &&
                 git->second.heap_scaled_mip_variant != git->second.original) {
                 pipes_to_destroy_extra.push_back(git->second.heap_scaled_mip_variant);
+            }
+            if (git->second.heap_scaled_reactive_variant != VK_NULL_HANDLE &&
+                git->second.heap_scaled_reactive_variant != git->second.original) {
+                pipes_to_destroy_extra.push_back(git->second.heap_scaled_reactive_variant);
             }
             if (git->second.heap_unscaled_variant != VK_NULL_HANDLE &&
                 git->second.heap_unscaled_variant != git->second.original) {

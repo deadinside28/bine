@@ -121,6 +121,26 @@ FragTransparentMaskRewriteResult RewriteFragTransparentMask(const uint32_t* code
                                                             size_t size_bytes, uint64_t mask_bda,
                                                             uint64_t stride_bda);
 
+/// How the value written to the reactive target is derived from the fragment's colour output.
+/// Matches `ffxFsr3UpscalerContextGenerateReactiveMask`: the mask is the contribution of the
+/// blended draw, not a binary coverage flag.
+enum class ReactiveValueMode : uint32_t {
+    kAlpha = 0,          ///< Standard alpha blend: write the source alpha.
+    kLuminance = 1,      ///< Additive blend: write the source luminance (the added energy).
+    kAlphaLuminance = 2, ///< `SRC_ALPHA / ONE`: write `alpha * luminance`.
+    kMaxAlphaLuma = 3,   ///< Unknown blend: `max(alpha, luminance)`.
+};
+
+/// Rewrites a Fragment SPIR-V module to write `max(value, existing)` per pixel (a `uint32_t` per
+/// pixel, later unpacked to R8_UNORM) into the buffer at `value_bda` before every `OpReturn` in
+/// the fragment entry point. `stride_bda` points at the two words written by
+/// `SetObjectMvInfo` (`render_w`, `render_h | y_flipped << 31`). Requires
+/// `PhysicalStorageBuffer`, `fragmentStoresAndAtomics` and `shaderInt64`.
+FragTransparentMaskRewriteResult RewriteFragReactiveMask(const uint32_t* code, size_t size_bytes,
+                                                         uint64_t value_bda, uint64_t stride_bda,
+                                                         ReactiveValueMode mode,
+                                                         uint32_t max_pixels);
+
 struct PreRastObjectMvRewriteResult {
     std::vector<uint32_t> words;
     uint32_t loc_cur_clip = 0;

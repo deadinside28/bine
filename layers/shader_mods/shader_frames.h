@@ -307,6 +307,8 @@ struct FrameInterceptInput {
     FrameImage scene_motion;
     bool has_scene_transparency_compose = false;
     FrameImage scene_transparency_compose;
+    bool has_scene_reactive = false;
+    FrameImage scene_reactive;
     /// The buffer the frame was recorded into. For a deferred graphics pass `command_buffer`
     /// points at the plugin's secondary buffer, but frame-level bookkeeping must stay keyed by
     /// this owner.

@@ -61,6 +61,36 @@ nix-shell -p gcc glslang spirv-tools vulkan-loader vulkan-validation-layers pyth
     run_case mismatch R16G16_SNORM@1
     BINE_FSR_OBJECT_MV=0 run_case off off
 
+    # Generated reactive mask: additive quad (ONE/ONE) over the opaque floor -> the R8 mask is
+    # non-zero only on the quad, zero on opaque pixels, and the layer forwards it to the backend.
+    mkdir -p '$work/cap_reactive'
+    BINE_FSR_CAPTURE_DIR='$work/cap_reactive' BINE_FSR_CAPTURE=4 \
+        run_case reactive off '' --reactive-probe
+    python3 - '$work/cap_reactive' <<'PY'
+import glob, os, sys
+
+dirs = sorted(glob.glob(os.path.join(sys.argv[1], 'fsr_*')))
+assert len(dirs) >= 1, f'no capture dirs in {sys.argv[1]}'
+path = os.path.join(dirs[-1], 'reactive.raw')
+assert os.path.exists(path), f'missing {path}: the layer did not pass dispatch.reactive'
+raw = open(path, 'rb').read()
+w, h = 320, 180
+assert len(raw) == w * h, f'unexpected reactive.raw size {len(raw)}, expected {w * h}'
+# Additive quad: view x = -1.2 at z = 2 -> NDC x = -0.3375 -> render x = 106; y = 90; 18x18 px.
+x0, x1, y0, y1 = 94, 119, 77, 103
+inside = [raw[y * w + x] for y in range(y0, y1) for x in range(x0, x1)]
+peak = max(inside)
+assert peak > 120, f'reactive mask on the additive quad too low: peak={peak}'
+# Background/opaque floor and the opaque box must not be marked reactive.
+for x, y in ((30, 30), (300, 160), (280, 40), (143, 90)):
+    assert raw[y * w + x] == 0, f'reactive mask non-zero on opaque pixel ({x},{y}): {raw[y*w+x]}'
+outside = [raw[y * w + x] for y in range(h) for x in range(w)
+           if not (x0 <= x < x1 and y0 <= y < y1)]
+bad = [v for v in outside if v != 0]
+assert not bad, f'{len(bad)} non-zero reactive pixels outside the additive quad (max={max(bad)})'
+print(f'reactive mask OK: peak={peak} on the additive quad, 0 on floor/opaque (0 VUID)')
+PY
+
     mkdir -p '$work/cap_obj_mv'
     BINE_FSR_CAPTURE_DIR='$work/cap_obj_mv' BINE_FSR_CAPTURE=16 \
         BINE_FSR_OBJECT_MV=1 run_case obj_mv off '$work/spv_dump'
