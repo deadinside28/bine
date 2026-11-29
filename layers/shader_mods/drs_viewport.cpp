@@ -857,7 +857,7 @@ VkPipeline ChooseHeapGraphicsPipelineLocked(const GlobalState& state, const Comm
             }
         }
         const bool want_reactive =
-            ReactiveMaskEnabled() && cs.pass_is_3d_scene && !rec.is_ui && !rec.is_shadow &&
+            ReactiveMaskEnabled() && !rec.is_ui && !rec.is_shadow &&
             rec.blend0_on && rec.depth_write_off;
         if (want_reactive) {
             if (rec.heap_scaled_reactive_attempted) {
