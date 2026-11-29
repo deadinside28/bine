@@ -37,7 +37,7 @@ flowchart LR
     UP & RT & FG -->|"EXECUTED / FALLBACK_NATIVE"| DRV["Vulkan ICD / GPU Driver"]
 ```
 
-### Key Layer Capabilities
+### Layer Capabilities
 - **API Coverage:** Supports native Vulkan, D3D8–11 via DXVK (including negative viewport heights `(0, H, W, -H)`), and D3D12 via VKD3D-Proton (`vkUpdateDescriptorSetWithTemplate*`, `VK_EXT_descriptor_buffer`, `VK_EXT_descriptor_indexing` binary-search tracking, `VK_EXT_mutable_descriptor_type`).
 - **Modern Pipeline Support:** Handles `VK_EXT_graphics_pipeline_library` (nested and mixed stage/library pipelines) and `VK_KHR_maintenance5` inline `VkShaderModuleCreateInfo`.
 - **Role Classification:** Identifies `upscaler`, `compute_upscaler`, `taa`, `denoiser`, and `ui_2d` passes via SPIR-V inspection and `shader_catalog` / `bine-shader-catalog`.
@@ -46,7 +46,7 @@ flowchart LR
 
 ## 2. Matrix of the 4 Input-Data Scenarios (`BineFrameInputTier`)
 
-Games expose very different amounts of temporal and geometric metadata to a Vulkan layer. `VkLayer_bine_shader_mods` classifies each frame into one of four tiers (`BineFrameInputTier` in `include/bine/frame_plugin.h`):
+Games expose different amounts of temporal and geometric metadata to a Vulkan layer. `VkLayer_bine_shader_mods` classifies each frame into one of four tiers (`BineFrameInputTier` in `include/bine/frame_plugin.h`):
 
 | Tier | Enum (`BineFrameInputTier`) | What the Game Provides | Layer Action & Synthesis | Fail-Safe / Fallback |
 |---|---|---|---|---|
@@ -102,9 +102,9 @@ Games expose very different amounts of temporal and geometric metadata to a Vulk
 
 | Component / Feature | Status | Details |
 |---|---|---|
-| **Validation & Core Regression Suites** | **Implemented & Green** | `0` VUIDs under `VK_LAYER_KHRONOS_validation`; `test_drs_viewport` (12 modes including `verdict`, `jitter`, `swapchain`), `test_rt_denoiser`, `test_frame_pipeline_sdk`, `test_classify`, `test_layer_catalog`, `test_descriptor_advanced`, and `test_upscaler_metaphor` pass. |
-| **Vulkan Features in Layer** | **Implemented & Green** | `VK_EXT_graphics_pipeline_library` (GPL), `VK_KHR_maintenance5` inline shader modules, `VK_EXT_mutable_descriptor_type`, `VK_EXT_descriptor_buffer`, `VK_KHR_descriptor_update_template`, and `drs_frame_verdict` fail-safe veto. |
+| **Validation & Core Regression Suites** | **Implemented; tests pass** | `0` VUIDs under `VK_LAYER_KHRONOS_validation`; `test_drs_viewport` (12 modes including `verdict`, `jitter`, `swapchain`), `test_rt_denoiser`, `test_frame_pipeline_sdk`, `test_classify`, `test_layer_catalog`, `test_descriptor_advanced`, and `test_upscaler_metaphor` pass. |
+| **Vulkan Features in Layer** | **Implemented; tests pass** | `VK_EXT_graphics_pipeline_library` (GPL), `VK_KHR_maintenance5` inline shader modules, `VK_EXT_mutable_descriptor_type`, `VK_EXT_descriptor_buffer`, `VK_KHR_descriptor_update_template`, and `drs_frame_verdict` fail-safe veto. |
 | **Unified `0BSD` C99 ABI (`frame_plugin.h`)** | **Implemented** | Compiles cleanly with `gcc -std=c99 -Wall -Wextra -Werror -fsyntax-only` both with and without `<vulkan/vulkan.h>`. |
-| **DRS + Upscaling on Real DXVK Titles** | **In Active Stabilization** | Live end-to-end tuning on DXVK games (e.g., *Metaphor: ReFantazio*): handling full MRT/R11G11B10 chains and blind descriptor consumers without triggering `drs_frame_verdict` fallback. |
-| **Live RT Denoiser Swap on Modern RT Titles** | **In Active Stabilization** | Live pass-role profiling and replacement on modern ray-traced PC titles (e.g., *Pragmata*, *Crimson Desert*, *Requiem*) via `libbine_rt_denoiser.so` and `shader_catalog`. |
+| **DRS + Upscaling on Real DXVK Titles** | **In development** | End-to-end testing on DXVK games (e.g., *Metaphor: ReFantazio*): handling full MRT/R11G11B10 chains and blind descriptor consumers without triggering `drs_frame_verdict` fallback. |
+| **Live RT Denoiser Swap on Modern RT Titles** | **In development** | Pass-role profiling and replacement on modern ray-traced PC titles (e.g., *Pragmata*, *Crimson Desert*, *Requiem*) via `libbine_rt_denoiser.so` and `shader_catalog`. |
 | **Frame Generation Plugin via Unified ABI** | **In Progress** | `BineFrameGenInputs` / `BineFrameGenDispatchDesc` contract is defined in `include/bine/frame_plugin.h`; standalone layer-hosted FG plugin implementation is pending. |

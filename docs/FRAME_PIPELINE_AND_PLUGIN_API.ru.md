@@ -2,7 +2,7 @@
 
 > **English version:** [FRAME_PIPELINE_AND_PLUGIN_API.md](FRAME_PIPELINE_AND_PLUGIN_API.md)
 
-Этот документ описывает архитектуру универсального Vulkan-слоя `bine` (`VkLayer_bine_shader_mods`) для обычных ПК-игр (Vulkan / DXVK / VKD3D-Proton), матрицу 4 сценариев входных данных для апскейлинга и денойзинга, единый `0BSD` C99 ABI в [`include/bine/frame_plugin.h`](../include/bine/frame_plugin.h) и честный статус реализации на ноябрь 2026 года.
+Этот документ описывает архитектуру универсального Vulkan-слоя `bine` (`VkLayer_bine_shader_mods`) для обычных ПК-игр (Vulkan / DXVK / VKD3D-Proton), матрицу 4 сценариев входных данных для апскейлинга и денойзинга, единый `0BSD` C99 ABI в [`include/bine/frame_plugin.h`](../include/bine/frame_plugin.h) и текущий статус реализации на ноябрь 2026 года.
 
 ---
 
@@ -37,7 +37,7 @@ flowchart LR
     UP & RT & FG -->|"EXECUTED / FALLBACK_NATIVE"| DRV["Vulkan ICD / Драйвер GPU"]
 ```
 
-### Ключевые возможности слоя
+### Возможности слоя
 - **Поддержка API:** нативный Vulkan, D3D8–11 через DXVK (включая отрицательную высоту viewport `(0, H, W, -H)`), а также D3D12 через VKD3D-Proton (`vkUpdateDescriptorSetWithTemplate*`, `VK_EXT_descriptor_buffer`, `VK_EXT_descriptor_indexing` с бинарным поиском диапазонов, `VK_EXT_mutable_descriptor_type`).
 - **Современные конвейеры:** поддержка `VK_EXT_graphics_pipeline_library` (вложенные и смешанные stage/library pipeline) и `VK_KHR_maintenance5` (встроенные `VkShaderModuleCreateInfo`).
 - **Классификация ролей:** определение проходов `upscaler`, `compute_upscaler`, `taa`, `denoiser` и `ui_2d` по анализу SPIR-V и `shader_catalog` / `bine-shader-catalog`.
@@ -98,13 +98,13 @@ flowchart LR
 
 ---
 
-## 4. Честная таблица текущего статуса (ноябрь 2026)
+## 4. Текущий статус (ноябрь 2026)
 
 | Подсистема / задача | Статус | Подробности |
 |---|---|---|
-| **Валидация и регрессионные тесты слоя** | **Реализовано и зелёное** | `0` VUID под `VK_LAYER_KHRONOS_validation`; проходят `test_drs_viewport` (12 режимов, включая `verdict`, `jitter`, `swapchain`), `test_rt_denoiser`, `test_frame_pipeline_sdk`, `test_classify`, `test_layer_catalog`, `test_descriptor_advanced`, `test_upscaler_metaphor`. |
-| **Современные расширения Vulkan в слое** | **Реализовано и зелёное** | `VK_EXT_graphics_pipeline_library` (GPL), `VK_KHR_maintenance5` (inline-модули шейдеров), `VK_EXT_mutable_descriptor_type`, `VK_EXT_descriptor_buffer`, `VK_KHR_descriptor_update_template` и fail-safe вето `drs_frame_verdict`. |
+| **Валидация и регрессионные тесты слоя** | **Реализовано; тесты проходят** | `0` VUID под `VK_LAYER_KHRONOS_validation`; проходят `test_drs_viewport` (12 режимов, включая `verdict`, `jitter`, `swapchain`), `test_rt_denoiser`, `test_frame_pipeline_sdk`, `test_classify`, `test_layer_catalog`, `test_descriptor_advanced`, `test_upscaler_metaphor`. |
+| **Современные расширения Vulkan в слое** | **Реализовано; тесты проходят** | `VK_EXT_graphics_pipeline_library` (GPL), `VK_KHR_maintenance5` (inline-модули шейдеров), `VK_EXT_mutable_descriptor_type`, `VK_EXT_descriptor_buffer`, `VK_KHR_descriptor_update_template` и fail-safe вето `drs_frame_verdict`. |
 | **Единое `0BSD` C99 ABI (`frame_plugin.h`)** | **Реализовано** | Проходит автономную проверку `gcc -std=c99 -Wall -Wextra -Werror -fsyntax-only` как с `<vulkan/vulkan.h>`, так и без него. |
-| **DRS + апскейл на реальных DXVK-играх** | **Живая доводка до релиза** | Стабилизация на реальных DXVK-проектах (включая *Metaphor: ReFantazio*): доработка полных цепочек MRT / `R11G11B10` и «слепых» потребителей дескрипторов без срабатывания защитного вето `drs_frame_verdict`. |
-| **Живая подмена RT-денойзера на современных RT-играх** | **Живая доводка до релиза** | Профилирование ролей и живая подмена проходов денойзинга на современных RT-играх (вроде *Pragmata*, *Crimson Desert*, *Requiem*) через `libbine_rt_denoiser.so` и `shader_catalog`. |
+| **DRS + апскейл на реальных DXVK-играх** | **В разработке** | Стабилизация на реальных DXVK-проектах (включая *Metaphor: ReFantazio*): доработка полных цепочек MRT / `R11G11B10` и «слепых» потребителей дескрипторов без срабатывания защитного вето `drs_frame_verdict`. |
+| **Живая подмена RT-денойзера на современных RT-играх** | **В разработке** | Профилирование ролей и подмена проходов денойзинга на современных RT-играх (вроде *Pragmata*, *Crimson Desert*, *Requiem*) через `libbine_rt_denoiser.so` и `shader_catalog`. |
 | **Плагин Frame Generation через общее ABI** | **В разработке** | Контракт `BineFrameGenInputs` / `BineFrameGenDispatchDesc` зафиксирован в `include/bine/frame_plugin.h`; реализация отдельного FG-плагина для слоя находится в работе. |
