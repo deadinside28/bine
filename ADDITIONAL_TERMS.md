@@ -4,7 +4,7 @@ bine is free software: you can redistribute it and/or modify it under the terms 
 Lesser General Public License as published by the Free Software Foundation, either version 3 of
 the License, or (at your option) any later version (**LGPL-3.0-or-later**). LGPL version 3
 incorporates the terms of the GNU General Public License version 3 by reference; the full texts
-are in [LICENSE](LICENSE) (LGPLv3 and GPLv3).
+are in [COPYING.LESSER](COPYING.LESSER) (LGPLv3) and [COPYING](COPYING) (GPLv3).
 
 This file contains additional terms under section 7 of the GNU GPL version 3, and one
 additional permission. They apply to all material whose copyright is held by the bine
@@ -24,7 +24,7 @@ additional terms are read and what happens when one of them cannot be enforced.
 When you convey bine or a work based on bine, keep the following attribution and make it
 visible in the places listed below:
 
-> Based on bine by deadinside28 — https://github.com/bine-xD-dev/bine
+> Based on bine by deadinside28 — https://github.com/deadinside28/bine
 
 - **Source distributions:** the attribution must appear in the README (or the main
   documentation file) and in the NOTICE file.
