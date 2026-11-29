@@ -65,6 +65,7 @@ struct InternalPair {
     InternalImage depth;
     InternalImage motion;
     InternalImage transparency;
+    InternalImage reactive;
     InternalImage display_staging;
 };
 
@@ -122,8 +123,10 @@ struct DeviceInternalPool {
     VkDescriptorSetLayout unpack_layout = VK_NULL_HANDLE;
     VkPipelineLayout unpack_pipe_layout = VK_NULL_HANDLE;
     VkPipeline unpack_pipeline = VK_NULL_HANDLE;
+    VkPipeline reactive_unpack_pipeline = VK_NULL_HANDLE;
     VkDescriptorPool unpack_pool = VK_NULL_HANDLE;
     VkDescriptorSet unpack_sets[kInternalSlots]{};
+    VkDescriptorSet reactive_unpack_sets[kInternalSlots]{};
     bool unpack_attempted = false;
 };
 
@@ -198,11 +201,13 @@ struct GraphicsPipelineRecord {
     VkPipeline heap_scaled_variant = VK_NULL_HANDLE;
     VkPipeline heap_scaled_obj_mv_variant = VK_NULL_HANDLE;
     VkPipeline heap_scaled_mip_variant = VK_NULL_HANDLE;
+    VkPipeline heap_scaled_reactive_variant = VK_NULL_HANDLE;
     VkPipeline heap_unscaled_variant = VK_NULL_HANDLE;
     VkPipeline heap_post_variant = VK_NULL_HANDLE;
     bool heap_scaled_attempted = false;
     bool heap_scaled_obj_mv_attempted = false;
     bool heap_scaled_mip_attempted = false;
+    bool heap_scaled_reactive_attempted = false;
     bool heap_unscaled_attempted = false;
     bool heap_post_attempted = false;
     bool is_descriptor_heap = false;
@@ -746,11 +751,13 @@ bool AcquireCroppedPair(VkDevice device, uint32_t render_w, uint32_t render_h,
                         uint32_t display_w, uint32_t display_h, VkFormat color_format,
                         VkFormat depth_format, bool need_display_staging, InternalPair* out_pair,
                         VkFormat motion_format = VK_FORMAT_UNDEFINED,
-                        bool need_transparency = false);
+                        bool need_transparency = false, bool need_reactive = false);
 bool AcquireSavedSceneDepth(VkDevice device, uint32_t width, uint32_t height, VkFormat depth_format,
                             InternalImage* out_img);
 bool UnpackTransparentMask(VkDevice device, VkCommandBuffer cmd, uint32_t render_w,
                            uint32_t render_h, uint32_t stride_px, const InternalImage& out_img);
+bool UnpackReactiveMask(VkDevice device, VkCommandBuffer cmd, uint32_t render_w,
+                        uint32_t render_h, const InternalImage& out_img);
 void DestroyDevicePoolResources(DeviceInternalPool& pool);
 
 // Pipeline & shader variant cache (defined in drs_pipeline_cache.cpp).
@@ -762,9 +769,13 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
                                           bool post_upscale, float pass_scale_x = 0.0f,
                                           float pass_scale_y = 0.0f,
                                           bool with_object_mv = false,
-                                          bool with_mip_bias = false);
+                                          bool with_mip_bias = false,
+                                          bool with_reactive = false);
 bool DrsMipBiasEnabled();
 float DrsMipBiasExtra();
+/// Profile key `fsr_reactive` / `BINE_FSR_REACTIVE`: `generated` (default) writes the reactive
+/// mask from the blend contribution of transparent scene draws, `off` keeps it disabled.
+bool ReactiveMaskEnabled();
 inline bool ObjectMvEnabled() {
     static const bool enabled = [] {
         const char* env = std::getenv("BINE_FSR_OBJECT_MV");

@@ -194,4 +194,12 @@ VkBuffer ObjectMvBuffer(VkDevice device);
 VkDeviceSize ObjectMvSize(VkDevice device);
 void SetObjectMvInfo(VkDevice device, uint32_t render_w, uint32_t render_h, bool y_flipped);
 
+/// Per-device byte-per-pixel reactive-mask buffer (a `uint32_t` per pixel, unpacked to R8_UNORM),
+/// written by the patched transparent/additive fragment shaders. Lazy-allocated when a reactive
+/// pipeline variant is compiled.
+constexpr uint32_t kReactiveMaxPixels = 4u * 1024u * 1024u;
+uint64_t ReactiveMaskAddress(VkDevice device);
+VkBuffer ReactiveMaskBuffer(VkDevice device);
+VkDeviceSize ReactiveMaskSize(VkDevice device);
+
 } // namespace BineShaderMods::DrsHeap

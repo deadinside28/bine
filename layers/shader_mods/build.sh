@@ -56,11 +56,14 @@ nix-shell -p gcc glslang python3 vulkan-headers --run "
         -o '$overlay_spv/sharpness_comp.spv' >/dev/null &&
     glslangValidator -V '$here/overlay_shaders/transparent_unpack.comp' \
         -o '$overlay_spv/transparent_unpack_comp.spv' >/dev/null &&
+    glslangValidator -V '$here/overlay_shaders/reactive_unpack.comp' \
+        -o '$overlay_spv/reactive_unpack_comp.spv' >/dev/null &&
     python3 '$here/overlay_embed.py' '$overlay_spv/overlay_spirv.h' \
         OverlayVert '$overlay_spv/overlay_vert.spv' \
         OverlayFrag '$overlay_spv/overlay_frag.spv' \
         SharpnessComp '$overlay_spv/sharpness_comp.spv' \
-        TransparentUnpackComp '$overlay_spv/transparent_unpack_comp.spv'"
+        TransparentUnpackComp '$overlay_spv/transparent_unpack_comp.spv' \
+        ReactiveUnpackComp '$overlay_spv/reactive_unpack_comp.spv'"
 nix-shell -p gcc xxhash vulkan-headers vulkan-utility-libraries vulkan-loader --run \
     "g++ $flags $sources -lxxhash -lVulkanSafeStruct -ldl -o '$out/libbine_shader_mods.so' && \
      g++ -std=c++20 -O2 -Wall -Wextra $include $tool_sources -lxxhash -o '$out/bine-shader-catalog' && \

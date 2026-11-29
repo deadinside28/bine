@@ -797,6 +797,7 @@ VkPipeline ChooseHeapGraphicsPipelineLocked(const GlobalState& state, const Comm
                                             bool* out_post_upscale, float* out_sx, float* out_sy,
                                             bool* out_with_object_mv = nullptr,
                                             bool* out_with_mip_bias = nullptr,
+                                            bool* out_with_reactive = nullptr,
                                             bool from_begin_pass = false) {
     *out_need_create = false;
     *out_scaled_viewport = false;
@@ -808,6 +809,9 @@ VkPipeline ChooseHeapGraphicsPipelineLocked(const GlobalState& state, const Comm
     }
     if (out_with_mip_bias != nullptr) {
         *out_with_mip_bias = false;
+    }
+    if (out_with_reactive != nullptr) {
+        *out_with_reactive = false;
     }
     const VkDevice dev = cs.device != VK_NULL_HANDLE ? cs.device : rec.device;
     const bool vetoed = Verdict::Vetoed(dev) || DrsProfile::ForceOff();
@@ -841,6 +845,35 @@ VkPipeline ChooseHeapGraphicsPipelineLocked(const GlobalState& state, const Comm
                 }
                 if (out_with_mip_bias != nullptr) {
                     *out_with_mip_bias = DrsMipBiasEnabled();
+                }
+                if (cs.pass_display_w != 0 && cs.pass_display_h != 0 && cs.pass_render_w != 0 &&
+                    cs.pass_render_h != 0) {
+                    *out_sx =
+                        static_cast<float>(cs.pass_render_w) / static_cast<float>(cs.pass_display_w);
+                    *out_sy =
+                        static_cast<float>(cs.pass_render_h) / static_cast<float>(cs.pass_display_h);
+                }
+                return VK_NULL_HANDLE;
+            }
+        }
+        const bool want_reactive =
+            ReactiveMaskEnabled() && cs.pass_is_3d_scene && !rec.is_ui && !rec.is_shadow &&
+            rec.blend0_on && rec.depth_write_off;
+        if (want_reactive) {
+            if (rec.heap_scaled_reactive_attempted) {
+                if (rec.heap_scaled_reactive_variant != VK_NULL_HANDLE) {
+                    return rec.heap_scaled_reactive_variant;
+                }
+            } else {
+                *out_need_create = true;
+                *out_scaled_viewport = true;
+                *out_post_upscale = false;
+                if (out_with_reactive != nullptr) {
+                    *out_with_reactive = true;
+                }
+                if (out_with_mip_bias != nullptr) {
+                    *out_with_mip_bias = DrsMipBiasEnabled() &&
+                                         !cs.bound_pipe_depth_test_off && !rec.depth_test_off;
                 }
                 if (cs.pass_display_w != 0 && cs.pass_display_h != 0 && cs.pass_render_w != 0 &&
                     cs.pass_render_h != 0) {
@@ -1010,6 +1043,7 @@ void AfterBeginRenderPass(VkCommandBuffer cmd) {
     bool create_post_upscale = false;
     bool create_with_object_mv = false;
     bool create_with_mip_bias = false;
+    bool create_with_reactive = false;
     float create_sx = 0.0f;
     float create_sy = 0.0f;
     bool had_outside_bind = false;
@@ -1058,7 +1092,7 @@ void AfterBeginRenderPass(VkCommandBuffer cmd) {
                     to_bind = ChooseHeapGraphicsPipelineLocked(
                         state, *cs, pit->second, &need_create, &create_scaled_vp,
                         &create_post_upscale, &create_sx, &create_sy, &create_with_object_mv,
-                        &create_with_mip_bias, true);
+                        &create_with_mip_bias, &create_with_reactive, true);
                     if (need_create) {
                         create_app_pipe = cs->bound_graphics;
                     } else if (to_bind == cs->active_hw_graphics) {
@@ -1108,7 +1142,7 @@ void AfterBeginRenderPass(VkCommandBuffer cmd) {
     if (need_create && create_app_pipe != VK_NULL_HANDLE) {
         const VkPipeline variant = GetOrCreateHeapGraphicsVariant(
             create_app_pipe, create_scaled_vp, create_post_upscale, create_sx, create_sy,
-            create_with_object_mv, create_with_mip_bias);
+            create_with_object_mv, create_with_mip_bias, create_with_reactive);
         GlobalState& state = State();
         std::shared_lock guard{state.mutex};
         std::unique_lock<std::mutex> cmd_guard;
@@ -1608,6 +1642,7 @@ VkPipeline OnBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipe
     bool create_post_upscale = false;
     bool create_with_object_mv = false;
     bool create_with_mip_bias = false;
+    bool create_with_reactive = false;
     float create_sx = 0.0f;
     float create_sy = 0.0f;
     {
@@ -1648,7 +1683,7 @@ VkPipeline OnBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipe
                     const VkPipeline chosen = ChooseHeapGraphicsPipelineLocked(
                         state, *cs, pit->second, &need_create, &create_scaled_vp,
                         &create_post_upscale, &create_sx, &create_sy, &create_with_object_mv,
-                        &create_with_mip_bias);
+                        &create_with_mip_bias, &create_with_reactive);
                     if (!need_create) {
                         cs->active_hw_graphics = chosen;
                         if (pit->second.heap_scaled_obj_mv_variant != VK_NULL_HANDLE &&
@@ -1700,7 +1735,7 @@ VkPipeline OnBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipe
     if (need_create) {
         const VkPipeline variant = GetOrCreateHeapGraphicsVariant(
             pipeline, create_scaled_vp, create_post_upscale, create_sx, create_sy,
-            create_with_object_mv, create_with_mip_bias);
+            create_with_object_mv, create_with_mip_bias, create_with_reactive);
         GlobalState& state = State();
         std::shared_lock guard{state.mutex};
         std::unique_lock<std::mutex> cmd_guard;

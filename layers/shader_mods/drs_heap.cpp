@@ -88,6 +88,11 @@ struct DeviceHeapState {
     uint64_t object_mv_address = 0;
     VkDeviceSize object_mv_size = 0;
     bool object_mv_attempted = false;
+    VkBuffer reactive_buffer = VK_NULL_HANDLE;
+    VkDeviceMemory reactive_memory = VK_NULL_HANDLE;
+    uint64_t reactive_address = 0;
+    VkDeviceSize reactive_size = 0;
+    bool reactive_attempted = false;
     uint32_t sampled_image_words = 0;
     uint32_t storage_image_words = 0;
     uint32_t input_attachment_words = 0;
@@ -763,6 +768,14 @@ void ForgetDevice(VkDevice device) {
     if (state->object_mv_memory != VK_NULL_HANDLE && state->free_memory != nullptr) {
         state->free_memory(device, state->object_mv_memory, nullptr);
         state->object_mv_memory = VK_NULL_HANDLE;
+    }
+    if (state->reactive_buffer != VK_NULL_HANDLE && state->destroy_buffer != nullptr) {
+        state->destroy_buffer(device, state->reactive_buffer, nullptr);
+        state->reactive_buffer = VK_NULL_HANDLE;
+    }
+    if (state->reactive_memory != VK_NULL_HANDLE && state->free_memory != nullptr) {
+        state->free_memory(device, state->reactive_memory, nullptr);
+        state->reactive_memory = VK_NULL_HANDLE;
     }
 }
 
@@ -2021,6 +2034,8 @@ namespace {
 constexpr VkDeviceSize kTransparentMaskBytes = 1024ull * 1024ull;
 constexpr VkDeviceSize kObjectMvBytes =
     static_cast<VkDeviceSize>(kObjectMvMaxPixels) * sizeof(uint32_t);
+constexpr VkDeviceSize kReactiveMaskBytes =
+    static_cast<VkDeviceSize>(kReactiveMaxPixels) * sizeof(uint32_t);
 
 void AllocateDeviceBdaBufferLocked(DeviceHeapState& state, VkDevice device, VkDeviceSize bytes,
                                    VkBufferUsageFlags usage, VkBuffer* out_buf,
@@ -2117,6 +2132,19 @@ void EnsureObjectMvLocked(DeviceHeapState& state, VkDevice device) {
             VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
         &state.object_mv_buffer, &state.object_mv_memory, &state.object_mv_address,
         &state.object_mv_size);
+}
+
+void EnsureReactiveMaskLocked(DeviceHeapState& state, VkDevice device) {
+    if (state.reactive_attempted) {
+        return;
+    }
+    state.reactive_attempted = true;
+    AllocateDeviceBdaBufferLocked(
+        state, device, kReactiveMaskBytes,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+            VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        &state.reactive_buffer, &state.reactive_memory, &state.reactive_address,
+        &state.reactive_size);
 }
 
 } // namespace
@@ -2232,6 +2260,49 @@ void SetObjectMvInfo(VkDevice device, uint32_t render_w, uint32_t render_h, bool
     }
     it->second->mapped[0].header.pad0 = render_w;
     it->second->mapped[0].header.pad1 = (render_h & 0x7FFFu) | (y_flipped ? 0x80000000u : 0u);
+}
+
+uint64_t ReactiveMaskAddress(VkDevice device) {
+    GlobalHeapState& gs = State();
+    if (!HeapMode(device)) {
+        return 0;
+    }
+    std::shared_lock guard{gs.mutex};
+    const auto it = gs.devices.find(device);
+    if (it == gs.devices.end()) {
+        return 0;
+    }
+    std::scoped_lock dev_guard{it->second->mutex};
+    EnsureReactiveMaskLocked(*it->second, device);
+    return it->second->reactive_address;
+}
+
+VkBuffer ReactiveMaskBuffer(VkDevice device) {
+    GlobalHeapState& gs = State();
+    if (!HeapMode(device)) {
+        return VK_NULL_HANDLE;
+    }
+    std::shared_lock guard{gs.mutex};
+    const auto it = gs.devices.find(device);
+    if (it == gs.devices.end()) {
+        return VK_NULL_HANDLE;
+    }
+    std::scoped_lock dev_guard{it->second->mutex};
+    return it->second->reactive_buffer;
+}
+
+VkDeviceSize ReactiveMaskSize(VkDevice device) {
+    GlobalHeapState& gs = State();
+    if (!HeapMode(device)) {
+        return 0;
+    }
+    std::shared_lock guard{gs.mutex};
+    const auto it = gs.devices.find(device);
+    if (it == gs.devices.end()) {
+        return 0;
+    }
+    std::scoped_lock dev_guard{it->second->mutex};
+    return it->second->reactive_size;
 }
 
 } // namespace BineShaderMods::DrsHeap
