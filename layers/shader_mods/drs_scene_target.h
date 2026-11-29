@@ -32,6 +32,9 @@ inline bool IsFullSceneTargetExtent(uint32_t target_w, uint32_t target_h, uint32
         return false;
     }
     if (target_w == display_w && target_h == display_h) {
+        if (scene_w != 0 && scene_h != 0 && (scene_w != display_w || scene_h != display_h)) {
+            return false;
+        }
         return true;
     }
     if (scene_w != 0 && scene_h != 0 && target_w == scene_w && target_h == scene_h) {

@@ -79,4 +79,13 @@ void ResetPlugin();
 /// driver destroys it) and a later device can try again.
 void ForgetDevice(VkDevice device);
 
+/// Updates per-frame diagnostic capture metadata (VS jitter push, jitter mode, camera source)
+/// forwarded to an upscaler plugin if it exports `BineUpscalerSetCaptureMeta`.
+void SetCaptureMeta(float vs_jitter_ndc_x, float vs_jitter_ndc_y, float vs_jitter_px_x,
+                    float vs_jitter_px_y, const char* jitter_mode, const char* camera_source,
+                    uint32_t y_flipped);
+
+/// Notifies the loaded upscaler plugin after vkQueuePresentKHR so one-shot captures can flush.
+void OnPresent(VkDevice device);
+
 } // namespace BineShaderMods::FramePipeline

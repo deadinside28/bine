@@ -29,6 +29,11 @@ using namespace BineShaderMods::FramePipeline;
 using BineShaderMods::Frames::FrameImage;
 using BineShaderMods::Frames::FrameInterceptInput;
 
+namespace BineShaderMods::DrsProfile {
+bool JitterOff() { return false; }
+int32_t JitterDebug() { return -1; }
+} // namespace BineShaderMods::DrsProfile
+
 namespace {
 
 int Fail(const char* what) {
@@ -948,7 +953,18 @@ int CheckDescriptorCopies() {
         return Fail("overlapping self-copy lost or reordered elements");
     }
 
-    // A different descriptor type written / templated over a uniform drops the old entry.
+    // Without mutable descriptors a binding keeps its layout type: image writes to other bindings
+    // are skipped without touching the uniform registry and leave the uniform alone.
+    const VkDescriptorSet fixed = FakeSet(0x8580);
+    write(fixed, 2, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 0);
+    write(fixed, 3, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 0);
+    if (Synthesized::DynamicDescriptorCount(fixed) != 1) {
+        return Fail("an image write to another binding dropped the dynamic uniform");
+    }
+
+    // With VK_EXT_mutable_descriptor_type a binding can change type: a different descriptor type
+    // written / templated over a uniform drops the old entry.
+    Synthesized::SetMutableDescriptorsPossible(true);
     const VkDescriptorSet over = FakeSet(0x8600);
     write(over, 2, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 0);
     write(over, 2, 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 0);

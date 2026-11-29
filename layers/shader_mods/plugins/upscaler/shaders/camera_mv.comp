@@ -12,12 +12,13 @@ layout(set = 0, binding = 0) uniform sampler2D in_depth;
 layout(set = 0, binding = 1, std140) uniform Camera {
     mat4 inv_view_proj;
     mat4 prev_view_proj;
-    // x: render width, y: render height, z: 1 when the depth is reversed, w: unused
+    // x: render width, y: render height, z: 1 when the depth is reversed, w: 1 when in_object_motion is valid
     vec4 params;
     // x/y: current viewport jitter in render pixels, z/w: previous viewport jitter
     vec4 jitter;
 } camera;
 layout(set = 0, binding = 2, rg16f) writeonly uniform image2D out_motion;
+layout(set = 0, binding = 3) uniform sampler2D in_object_motion;
 
 void main() {
     const ivec2 size = imageSize(out_motion);
@@ -25,7 +26,15 @@ void main() {
     if (p.x >= size.x || p.y >= size.y) {
         return;
     }
-    // Depth was rendered with viewport shifted by +cur_jitter; unjitter before reconstructing the ray.
+    if (camera.params.w > 0.5) {
+        const vec2 obj_mv = texelFetch(in_object_motion, p, 0).rg;
+        if (!isnan(obj_mv.x) && !isnan(obj_mv.y)) {
+            imageStore(out_motion, p, vec4(obj_mv, 0.0, 1.0));
+            return;
+        }
+    }
+    // Depth was rendered with geometry shifted by +vs_jitter = +cur_jitter;
+    // subtract cur_jitter to unjitter before reconstructing the ray.
     const vec2 cur_jitter = camera.jitter.xy;
     const vec2 uv = (vec2(p) + vec2(0.5) - cur_jitter) / vec2(size);
     // Vulkan clip space: x right, y down, z in [0, 1] (reversed-Z keeps the same [0, 1] range).

@@ -51,4 +51,123 @@ RewriteResult Rewrite(const uint32_t* code, size_t size_bytes, float scale_x, fl
 
 RewriteResult Rewrite(const uint32_t* code, size_t size_bytes, float scale_x, float scale_y);
 
+struct HeapPatchedBinding {
+    uint32_t orig_set = 0;
+    uint32_t orig_binding = 0;
+    uint32_t synth_set = 0;
+    uint32_t synth_binding = 0;
+};
+
+struct HeapRewriteResult {
+    std::vector<uint32_t> words;
+    std::vector<HeapPatchedBinding> patched_bindings;
+    uint32_t patched_samples = 0;
+    uint32_t patched_queries = 0;
+    bool modified = false;
+};
+
+/// Rewrites a fragment or compute SPIR-V module (`code`, `size_bytes`) for heap-mode DRS:
+/// for each eligible sampled 2D image binding (optionally restricted to `eligible_bindings`),
+/// adds a synthetic std140 uniform block variable at `(synth_set, synth_binding_base + i)` of
+/// `descriptor_words` uint32 words, computes its FNV-1a hash at function entry, and scans the
+/// DRS descriptor table at `table_bda` via `PhysicalStorageBuffer` to obtain the runtime `vec2`
+/// scale (falling back to `(1.0, 1.0)` if not found).
+/// When `mip_bias_bda != 0` (fragment shaders only), also adds `Bias` from `mip_bias_bda` to
+/// implicit-LOD `OpImageSample*` calls on non-depth/non-MS textures, skipping DRS render targets
+/// (`scale < 1.0`).
+HeapRewriteResult RewriteHeapTable(const uint32_t* code, size_t size_bytes, uint64_t table_bda,
+                                   uint32_t descriptor_words, uint32_t synth_set,
+                                   uint32_t synth_binding_base = 0,
+                                   const std::vector<uint64_t>* eligible_bindings = nullptr,
+                                   bool frag_coord_is_render_space = true,
+                                   bool scalarize_subgroup = false,
+                                   bool use_hash64 = true,
+                                   uint64_t mip_bias_bda = 0);
+
+struct FragMipBiasRewriteResult {
+    std::vector<uint32_t> words;
+    uint32_t patched_samples = 0;
+    bool modified = false;
+};
+
+/// Standalone fragment-shader mip-LOD bias rewriter for 3D scene shaders that have no eligible
+/// 2D bindings for `RewriteHeapTable` (e.g. only 2DArray/Cube/3D textures). Loads `float` bias
+/// from `mip_bias_bda` via `PhysicalStorageBuffer` and adds `Bias` to implicit-LOD samples.
+FragMipBiasRewriteResult RewriteFragMipBias(const uint32_t* code, size_t size_bytes,
+                                            uint64_t mip_bias_bda);
+
+struct VertexJitterRewriteResult {
+    std::vector<uint32_t> words;
+    bool modified = false;
+    bool skipped_existing_push_overlap = false;
+};
+
+/// Rewrites a pre-rasterization SPIR-V module (Vertex, TessellationEvaluation, or Geometry) to
+/// apply `Position.xy += jitter_ndc.xy * Position.w` from `PushConstant` byte offset
+/// `push_offset` (default 248, 8 bytes = vec2) before every `OpReturn` in the entry point
+/// (Vertex/TessEval) or before every `OpEmitVertex`/`OpEmitStreamVertex` (Geometry).
+VertexJitterRewriteResult RewritePreRastPositionJitter(const uint32_t* code, size_t size_bytes,
+                                                       uint32_t push_offset = 248);
+
+struct FragTransparentMaskRewriteResult {
+    std::vector<uint32_t> words;
+    bool modified = false;
+};
+
+/// Rewrites a Fragment SPIR-V module to record `1` bit per pixel into a `uint32_t` bitmask at
+/// `mask_bda` (using `uint32_t` pixel stride read from `stride_bda`) before every `OpReturn` in
+/// the fragment entry point. Requires `PhysicalStorageBuffer` and `fragmentStoresAndAtomics`.
+FragTransparentMaskRewriteResult RewriteFragTransparentMask(const uint32_t* code,
+                                                            size_t size_bytes, uint64_t mask_bda,
+                                                            uint64_t stride_bda);
+
+/// How the value written to the reactive target is derived from the fragment's colour output.
+/// Matches `ffxFsr3UpscalerContextGenerateReactiveMask`: the mask is the contribution of the
+/// blended draw, not a binary coverage flag.
+enum class ReactiveValueMode : uint32_t {
+    kAlpha = 0,          ///< Standard alpha blend: write the source alpha.
+    kLuminance = 1,      ///< Additive blend: write the source luminance (the added energy).
+    kAlphaLuminance = 2, ///< `SRC_ALPHA / ONE`: write `alpha * luminance`.
+    kMaxAlphaLuma = 3,   ///< Unknown blend: `max(alpha, luminance)`.
+};
+
+/// Rewrites a Fragment SPIR-V module to write `max(value, existing)` per pixel (a `uint32_t` per
+/// pixel, later unpacked to R8_UNORM) into the buffer at `value_bda` before every `OpReturn` in
+/// the fragment entry point. `stride_bda` points at the two words written by
+/// `SetObjectMvInfo` (`render_w`, `render_h | y_flipped << 31`). Requires
+/// `PhysicalStorageBuffer`, `fragmentStoresAndAtomics` and `shaderInt64`.
+FragTransparentMaskRewriteResult RewriteFragReactiveMask(const uint32_t* code, size_t size_bytes,
+                                                         uint64_t value_bda, uint64_t stride_bda,
+                                                         ReactiveValueMode mode,
+                                                         uint32_t max_pixels);
+
+struct PreRastObjectMvRewriteResult {
+    std::vector<uint32_t> words;
+    uint32_t loc_cur_clip = 0;
+    uint32_t loc_prev_clip = 0;
+    bool modified = false;
+};
+
+/// Rewrites a Vertex SPIR-V module to compute unjittered `cur_clip` (`gl_Position`) and
+/// `prev_clip = M_prev * inverse(M_cur) * cur_clip` from the UBO at `(ubo_set, ubo_binding)` at
+/// `cur_byte_offset` and `prev_byte_offset`, exporting them at `loc_cur_clip` and `loc_prev_clip`.
+PreRastObjectMvRewriteResult RewritePreRastObjectMv(const uint32_t* code, size_t size_bytes,
+                                                    uint32_t ubo_set, uint32_t ubo_binding,
+                                                    uint32_t cur_byte_offset,
+                                                    uint32_t prev_byte_offset, bool transposed);
+
+struct FragObjectMvRewriteResult {
+    std::vector<uint32_t> words;
+    bool modified = false;
+};
+
+/// Rewrites a Fragment SPIR-V module to read `loc_cur_clip` / `loc_prev_clip`, compute
+/// `(cur_ndc - prev_ndc) * 0.5 * vec2(render_w, y_sign * render_h)` packed as `packHalf2x16`,
+/// and store it into `obj_mv_bda + idx * 4` (with `render_w` at `info_bda + 8` and
+/// `(render_h | (y_flipped << 31))` at `info_bda + 12`) before every `OpReturn`.
+FragObjectMvRewriteResult RewriteFragObjectMv(const uint32_t* code, size_t size_bytes,
+                                              uint32_t loc_cur_clip, uint32_t loc_prev_clip,
+                                              uint64_t obj_mv_bda, uint64_t info_bda,
+                                              uint32_t max_pixels);
+
 } // namespace BineShaderMods::DrsSpirv

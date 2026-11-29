@@ -1,0 +1,27 @@
+#version 450
+// SPDX-License-Identifier: MIT
+// Unpacks the layer-accumulated reactive values (one clamped 0..255 contribution per pixel, stored
+// as a little-endian uint32 by the fragment-shader OpAtomicUMax) into an R8_UNORM image. A
+// vkCmdCopyBufferToImage cannot subsample the low byte of a uint32 per texel, so do it here.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer MaskValues {
+    uint values[];
+};
+layout(set = 0, binding = 1, r8) writeonly uniform image2D out_mask;
+
+layout(push_constant) uniform Params {
+    uint width;
+    uint height;
+    uint stride;
+    uint pad;
+} pc;
+
+void main() {
+    const uvec2 p = gl_GlobalInvocationID.xy;
+    if (p.x >= pc.width || p.y >= pc.height) {
+        return;
+    }
+    const uint v = values[p.y * pc.stride + p.x];
+    imageStore(out_mask, ivec2(p), vec4(float(v & 0xffu) / 255.0, 0.0, 0.0, 1.0));
+}

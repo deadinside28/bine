@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -29,6 +30,7 @@ struct DeviceData {
     PFN_vkAllocateCommandBuffers allocate_command_buffers = nullptr;
     PFN_vkResetCommandPool reset_command_pool = nullptr;
     PFN_vkDestroyCommandPool destroy_command_pool = nullptr;
+    PFN_vkCreateDescriptorPool create_descriptor_pool = nullptr;
     PFN_vkResetDescriptorPool reset_descriptor_pool = nullptr;
     PFN_vkDestroyDescriptorPool destroy_descriptor_pool = nullptr;
     PFN_vkUpdateDescriptorSetWithTemplate update_descriptor_set_with_template = nullptr;
@@ -63,6 +65,14 @@ struct DeviceData {
     PFN_vkGetDescriptorEXT get_descriptor_ext = nullptr;
     PFN_vkCmdBindDescriptorBuffersEXT cmd_bind_descriptor_buffers_ext = nullptr;
     PFN_vkCmdSetDescriptorBufferOffsetsEXT cmd_set_descriptor_buffer_offsets_ext = nullptr;
+    PFN_vkGetBufferMemoryRequirements get_buffer_memory_requirements = nullptr;
+#ifdef VK_EXT_descriptor_heap
+    PFN_vkWriteResourceDescriptorsEXT write_resource_descriptors_ext = nullptr;
+    PFN_vkWriteSamplerDescriptorsEXT write_sampler_descriptors_ext = nullptr;
+    PFN_vkCmdBindResourceHeapEXT cmd_bind_resource_heap_ext = nullptr;
+    PFN_vkCmdBindSamplerHeapEXT cmd_bind_sampler_heap_ext = nullptr;
+    PFN_vkCmdPushDataEXT cmd_push_data_ext = nullptr;
+#endif
     PFN_vkDestroyDevice destroy = nullptr;
     PFN_vkCreateShaderModule create_shader_module = nullptr;
     PFN_vkDestroyShaderModule destroy_shader_module = nullptr;
@@ -170,8 +180,13 @@ struct DeviceData {
     PFN_vkCmdTraceRaysIndirectKHR cmd_trace_rays_indirect_khr = nullptr;
     PFN_vkCmdTraceRaysIndirect2KHR cmd_trace_rays_indirect2_khr = nullptr;
     PFN_vkCmdUpdateBuffer cmd_update_buffer = nullptr;
+    PFN_vkCmdFillBuffer cmd_fill_buffer = nullptr;
     PFN_vkCmdCopyImage cmd_copy_image = nullptr;
+    PFN_vkCmdCopyBufferToImage cmd_copy_buffer_to_image = nullptr;
     PFN_vkCmdBlitImage cmd_blit_image = nullptr;
+    PFN_vkCmdClearAttachments cmd_clear_attachments = nullptr;
+    PFN_vkCmdClearDepthStencilImage cmd_clear_depth_stencil_image = nullptr;
+    bool fragment_stores_and_atomics = false;
     PFN_vkGetImageMemoryRequirements get_image_memory_requirements = nullptr;
     PFN_vkAllocateMemory allocate_memory = nullptr;
     PFN_vkBindImageMemory bind_image_memory = nullptr;
@@ -186,8 +201,36 @@ struct DeviceData {
     PFN_vkQueueSubmit2KHR queue_submit2_khr = nullptr;
 };
 
+namespace detail {
+
+struct DeviceTlsCache {
+    const void* key = nullptr;
+    DeviceData* ptr = nullptr;
+    uint64_t epoch = 0;
+};
+
+extern thread_local DeviceTlsCache g_device_cache;
+/// Bumped whenever a device is registered or destroyed, so a cached dispatch key cannot outlive
+/// its DeviceData.
+extern std::atomic<uint64_t> g_device_epoch;
+
+/// Device()'s slow path: takes the shared lock and fills the per-thread cache.
+DeviceData& DeviceSlow(void* key);
+
+} // namespace detail
+
 /// The device data of `handle` (a VkDevice, VkQueue or VkCommandBuffer: one dispatch key).
-DeviceData& Device(const void* handle);
+/// The map is only searched on a cache miss (a different dispatch key or a new device epoch), so
+/// the per-command path is one thread-local compare and one relaxed atomic load.
+inline DeviceData& Device(const void* handle) {
+    void* const key = *static_cast<void* const*>(handle);
+    const uint64_t epoch = detail::g_device_epoch.load(std::memory_order_acquire);
+    detail::DeviceTlsCache& cache = detail::g_device_cache;
+    if (cache.epoch == epoch && cache.key == key && cache.ptr != nullptr) {
+        return *cache.ptr;
+    }
+    return detail::DeviceSlow(key);
+}
 
 /// A module's hash: the name of its dump and of the mod that replaces it.
 uint64_t HashCode(const uint32_t* code, size_t bytes);

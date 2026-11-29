@@ -16,6 +16,7 @@
 
 #include <dlfcn.h>
 
+#include "drs_profile.h"
 #include "frame_contract.h"
 #include "implicit_profile.h"
 #include "layer_state.h"
@@ -31,6 +32,10 @@ struct PluginState {
     bool loaded = false;
     void* library = nullptr;
     const BineFramePluginVtable* vtable = nullptr;
+    const char* (*active_path_fn)(void*) = nullptr;
+    void (*on_present_fn)(void*) = nullptr;
+    void (*set_capture_meta_fn)(void*, float, float, float, float, const char*, const char*,
+                                uint32_t) = nullptr;
     const bine_frame_plugin_v1_t* legacy_plugin = nullptr;
     BineFramePluginCaps caps{};
     BineFrameHostInfo host{};
@@ -42,6 +47,13 @@ struct PluginState {
     std::vector<std::string> required_instance_ext_names;
     std::vector<std::string> required_device_ext_names;
     std::atomic<VkDevice> upscaler_sharpness_device{VK_NULL_HANDLE};
+    float cap_vs_jitter_ndc_x = 0.0f;
+    float cap_vs_jitter_ndc_y = 0.0f;
+    float cap_vs_jitter_px_x = 0.0f;
+    float cap_vs_jitter_px_y = 0.0f;
+    uint32_t cap_y_flipped = 0;
+    std::string cap_jitter_mode = "off";
+    std::string cap_camera_source = "missing";
 };
 
 PluginState& State() {
@@ -137,6 +149,14 @@ bool LoadLibrary(PluginState* state, const char* path) {
         }
         state->name = state->vtable->name != nullptr ? state->vtable->name : "unnamed";
         state->library_path = path;
+        state->active_path_fn = reinterpret_cast<const char* (*)(void*)>(
+            reinterpret_cast<void (*)()>(dlsym(state->library, "BineUpscalerActivePath")));
+        state->on_present_fn = reinterpret_cast<void (*)(void*)>(
+            reinterpret_cast<void (*)()>(dlsym(state->library, "BineUpscalerOnPresent")));
+        state->set_capture_meta_fn =
+            reinterpret_cast<void (*)(void*, float, float, float, float, const char*, const char*,
+                                      uint32_t)>(reinterpret_cast<void (*)()>(
+                dlsym(state->library, "BineUpscalerSetCaptureMeta")));
         return true;
     }
 
@@ -189,6 +209,8 @@ void UnloadLocked(PluginState* state) {
     state->loaded = false;
     state->library = nullptr;
     state->vtable = nullptr;
+    state->active_path_fn = nullptr;
+    Overlay::NoteActiveUpscalerPath(nullptr);
     state->legacy_plugin = nullptr;
     state->user_ctx = nullptr;
     state->device = VK_NULL_HANDLE;
@@ -339,6 +361,7 @@ BineFrameEvalStatus DispatchVtable(const PluginState& state, VkCommandBuffer com
         desc.inputs.reactive_mask = ToFrameImage(contract.reactive_mask);
         desc.inputs.exposure = ToFrameImage(contract.exposure);
         desc.inputs.history_colour = ToFrameImage(contract.history_color);
+        desc.transparency_compose_mask = ToFrameImage(contract.transparency_compose_mask);
         desc.inputs.jitter_x = contract.jitter_px[0];
         desc.inputs.jitter_y = contract.jitter_px[1];
         desc.inputs.prev_jitter_x = contract.prev_jitter_px[0];
@@ -532,7 +555,8 @@ bool Requested() {
     if (Overlay::SuppressFramePlugin()) {
         return false;
     }
-    if (PluginPath() == nullptr || std::strcmp(Mode(), "off") == 0) {
+    static const bool mode_off = std::strcmp(Mode(), "off") == 0;
+    if (mode_off || PluginPath() == nullptr) {
         return false;
     }
     // A plugin that failed to load or init must not keep the frame hooks and the contract builder
@@ -623,10 +647,21 @@ HostResult Evaluate(const Frames::FrameDeviceInfo& device, VkCommandBuffer comma
         return result;
     }
     const float sharpness = Overlay::Sharpness();
+    if (state.vtable != nullptr && state.set_capture_meta_fn != nullptr &&
+        (contract.active_role & (BINE_FRAME_ROLE_UPSCALER | BINE_FRAME_ROLE_TAA)) != 0u) {
+        state.set_capture_meta_fn(state.user_ctx, state.cap_vs_jitter_ndc_x,
+                                  state.cap_vs_jitter_ndc_y, state.cap_vs_jitter_px_x,
+                                  state.cap_vs_jitter_px_y, state.cap_jitter_mode.c_str(),
+                                  state.cap_camera_source.c_str(), state.cap_y_flipped);
+    }
     const BineFrameEvalStatus status =
         state.vtable != nullptr
             ? DispatchVtable(state, command_buffer, contract)
             : state.legacy_plugin->evaluate(state.user_ctx, command_buffer, &contract);
+    if (state.vtable != nullptr && state.active_path_fn != nullptr &&
+        (contract.active_role & (BINE_FRAME_ROLE_UPSCALER | BINE_FRAME_ROLE_TAA)) != 0u) {
+        Overlay::NoteActiveUpscalerPath(state.active_path_fn(state.user_ctx));
+    }
     switch (status) {
     case BINE_FRAME_EVAL_EXECUTED:
         if (std::strcmp(Mode(), "observe") == 0) {
@@ -692,6 +727,29 @@ void ForgetDevice(VkDevice device) {
     // A failed load/init belongs to no live device: the next device may try again (a successful
     // instance on another live device keeps running untouched).
     state.failed.store(false);
+}
+
+void SetCaptureMeta(float vs_jitter_ndc_x, float vs_jitter_ndc_y, float vs_jitter_px_x,
+                    float vs_jitter_px_y, const char* jitter_mode, const char* camera_source,
+                    uint32_t y_flipped) {
+    PluginState& state = State();
+    std::scoped_lock guard{state.mutex};
+    state.cap_vs_jitter_ndc_x = vs_jitter_ndc_x;
+    state.cap_vs_jitter_ndc_y = vs_jitter_ndc_y;
+    state.cap_vs_jitter_px_x = vs_jitter_px_x;
+    state.cap_vs_jitter_px_y = vs_jitter_px_y;
+    state.cap_y_flipped = y_flipped;
+    state.cap_jitter_mode = jitter_mode != nullptr ? jitter_mode : "off";
+    state.cap_camera_source = camera_source != nullptr ? camera_source : "missing";
+}
+
+void OnPresent(VkDevice device) {
+    PluginState& state = State();
+    std::scoped_lock guard{state.mutex};
+    if (state.loaded && state.on_present_fn != nullptr &&
+        (device == VK_NULL_HANDLE || state.device == device)) {
+        state.on_present_fn(state.user_ctx);
+    }
 }
 
 } // namespace BineShaderMods::FramePipeline

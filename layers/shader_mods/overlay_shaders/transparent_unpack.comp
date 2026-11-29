@@ -1,0 +1,27 @@
+#version 450
+// SPDX-License-Identifier: MIT
+// Unpacks the layer-accumulated 1-bit-per-pixel transparent draw mask into an R8_UNORM image.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer MaskBits {
+    uint bits[];
+};
+layout(set = 0, binding = 1, r8) writeonly uniform image2D out_mask;
+
+layout(push_constant) uniform Params {
+    uint width;
+    uint height;
+    uint stride;
+    uint pad;
+} pc;
+
+void main() {
+    const uvec2 p = gl_GlobalInvocationID.xy;
+    if (p.x >= pc.width || p.y >= pc.height) {
+        return;
+    }
+    const uint bit_idx = p.y * pc.stride + p.x;
+    const uint word = bits[bit_idx >> 5u];
+    const float val = ((word & (1u << (bit_idx & 31u))) != 0u) ? 1.0 : 0.0;
+    imageStore(out_mask, ivec2(p), vec4(val, 0.0, 0.0, 1.0));
+}

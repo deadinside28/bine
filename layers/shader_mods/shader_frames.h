@@ -31,6 +31,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -42,11 +43,38 @@
 
 namespace BineShaderMods::Frames {
 
+namespace detail {
+// Capture settings published once by Settings(): the hot hooks only load these atomics while the
+// capture is off instead of entering the lazy Settings() initializer on every draw/bind.
+extern std::atomic<bool> g_initialized;
+extern std::atomic<bool> g_capture_on;
+extern std::atomic<bool> g_capture_endless;
+bool EnabledSlow();
+bool EnabledEndless();
+bool RecordingActive();
+bool RecordingSlow();
+} // namespace detail
+
 /// Whether the frame capture is on: BINE_SHADER_FRAMES=N[:K] (windowed) or a frame plugin without
 /// it (every frame, in memory only unless BINE_SHADER_CATALOG also names a file).
-bool Enabled();
+inline bool Enabled() {
+    if (!detail::g_initialized.load(std::memory_order_acquire)) {
+        return detail::EnabledSlow(); // first call: builds Settings()
+    }
+    if (!detail::g_capture_on.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    return detail::g_capture_endless.load(std::memory_order_relaxed)
+               ? detail::EnabledEndless()
+               : true;
+}
 /// True while command buffers should still be recorded for the active capture window or plugin.
-bool Recording();
+inline bool Recording() {
+    if (!detail::g_initialized.load(std::memory_order_acquire)) {
+        return detail::RecordingSlow();
+    }
+    return detail::g_capture_on.load(std::memory_order_relaxed) && detail::RecordingActive();
+}
 /// True when `frame` is inside the configured `BINE_SHADER_FRAMES=N[:K]` window (or on every frame
 /// when `BINE_SHADER_FRAMES` is not set), so `frame_contract` JSONL lines are only written inside
 /// the requested window.
@@ -211,6 +239,19 @@ struct FrameUniform {
     bool dynamic = false;
 };
 
+struct SharedCameraData {
+    bool valid = false;
+    bool has_view = false;
+    bool has_proj = false;
+    uint32_t set = 0;
+    uint32_t binding = 0;
+    uint64_t buffer = 0;
+    uint64_t offset = 0;
+    float view[16] = {0.0f};
+    float proj[16] = {0.0f};
+    float vp[16] = {0.0f};
+};
+
 /// Everything one recorded pass/dispatch tells the frame pipeline: where it sits in the frame,
 /// its pipeline roles, its attachments and its bound images. Built under the recorder's lock and
 /// handed to frame_intercept.h.
@@ -222,6 +263,8 @@ struct FrameInterceptInput {
     bool deferred = false;
     bool is_ray_tracing = false;
     uint64_t frame = 0;
+    bool has_jitter_frame = false;
+    uint64_t jitter_frame = 0;
     uint32_t pass = 0;      ///< 1-based graphics pass; 0 for a dispatch
     uint32_t passes = 0;    ///< passes recorded in this command buffer so far
     uint32_t after_pass = 0; ///< graphics passes completed before a dispatch
@@ -232,6 +275,7 @@ struct FrameInterceptInput {
     bool swapchain_target = false;
     bool final_pass = false;
     bool had_hdr_scene = false;
+    bool duplicate_scene_frame = false;
     uint32_t dispatch_groups[3] = {0, 0, 0};
     /// Geometry of the first draw of a graphics pass (a composite is a tiny fullscreen draw).
     uint32_t draw_vertices = 0;
@@ -258,6 +302,13 @@ struct FrameInterceptInput {
     FrameImage scene_color;
     bool has_scene_depth = false;
     FrameImage scene_depth;
+    bool has_scene_motion = false;
+    bool scene_motion_is_object_override = false;
+    FrameImage scene_motion;
+    bool has_scene_transparency_compose = false;
+    FrameImage scene_transparency_compose;
+    bool has_scene_reactive = false;
+    FrameImage scene_reactive;
     /// The buffer the frame was recorded into. For a deferred graphics pass `command_buffer`
     /// points at the plugin's secondary buffer, but frame-level bookkeeping must stay keyed by
     /// this owner.
@@ -273,6 +324,7 @@ struct FrameInterceptInput {
     std::vector<FrameImage> sampled;
     std::vector<FrameImage> storage;
     std::vector<FrameUniform> uniforms;
+    SharedCameraData shared_camera;
     FrameDeviceInfo device;
 };
 

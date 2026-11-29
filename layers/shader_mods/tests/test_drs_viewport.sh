@@ -21,6 +21,7 @@
 #   3. swapchain (scale_mode=swapchain_upscale, render_scale=0.5):
 #      - Virtual 320x180 swapchain images -> 640x360 real headless swapchain upscale in
 #        vkQueuePresentKHR with 0 VUID under VK_LAYER_KHRONOS_validation.
+export BINE_CLEAR_RECT_MAP=1  # synthetic DRS passes: spec-correct clear-rect mapping
 set -euo pipefail
 mkdir -p /tmp/opencode
 here=$(cd "$(dirname "$0")" && pwd)
@@ -238,11 +239,19 @@ check_no_vuid "$work/jitter.err" "jitter stderr"
 python3 - "$work/jitter.out" "$work/jitter.jsonl" <<'PY'
 import json, re, sys
 out_text = open(sys.argv[1]).read()
-m1 = re.search(r'jitter frame1: vp_jitter=([-0-9.]+),([-0-9.]+)', out_text)
-m2 = re.search(r'jitter frame2: vp_jitter=([-0-9.]+),([-0-9.]+)', out_text)
+pat = r'jitter frame%d: vp_jitter=([-0-9.]+),([-0-9.]+) nodepth=([-0-9.]+),([-0-9.]+) alt_depth=([-0-9.]+),([-0-9.]+) alt_nodepth=([-0-9.]+),([-0-9.]+)'
+m1 = re.search(pat % 1, out_text)
+m2 = re.search(pat % 2, out_text)
 assert m1 and m2, out_text
 vp1 = (float(m1.group(1)), float(m1.group(2)))
 vp2 = (float(m2.group(1)), float(m2.group(2)))
+for m, vp in ((m1, vp1), (m2, vp2)):
+    nd1 = (float(m.group(3)), float(m.group(4)))
+    d2 = (float(m.group(5)), float(m.group(6)))
+    nd2 = (float(m.group(7)), float(m.group(8)))
+    assert abs(nd1[0]) < 1e-3 and abs(nd1[1]) < 1e-3, ('depth_test_off draw1 got jittered', nd1)
+    assert abs(d2[0] - vp[0]) < 1e-3 and abs(d2[1] - vp[1]) < 1e-3, ('alternating depth draw2 mismatch', d2, vp)
+    assert abs(nd2[0]) < 1e-3 and abs(nd2[1]) < 1e-3, ('alternating depth_test_off draw3 got jittered', nd2)
 assert -0.5 <= vp1[0] <= 0.5 and -0.5 <= vp1[1] <= 0.5, vp1
 assert -0.5 <= vp2[0] <= 0.5 and -0.5 <= vp2[1] <= 0.5, vp2
 assert (abs(vp1[0]) > 1e-3 or abs(vp1[1]) > 1e-3), vp1
@@ -259,9 +268,11 @@ for line in open(sys.argv[2]):
 assert len(pre_ui) >= 2, pre_ui
 c1_jitter = pre_ui[0].get('jitter_px', [0.0, 0.0])
 c2_jitter = pre_ui[1].get('jitter_px', [0.0, 0.0])
+# The contract reports the jitter as the geometry offset itself (FSR 3.1 convention, ffb20cbe).
+
 assert abs(vp1[0] - c1_jitter[0]) < 5e-3 and abs(vp1[1] - c1_jitter[1]) < 5e-3, (vp1, c1_jitter)
 assert abs(vp2[0] - c2_jitter[0]) < 5e-3 and abs(vp2[1] - c2_jitter[1]) < 5e-3, (vp2, c2_jitter)
-print(f'drs_viewport: Halton(2,3) viewport jitter frame1={vp1} frame2={vp2} matches contract OK')
+print(f'drs_viewport: Halton(2,3) viewport jitter frame1={vp1} frame2={vp2} (depth_test_off=0, alternating OK) matches contract OK')
 PY
 
 # 3. Smoke test of scale_mode=swapchain_upscale + render_scale=0.5
@@ -493,7 +504,7 @@ PY
 
 # 6. Safety vkCmdBlitImage fallback in TryRunSynthesizedUpscalerBeforeUi when the plugin returns
 #    FALLBACK_NATIVE before recording any command (BINE_UPSCALER_TEST_FORCE_FALLBACK test hook).
-#    Unlike plugin_mode=observe this isolates the blit path: no temporal_upscale compute may run.
+#    Unlike plugin_mode=observe this isolates the blit path: no spatial_upscale compute may run.
 cat > "$work/conf/exe_test_drs_viewport.conf" <<CONF
 enabled=1
 plugin=$plugin
@@ -750,7 +761,7 @@ env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
 
 check_no_vuid "$work/verdict.out" "verdict stdout"
 check_no_vuid "$work/verdict.err" "verdict stderr"
-grep -q "drs_viewport verdict: desc_heap_hidden=ok pre_swapchain=ok mrt_veto=ok fmt_veto=ok" "$work/verdict.out"
+grep -q "drs_viewport verdict: desc_buffer_hidden=ok pre_swapchain=ok mrt_veto=ok fmt_veto=ok" "$work/verdict.out"
 grep -q "drs veto enabled for 60 frames (reason=mrt_boundary" "$work/layer-verdict.log"
 grep -q "drs veto enabled for 60 frames (reason=ineligible_chain_break" "$work/layer-verdict.log"
 grep -q "vkCreateDevice extensions:" "$work/layer-verdict.log"
@@ -803,7 +814,7 @@ env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
 
 check_no_vuid "$work/no-veto.out" "no_veto stdout"
 check_no_vuid "$work/no-veto.err" "no_veto stderr"
-grep -q "drs_viewport verdict: desc_heap_hidden=ok pre_swapchain=ok mrt_veto=ok fmt_veto=ok" "$work/no-veto.out"
+grep -q "drs_viewport verdict: desc_buffer_hidden=ok pre_swapchain=ok mrt_veto=ok fmt_veto=ok" "$work/no-veto.out"
 if grep -q "drs veto enabled" "$work/layer-no-veto.log"; then
     echo "test_drs_viewport: BINE_DRS_UNRESOLVED_VETO=0 still enabled veto" >&2
     exit 1
@@ -819,8 +830,11 @@ int main() {
     using namespace BineShaderMods::Hidden;
     unsetenv("BINE_DRS_HIDE_DESCRIPTOR_HEAP");
     unsetenv("BINE_DRS_HIDE_DESCRIPTOR_BUFFER");
-    assert(Is("VK_EXT_descriptor_heap"));
+    assert(!Is("VK_EXT_descriptor_heap"));
+    assert(Is("VK_EXT_descriptor_buffer"));
     assert(Is(VK_EXT_SHADER_MODULE_IDENTIFIER_EXTENSION_NAME));
+    setenv("BINE_DRS_HIDE_DESCRIPTOR_HEAP", "1", 1);
+    assert(Is("VK_EXT_descriptor_heap"));
     setenv("BINE_DRS_HIDE_DESCRIPTOR_HEAP", "0", 1);
     assert(!Is("VK_EXT_descriptor_heap"));
     setenv("BINE_DRS_HIDE_DESCRIPTOR_BUFFER", "0", 1);
@@ -958,6 +972,185 @@ assert u.get('drs_active') is True, u
 assert u.get('plugin_status') == 'executed', u
 assert int(u.get('drs_patched_shaders', 0)) >= 3, u
 print(f"drs_viewport gpl_maint5: pre_swapchain_gpl=ok maint5_flags2=ok patched={u.get('drs_patched_shaders')} and 0 VUID OK")
+PY
+
+# 14. PASS_END draw statistics + manual trace_dump trigger.
+mkdir -p "$work/runtime/bine"
+env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
+    -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATALOG \
+    -u BINE_SHADER_FRAMES -u BINE_SHADER_MODS -u SteamAppId -u SteamGameId \
+    -u XDG_CONFIG_HOME -u DISABLE_BINE_MODS -u BINE_SHADER_MODS_LAYER_DISABLE \
+    -u VK_INSTANCE_LAYERS -u VK_LOADER_DEBUG -u BINE_UPSCALER_BACKEND \
+    -u BINE_FSR4_ASSETS_DIR -u BINE_CAMERA_UBO -u BINE_UPSCALER_ROLE -u BINE_UPSCALER_JITTER_MODE \
+    -u BINE_UPSCALER_HINTS -u BINE_FRAME_SCENARIO_HINT -u BINE_SCALE_MODE -u BINE_RENDER_SCALE \
+    HOME="$work/home" XDG_DATA_HOME="$work/data" XDG_RUNTIME_DIR="$work/runtime" \
+    BINE_TEST_TRACE_DUMP_PATH="$work/runtime/bine/trace_dump" \
+    DISABLE_MANGOHUD=1 MANGOHUD=0 \
+    VK_ADD_IMPLICIT_LAYER_PATH="$work/implicit" VK_LAYER_PATH="$vvl_dir" \
+    BINE_ENABLE_VALIDATION=1 \
+    BINE_MODS_CONFIG_DIR="$work/conf" \
+    BINE_UPSCALER_DIAGNOSTICS=1 \
+    BINE_SHADER_MODS_LOG="$work/layer-pass-end-diag.log" \
+    "$client" pass_end_diag "$work/spv/drs_scene.vert.spv" "$work/spv/drs_scene.frag.spv" \
+    > "$work/pass-end-diag.out" 2> "$work/pass-end-diag.err"
+
+check_no_vuid "$work/pass-end-diag.out" "pass_end_diag stdout"
+check_no_vuid "$work/pass-end-diag.err" "pass_end_diag stderr"
+grep -q "drs_viewport pass_end_diag: ok" "$work/pass-end-diag.out"
+if [[ -e "$work/runtime/bine/trace_dump" ]]; then
+    echo "test_drs_viewport (pass_end_diag): trace_dump was not deleted" >&2
+    exit 1
+fi
+grep -q "trace begin why=manual" "$work/layer-pass-end-diag.log"
+grep -qE "PASS_END .*draws=6 dt_off=3 dw_off=3 blend0=3 ui=0 ui2d=[0-9]+ pipes=2 first_ui=2 vs=[0-9a-f]{16} fs=[0-9a-f]{16} cat=[1-9][0-9]*" "$work/layer-pass-end-diag.log"
+
+# 15. UI-only frame (no depth -> no shrink, no upscale, identical to layer-off) and
+#     3D frame + offscreen UI-element pass with partial clear (not shrunk, clear not mapped, 3D upscaled).
+: > "$work/ui-only.jsonl"
+cat > "$work/conf/exe_test_drs_viewport.conf" <<CONF
+enabled=1
+plugin=$plugin
+plugin_mode=replace
+intercept_roles=upscaler
+scenario=synthesized
+upscaler_role=synthesized
+scale_mode=drs_viewport
+render_scale=0.5
+shader_frames=1:10
+shader_catalog=$work/ui-only.jsonl
+CONF
+
+env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
+    -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATALOG \
+    -u BINE_SHADER_FRAMES -u BINE_SHADER_MODS -u SteamAppId -u SteamGameId \
+    -u XDG_CONFIG_HOME -u DISABLE_BINE_MODS -u BINE_SHADER_MODS_LAYER_DISABLE \
+    -u VK_INSTANCE_LAYERS -u VK_LOADER_DEBUG -u BINE_UPSCALER_BACKEND \
+    -u BINE_FSR4_ASSETS_DIR -u BINE_CAMERA_UBO -u BINE_UPSCALER_ROLE -u BINE_UPSCALER_JITTER_MODE \
+    -u BINE_UPSCALER_HINTS -u BINE_FRAME_SCENARIO_HINT -u BINE_SCALE_MODE -u BINE_RENDER_SCALE \
+    HOME="$work/home" XDG_DATA_HOME="$work/data" \
+    DISABLE_MANGOHUD=1 MANGOHUD=0 \
+    VK_ADD_IMPLICIT_LAYER_PATH="$work/implicit" VK_LAYER_PATH="$vvl_dir" \
+    BINE_ENABLE_VALIDATION=1 \
+    BINE_MODS_CONFIG_DIR="$work/conf" \
+    BINE_UPSCALER_DIAGNOSTICS=1 \
+    BINE_SHADER_MODS_LOG="$work/layer-ui-only.log" \
+    "$client" ui_only "$work/spv/drs_scene.vert.spv" "$work/spv/drs_scene.frag.spv" \
+    "$work/spv/drs_ui.frag.spv" \
+    > "$work/ui-only.out" 2> "$work/ui-only.err"
+
+check_no_vuid "$work/ui-only.out" "ui_only stdout"
+check_no_vuid "$work/ui-only.err" "ui_only stderr"
+grep -q "drs_viewport ui_only: ok" "$work/ui-only.out"
+! grep -q '"drs_insertion":"before_ui_2d"' "$work/ui-only.jsonl"
+
+env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
+    -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATALOG \
+    -u BINE_SHADER_FRAMES -u BINE_SHADER_MODS -u SteamAppId -u SteamGameId \
+    -u XDG_CONFIG_HOME -u DISABLE_BINE_MODS -u BINE_SHADER_MODS_LAYER_DISABLE \
+    -u VK_INSTANCE_LAYERS -u VK_LOADER_DEBUG -u BINE_UPSCALER_BACKEND \
+    -u BINE_FSR4_ASSETS_DIR -u BINE_CAMERA_UBO -u BINE_UPSCALER_ROLE -u BINE_UPSCALER_JITTER_MODE \
+    -u BINE_UPSCALER_HINTS -u BINE_FRAME_SCENARIO_HINT -u BINE_SCALE_MODE -u BINE_RENDER_SCALE \
+    HOME="$work/home" XDG_DATA_HOME="$work/data" \
+    DISABLE_MANGOHUD=1 MANGOHUD=0 \
+    BINE_SHADER_MODS_LAYER_DISABLE=1 \
+    "$client" ui_only "$work/spv/drs_scene.vert.spv" "$work/spv/drs_scene.frag.spv" \
+    "$work/spv/drs_ui.frag.spv" \
+    > "$work/ui-only-off.out" 2> "$work/ui-only-off.err"
+diff -u "$work/ui-only-off.out" "$work/ui-only.out"
+
+: > "$work/offscreen-ui-clear.jsonl"
+cat > "$work/conf/exe_test_drs_viewport.conf" <<CONF
+enabled=1
+plugin=$plugin
+plugin_mode=replace
+intercept_roles=upscaler
+scenario=synthesized
+upscaler_role=synthesized
+scale_mode=drs_viewport
+render_scale=0.5
+shader_frames=1:10
+shader_catalog=$work/offscreen-ui-clear.jsonl
+CONF
+
+env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
+    -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATALOG \
+    -u BINE_SHADER_FRAMES -u BINE_SHADER_MODS -u SteamAppId -u SteamGameId \
+    -u XDG_CONFIG_HOME -u DISABLE_BINE_MODS -u BINE_SHADER_MODS_LAYER_DISABLE \
+    -u VK_INSTANCE_LAYERS -u VK_LOADER_DEBUG -u BINE_UPSCALER_BACKEND \
+    -u BINE_FSR4_ASSETS_DIR -u BINE_CAMERA_UBO -u BINE_UPSCALER_ROLE -u BINE_UPSCALER_JITTER_MODE \
+    -u BINE_UPSCALER_HINTS -u BINE_FRAME_SCENARIO_HINT -u BINE_SCALE_MODE -u BINE_RENDER_SCALE \
+    HOME="$work/home" XDG_DATA_HOME="$work/data" \
+    DISABLE_MANGOHUD=1 MANGOHUD=0 \
+    VK_ADD_IMPLICIT_LAYER_PATH="$work/implicit" VK_LAYER_PATH="$vvl_dir" \
+    BINE_ENABLE_VALIDATION=1 \
+    BINE_MODS_CONFIG_DIR="$work/conf" \
+    BINE_SHADER_MODS_LOG="$work/layer-offscreen-ui-clear.log" \
+    "$client" offscreen_ui_clear "$work/spv/drs_scene.vert.spv" "$work/spv/drs_scene.frag.spv" \
+    "$work/spv/drs_ui.frag.spv" \
+    > "$work/offscreen-ui-clear.out" 2> "$work/offscreen-ui-clear.err"
+
+check_no_vuid "$work/offscreen-ui-clear.out" "offscreen_ui_clear stdout"
+check_no_vuid "$work/offscreen-ui-clear.err" "offscreen_ui_clear stderr"
+grep -q "drs_viewport offscreen_ui_clear: ok" "$work/offscreen-ui-clear.out"
+python3 - "$work/offscreen-ui-clear.jsonl" <<'PY'
+import json, sys
+contracts = [json.loads(line) for line in open(sys.argv[1]) if line.strip()]
+pre_ui = [c for c in contracts if c.get('type') == 'frame_contract' and c.get('drs_insertion') == 'before_ui_2d']
+assert len(pre_ui) == 2, contracts
+assert all(c.get('drs_active') is True and c.get('plugin_status') == 'executed' for c in pre_ui), pre_ui
+print("drs_viewport offscreen_ui_clear: 3D upscaled, offscreen UI native & clear unmapped, 0 VUID OK")
+PY
+
+# 16. Metaphor city shape + menu->scene transition:
+#     6 menu frames (no depth writes) -> 10 city frames ([4] HDR d=0 -> [5] MRT d=1 -> [7] MRT d=1
+#     reusing hdr_a & depth -> [16] HDR d=0 -> [29] HDR d=1 -> UI). All 5 scene passes must be
+#     shrunk and upscaled=1 across >= 8 city frames, with 0 boundary_failed / 0 veto.
+: > "$work/metaphor-city.jsonl"
+cat > "$work/conf/exe_test_drs_viewport.conf" <<CONF
+enabled=1
+plugin=$plugin
+plugin_mode=replace
+intercept_roles=upscaler
+scenario=synthesized
+upscaler_role=synthesized
+scale_mode=drs_viewport
+render_scale=0.5
+shader_frames=1:20
+shader_catalog=$work/metaphor-city.jsonl
+CONF
+
+env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
+    -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATALOG \
+    -u BINE_SHADER_FRAMES -u BINE_SHADER_MODS -u SteamAppId -u SteamGameId \
+    -u XDG_CONFIG_HOME -u DISABLE_BINE_MODS -u BINE_SHADER_MODS_LAYER_DISABLE \
+    -u VK_INSTANCE_LAYERS -u VK_LOADER_DEBUG -u BINE_UPSCALER_BACKEND \
+    -u BINE_FSR4_ASSETS_DIR -u BINE_CAMERA_UBO -u BINE_UPSCALER_ROLE -u BINE_UPSCALER_JITTER_MODE \
+    -u BINE_UPSCALER_HINTS -u BINE_FRAME_SCENARIO_HINT -u BINE_SCALE_MODE -u BINE_RENDER_SCALE \
+    HOME="$work/home" XDG_DATA_HOME="$work/data" \
+    DISABLE_MANGOHUD=1 MANGOHUD=0 \
+    VK_ADD_IMPLICIT_LAYER_PATH="$work/implicit" VK_LAYER_PATH="$vvl_dir" \
+    BINE_ENABLE_VALIDATION=1 \
+    BINE_MODS_CONFIG_DIR="$work/conf" \
+    BINE_UPSCALER_DIAGNOSTICS=1 \
+    BINE_SHADER_MODS_LOG="$work/layer-metaphor-city.log" \
+    "$client" metaphor_city_transition "$work/spv/drs_scene.vert.spv" "$work/spv/drs_scene.frag.spv" \
+    "$work/spv/drs_mrt.frag.spv" "$work/spv/drs_ui.frag.spv" \
+    > "$work/metaphor-city.out" 2> "$work/metaphor-city.err"
+
+check_no_vuid "$work/metaphor-city.out" "metaphor_city_transition stdout"
+check_no_vuid "$work/metaphor-city.err" "metaphor_city_transition stderr"
+grep -q "drs_viewport metaphor_city_transition: ok" "$work/metaphor-city.out"
+! grep -q "reason=boundary_failed" "$work/layer-metaphor-city.log"
+! grep -q "drs veto enabled" "$work/layer-metaphor-city.log"
+grep -q "drs_gate=" "$work/layer-metaphor-city.log"
+python3 - "$work/metaphor-city.jsonl" <<'PY'
+import json, sys
+contracts = [json.loads(line) for line in open(sys.argv[1]) if line.strip()]
+pre_ui = [c for c in contracts if c.get('type') == 'frame_contract' and c.get('drs_insertion') == 'before_ui_2d']
+assert len(pre_ui) >= 9, f'expected >= 9 upscaled city frames after menu, got {len(pre_ui)}: {pre_ui}'
+assert all(c.get('drs_active') is True and c.get('plugin_status') == 'executed' for c in pre_ui), pre_ui
+assert all(c.get('drs_passes') == 5 for c in pre_ui), pre_ui
+print(f"drs_viewport metaphor_city_transition: {len(pre_ui)} city frames upscaled=1 drs_passes=5, 0 VUID OK")
 PY
 
 echo "test_drs_viewport: OK"

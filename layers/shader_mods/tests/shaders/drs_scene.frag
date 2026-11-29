@@ -69,7 +69,7 @@ void main() {
     const float body = Rectangle(character_uv, center, vec2(0.055, 0.13));
     const float outline = Rectangle(character_uv, center, vec2(0.070, 0.15)) - body;
     out_color = vec4(color + vec3(cam_keep), 1.0);
-    if (pc.p0.z > 0.5 && ivec2(gl_FragCoord.xy) == ivec2(0, 0)) {
+    if (pc.p0.z > 0.5 && ivec2(gl_FragCoord.xy) == ivec2(int(pc.p0.w + 0.5), 0)) {
         // Recover the active hardware VkViewport.(x,y) = gl_FragCoord.xy - v_uv * viewport_wh.
         const vec2 vp_xy = gl_FragCoord.xy - v_uv * vec2(320.0, 180.0);
         out_color = vec4(vp_xy.x, vp_xy.y, 0.25, 1.0);

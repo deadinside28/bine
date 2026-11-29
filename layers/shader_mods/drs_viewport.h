@@ -58,7 +58,8 @@ void NoteRenderPass(VkRenderPass pass, const VkRenderPassCreateInfo* info);
 void NoteRenderPass2(VkRenderPass pass, const VkRenderPassCreateInfo2* info);
 void ForgetRenderPass(VkRenderPass pass);
 
-void NoteShaderModule(VkDevice device, VkShaderModule module, const uint32_t* code, size_t bytes);
+void NoteShaderModule(VkDevice device, VkShaderModule module, const uint32_t* code, size_t bytes,
+                      const void* pnext = nullptr);
 void ForgetShaderModule(VkDevice device, VkShaderModule module);
 
 void NoteGraphicsPipelines(VkDevice device, uint32_t count,
@@ -87,6 +88,12 @@ void BeginRendering(VkCommandBuffer cmd, VkRenderingInfo* info);
 void AfterBeginRendering(VkCommandBuffer cmd);
 void EndRendering(VkCommandBuffer cmd);
 
+void OnClearAttachments(VkCommandBuffer cmd, uint32_t attachment_count,
+                        const VkClearAttachment* attachments, uint32_t rect_count,
+                        const VkClearRect* rects, std::vector<VkClearRect>* out_clamped_rects);
+void OnClearDepthStencilImage(VkCommandBuffer cmd, VkImage image, uint32_t range_count,
+                              const VkImageSubresourceRange* ranges);
+
 VkPipeline OnBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline pipeline);
 void AfterBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline app_pipeline);
 void OnBindDescriptorSets(VkCommandBuffer cmd, VkPipelineBindPoint point);
@@ -100,6 +107,8 @@ void CmdSetScissorWithCount(VkCommandBuffer cmd, uint32_t count, const VkRect2D*
                             bool ext);
 
 void BeforeDraw(VkCommandBuffer cmd);
+/// Debug (skip_pass): true when the current pass of cmd must not draw.
+bool SkipDraw(VkCommandBuffer cmd);
 bool AdjustDispatch(VkCommandBuffer cmd, uint32_t* group_x, uint32_t* group_y, uint32_t* group_z);
 void AfterDispatch(VkCommandBuffer cmd, bool was_drs);
 
@@ -110,5 +119,9 @@ void NoteSwapchain(VkDevice device, uint32_t width, uint32_t height);
 
 void ForgetDevice(VkDevice device);
 void Reset();
+
+/// Rebinds the application's currently chosen graphics/compute pipelines (heap variants as
+/// currently selected) and re-applies active viewport/scissor on `cmd`.
+void RestoreAppPipelinesAndViewport(VkCommandBuffer cmd);
 
 } // namespace BineShaderMods::DrsViewport

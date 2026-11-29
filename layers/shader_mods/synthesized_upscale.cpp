@@ -4,12 +4,14 @@
 // bine shader mods: Scenario 4 split-resolution helpers (synthesized_upscale.h).
 
 #include "synthesized_upscale.h"
+#include "drs_profile.h"
 
 #include "shader_roles.h"
 #include "layer_state.h"
 #include "implicit_profile.h"
 #include "overlay_model.h"
 
+#include <array>
 #include <vector>
 #include <unordered_map>
 #include <string>
@@ -352,7 +354,7 @@ bool ExplicitDisplayResolution(uint32_t* width, uint32_t* height) {
                            height);
 }
 
-bool Active() {
+bool ConfiguredByProfile() {
     static const bool configured = [] {
         if (GetScaleMode() != ScaleMode::kNativeSplit) {
             return true;
@@ -367,18 +369,6 @@ bool Active() {
         return scenario != nullptr && (Equals(scenario, "synthesized") ||
                                        Equals(scenario, "synthesized_layer"));
     }();
-    // The Insert menu can turn the upscaler off/on without a restart. With the menu disabled the
-    // profile stays authoritative, and an untouched menu starts in the profile's mode (off when
-    // the profile configured no upscaler), so existing launches keep their behaviour.
-    if (Overlay::Enabled()) {
-        if (Overlay::Upscaler() != Overlay::UpscalerMode::kOff) {
-            return true;
-        }
-        // The menu starts in "off" for a profile that configured no frame-plugin upscaler. Its
-        // scale_mode (drs_viewport/swapchain_upscale) is a layer-owned upscaler and must keep
-        // working; only an explicit menu "off" turns the synthesized path off.
-        return !Overlay::UpscalerChoiceExplicit() && configured;
-    }
     return configured;
 }
 
@@ -998,13 +988,48 @@ uint32_t HintFlags() {
     return flags;
 }
 
-bool JitterInjection() {
-    static const bool injection = [] {
+namespace {
+
+JitterMode ConfiguredJitterMode() {
+    static const JitterMode mode = [] {
         const char* value = ProfileOrEnv("BINE_UPSCALER_JITTER_MODE", "jitter_mode");
-        return value != nullptr && Equals(value, "viewport");
+        if (value == nullptr) {
+            return JitterMode::kNone;
+        }
+        if (Equals(value, "viewport")) {
+            return JitterMode::kViewport;
+        }
+        if (Equals(value, "projection")) {
+            return JitterMode::kProjection;
+        }
+        if (Equals(value, "projection_cpu")) {
+            return JitterMode::kProjectionCpu;
+        }
+        return JitterMode::kNone;
     }();
-    return injection;
+    return mode;
 }
+
+} // namespace
+
+JitterMode ActiveJitterMode() {
+    return DrsProfile::JitterOff() ? JitterMode::kNone : ConfiguredJitterMode();
+}
+
+bool JitterInjection() { return ActiveJitterMode() != JitterMode::kNone; }
+
+bool ViewportJitterInjection() { return ActiveJitterMode() == JitterMode::kViewport; }
+
+bool ProjectionJitterInjection() {
+    const JitterMode m = ActiveJitterMode();
+    return m == JitterMode::kProjection || m == JitterMode::kProjectionCpu;
+}
+
+bool ProjectionVsJitterInjection() { return ActiveJitterMode() == JitterMode::kProjection; }
+
+bool ConfiguredProjectionVsJitter() { return ConfiguredJitterMode() == JitterMode::kProjection; }
+
+bool ProjectionCpuJitterInjection() { return ActiveJitterMode() == JitterMode::kProjectionCpu; }
 
 namespace {
 
@@ -1044,6 +1069,16 @@ uint32_t JitterPhases(uint32_t render_width, uint32_t display_width) {
 }
 
 void JitterPixels(uint64_t frame, uint32_t phases, float out[2], float prev[2]) {
+    if (const int32_t jd = DrsProfile::JitterDebug(); jd >= 0) {
+        if (jd >= 100) {
+            out[0] = out[1] = prev[0] = prev[1] = 0.0f;
+        } else {
+            HaltonOffset(static_cast<uint64_t>(jd), 1000u, out);
+            prev[0] = out[0];
+            prev[1] = out[1];
+        }
+        return;
+    }
     HaltonOffset(frame, phases, out);
     if (frame == 0) {
         prev[0] = out[0];
@@ -1101,12 +1136,29 @@ struct Registry {
     std::unordered_map<VkDeviceMemory, bool> memory_host_cached;
     std::unordered_map<VkPhysicalDevice, VkPhysicalDeviceMemoryProperties> phys_mem_props;
     std::unordered_map<VkBuffer, std::vector<UpdateBytes>> updates;
-    std::unordered_map<VkDescriptorSet, std::vector<UniformBinding>> sets;
+    /// Uniform bindings per descriptor set, sharded by set handle with their own locks: DXVK writes
+    /// sets on every draw from its recording thread while its queue thread resets whole pools
+    /// (forgetting thousands of sets), and buffers / memory maps are noted from the game's threads.
+    /// One shared lock made the recording thread wait on both (12-14 % of dxvk-cs in Metaphor).
+    using SetMap = std::unordered_map<VkDescriptorSet, std::vector<UniformBinding>>;
+    struct SetShard {
+        std::mutex mutex;
+        SetMap sets;
+    };
+    std::array<SetShard, 32> set_shards;
 };
 
 Registry& GetRegistry() {
     static Registry registry;
     return registry;
+}
+
+Registry::SetShard& ShardOf(Registry& registry, VkDescriptorSet set) {
+    uint64_t value = reinterpret_cast<uint64_t>(set);
+    value ^= value >> 29;
+    value *= 0xbf58476d1ce4e5b9ull;
+    value ^= value >> 32;
+    return registry.set_shards[value % registry.set_shards.size()];
 }
 
 bool UniformLess(const UniformBinding& left, const UniformBinding& right) {
@@ -1621,25 +1673,51 @@ bool MatricesDiffer(const float current[16], const float previous[16]) {
 }
 
 void DeriveNearFar(const float proj[16], Camera* camera) {
-    if (std::fabs(proj[10] - 1.0f) > 1e-5f) {
-        const float near_plane = proj[14] / (proj[10] - 1.0f);
-        const float far_plane = proj[14] / (proj[10] + 1.0f);
-        float low = std::min(near_plane, far_plane);
-        float high = std::max(near_plane, far_plane);
-        if (std::isfinite(low) && std::isfinite(high) && low > 0.0f && high > low) {
-            camera->near_plane = low;
-            camera->far_plane = high;
+    const bool rev_z =
+        std::fabs(proj[10]) < 0.5f && (proj[10] * proj[11] <= 1e-4f) && proj[14] > 0.0f &&
+        std::fabs(proj[11]) > 0.5f;
+    camera->reversed_z = rev_z;
+    if (rev_z) {
+        const float abs_p10 = std::fabs(proj[10]);
+        if (abs_p10 < 1e-5f) {
+            camera->near_plane = proj[14];
+            camera->far_plane = proj[14] * 10000.0f;
+        } else {
+            const float near_plane = proj[14] / (1.0f + abs_p10);
+            const float far_plane = proj[14] / abs_p10;
+            if (std::isfinite(near_plane) && std::isfinite(far_plane) && near_plane > 0.0f &&
+                far_plane > near_plane) {
+                camera->near_plane = near_plane;
+                camera->far_plane = far_plane;
+            }
+        }
+    } else if (std::fabs(proj[10]) >= 1.0f - 1e-4f && proj[14] < 0.0f &&
+               std::fabs(proj[11]) > 0.5f) {
+        const float abs_p10 = std::fabs(proj[10]);
+        const float near_plane = std::fabs(proj[14]) / abs_p10;
+        const float far_plane = abs_p10 > 1.0f + 1e-5f
+                                    ? std::fabs(proj[14]) / (abs_p10 - 1.0f)
+                                    : near_plane * 10000.0f;
+        if (std::isfinite(near_plane) && std::isfinite(far_plane) && near_plane > 0.0f &&
+            far_plane > near_plane) {
+            camera->near_plane = near_plane;
+            camera->far_plane = far_plane;
         }
     }
-    // Reversed Z: near maps to 1, far to 0 (D3D-style proj[10] == 0 or tiny negative).
-    camera->reversed_z =
-        std::fabs(proj[10]) < 0.05f && (proj[10] * proj[11] <= 1e-5f) && proj[14] > 0.0f &&
-        std::fabs(proj[11]) > 0.5f;
 }
 
 struct UniformMissKey {
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceSize offset = 0;
+};
+
+struct CameraUboInfo {
+    bool valid = false;
+    bool from_shared = false;
+    uint32_t set = 0;
+    uint32_t binding = 0;
+    uint64_t offset = 0;
+    uint64_t buffer = 0;
 };
 
 struct CameraCache {
@@ -1648,8 +1726,11 @@ struct CameraCache {
     uint64_t frame = 0;
     bool evaluated = false;
     bool has_history = false;
+    bool has_prev_pos = false;
     Camera current;
     float previous_vp[16] = {0.0f};
+    float prev_pos[3] = {0.0f, 0.0f, 0.0f};
+    CameraSanity sanity{};
     CameraSlotCache slot;
     std::vector<UniformMissKey> failed_uniforms;
 };
@@ -1692,8 +1773,67 @@ bool FinalizeCameraMatch(const ScanMatch& match, bool viewport_y_flipped, bool e
     return true;
 }
 
+bool ReadSharedCamera(const FrameInterceptInput& input, Camera* camera, CameraUboInfo* ubo) {
+    if (!input.shared_camera.valid) {
+        return false;
+    }
+    ScanMatch match;
+    if (input.shared_camera.has_view && input.shared_camera.has_proj) {
+        match.kind = CameraLayoutKind::kSeparateViewProj;
+        std::memcpy(match.view, input.shared_camera.view, sizeof(match.view));
+        std::memcpy(match.proj, input.shared_camera.proj, sizeof(match.proj));
+        std::memcpy(match.vp, input.shared_camera.vp, sizeof(match.vp));
+    } else {
+        match.kind = CameraLayoutKind::kCombinedViewProj;
+        Identity(match.view);
+        Identity(match.proj);
+        std::memcpy(match.vp, input.shared_camera.vp, sizeof(match.vp));
+    }
+    if (!FinalizeCameraMatch(match, input.viewport_y_flipped, false, camera)) {
+        return false;
+    }
+    if (input.shared_camera.has_proj && match.kind == CameraLayoutKind::kCombinedViewProj) {
+        std::memcpy(camera->proj, input.shared_camera.proj, sizeof(camera->proj));
+        DeriveNearFar(input.shared_camera.proj, camera);
+    }
+    if (ubo != nullptr) {
+        ubo->valid = true;
+        ubo->from_shared = true;
+        ubo->set = input.shared_camera.set;
+        ubo->binding = input.shared_camera.binding;
+        ubo->offset = input.shared_camera.offset;
+        ubo->buffer = input.shared_camera.buffer;
+    }
+    return true;
+}
+
+void DeriveCameraPosition(const Camera& cam, float out[3]) {
+    // kSeparateViewProj populates cam.view; kCombinedViewProj leaves it as identity.
+    const bool has_view = cam.view[0] != 1.0f || cam.view[5] != 1.0f || cam.view[10] != 1.0f ||
+                          cam.view[12] != 0.0f || cam.view[13] != 0.0f || cam.view[14] != 0.0f;
+    if (has_view) {
+        const float tx = cam.view[12];
+        const float ty = cam.view[13];
+        const float tz = cam.view[14];
+        out[0] = -(cam.view[0] * tx + cam.view[1] * ty + cam.view[2] * tz);
+        out[1] = -(cam.view[4] * tx + cam.view[5] * ty + cam.view[6] * tz);
+        out[2] = -(cam.view[8] * tx + cam.view[9] * ty + cam.view[10] * tz);
+        return;
+    }
+    const float z = cam.reversed_z ? 0.99f : 0.01f;
+    const float* m = cam.inv_view_proj;
+    const float wx = m[8] * z + m[12];
+    const float wy = m[9] * z + m[13];
+    const float wz = m[10] * z + m[14];
+    const float ww = m[11] * z + m[15];
+    const float inv_w = std::fabs(ww) > 1e-6f ? (1.0f / ww) : 0.0f;
+    out[0] = wx * inv_w;
+    out[1] = wy * inv_w;
+    out[2] = wz * inv_w;
+}
+
 bool TryReadCachedSlot(const FrameInterceptInput& input, const CameraSlotCache& slot,
-                       Camera* camera) {
+                       Camera* camera, CameraUboInfo* ubo) {
     if (!slot.valid || slot.kind == CameraLayoutKind::kNone) {
         return false;
     }
@@ -1725,6 +1865,13 @@ bool TryReadCachedSlot(const FrameInterceptInput& input, const CameraSlotCache& 
             }
             Multiply(match.proj, match.view, match.vp);
             if (FinalizeCameraMatch(match, input.viewport_y_flipped, false, camera)) {
+                if (ubo != nullptr) {
+                    ubo->valid = true;
+                    ubo->set = uniform.set;
+                    ubo->binding = uniform.binding;
+                    ubo->offset = static_cast<uint64_t>(uniform.offset + slot.view_offset);
+                    ubo->buffer = (uint64_t)uniform.buffer;
+                }
                 return true;
             }
         } else if (slot.kind == CameraLayoutKind::kCombinedViewProj) {
@@ -1743,6 +1890,13 @@ bool TryReadCachedSlot(const FrameInterceptInput& input, const CameraSlotCache& 
             Identity(match.view);
             Identity(match.proj);
             if (FinalizeCameraMatch(match, input.viewport_y_flipped, false, camera)) {
+                if (ubo != nullptr) {
+                    ubo->valid = true;
+                    ubo->set = uniform.set;
+                    ubo->binding = uniform.binding;
+                    ubo->offset = static_cast<uint64_t>(uniform.offset + slot.vp_offset);
+                    ubo->buffer = (uint64_t)uniform.buffer;
+                }
                 return true;
             }
         }
@@ -1751,14 +1905,15 @@ bool TryReadCachedSlot(const FrameInterceptInput& input, const CameraSlotCache& 
 }
 
 bool ReadCamera(const FrameInterceptInput& input, Camera* camera,
-                std::vector<UniformMissKey>* failed_uniforms, CameraSlotCache* slot) {
+                std::vector<UniformMissKey>* failed_uniforms, CameraSlotCache* slot,
+                CameraUboInfo* ubo) {
     uint32_t key_set = 0;
     uint32_t key_binding = 0;
     uint32_t key_offset = 0;
     const bool explicit_key = ParseUbo(
         ProfileOrEnv("BINE_CAMERA_UBO", "camera_ubo"), &key_set, &key_binding, &key_offset);
     if (!explicit_key && slot != nullptr && slot->valid) {
-        if (TryReadCachedSlot(input, *slot, camera)) {
+        if (TryReadCachedSlot(input, *slot, camera, ubo)) {
             return true;
         }
         slot->valid = false;
@@ -1768,6 +1923,8 @@ bool ReadCamera(const FrameInterceptInput& input, Camera* camera,
     ScanMatch best_match;
     uint32_t best_set = 0;
     uint32_t best_binding = 0;
+    uint64_t best_offset = 0;
+    VkBuffer best_buffer = VK_NULL_HANDLE;
     Camera best_camera;
 
     std::vector<float> bytes;
@@ -1831,6 +1988,10 @@ bool ReadCamera(const FrameInterceptInput& input, Camera* camera,
             best_match = match;
             best_set = uniform.set;
             best_binding = uniform.binding;
+            best_offset = static_cast<uint64_t>(effective_offset) +
+                          (match.kind == CameraLayoutKind::kSeparateViewProj ? match.view_offset
+                                                                             : match.vp_offset);
+            best_buffer = uniform.buffer;
             best_camera = candidate_cam;
             if (rank == 3 || explicit_key) {
                 break;
@@ -1841,6 +2002,13 @@ bool ReadCamera(const FrameInterceptInput& input, Camera* camera,
         return false;
     }
     *camera = best_camera;
+    if (ubo != nullptr) {
+        ubo->valid = true;
+        ubo->set = best_set;
+        ubo->binding = best_binding;
+        ubo->offset = best_offset;
+        ubo->buffer = (uint64_t)best_buffer;
+    }
     if (!explicit_key && slot != nullptr) {
         slot->valid = true;
         slot->set = best_set;
@@ -1868,12 +2036,15 @@ Camera CameraFor(const FrameInterceptInput& input) {
         cache.frame = 0;
         cache.evaluated = false;
         cache.has_history = false;
+        cache.has_prev_pos = false;
         cache.current = Camera{};
         std::memset(cache.previous_vp, 0, sizeof(cache.previous_vp));
+        std::memset(cache.prev_pos, 0, sizeof(cache.prev_pos));
+        cache.sanity = CameraSanity{};
         cache.slot = CameraSlotCache{};
         cache.failed_uniforms.clear();
     }
-    if (cache.evaluated && cache.frame == input.frame) {
+    if (cache.evaluated && (cache.frame == input.frame || input.duplicate_scene_frame)) {
         return cache.current;
     }
     if (GetScaleMode() == ScaleMode::kDrsViewport && !IsDrsPreUiInsertion()) {
@@ -1883,7 +2054,7 @@ Camera CameraFor(const FrameInterceptInput& input) {
         // camera history (cache.frame / previous_vp / slot) outside the pre-UI upscaler pass.
         Camera probe;
         if (!input.uniforms.empty()) {
-            ReadCamera(input, &probe, nullptr, nullptr);
+            ReadCamera(input, &probe, nullptr, nullptr, nullptr);
         }
         return probe;
     }
@@ -1895,17 +2066,31 @@ Camera CameraFor(const FrameInterceptInput& input) {
     if (cache.evaluated) {
         return cache.current;
     }
-    if (input.uniforms.empty()) {
+    if (!input.shared_camera.valid && input.uniforms.empty()) {
         return Camera{};
     }
     Camera camera;
-    if (!ReadCamera(input, &camera, &cache.failed_uniforms, &cache.slot)) {
+    CameraUboInfo ubo;
+    if (!ReadSharedCamera(input, &camera, &ubo) &&
+        !ReadCamera(input, &camera, &cache.failed_uniforms, &cache.slot, &ubo)) {
         return camera; // a later pass in the same frame may carry the UBO
     }
     float current_vp[16];
     const bool vp_valid = Invert(camera.inv_view_proj, current_vp);
+    if (vp_valid) {
+        camera.has_current_vp = true;
+        std::memcpy(camera.current_vp, current_vp, sizeof(current_vp));
+    }
+    float vp_max_delta = 0.0f;
+    bool vp_stuck = false;
     if (cache.has_history) {
         std::memcpy(camera.prev_view_proj, cache.previous_vp, sizeof(cache.previous_vp));
+        if (vp_valid) {
+            for (int i = 0; i < 16; ++i) {
+                vp_max_delta = std::max(vp_max_delta, std::fabs(current_vp[i] - cache.previous_vp[i]));
+            }
+            vp_stuck = (vp_max_delta == 0.0f);
+        }
         camera.cut = vp_valid && MatricesDiffer(current_vp, cache.previous_vp);
     } else {
         if (vp_valid) {
@@ -1915,6 +2100,27 @@ Camera CameraFor(const FrameInterceptInput& input) {
         }
         camera.cut = true; // first valid frame: no history to reproject yet
     }
+    float cur_pos[3] = {0.0f, 0.0f, 0.0f};
+    DeriveCameraPosition(camera, cur_pos);
+    float pos_delta = 0.0f;
+    if (cache.has_prev_pos) {
+        const float dx = cur_pos[0] - cache.prev_pos[0];
+        const float dy = cur_pos[1] - cache.prev_pos[1];
+        const float dz = cur_pos[2] - cache.prev_pos[2];
+        pos_delta = std::sqrt(dx * dx + dy * dy + dz * dz);
+    }
+    cache.sanity.valid = ubo.valid;
+    cache.sanity.has_history = cache.has_history;
+    cache.sanity.vp_stuck = vp_stuck;
+    cache.sanity.from_shared = ubo.from_shared;
+    cache.sanity.set = ubo.set;
+    cache.sanity.binding = ubo.binding;
+    cache.sanity.offset = ubo.offset;
+    cache.sanity.buffer = ubo.buffer;
+    cache.sanity.vp_max_delta = vp_max_delta;
+    cache.sanity.pos_delta = pos_delta;
+    std::memcpy(cache.prev_pos, cur_pos, sizeof(cur_pos));
+    cache.has_prev_pos = true;
     cache.current = camera;
     cache.evaluated = true;
     if (vp_valid) {
@@ -1924,6 +2130,30 @@ Camera CameraFor(const FrameInterceptInput& input) {
     return camera;
 }
 
+CameraSanity LastCameraSanity() {
+    CameraCache& cache = GetCameraCache();
+    std::scoped_lock guard{cache.mutex};
+    return cache.sanity;
+}
+
+bool LastCameraViewProj(float out_vp[16], bool* out_has_prev, float out_prev_vp[16]) {
+    CameraCache& cache = GetCameraCache();
+    std::scoped_lock guard{cache.mutex};
+    if (!cache.has_history) {
+        return false;
+    }
+    if (out_vp != nullptr) {
+        std::memcpy(out_vp, cache.previous_vp, sizeof(cache.previous_vp));
+    }
+    if (out_has_prev != nullptr) {
+        *out_has_prev = cache.has_history;
+    }
+    if (out_prev_vp != nullptr) {
+        std::memcpy(out_prev_vp, cache.previous_vp, sizeof(cache.previous_vp));
+    }
+    return true;
+}
+
 void Reset() {
     CameraCache& cache = GetCameraCache();
     std::scoped_lock guard{cache.mutex};
@@ -1931,18 +2161,24 @@ void Reset() {
     cache.frame = 0;
     cache.evaluated = false;
     cache.has_history = false;
+    cache.has_prev_pos = false;
     cache.current = Camera{};
     std::memset(cache.previous_vp, 0, sizeof(cache.previous_vp));
+    std::memset(cache.prev_pos, 0, sizeof(cache.prev_pos));
+    cache.sanity = CameraSanity{};
     cache.slot = CameraSlotCache{};
     cache.failed_uniforms.clear();
     Registry& registry = GetRegistry();
     std::scoped_lock registry_guard{registry.mutex};
+    for (Registry::SetShard& shard : registry.set_shards) {
+        std::scoped_lock shard_guard{shard.mutex};
+        shard.sets.clear();
+    }
     registry.buffers.clear();
     registry.maps.clear();
     registry.memory_host_cached.clear();
     registry.phys_mem_props.clear();
     registry.updates.clear();
-    registry.sets.clear();
     {
         DrsTelemetryRegistry& reg = GetDrsTelemetry();
         std::scoped_lock drs_guard{reg.mutex};
@@ -2112,11 +2348,21 @@ DescriptorKindFlags ClassifyUniformDescriptor(VkDescriptorType kind) {
     return out;
 }
 
-void ClearOrDropUniformSlot(Registry& registry, VkDescriptorSet set, uint32_t binding,
+void ClearOrDropUniformSlot(Registry::SetMap& sets, VkDescriptorSet set, uint32_t binding,
                             uint32_t first, uint32_t count) {
-    const auto it = registry.sets.find(set);
-    if (it != registry.sets.end()) {
+    const auto it = sets.find(set);
+    if (it != sets.end()) {
         RemoveUniformRange(&it->second, binding, first, count);
+    }
+}
+
+namespace {
+std::atomic<bool> g_mutable_descriptors_possible{false};
+} // namespace
+
+void SetMutableDescriptorsPossible(bool possible) {
+    if (possible) {
+        g_mutable_descriptors_possible.store(true, std::memory_order_release);
     }
 }
 
@@ -2124,20 +2370,36 @@ void NoteDescriptorWrites(VkDevice device, uint32_t count, const VkWriteDescript
     if (!Active() || writes == nullptr || count == 0) {
         return;
     }
+    // A set layout fixes each binding's descriptor type, so without mutable descriptors an image /
+    // sampler / texel write can never replace a uniform slot. Such writes (most of what a game
+    // writes per draw) skip the lock entirely.
+    const bool mutable_possible = g_mutable_descriptors_possible.load(std::memory_order_acquire);
+    bool relevant = mutable_possible;
+    for (uint32_t i = 0; i < count && !relevant; ++i) {
+        const DescriptorKindFlags flags = ClassifyUniformDescriptor(writes[i].descriptorType);
+        relevant = flags.is_uniform || flags.is_storage_dynamic;
+    }
+    if (!relevant) {
+        return;
+    }
     Registry& registry = GetRegistry();
-    std::scoped_lock guard{registry.mutex};
     for (uint32_t i = 0; i < count; ++i) {
         const VkWriteDescriptorSet& write = writes[i];
         if (write.dstSet == VK_NULL_HANDLE) {
             continue;
         }
         const DescriptorKindFlags flags = ClassifyUniformDescriptor(write.descriptorType);
-        if (!flags.is_uniform && !flags.is_storage_dynamic) {
-            ClearOrDropUniformSlot(registry, write.dstSet, write.dstBinding, write.dstArrayElement,
-                                   write.descriptorCount);
+        if (!flags.is_uniform && !flags.is_storage_dynamic && !mutable_possible) {
             continue;
         }
-        std::vector<UniformBinding>& bindings = registry.sets[write.dstSet];
+        Registry::SetShard& shard = ShardOf(registry, write.dstSet);
+        std::scoped_lock guard{shard.mutex};
+        if (!flags.is_uniform && !flags.is_storage_dynamic) {
+            ClearOrDropUniformSlot(shard.sets, write.dstSet, write.dstBinding,
+                                   write.dstArrayElement, write.descriptorCount);
+            continue;
+        }
+        std::vector<UniformBinding>& bindings = shard.sets[write.dstSet];
         RemoveUniformRange(&bindings, write.dstBinding, write.dstArrayElement,
                            write.descriptorCount);
         for (uint32_t element = 0; element < write.descriptorCount; ++element) {
@@ -2160,7 +2422,7 @@ void NoteDescriptorWrites(VkDevice device, uint32_t count, const VkWriteDescript
     }
 }
 
-void NoteUniformTemplateLocked(Registry& registry, VkDevice device, VkDescriptorSet set,
+void NoteUniformTemplateLocked(Registry::SetMap& sets, VkDevice device, VkDescriptorSet set,
                                uint32_t binding, uint32_t first, uint32_t count,
                                VkDescriptorType type, const void* data, size_t stride) {
     if (count == 0) {
@@ -2168,10 +2430,10 @@ void NoteUniformTemplateLocked(Registry& registry, VkDevice device, VkDescriptor
     }
     const DescriptorKindFlags flags = ClassifyUniformDescriptor(type);
     if (!flags.is_uniform && !flags.is_storage_dynamic) {
-        ClearOrDropUniformSlot(registry, set, binding, first, count);
+        ClearOrDropUniformSlot(sets, set, binding, first, count);
         return;
     }
-    std::vector<UniformBinding>& bindings = registry.sets[set];
+    std::vector<UniformBinding>& bindings = sets[set];
     RemoveUniformRange(&bindings, binding, first, count);
     const unsigned char* base = static_cast<const unsigned char*>(data);
     const bool storage_dynamic = flags.is_storage_dynamic;
@@ -2201,9 +2463,9 @@ void NoteUniformTemplate(VkDevice device, VkDescriptorSet set, uint32_t binding,
     if (!Active() || set == VK_NULL_HANDLE || count == 0) {
         return;
     }
-    Registry& registry = GetRegistry();
-    std::scoped_lock guard{registry.mutex};
-    NoteUniformTemplateLocked(registry, device, set, binding, first, count, type, data, stride);
+    Registry::SetShard& shard = ShardOf(GetRegistry(), set);
+    std::scoped_lock guard{shard.mutex};
+    NoteUniformTemplateLocked(shard.sets, device, set, binding, first, count, type, data, stride);
 }
 
 void NoteUniformTemplateBatch(VkDevice device, VkDescriptorSet set,
@@ -2212,13 +2474,13 @@ void NoteUniformTemplateBatch(VkDevice device, VkDescriptorSet set,
     if (!Active() || set == VK_NULL_HANDLE || entries == nullptr || entry_count == 0) {
         return;
     }
-    Registry& registry = GetRegistry();
-    std::scoped_lock guard{registry.mutex};
+    Registry::SetShard& shard = ShardOf(GetRegistry(), set);
+    std::scoped_lock guard{shard.mutex};
     const unsigned char* base = static_cast<const unsigned char*>(data);
     for (size_t i = 0; i < entry_count; ++i) {
         const Descriptors::UpdateTemplateEntry& entry = entries[i];
         const void* entry_data = base != nullptr ? base + entry.offset : nullptr;
-        NoteUniformTemplateLocked(registry, device, set, entry.binding, entry.dst_array_element,
+        NoteUniformTemplateLocked(shard.sets, device, set, entry.binding, entry.dst_array_element,
                                   entry.count, entry.type, entry_data, entry.stride);
     }
 }
@@ -2227,10 +2489,10 @@ void RemoveUniformRange(VkDescriptorSet set, uint32_t binding, uint32_t first, u
     if (!Active() || set == VK_NULL_HANDLE) {
         return;
     }
-    Registry& registry = GetRegistry();
-    std::scoped_lock guard{registry.mutex};
-    const auto it = registry.sets.find(set);
-    if (it != registry.sets.end()) {
+    Registry::SetShard& shard = ShardOf(GetRegistry(), set);
+    std::scoped_lock guard{shard.mutex};
+    const auto it = shard.sets.find(set);
+    if (it != shard.sets.end()) {
         RemoveUniformRange(&it->second, binding, first, count);
     }
 }
@@ -2240,7 +2502,6 @@ void CopyUniformSets(VkDevice device, uint32_t count, const VkCopyDescriptorSet*
         return;
     }
     Registry& registry = GetRegistry();
-    std::scoped_lock guard{registry.mutex};
     for (uint32_t i = 0; i < count; ++i) {
         const VkCopyDescriptorSet& copy = copies[i];
         if (copy.srcSet == VK_NULL_HANDLE || copy.dstSet == VK_NULL_HANDLE ||
@@ -2248,22 +2509,28 @@ void CopyUniformSets(VkDevice device, uint32_t count, const VkCopyDescriptorSet*
             continue;
         }
         std::vector<UniformBinding> source;
-        const auto source_it = registry.sets.find(copy.srcSet);
-        if (source_it != registry.sets.end()) {
-            for (const UniformBinding& entry : source_it->second) {
-                if (entry.binding != copy.srcBinding ||
-                    entry.element < copy.srcArrayElement ||
-                    entry.element - copy.srcArrayElement >= copy.descriptorCount) {
-                    continue;
+        {
+            Registry::SetShard& src_shard = ShardOf(registry, copy.srcSet);
+            std::scoped_lock src_guard{src_shard.mutex};
+            const auto source_it = src_shard.sets.find(copy.srcSet);
+            if (source_it != src_shard.sets.end()) {
+                for (const UniformBinding& entry : source_it->second) {
+                    if (entry.binding != copy.srcBinding ||
+                        entry.element < copy.srcArrayElement ||
+                        entry.element - copy.srcArrayElement >= copy.descriptorCount) {
+                        continue;
+                    }
+                    source.push_back(entry);
                 }
-                source.push_back(entry);
             }
         }
-        const auto target_it = registry.sets.find(copy.dstSet);
-        if (target_it == registry.sets.end() && source.empty()) {
+        Registry::SetShard& dst_shard = ShardOf(registry, copy.dstSet);
+        std::scoped_lock dst_guard{dst_shard.mutex};
+        const auto target_it = dst_shard.sets.find(copy.dstSet);
+        if (target_it == dst_shard.sets.end() && source.empty()) {
             continue;
         }
-        std::vector<UniformBinding>& target = registry.sets[copy.dstSet];
+        std::vector<UniformBinding>& target = dst_shard.sets[copy.dstSet];
         // The source was snapshotted above, so a self-copy with overlapping ranges is safe. The
         // destination range is replaced as a whole: copying a non-uniform (or empty) descriptor
         // over a uniform one must drop the old entry.
@@ -2282,19 +2549,19 @@ void ForgetDescriptorSet(VkDescriptorSet set) {
     if (!Active()) {
         return;
     }
-    Registry& registry = GetRegistry();
-    std::scoped_lock guard{registry.mutex};
-    registry.sets.erase(set);
+    Registry::SetShard& shard = ShardOf(GetRegistry(), set);
+    std::scoped_lock guard{shard.mutex};
+    shard.sets.erase(set);
 }
 
 uint32_t DynamicDescriptorCount(VkDescriptorSet set) {
     if (!Active()) {
         return 0;
     }
-    Registry& registry = GetRegistry();
-    std::shared_lock guard{registry.mutex};
-    const auto it = registry.sets.find(set);
-    if (it == registry.sets.end()) {
+    Registry::SetShard& shard = ShardOf(GetRegistry(), set);
+    std::scoped_lock guard{shard.mutex};
+    const auto it = shard.sets.find(set);
+    if (it == shard.sets.end()) {
         return 0;
     }
     uint32_t count = 0;
@@ -2313,10 +2580,11 @@ void CollectUniforms(VkDevice device, const std::vector<VkDescriptorSet>& sets,
         return;
     }
     Registry& registry = GetRegistry();
-    std::shared_lock guard{registry.mutex};
     for (size_t set_index = 0; set_index < sets.size(); ++set_index) {
-        const auto it = registry.sets.find(sets[set_index]);
-        if (it == registry.sets.end()) {
+        Registry::SetShard& shard = ShardOf(registry, sets[set_index]);
+        std::scoped_lock guard{shard.mutex};
+        const auto it = shard.sets.find(sets[set_index]);
+        if (it == shard.sets.end()) {
             continue;
         }
         const std::vector<uint32_t>* offsets =
@@ -2404,17 +2672,20 @@ void ForgetDevice(VkDevice device) {
             ++it;
         }
     }
-    for (auto it = registry.sets.begin(); it != registry.sets.end();) {
-        std::vector<UniformBinding>& bindings = it->second;
-        bindings.erase(std::remove_if(bindings.begin(), bindings.end(),
-                                      [device](const UniformBinding& binding) {
-                                          return binding.device == device;
-                                      }),
-                       bindings.end());
-        if (bindings.empty()) {
-            it = registry.sets.erase(it);
-        } else {
-            ++it;
+    for (Registry::SetShard& shard : registry.set_shards) {
+        std::scoped_lock shard_guard{shard.mutex};
+        for (auto it = shard.sets.begin(); it != shard.sets.end();) {
+            std::vector<UniformBinding>& bindings = it->second;
+            bindings.erase(std::remove_if(bindings.begin(), bindings.end(),
+                                          [device](const UniformBinding& binding) {
+                                              return binding.device == device;
+                                          }),
+                           bindings.end());
+            if (bindings.empty()) {
+                it = shard.sets.erase(it);
+            } else {
+                ++it;
+            }
         }
     }
 }

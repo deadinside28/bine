@@ -43,6 +43,7 @@
 
 #include "bine/frame_pipeline_sdk.h"
 #include "descriptor_buffer_tracker.h"
+#include "overlay_model.h"
 #include "shader_frames.h"
 
 namespace BineShaderMods::FramePipeline::Synthesized {
@@ -85,9 +86,24 @@ uint32_t DrsPassesInFrame(VkDevice device = VK_NULL_HANDLE);
 void NoteUpscaleExecuted(uint64_t frame, VkCommandBuffer command_buffer);
 bool UpscaleExecutedInFrame(uint64_t frame, VkCommandBuffer command_buffer);
 
+/// The profile-only part of Active(): scale_mode / upscaler_role / scenario, read once.
+bool ConfiguredByProfile();
+
 /// Whether the Scenario 4 split-resolution handling is on: `upscaler_role=synthesized|layer|on`
 /// (BINE_UPSCALER_ROLE), `scenario=synthesized|synthesized_layer`, or a non-default `scale_mode`.
-bool Active();
+/// Reads only published atomics (menu state) on the per-command path.
+inline bool Active() {
+    if (Overlay::Enabled()) {
+        if (Overlay::Upscaler() != Overlay::UpscalerMode::kOff) {
+            return true;
+        }
+        // The menu starts in "off" for a profile that configured no frame-plugin upscaler. Its
+        // scale_mode (drs_viewport/swapchain_upscale) is a layer-owned upscaler and must keep
+        // working; only an explicit menu "off" turns the synthesized path off.
+        return !Overlay::UpscalerChoiceExplicit() && ConfiguredByProfile();
+    }
+    return ConfiguredByProfile();
+}
 
 /// `ui_bypass=0` (BINE_UPSCALER_UI_BYPASS) lets the upscaler claim a ui_2d/final pass too; the
 /// default is 1 (never blur the native UI).
@@ -150,10 +166,37 @@ bool LogRejection(const Frames::FrameInterceptInput& input, const char* status);
 uint32_t HintFlags();
 
 // --- jitter -----------------------------------------------------------------
-/// `jitter_mode=viewport` (BINE_UPSCALER_JITTER_MODE): the layer reports a Halton sub-pixel
-/// sequence to the upscaler. The game's projection/viewport are never modified, so the contract
-/// marks this jitter ESTIMATED; anything else (including unset) reports no jitter (MISSING).
+enum class JitterMode : uint8_t {
+    kNone = 0,
+    kViewport,
+    kProjection,
+    kProjectionCpu,
+};
+
+/// Active jitter mode from `BINE_UPSCALER_JITTER_MODE` / `jitter_mode` (`viewport`, `projection`,
+/// or `projection_cpu`), returning `kNone` when disabled or suppressed by runtime `jitter_off`.
+JitterMode ActiveJitterMode();
+
+/// True when any jitter mode (`viewport`, `projection`, or `projection_cpu`) is active and not
+/// suppressed by `jitter_off`. Used by the upscaler contract to pass the Halton sequence.
 bool JitterInjection();
+
+/// True only when `jitter_mode=viewport` is active (not `projection`, `projection_cpu`, or `off`).
+bool ViewportJitterInjection();
+
+/// True when `jitter_mode=projection` (VS + shared CBV) or `jitter_mode=projection_cpu` (6b) is
+/// active and not suppressed by `jitter_off`.
+bool ProjectionJitterInjection();
+
+/// True when `jitter_mode=projection` (stage 6c: VS push-data jitter + shared camera CBV) is
+/// active and not suppressed by `jitter_off`.
+bool ProjectionVsJitterInjection();
+
+/// True when `jitter_mode=projection` is configured (ignoring runtime `jitter_off`).
+bool ConfiguredProjectionVsJitter();
+
+/// True when `jitter_mode=projection_cpu` (stage 6b fallback: all-UBO CPU patching) is active.
+bool ProjectionCpuJitterInjection();
 
 /// Halton(2,3) phase count for a resolution split: clamp(ceil(8*(display_w/render_w)^2), 8, 32).
 uint32_t JitterPhases(uint32_t render_width, uint32_t display_width);
@@ -171,13 +214,34 @@ struct Camera {
     float proj[16] = {0.0f};
     float inv_view_proj[16] = {0.0f};
     float prev_view_proj[16] = {0.0f};
+    bool has_current_vp = false;
+    float current_vp[16] = {0.0f};
     float near_plane = 0.1f;
     float far_plane = 1000.0f;
+};
+
+struct CameraSanity {
+    bool valid = false;
+    bool has_history = false;
+    bool vp_stuck = false;
+    bool from_shared = false;
+    uint32_t set = 0;
+    uint32_t binding = 0;
+    uint64_t offset = 0;
+    uint64_t buffer = 0;
+    float vp_max_delta = 0.0f;
+    float pos_delta = 0.0f;
 };
 
 /// Recovers the camera of the pass from `input.uniforms` (or from the configured UBO). The first
 /// valid frame of a sequence and a large view-projection jump both report cut = true.
 Camera CameraFor(const Frames::FrameInterceptInput& input);
+
+/// Snapshot of the latest camera UBO selection and frame-to-frame matrix/position deltas.
+CameraSanity LastCameraSanity();
+
+/// Snapshot of the latest valid camera ViewProj matrix (and previous frame ViewProj if known).
+bool LastCameraViewProj(float out_vp[16], bool* out_has_prev, float out_prev_vp[16]);
 
 /// Drops the per-frame camera history (device destroyed / process reset).
 void Reset();
@@ -204,6 +268,9 @@ void NoteCmdUpdateBuffer(VkDevice device, VkBuffer buffer, VkDeviceSize offset, 
 
 /// Uniform buffer descriptors written through vkUpdateDescriptorSets / templates, so a pass knows
 /// which VkBuffer its camera UBO names.
+/// A device enabled VK_EXT/VALVE_mutable_descriptor_type: a binding may change descriptor type,
+/// so every write must be checked against stale uniform slots (no lock-free skip).
+void SetMutableDescriptorsPossible(bool possible);
 void NoteDescriptorWrites(VkDevice device, uint32_t count, const VkWriteDescriptorSet* writes);
 void NoteUniformTemplate(VkDevice device, VkDescriptorSet set, uint32_t binding, uint32_t first,
                          uint32_t count, VkDescriptorType type, const void* data, size_t stride);

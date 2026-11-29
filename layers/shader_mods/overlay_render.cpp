@@ -331,11 +331,20 @@ const char* PluginStatusName(int status) {
 }
 
 const char* UpscalerName() {
+    if (const char* active = Overlay::ActiveUpscalerPath(); active != nullptr && active[0] != '\0') {
+        return active;
+    }
     switch (Upscaler()) {
     case UpscalerMode::kBuiltin:
-        return "bine temporal";
-    case UpscalerMode::kExternal:
+        return "spatial";
+    case UpscalerMode::kExternal: {
+        const char* backend = Overlay::HostBackendPath();
+        if (backend != nullptr && (std::strcmp(backend, "fsr3") == 0 ||
+                                   std::strstr(backend, "fsr3") != nullptr)) {
+            return "FSR 3.1";
+        }
         return "external backend";
+    }
     default:
         return "off";
     }

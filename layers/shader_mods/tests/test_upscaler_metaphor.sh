@@ -238,6 +238,7 @@ env -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATAL
     HOME="$work/home" VK_ADD_IMPLICIT_LAYER_PATH="$work/implicit" \
     BINE_MODS_CONFIG_DIR="$work/conf" BINE_TEST_LAYER=implicit \
     BINE_SHADER_FRAMES_SWAPCHAIN=last BINE_SHADER_MODS_LOG="$work/layer-backend.log" \
+    BINE_UPSCALER_REACTIVE=1 \
     BINE_DUMMY_SPV="$work/spv/dummy_backend.spv" BINE_DUMMY_LOG="$work/dummy.log" \
     "$client" backend "$work/spv/scene.vert.spv" "$work/spv/scene.frag.spv" \
     "$work/spv/upscale.spv" "$work/spv/ui.vert.spv" "$work/spv/ui.frag.spv" "$work/spv/composite.spv" \

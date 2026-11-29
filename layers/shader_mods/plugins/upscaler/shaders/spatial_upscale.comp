@@ -1,0 +1,135 @@
+#version 450
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: MIT
+//
+// bine open upscaler: spatial fallback reconstruction + RCAS sharpening.
+//
+// Used when no temporal backend (FSR 3.1 / FSR4) is active (missing camera/MV,
+// upscaler_backend=none, 32-bit layer, partial output region, or backend load/init failure).
+// OUT_FORMAT selects the storage format of the game's output (rgba16f or rgba8).
+#ifndef OUT_FORMAT
+#define OUT_FORMAT rgba16f
+#endif
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D in_color;
+layout(set = 0, binding = 1, OUT_FORMAT) writeonly uniform image2D out_color;
+
+layout(push_constant) uniform Params {
+    // x: display width, y: display height, z: render width, w: render height
+    vec4 p0;
+    // x: jitter x, y: jitter y, z: rcas strength [0, 1], w: jitter offsets are in NDC
+    vec4 p1;
+    // x/y: top-left of the covered output region, z/w: its size.
+    vec4 p2;
+} pc;
+
+/// Catmull-Rom reconstruction of the low-res colour (16 texel fetches) with controlled overshoot.
+vec3 Reconstruct(vec2 uv) {
+    const ivec2 size = ivec2(pc.p0.z, pc.p0.w);
+    const vec2 position = uv * vec2(size) - vec2(0.5);
+    const vec2 base = floor(position);
+    const vec2 fraction = position - base;
+    float weights_x[4];
+    float weights_y[4];
+    const float f0 = fraction.x;
+    const float f1 = fraction.y;
+    weights_x[0] = -0.5 * f0 + f0 * f0 - 0.5 * f0 * f0 * f0;
+    weights_x[1] = 1.0 - 2.5 * f0 * f0 + 1.5 * f0 * f0 * f0;
+    weights_x[2] = 0.5 * f0 + 2.0 * f0 * f0 - 1.5 * f0 * f0 * f0;
+    weights_x[3] = -0.5 * f0 * f0 + 0.5 * f0 * f0 * f0;
+    weights_y[0] = -0.5 * f1 + f1 * f1 - 0.5 * f1 * f1 * f1;
+    weights_y[1] = 1.0 - 2.5 * f1 * f1 + 1.5 * f1 * f1 * f1;
+    weights_y[2] = 0.5 * f1 + 2.0 * f1 * f1 - 1.5 * f1 * f1 * f1;
+    weights_y[3] = -0.5 * f1 * f1 + 0.5 * f1 * f1 * f1;
+    vec3 result = vec3(0.0);
+    vec3 low = vec3(1e9);
+    vec3 high = vec3(-1e9);
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            const ivec2 tap = clamp(ivec2(base) + ivec2(x - 1, y - 1), ivec2(0), size - 1);
+            const vec3 tap_color = texelFetch(in_color, tap, 0).rgb;
+            result += tap_color * weights_x[x] * weights_y[y];
+            if (x >= 1 && x <= 2 && y >= 1 && y <= 2) {
+                low = min(low, tap_color);
+                high = max(high, tap_color);
+            }
+        }
+    }
+    const vec3 span = high - low;
+    const vec3 margin = span * 0.25;
+    return clamp(result, max(low - margin, vec3(0.0)), high + margin);
+}
+
+vec3 SampleSpatial(ivec2 local_coord, ivec2 extent) {
+    const ivec2 clamped_local = clamp(local_coord, ivec2(0), extent - 1);
+    const vec2 uv = (vec2(clamped_local) + vec2(0.5)) / vec2(extent);
+    const vec2 render_size = vec2(pc.p0.z, pc.p0.w);
+    const bool jitter_in_ndc = pc.p1.w > 0.5;
+    const vec2 jitter = jitter_in_ndc ? vec2(0.0) : pc.p1.xy;
+    const vec2 sample_uv = uv + jitter / render_size;
+    return max(Reconstruct(sample_uv), vec3(0.0));
+}
+
+vec3 ApplyRcas(vec3 c, vec3 n, vec3 s, vec3 w, vec3 r, float strength) {
+    const vec3 mn4 = min(min(n, s), min(w, r));
+    const vec3 mx4 = max(max(n, s), max(w, r));
+    const vec3 range = max(mx4 - mn4, vec3(1e-4));
+    const float lum_range = dot(range, vec3(0.2126, 0.7152, 0.0722));
+    const float peak = -0.1875 * clamp(strength, 0.0, 1.0);
+    const float w_rcas = peak / (1.0 + lum_range * 4.0);
+    vec3 sharpened = (c + w_rcas * (n + s + w + r)) / (1.0 + 4.0 * w_rcas);
+    const vec3 lo = min(c, mn4);
+    const vec3 hi = max(c, mx4);
+    const vec3 headroom = (hi - lo) * 0.1;
+    return clamp(sharpened, max(lo - headroom, vec3(0.0)), hi + headroom);
+}
+
+shared vec3 s_tile[10][10];
+
+void main() {
+    const ivec2 full = imageSize(out_color);
+    const ivec2 offset = ivec2(pc.p2.xy);
+    const ivec2 extent = ivec2(pc.p2.zw);
+    const ivec2 local = ivec2(gl_GlobalInvocationID.xy);
+    const uint lx = gl_LocalInvocationID.x;
+    const uint ly = gl_LocalInvocationID.y;
+    const bool valid_pixel = local.x < extent.x && local.y < extent.y &&
+                             (offset.x + local.x) < full.x && (offset.y + local.y) < full.y;
+
+    vec3 center = valid_pixel ? SampleSpatial(local, extent) : vec3(0.0);
+
+    const float rcas_strength = pc.p1.z;
+    if (rcas_strength > 0.001) {
+        s_tile[ly + 1][lx + 1] = center;
+        const uint lidx = gl_LocalInvocationIndex;
+        if (lidx < 32u) {
+            const ivec2 wg_base = ivec2(gl_WorkGroupID.xy) * 8;
+            ivec2 b_off;
+            ivec2 t_idx;
+            if (lidx < 8u) {
+                b_off = ivec2(int(lidx), -1);
+                t_idx = ivec2(int(lidx) + 1, 0);
+            } else if (lidx < 16u) {
+                b_off = ivec2(int(lidx - 8u), 8);
+                t_idx = ivec2(int(lidx - 8u) + 1, 9);
+            } else if (lidx < 24u) {
+                b_off = ivec2(-1, int(lidx - 16u));
+                t_idx = ivec2(0, int(lidx - 16u) + 1);
+            } else {
+                b_off = ivec2(8, int(lidx - 24u));
+                t_idx = ivec2(9, int(lidx - 24u) + 1);
+            }
+            s_tile[t_idx.y][t_idx.x] = SampleSpatial(wg_base + b_off, extent);
+        }
+        barrier();
+        if (valid_pixel) {
+            center = ApplyRcas(s_tile[ly + 1][lx + 1], s_tile[ly][lx + 1], s_tile[ly + 2][lx + 1],
+                               s_tile[ly + 1][lx], s_tile[ly + 1][lx + 2], rcas_strength);
+        }
+    }
+
+    if (valid_pixel) {
+        imageStore(out_color, offset + local, vec4(center, 1.0));
+    }
+}
