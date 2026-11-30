@@ -46,7 +46,7 @@ class LauncherTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
+        self.root = Path(directory.name).resolve()  # macOS: /var is a link to /private/var
         # Never let a test see or touch the real portable root.
         home = patch.dict(os.environ, {"BINE_HOME": str(self.root / "portable")})
         home.start()

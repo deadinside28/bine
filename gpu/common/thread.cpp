@@ -46,7 +46,12 @@ void SetThreadName(void* thread, const char* name) {
     char truncated[16];
     std::strncpy(truncated, name, sizeof(truncated) - 1);
     truncated[sizeof(truncated) - 1] = '\0';
+#if defined(__APPLE__)
+    // macOS names only the calling thread.
+    if (pthread_equal(reinterpret_cast<pthread_t>(thread), pthread_self())) pthread_setname_np(truncated);
+#else
     pthread_setname_np(reinterpret_cast<pthread_t>(thread), truncated);
+#endif
 }
 
 std::string GetCurrentThreadName() {
@@ -107,17 +112,18 @@ void AccurateTimer::Start() {
         deadline = now;
     }
     if (deadline > now) {
-#ifdef _WIN32
-        // steady_clock and CLOCK_MONOTONIC need not share an epoch here: a relative sleep.
+#if defined(_WIN32) || defined(__APPLE__)
+        // steady_clock and CLOCK_MONOTONIC need not share an epoch here (and macOS has no
+        // clock_nanosleep): a relative sleep.
         SleepUntil(deadline);
-        return;
-#endif
+#else
         const auto since_epoch = deadline.time_since_epoch();
         const timespec at{
             .tv_sec = time_t(std::chrono::duration_cast<std::chrono::seconds>(since_epoch).count()),
             .tv_nsec = long((since_epoch % std::chrono::seconds{1}).count())};
         while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &at, nullptr) == EINTR) {
         }
+#endif
     }
 }
 

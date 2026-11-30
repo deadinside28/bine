@@ -624,16 +624,16 @@ const BineGpuBreadcrumbsSharedState* SharedState() noexcept {
 }
 
 bool Enabled() noexcept {
-    return std::atomic_ref<const uint32_t>(g_shared.enabled).load(std::memory_order_acquire) != 0u;
+    return std::atomic_ref<uint32_t>(g_shared.enabled).load(std::memory_order_acquire) != 0u;
 }
 
 bool DrawCrumbsEnabled() noexcept {
-    return std::atomic_ref<const uint32_t>(g_shared.draw_crumbs_enabled)
+    return std::atomic_ref<uint32_t>(g_shared.draw_crumbs_enabled)
                .load(std::memory_order_acquire) != 0u;
 }
 
 bool InternalCrumbsEnabled() noexcept {
-    return std::atomic_ref<const uint32_t>(g_shared.internal_crumbs_enabled)
+    return std::atomic_ref<uint32_t>(g_shared.internal_crumbs_enabled)
                .load(std::memory_order_acquire) != 0u;
 }
 

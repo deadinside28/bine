@@ -391,10 +391,12 @@ set_target_properties(bine_core_internal PROPERTIES
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON)
 target_include_directories(bine_core_internal PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/gpu
     ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim
     ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# The root for quoted includes only (-iquote), as for bine_core: its VERSION file would answer
+# #include <version> on case-insensitive disks (macOS).
+target_compile_options(bine_core_internal PUBLIC -iquote ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(bine_core_internal PRIVATE NDEBUG VK_ENABLE_BETA_EXTENSIONS)
 target_compile_options(bine_core_internal PRIVATE -Wno-deprecated-declarations -Wno-missing-field-initializers)
 target_link_libraries(bine_core_internal PUBLIC
@@ -418,14 +420,33 @@ set_target_properties(bine_core PROPERTIES
     OUTPUT_NAME "bine_core"
     EXPORT_NAME core)
 target_include_directories(bine_core PUBLIC
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/gpu>
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim>
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/bine-core>)
+# The repository root for quoted includes only (-iquote): it holds VERSION, which on
+# case-insensitive disks (macOS) would otherwise answer #include <version>.
+target_compile_options(bine_core PUBLIC $<BUILD_INTERFACE:-iquote${CMAKE_CURRENT_SOURCE_DIR}>)
 target_compile_definitions(bine_core PRIVATE NDEBUG VK_ENABLE_BETA_EXTENSIONS)
 target_compile_options(bine_core PRIVATE -Wno-deprecated-declarations -Wno-missing-field-initializers)
-if (NOT WIN32)
+if (APPLE)
+    # Apple's linker has no version scripts: the same exports from cmake/bine_core.map as an
+    # exported-symbols list (C names with a leading underscore). It reports undefined symbols
+    # by default (no --no-undefined) and binds a dylib's own calls directly.
+    file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/bine_core.map" bine_core_map_lines)
+    set(bine_core_exports "")
+    foreach(line IN LISTS bine_core_map_lines)
+        if (line MATCHES "^[ \t]*([A-Za-z_][A-Za-z0-9_]*);")
+            string(APPEND bine_core_exports "_${CMAKE_MATCH_1}\n")
+        endif()
+    endforeach()
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/bine_core.exports" "${bine_core_exports}")
+    set_property(TARGET bine_core APPEND PROPERTY
+        LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/bine_core.map")
+    target_link_options(bine_core PRIVATE
+        -Wl,-u,_bine_shader_core_get_api
+        "-Wl,-exported_symbols_list,${CMAKE_CURRENT_BINARY_DIR}/bine_core.exports")
+elseif (NOT WIN32)
     set_property(TARGET bine_core APPEND PROPERTY
         LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/bine_core.map")
     target_link_options(bine_core PRIVATE
@@ -489,22 +510,25 @@ target_link_libraries(test_gpu_resources_abi PRIVATE bine_core Vulkan::Headers m
 
 add_executable(settings-test tests/test_settings.cpp)
 target_compile_options(settings-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
-target_include_directories(settings-test PRIVATE . gpu gpu/shim)
+target_compile_options(settings-test PRIVATE -iquote ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(settings-test PRIVATE gpu gpu/shim)
 target_link_libraries(settings-test PRIVATE bine_core_internal bine_core)
 
 add_executable(contributors-test tests/test_contributors.cpp)
 target_compile_options(contributors-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
-target_include_directories(contributors-test PRIVATE . gpu gpu/shim)
+target_compile_options(contributors-test PRIVATE -iquote ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(contributors-test PRIVATE gpu gpu/shim)
 target_link_libraries(contributors-test PRIVATE bine_core_internal bine_core)
 
 add_executable(mod-sig-test tests/test_mod_sig.cpp)
 target_compile_options(mod-sig-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
-target_include_directories(mod-sig-test PRIVATE . gpu gpu/shim)
+target_compile_options(mod-sig-test PRIVATE -iquote ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(mod-sig-test PRIVATE gpu gpu/shim)
 target_link_libraries(mod-sig-test PRIVATE bine_core_internal bine_core)
 
 add_executable(ui-composition-test tests/test_ui_composition.cpp)
 target_compile_options(ui-composition-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
-target_include_directories(ui-composition-test PRIVATE .)
+target_compile_options(ui-composition-test PRIVATE -iquote ${CMAKE_CURRENT_SOURCE_DIR})
 
 add_executable(copy-shader-batch-test tests/test_copy_shader_batch.cpp)
 target_compile_options(copy-shader-batch-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
@@ -563,7 +587,7 @@ add_executable(test_pipeline_gpl tests/test_pipeline_gpl.cpp
     gpu/render/pipeline_gpl.cpp gpu/render/gpl_pipeline_cache.cpp
     gpu/render/gpl_spirv_cache.cpp gpu/render/disk_blob_store.cpp)
 target_compile_options(test_pipeline_gpl PRIVATE -UNDEBUG -ffunction-sections -fdata-sections)
-target_link_options(test_pipeline_gpl PRIVATE -Wl,--gc-sections)
+target_link_options(test_pipeline_gpl PRIVATE $<IF:$<PLATFORM_ID:Darwin>,-Wl$<COMMA>-dead_strip,-Wl$<COMMA>--gc-sections>)
 target_include_directories(test_pipeline_gpl PRIVATE gpu gpu/shim include)
 target_link_libraries(test_pipeline_gpl PRIVATE bine_core_internal Vulkan::Headers tsl::robin_map)
 add_test(NAME test_pipeline_gpl COMMAND test_pipeline_gpl)
