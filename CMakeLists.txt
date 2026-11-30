@@ -273,7 +273,7 @@ target_include_directories(layer-copyback-plan-test PRIVATE gpu gpu/shim)
 add_executable(bindless-index-pool-test tests/test_bindless_index_pool.cpp)
 target_compile_options(bindless-index-pool-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(bindless-index-pool-test PRIVATE gpu gpu/shim)
-target_link_libraries(bindless-index-pool-test PRIVATE bine_core)
+target_link_libraries(bindless-index-pool-test PRIVATE bine_core tsl::robin_map)
 
 add_executable(pass-journal-test tests/test_pass_journal.cpp)
 target_compile_options(pass-journal-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
