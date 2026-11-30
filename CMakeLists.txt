@@ -29,6 +29,20 @@ if (NOT miniz_FOUND)
         add_library(miniz::miniz ALIAS miniz)
     endif()
 endif()
+# tsl::robin_map (header-only): system package when present, otherwise headers only from upstream
+# (its CMakeLists still asks for CMake < 3.5, which CMake 4 rejects). Same fallback as bine-ps4.
+find_package(tsl-robin-map QUIET)
+if (NOT tsl-robin-map_FOUND)
+    include(FetchContent)
+    FetchContent_Declare(tsl-robin-map
+        GIT_REPOSITORY https://github.com/Tessil/robin-map.git
+        GIT_TAG v1.3.0
+        SOURCE_SUBDIR include)
+    FetchContent_MakeAvailable(tsl-robin-map)
+    add_library(tsl_robin_map INTERFACE)
+    target_include_directories(tsl_robin_map INTERFACE "${tsl-robin-map_SOURCE_DIR}/include")
+    add_library(tsl::robin_map ALIAS tsl_robin_map)
+endif()
 find_package(Threads REQUIRED)
 pkg_check_modules(SPIRV_TOOLS IMPORTED_TARGET SPIRV-Tools)
 
@@ -189,7 +203,7 @@ if (NOT WIN32)
 endif()
 target_link_libraries(bine_core
     PUBLIC bine_shader_core Vulkan::Headers fmt::fmt Threads::Threads
-    PRIVATE Boost::headers PkgConfig::XXHASH miniz::miniz ${CMAKE_DL_LIBS})
+    PRIVATE Boost::headers PkgConfig::XXHASH miniz::miniz tsl::robin_map ${CMAKE_DL_LIBS})
 
 # Neutral tools.
 add_executable(bine-host tools/bine_host.cpp)
