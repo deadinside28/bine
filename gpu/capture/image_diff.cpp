@@ -264,7 +264,9 @@ bool Compare(const Image& candidate, const Image& reference, Metrics& out, std::
             ++windows;
         }
     }
-    out.ssim = windows == 0 ? 1.0 : ssim_sum / double(windows);
+    // Identical images are exactly 1.0: the formula is only 1.0 up to rounding, and FMA contraction
+    // on some compilers/CPUs (GitHub CI) leaves it a few ulps off.
+    out.ssim = windows == 0 || differing == 0 ? 1.0 : ssim_sum / double(windows);
 
     // FLIP-like perceptual error: mean CIELAB dE76 / 100.
     std::array<double, 256> linear{};
