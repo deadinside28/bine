@@ -11,7 +11,7 @@
 ### Human Architect & Author (`deadinside28`)
 - **Architecture & Priorities:** Defines the 3-repository boundary (`bine` / `bine-ps4` / `bine-sdk`), optimization targets (e.g., D1 direct execution, `v2` shader translator, Steam Deck 15 W budget), and release milestones.
 - **Hardware Testing & Acceptance:** Runs real-hardware verification and phase-matched A/B benchmarks on PC and Steam Deck, inspects visual output, and accepts or rejects patches.
-- **Integration & Licensing:** Owns final merges into integration branches, provenance audits, and repository licensing (`LGPL-3.0-or-later` + §7(b)/§7(e) + Mod Exception for `bine`, `MPL-2.0` for `bine-ps4`, `0BSD` for `bine-sdk`).
+- **Integration & Licensing:** Owns final merges into integration branches, provenance audits, and repository licensing (`LGPL-3.0-or-later` + §7(b)/§7(e) + Mod Exception for `bine`, `GPL-3.0-or-later` for `bine-ps4`, `0BSD` for `bine-sdk`).
 
 ### AI Models (`Gemini 4`, `DeepSeek`, `Claude Opus / Sonnet`, `OpenAI Codex`)
 - **Isolated Implementation:** Each task runs in a dedicated `git worktree` on a `task/*` branch so parallel efforts never collide or pollute the main tree.
