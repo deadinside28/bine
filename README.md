@@ -44,7 +44,7 @@ flowchart LR
         MOD["Mod Runtime & Overlay"]
     end
 
-    subgraph PS4["bine-ps4 (MPL-2.0)"]
+    subgraph PS4["bine-ps4 (GPL-3.0-or-later)"]
         L["Orbis ELF/SELF Loader & HLE"]
         G["libGnm (42/42) & PM4 CP"]
         F["GCN Decoder, mem/ & SRT Plan"]
@@ -59,7 +59,7 @@ flowchart LR
 ### Boundary Rules
 
 1. **`bine-sdk` (`0BSD`):** Contains only pure C99 headers (`<stdint.h>`, `<stddef.h>`, optional `vulkan.h`), a minimal frontend example, mod examples, and Ed25519 signing/packaging tools. It has zero dependencies on `bine` or `bine-ps4`.
-2. **`bine-ps4` (`MPL-2.0`):** At compile time, `bine-ps4` sees **only** `bine-sdk/include` and its own internal directories. Direct `#include` of `bine` C++ headers (`LGPL-3.0-or-later`) in `bine-ps4` is strictly forbidden.
+2. **`bine-ps4` (`GPL-3.0-or-later`):** At compile time, `bine-ps4` sees **only** `bine-sdk/include` and its own internal directories. Direct `#include` of `bine` C++ headers (`LGPL-3.0-or-later`) in `bine-ps4` is strictly forbidden.
 3. **`bine` (`LGPL-3.0-or-later`):** Builds standalone core targets (`libbine_core.so`, `bine_shader_core`, `bine-replay`, `bb-gpu-capabilities`, `VkLayer_bine_shader_mods`) without `bine-ps4` and loads `libbine_ps4.so` / `bine_ps4.dll` dynamically (`dlopen` / `LoadLibrary`) via `BineFrontendGetModule` from `include/bine/frontend.h` (while monorepo `build.sh` still builds `bb-probe` + `libbbgpu.so` alongside `libbine_ps4.so`).
 
 > **`v0.1.0` Split Note:** In `v0.1.0`, `bine` ships the platform-neutral shader core (`BineCore`), `bine-host`, `bine-replay`, and `VkLayer_bine_shader_mods`, while the full PS4 runtime and GCN/Vulkan renderer (`libbbgpu.so` + `bb-probe`) live in `bine-ps4` linking against `BineCore` + `BineSdk`.
@@ -71,7 +71,7 @@ flowchart LR
 | Repository | License | Additional Terms & Governance |
 |---|---|---|
 | **`bine`** | `LGPL-3.0-or-later` | GPLv3 §7(b) attribution preservation (`AUTHORS.md` / contributor registry), GPLv3 §7(e) protection of the `bine` name, and an explicit **Mod Exception** permitting closed/proprietary or open mods using the documented Mod API (`bine-sdk`) to be distributed under any license. Contributions require **CLA + DCO**. |
-| **`bine-ps4`** | `MPL-2.0` | Mozilla Public License 2.0 (weak file-level copyleft). Independent PS4/Orbis frontend module connecting through `bine-sdk`. Plain `MPL-2.0` (no CLA/DCO required). |
+| **`bine-ps4`** | `GPL-3.0-or-later` | GNU General Public License v3.0 or later with section 7 attribution/name terms (`ADDITIONAL_TERMS.md`). Independent PS4/Orbis frontend module connecting exclusively through `bine-sdk` (`0BSD`). |
 | **`bine-sdk`** | `0BSD` | Permissive zero-clause BSD (C99 ABI headers, minimal frontend example, mod examples) so mod authors, frontend integrators (e.g. DXVK/D3D), and proprietary/open plugins can include the headers without license friction. |
 
 *(Optional GPL-licensed modules, if used by third parties, remain in separate repositories and separate processes.)*
