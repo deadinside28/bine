@@ -461,6 +461,24 @@ private:
     [[nodiscard]] bool EmitBarrier();
 
     [[nodiscard]] bool IsLoweredStageInst(const Ir::Inst& inst, const Ir::MemInfo& mem) const;
+    struct TableBufferInfo {
+        Sirit::Id base_u64{};
+        Sirit::Id base_lo{};
+        Sirit::Id size_u32{};
+        Sirit::Id non_null{};
+        bool valid = false;
+    };
+    TableBufferInfo TableEntryDesc(u32 entry);
+    TableBufferInfo TableBufferDesc(u32 slot);
+    Sirit::Id TableCheckRangeU32(const TableBufferInfo& desc, Sirit::Id byte_offset, u32 bytes,
+                                 u32 align);
+    Sirit::Id EmitTableGuardedLoadU32(const TableBufferInfo& desc, Sirit::Id byte_offset,
+                                      u32 bytes, u32 align);
+    [[nodiscard]] bool EmitTableMultiLoad(u32 slot, Sirit::Id byte_address, u32 words,
+                                          std::span<const u32> results);
+    [[nodiscard]] bool EmitTableMultiStore(const Ir::Inst& inst, const Ir::MemInfo& mem,
+                                           u32 slot, Sirit::Id byte_address,
+                                           std::span<const Sirit::Id> values);
     Sirit::Id TableRangePointer(u32 slot, Sirit::Id byte_address, u32 bytes, Sirit::Id elem_type,
                                 Sirit::Id& in_range, bool require_dword_aligned = false);
     Sirit::Id ImageCoordinate(const Ir::Inst& inst, const Ir::MemInfo& mem, bool arrayed,
@@ -482,6 +500,9 @@ private:
     Sirit::Id SwizzledComponent(const std::array<Sirit::Id, 4>& components, u32 mrt, u32 dest);
     Sirit::Id SourcePresent(u32 mrt, u32 source, u32 exp_mask, bool compressed);
 
+    void AnalyzeWaveSync();
+    [[nodiscard]] bool NeedsWaveSync() const noexcept { return wave_sync_needed_; }
+    [[nodiscard]] bool NeedsWaveBallotSync() const noexcept { return wave_ballot_needed_; }
     void InitWaveSync();
     void WaveRendezvous();
     void CollectWaveMasks();
@@ -520,10 +541,17 @@ private:
     Sirit::Id wave_scratch_{};
     Sirit::Id wave_counters_{};
     Sirit::Id wave_phase_{};
+    Sirit::Id wave_ballots_{};
+    Sirit::Id wave_ballot_slot_{};
+    bool wave_sync_needed_ = false;
+    bool wave_ballot_needed_ = false;
     Sirit::Id table_var_ = {};
     Sirit::Id table_push_ = {};
     Sirit::Id table_row_ = {};
     Sirit::Id table_row_io_ = {};
+    Sirit::Id table_row_base_ = {};
+    u64 table_row_base_epoch_ = ~u64{0};
+    std::unordered_map<u32, std::pair<u64, Sirit::Id>> table_words_;
 
     Sirit::Module module_;
 

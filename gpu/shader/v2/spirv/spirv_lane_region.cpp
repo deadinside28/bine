@@ -26,11 +26,7 @@ bool Builder::EmitLaneRegion(const Ir::Inst& inst) {
         if (args.empty()) {
             return Fail("lane_region", "no mask");
         }
-        const Sirit::Id mask = AsU64(Value(args[0]));
-        const Sirit::Id lane = module_.OpUConvert(T(Basic::U64), SubgroupLane());
-        const Sirit::Id bit = module_.OpBitwiseAnd(
-            T(Basic::U64), module_.OpShiftRightLogical(T(Basic::U64), mask, lane), ConstU64(1));
-        const Sirit::Id active = module_.OpINotEqual(T(Basic::Bool), bit, ConstU64(0));
+        const Sirit::Id active = LaneBit(args[0]);
         region_header_ = CurrentLabel();
         region_merge_ = module_.OpLabel();
         const Sirit::Id body = module_.OpLabel();
