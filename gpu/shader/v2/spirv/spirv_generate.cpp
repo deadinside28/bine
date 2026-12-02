@@ -676,6 +676,9 @@ bool Builder::EmitBlock(const Ir::Block& block) {
     lane_bits_.clear();
     lane_load_ = {};
     lane_load_epoch_ = ~u64{0};
+    table_words_.clear();
+    table_row_base_ = {};
+    table_row_base_epoch_ = ~u64{0};
     AddLabel(block_labels_[block.order]);
     if (state_machine_) {
         EmitStateMachinePhis(block);
@@ -758,6 +761,7 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
                               Basic::U64, Basic::I64, Basic::F16, Basic::F32, Basic::F64}) {
         Undef(T(basic));
     }
+    AnalyzeWaveSync();
     if (!CollectControl(tree_.root)) {
         if (error != nullptr) {
             error->reason = reason_;
@@ -839,7 +843,7 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
         custom_emitter_->DeclareEntryLocals(*this);
         custom_emitter_->EmitEntryPrologue(*this);
     }
-    if (SplitComputeWave()) {
+    if (SplitComputeWave() && NeedsWaveSync()) {
         InitWaveSync();
     }
     if (stage_ != Core::ShaderStage::Compute && subgroup_size_ == 32) {

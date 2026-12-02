@@ -113,6 +113,63 @@ Sirit::Id Builder::WaveBallot(Sirit::Id predicate) {
     }
     const auto linear = LocalLinearId();
     const auto lane = module_.OpBitwiseAnd(T(Basic::U32), linear, ConstU32(63));
+    if (wave_ballots_.value != 0 && wave_ballot_slot_.value != 0) {
+        // 3-slot ring per guest wave: slot `cur` was zeroed before the previous rendezvous,
+        // slot `(cur - 1) mod 3` may still be read by slower lanes exiting the previous
+        // rendezvous, and leader lane 0 clears `next = (cur + 1) mod 3` for the call after
+        // this one. That cuts dynamic WaveBallot from 3 WaveRendezvous + 128 AtomicExchanges
+        // down to 1 WaveRendezvous + 2 leader stores.
+        const auto u32_type = T(Basic::U32);
+        const auto b1_type = T(Basic::Bool);
+        const auto pointer_type = Ptr(spv::StorageClass::Workgroup, u32_type);
+        const auto wave = module_.OpShiftRightLogical(u32_type, linear, ConstU32(6));
+        const auto wave_base = module_.OpIMul(u32_type, wave, ConstU32(6u));
+        const auto cur = module_.OpLoad(u32_type, wave_ballot_slot_);
+        const auto is_last = module_.OpIEqual(b1_type, cur, ConstU32(2u));
+        const auto next = module_.OpSelect(
+            u32_type, is_last, ConstU32(0u), module_.OpIAdd(u32_type, cur, ConstU32(1u)));
+        module_.OpStore(wave_ballot_slot_, next);
+        const auto next_base = module_.OpIAdd(
+            u32_type, wave_base, module_.OpShiftLeftLogical(u32_type, next, ConstU32(1u)));
+        const auto clear_bb = module_.OpLabel();
+        const auto clear_done = module_.OpLabel();
+        const auto leader = module_.OpIEqual(b1_type, lane, ConstU32(0u));
+        module_.OpSelectionMerge(clear_done, spv::SelectionControlMask::MaskNone);
+        module_.OpBranchConditional(leader, clear_bb, clear_done);
+        AddLabel(clear_bb);
+        module_.OpStore(module_.OpAccessChain(pointer_type, wave_ballots_, next_base),
+                        ConstU32(0u));
+        module_.OpStore(
+            module_.OpAccessChain(pointer_type, wave_ballots_,
+                                  module_.OpIAdd(u32_type, next_base, ConstU32(1u))),
+            ConstU32(0u));
+        module_.OpBranch(clear_done);
+        AddLabel(clear_done);
+        if (current_block_ != Ir::NoBlock) {
+            block_exit_labels_[current_block_] = clear_done;
+        } else {
+            entry_label_ = clear_done;
+        }
+        const auto cur_base = module_.OpIAdd(
+            u32_type, wave_base, module_.OpShiftLeftLogical(u32_type, cur, ConstU32(1u)));
+        const auto half = module_.OpShiftRightLogical(u32_type, lane, ConstU32(5u));
+        const auto ptr = module_.OpAccessChain(
+            pointer_type, wave_ballots_, module_.OpIAdd(u32_type, cur_base, half));
+        const auto bit = module_.OpShiftLeftLogical(
+            u32_type, ConstU32(1u), module_.OpBitwiseAnd(u32_type, lane, ConstU32(31u)));
+        const auto active = module_.OpSelect(u32_type, predicate, bit, ConstU32(0u));
+        module_.OpAtomicOr(u32_type, ptr, ConstU32(u32(spv::Scope::Workgroup)), ConstU32(0u),
+                           active);
+        WaveRendezvous();
+        const auto lo_ptr = module_.OpAccessChain(pointer_type, wave_ballots_, cur_base);
+        const auto hi_ptr = module_.OpAccessChain(
+            pointer_type, wave_ballots_, module_.OpIAdd(u32_type, cur_base, ConstU32(1u)));
+        const auto low = module_.OpUConvert(T(Basic::U64), module_.OpLoad(u32_type, lo_ptr));
+        const auto high = module_.OpShiftLeftLogical(
+            T(Basic::U64),
+            module_.OpUConvert(T(Basic::U64), module_.OpLoad(u32_type, hi_ptr)), ConstU32(32));
+        return module_.OpBitwiseOr(T(Basic::U64), low, high);
+    }
     const auto base = module_.OpBitwiseAnd(T(Basic::U32), linear, ConstU32(~63u));
     const auto scratch = WaveScratch();
     const auto pointer_type = Ptr(spv::StorageClass::Workgroup, T(Basic::U32));

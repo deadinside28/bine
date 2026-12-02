@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "shader/v2/inject.h"
+#include "shader/v2/host.h"
 #include "shader/v2/spirv/spirv_builder.h"
 
 namespace GcnV2::Spirv {
@@ -760,14 +761,32 @@ Sirit::Id Builder::TableRowInput() {
 }
 
 Sirit::Id Builder::TableWord(u32 word) {
-    const Sirit::Id row = TableRowIndex();
-    const Sirit::Id index = module_.OpIAdd(
-        T(Basic::U32), module_.OpIMul(T(Basic::U32), row,
-                                      ConstU32(stage_interface_.table.row_dwords)),
-        ConstU32(word));
+    const bool opt = !V2EnvOff("BB_V2_TABLE_OPT");
+    if (opt) {
+        if (const auto it = table_words_.find(word);
+            it != table_words_.end() && it->second.first == label_epoch_) {
+            return it->second.second;
+        }
+    }
+    Sirit::Id row_base{};
+    if (opt && table_row_base_.value != 0 && table_row_base_epoch_ == label_epoch_) {
+        row_base = table_row_base_;
+    } else {
+        const Sirit::Id row = TableRowIndex();
+        row_base = MulU32(row, ConstU32(stage_interface_.table.row_dwords));
+        if (opt) {
+            table_row_base_ = row_base;
+            table_row_base_epoch_ = label_epoch_;
+        }
+    }
+    const Sirit::Id index = AddU32(row_base, ConstU32(word));
     const Sirit::Id pointer = module_.OpAccessChain(
         Ptr(spv::StorageClass::StorageBuffer, T(Basic::U32)), TableVar(), ConstU32(0u), index);
-    return module_.OpLoad(T(Basic::U32), pointer);
+    const Sirit::Id loaded = NoteType(module_.OpLoad(T(Basic::U32), pointer), T(Basic::U32));
+    if (opt) {
+        table_words_[word] = {label_epoch_, loaded};
+    }
+    return loaded;
 }
 
 Sirit::Id Builder::TableLoadU64(u32 word) {

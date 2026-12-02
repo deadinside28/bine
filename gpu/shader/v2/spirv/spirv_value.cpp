@@ -174,19 +174,38 @@ bool Builder::ConstantOf(Sirit::Id value, u64& bits, u32& width) const {
 Sirit::Id Builder::AddU32(Sirit::Id left, Sirit::Id right) {
     u32 a = 0;
     u32 b = 0;
-    if (WordConstant(left, a) && WordConstant(right, b)) {
+    const bool ca = WordConstant(left, a);
+    const bool cb = WordConstant(right, b);
+    if (ca && cb) {
         return ConstU32(a + b);
     }
-    return module_.OpIAdd(T(Basic::U32), left, right);
+    if (ca && a == 0u) {
+        return AsU32(right);
+    }
+    if (cb && b == 0u) {
+        return AsU32(left);
+    }
+    return NoteType(module_.OpIAdd(T(Basic::U32), AsU32(left), AsU32(right)), T(Basic::U32));
 }
 
 Sirit::Id Builder::MulU32(Sirit::Id left, Sirit::Id right) {
     u32 a = 0;
     u32 b = 0;
-    if (WordConstant(left, a) && WordConstant(right, b)) {
+    const bool ca = WordConstant(left, a);
+    const bool cb = WordConstant(right, b);
+    if (ca && cb) {
         return ConstU32(a * b);
     }
-    return module_.OpIMul(T(Basic::U32), left, right);
+    if ((ca && a == 0u) || (cb && b == 0u)) {
+        return ConstU32(0u);
+    }
+    if (ca && a == 1u) {
+        return AsU32(right);
+    }
+    if (cb && b == 1u) {
+        return AsU32(left);
+    }
+    return NoteType(module_.OpIMul(T(Basic::U32), AsU32(left), AsU32(right)), T(Basic::U32));
 }
 
 bool Builder::UserDataSlot(u32 index, u32& slot) const {
