@@ -28,6 +28,10 @@ UseIndex BuildUses(const Program& program) {
                 }
             }
         }
+        if (block.branch_cond != NoValue && block.branch_cond < num_values) {
+            ++index.ranges[block.branch_cond].count;
+            ++total_uses;
+        }
     }
 
     u32 offset = 0;
@@ -69,6 +73,15 @@ UseIndex BuildUses(const Program& program) {
                     };
                 }
             }
+        }
+        if (block.branch_cond != NoValue && block.branch_cond < num_values) {
+            UseRange& r = index.ranges[block.branch_cond];
+            index.pool[r.begin + r.count++] = Use{
+                .kind = UseKind::Branch,
+                .block = b,
+                .index = 0,
+                .arg = 0,
+            };
         }
     }
     return index;

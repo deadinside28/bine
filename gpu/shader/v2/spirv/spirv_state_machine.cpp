@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "shader/v2/host.h"
 #include "shader/v2/spirv/spirv_builder.h"
 
 namespace GcnV2::Spirv {
@@ -36,7 +37,15 @@ void Builder::CollectStateMachineSpills() {
             sm_spill_[value] = 1;
         }
     };
+    bool any_implicit_cond = false;
     for (const Ir::Block& block : program_.blocks) {
+        mark(block.branch_cond, block.order);
+        if (block.branch_cond == Ir::NoValue &&
+            (block.cond == Cfg::BranchCond::Scc0 || block.cond == Cfg::BranchCond::Scc1 ||
+             block.cond == Cfg::BranchCond::Vccz || block.cond == Cfg::BranchCond::Vccnz ||
+             block.cond == Cfg::BranchCond::Execz || block.cond == Cfg::BranchCond::Execnz)) {
+            any_implicit_cond = true;
+        }
         for (const Ir::Inst& inst : block.insts) {
             for (const u32 arg : program_.Args(inst)) {
                 mark(arg, block.order);
@@ -58,16 +67,16 @@ void Builder::CollectStateMachineSpills() {
             }
         }
     }
-    // The terminator reads SCC/VCC/EXEC through the dominator chain (value_of_var), so their
-    // last definitions may be in an earlier block and must be reachable through memory too.
-    for (u32 id = 0; id < program_.values.size(); ++id) {
-        const Ir::ValueInfo& info = program_.Value(id);
-        if (info.kind == Ir::ValueKind::Entry || info.var == Ir::NoVar) {
-            continue;
-        }
-        const u16 v = u16(info.var);
-        if (program_.reg_model != nullptr && program_.reg_model->IsControlVar(v)) {
-            sm_spill_[id] = 1;
+    if (any_implicit_cond || !ssa_opt_) {
+        for (u32 id = 0; id < program_.values.size(); ++id) {
+            const Ir::ValueInfo& info = program_.Value(id);
+            if (info.kind == Ir::ValueKind::Entry || info.var == Ir::NoVar) {
+                continue;
+            }
+            const u16 v = u16(info.var);
+            if (program_.reg_model != nullptr && program_.reg_model->IsControlVar(v)) {
+                sm_spill_[id] = 1;
+            }
         }
     }
 }
@@ -135,6 +144,9 @@ void Builder::EmitStateMachineTerminator(const Ir::Block& block) {
             const auto phi_in = program_.Incoming(phi);
             const u32 incoming =
                 cfg_block < phi_in.size() ? phi_in[cfg_block] : Ir::NoValue;
+            if (cfg_struct_opt_ && incoming == phi.result) {
+                continue;
+            }
             const Sirit::Id type = TypeOf(phi.type);
             const Sirit::Id value =
                 incoming != Ir::NoValue ? As(Value(incoming), type) : Undef(type);
@@ -200,31 +212,40 @@ Sirit::Id Builder::BranchCondition(const Ir::Block& block) {
         }
         return EntryValueOfVar(var, type);
     };
-    if (program_.reg_model == nullptr) {
+    if (program_.reg_model == nullptr && block.branch_cond == Ir::NoValue) {
         return ConstBool(true);
     }
+    const bool use_explicit_cond = block.branch_cond != Ir::NoValue && ssa_opt_;
     switch (block.cond) {
-    case Cfg::BranchCond::Scc0:
-        return module_.OpLogicalNot(T(Basic::Bool),
-                                    value_of_var(program_.reg_model->cond_var, Ir::Type::U1));
+    case Cfg::BranchCond::Scc0: {
+        const Sirit::Id c = use_explicit_cond
+                                ? As(Value(block.branch_cond), T(Basic::Bool))
+                                : value_of_var(program_.reg_model->cond_var, Ir::Type::U1);
+        return module_.OpLogicalNot(T(Basic::Bool), c);
+    }
     case Cfg::BranchCond::Scc1:
-        return value_of_var(program_.reg_model->cond_var, Ir::Type::U1);
+        return use_explicit_cond ? As(Value(block.branch_cond), T(Basic::Bool))
+                                 : value_of_var(program_.reg_model->cond_var, Ir::Type::U1);
     case Cfg::BranchCond::Vccz:
     case Cfg::BranchCond::Execz: {
-        const Sirit::Id v = value_of_var(block.cond == Cfg::BranchCond::Vccz
-                                             ? program_.reg_model->carry_var
-                                             : program_.reg_model->exec_var,
-                                         Ir::Type::B64);
+        const Sirit::Id v = use_explicit_cond
+                                ? Value(block.branch_cond)
+                                : value_of_var(block.cond == Cfg::BranchCond::Vccz
+                                                   ? program_.reg_model->carry_var
+                                                   : program_.reg_model->exec_var,
+                                               Ir::Type::B64);
         const auto mask = stage_ != Core::ShaderStage::Compute && subgroup_size_ == 32
                               ? module_.OpBitwiseAnd(T(Basic::U64), AsU64(v), live_mask_) : AsU64(v);
         return module_.OpIEqual(T(Basic::Bool), mask, ConstU64(0));
     }
     case Cfg::BranchCond::Vccnz:
     case Cfg::BranchCond::Execnz: {
-        const Sirit::Id v = value_of_var(block.cond == Cfg::BranchCond::Vccnz
-                                             ? program_.reg_model->carry_var
-                                             : program_.reg_model->exec_var,
-                                         Ir::Type::B64);
+        const Sirit::Id v = use_explicit_cond
+                                ? Value(block.branch_cond)
+                                : value_of_var(block.cond == Cfg::BranchCond::Vccnz
+                                                   ? program_.reg_model->carry_var
+                                                   : program_.reg_model->exec_var,
+                                               Ir::Type::B64);
         const auto mask = stage_ != Core::ShaderStage::Compute && subgroup_size_ == 32
                               ? module_.OpBitwiseAnd(T(Basic::U64), AsU64(v), live_mask_) : AsU64(v);
         return module_.OpINotEqual(T(Basic::Bool), mask, ConstU64(0));

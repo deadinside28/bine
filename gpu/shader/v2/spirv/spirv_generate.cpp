@@ -8,6 +8,7 @@
 #include <array>
 #include <cstdio>
 
+#include "shader/v2/host.h"
 #include "shader/v2/spirv/spirv_builder.h"
 
 namespace GcnV2::Spirv {
@@ -160,6 +161,15 @@ Builder::Builder(const Ir::Program& program, const Cfg::Program& cfg,
       user_data_mask_{stage_interface.user_data_mask},
       user_data_vertex_{stage_interface.user_data_vertex},
       buffer_offsets_{options.buffer_offsets && stage_interface.buffer_offsets},
+      table_opt_{!V2EnvOff("BB_V2_TABLE_OPT")},
+      mem_live_wide_{V2EnvOff("BB_V2_MEM_LIVE_WIDE")},
+      gather_opt_{!V2EnvOff("BB_V2_GATHER_OPT")},
+      smart_interp_{!V2EnvOff("BB_V2_SMART_INTERP")},
+      uniform_bindless_push_{!V2EnvOff("BB_V2_UNIFORM_BINDLESS_PUSH")},
+      ssa_opt_{!V2EnvOff("BB_V2_SSA_OPT")},
+      cfg_struct_opt_{!V2EnvOff("BB_V2_CFG_STRUCT_OPT")},
+      fast_split_ballot_{!V2EnvOff("BB_V2_FAST_SPLIT_BALLOT")},
+      cond_wave_sync_{!V2EnvOff("BB_V2_COND_WAVE_SYNC")},
       module_{0x00010300u}, ir_of_cfg_(cfg.blocks.size(), Ir::NoBlock),
       cfg_of_ir_(program.blocks.size(), Cfg::NoBlock), loops_(cfg.blocks.size()),
       controls_(cfg.blocks.size()), merge_owner_(cfg.blocks.size() + 1, Cfg::NoBlock),
@@ -676,6 +686,9 @@ bool Builder::EmitBlock(const Ir::Block& block) {
     lane_bits_.clear();
     lane_load_ = {};
     lane_load_epoch_ = ~u64{0};
+    table_words_.clear();
+    table_row_base_ = {};
+    table_row_base_epoch_ = ~u64{0};
     AddLabel(block_labels_[block.order]);
     if (state_machine_) {
         EmitStateMachinePhis(block);
@@ -758,6 +771,39 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
                               Basic::U64, Basic::I64, Basic::F16, Basic::F32, Basic::F64}) {
         Undef(T(basic));
     }
+    uses_ = Ir::BuildUses(program_);
+    has_observable_outputs_ = stage_interface_.motion_vectors || options_.injection != nullptr;
+    if (!has_observable_outputs_) {
+        for (const Ir::Block& blk : program_.blocks) {
+            for (const Ir::Inst& ins : blk.insts) {
+                switch (ins.op) {
+                case Ir::Op::Export:
+                case Ir::Op::BufferStore:
+                case Ir::Op::BufferAtomic:
+                case Ir::Op::ImageStore:
+                case Ir::Op::ImageAtomic:
+                case Ir::Op::SharedStore:
+                case Ir::Op::SharedAtomic:
+                case Ir::Op::DataAppend:
+                case Ir::Op::DataConsume:
+                case Ir::Op::EmitVertex:
+                case Ir::Op::EndPrimitive:
+                case Ir::Op::Demote:
+                    has_observable_outputs_ = true;
+                    break;
+                default:
+                    break;
+                }
+                if (has_observable_outputs_) {
+                    break;
+                }
+            }
+            if (has_observable_outputs_) {
+                break;
+            }
+        }
+    }
+    AnalyzeWaveSync();
     if (!CollectControl(tree_.root)) {
         if (error != nullptr) {
             error->reason = reason_;
@@ -839,7 +885,7 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
         custom_emitter_->DeclareEntryLocals(*this);
         custom_emitter_->EmitEntryPrologue(*this);
     }
-    if (SplitComputeWave()) {
+    if (SplitComputeWave() && NeedsWaveSync()) {
         InitWaveSync();
     }
     if (stage_ != Core::ShaderStage::Compute && subgroup_size_ == 32) {
