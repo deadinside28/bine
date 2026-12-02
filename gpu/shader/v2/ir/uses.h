@@ -13,6 +13,7 @@ namespace GcnV2::Ir {
 enum class UseKind : u8 {
     Inst,
     Phi,
+    Branch,
 };
 
 struct Use {

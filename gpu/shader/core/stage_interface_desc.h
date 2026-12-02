@@ -112,6 +112,7 @@ struct StageInputAttr {
     bool is_default = false;
     bool is_flat = false;
     bool is_passthrough = false;
+    bool force_hw_interp = false;
 
     bool operator==(const StageInputAttr&) const noexcept = default;
 };

@@ -2369,8 +2369,9 @@ bool Builder::EmitInterp(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         return Fail("interp_slot", std::to_string(mem.attr));
     }
     const Core::StageInputAttr& input = stage_interface_.inputs[mem.attr];
-    const bool manual =
-        stage_interface_.manual_interpolation && !input.is_default && !input.is_flat;
+    const bool manual = stage_interface_.manual_interpolation && !input.is_default &&
+                        !input.is_flat &&
+                        (V2EnvOff("BB_V2_SMART_INTERP") || !input.force_hw_interp);
     if (mem.interp_mode == 2) {
         if (input.is_default) {
             return Fail("interp_default_mov", std::to_string(mem.attr));

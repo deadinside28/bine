@@ -21,7 +21,9 @@
 #include "shader/v2/ir/dominance.h"
 #include "shader/v2/ir/dump.h"
 #include "shader/v2/ir/integer_interpolation.h"
+#include "shader/v2/host.h"
 #include "shader/v2/ir/local_predicate.h"
+#include "shader/v2/ir/opt.h"
 #include "shader/v2/ir/phi.h"
 #include "shader/v2/ir/rename.h"
 #include "shader/v2/ir/uses.h"
@@ -528,6 +530,7 @@ Core::StageInterfaceDesc ToStageInterfaceDesc(const BineShaderStageInterface& in
             dst.is_default = src.is_default != 0;
             dst.is_flat = src.is_flat != 0;
             dst.is_passthrough = src.is_passthrough != 0;
+            dst.force_hw_interp = (src.reserved & 1u) != 0u;
             d.inputs.push_back(dst);
         }
     }
@@ -1310,7 +1313,15 @@ uint32_t IrEliminateLocalBallots(BineShaderIrHandle ir) {
     if (ir == nullptr || ir->ptr == nullptr) {
         return 0u;
     }
-    Ir::EliminateLocalBallots(*ir->ptr);
+    if (!V2EnvOff("BB_V2_SSA_OPT")) {
+        Ir::OptimizeProgram(*ir->ptr);
+    }
+    if (!V2EnvOff("BB_V2_LOCAL_PREDICATE")) {
+        Ir::EliminateLocalBallots(*ir->ptr);
+        if (!V2EnvOff("BB_V2_SSA_OPT")) {
+            Ir::OptimizeProgram(*ir->ptr);
+        }
+    }
     return 1u;
 }
 uint32_t IrApplyIntegerInterpFix(BineShaderIrHandle ir) {
