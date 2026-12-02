@@ -6,6 +6,7 @@
 #include <string_view>
 #include <vector>
 
+#include "bine/base.h"
 #include "common/types.h"
 
 namespace GcnV2 {
@@ -28,5 +29,13 @@ struct ShaderHostCallbacks {
 
 void SetShaderHostCallbacks(const ShaderHostCallbacks& callbacks);
 [[nodiscard]] const ShaderHostCallbacks& GetShaderHostCallbacks();
+
+[[nodiscard]] inline bool V2EnvOn(const char* name) noexcept {
+    return bine_env_on(nullptr, name) != 0;
+}
+
+[[nodiscard]] inline bool V2EnvOff(const char* name) noexcept {
+    return bine_env_off(nullptr, name) != 0;
+}
 
 } // namespace GcnV2

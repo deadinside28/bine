@@ -4,6 +4,7 @@
 // binding = plan slot for every buffer, image and sampler. SGPR entry values come from a
 // storage buffer at the reserved binding 65535; it is not a plan resource and only stands in for
 // the draw-time user-data record until step 6 writes the real table.
+#include "shader/v2/host.h"
 #include "shader/v2/spirv/spirv_builder.h"
 
 namespace GcnV2::Spirv {
@@ -447,7 +448,9 @@ Sirit::Id Builder::BindlessIndex(bool image, u32 ordinal) {
         Ptr(spv::StorageClass::PushConstant, T(Basic::U32)), PushData(), ConstU32(member),
         ConstU32(ordinal));
     const Sirit::Id index = module_.OpLoad(T(Basic::U32), pointer);
-    module_.Decorate(index, spv::Decoration::NonUniform);
+    if (!uniform_bindless_push_) {
+        module_.Decorate(index, spv::Decoration::NonUniform);
+    }
     return index;
 }
 
