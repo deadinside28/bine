@@ -233,7 +233,8 @@ void OptimizeProgram(Program& program) {
                 bool non_trivial = false;
                 for (u32 raw : program.Incoming(phi)) {
                     if (raw == NoValue) {
-                        continue;
+                        non_trivial = true;
+                        break;
                     }
                     const u32 inc = ResolveChain(repl, raw);
                     if (inc == phi.result) {
@@ -254,7 +255,18 @@ void OptimizeProgram(Program& program) {
             }
 
             std::unordered_map<CseKey, u32, CseKeyHash> block_cse;
+            std::unordered_map<CseKey, u32, CseKeyHash> region_cse;
+            u32 lane_region_depth = 0;
             for (Inst& inst : block.insts) {
+                if (inst.op == Op::LaneRegionBegin) {
+                    ++lane_region_depth;
+                    region_cse.clear();
+                } else if (inst.op == Op::LaneRegionEnd) {
+                    if (lane_region_depth > 0) {
+                        --lane_region_depth;
+                    }
+                    region_cse.clear();
+                }
                 if (inst.op == Op::Nop || inst.result == NoValue || inst.result >= num_values ||
                     repl[inst.result] != NoValue || protects_implicit_ctrl(inst.result)) {
                     continue;
@@ -319,9 +331,20 @@ void OptimizeProgram(Program& program) {
                     if (args.size() == 2 && IsCommutativeIntOp(inst.op) && key.a0 > key.a1) {
                         std::swap(key.a0, key.a1);
                     }
-                    const auto [it, inserted] = block_cse.emplace(key, inst.result);
-                    if (!inserted && CompatibleReplacement(program, inst.result, it->second)) {
-                        repl[inst.result] = it->second;
+                    u32 existing = NoValue;
+                    if (const auto bit = block_cse.find(key); bit != block_cse.end()) {
+                        existing = bit->second;
+                    } else if (lane_region_depth > 0) {
+                        const auto [rit, inserted] = region_cse.emplace(key, inst.result);
+                        if (!inserted) {
+                            existing = rit->second;
+                        }
+                    } else {
+                        block_cse.emplace(key, inst.result);
+                    }
+                    if (existing != NoValue &&
+                        CompatibleReplacement(program, inst.result, existing)) {
+                        repl[inst.result] = existing;
                         inst.op = Op::Nop;
                         program.SetArgs(inst, {});
                         step_changed = true;

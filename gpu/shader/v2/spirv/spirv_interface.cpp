@@ -761,7 +761,7 @@ Sirit::Id Builder::TableRowInput() {
 }
 
 Sirit::Id Builder::TableWord(u32 word) {
-    const bool opt = !V2EnvOff("BB_V2_TABLE_OPT");
+    const bool opt = table_opt_;
     if (opt) {
         if (const auto it = table_words_.find(word);
             it != table_words_.end() && it->second.first == label_epoch_) {

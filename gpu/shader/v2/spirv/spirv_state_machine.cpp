@@ -67,7 +67,7 @@ void Builder::CollectStateMachineSpills() {
             }
         }
     }
-    if (any_implicit_cond || V2EnvOff("BB_V2_SSA_OPT")) {
+    if (any_implicit_cond || !ssa_opt_) {
         for (u32 id = 0; id < program_.values.size(); ++id) {
             const Ir::ValueInfo& info = program_.Value(id);
             if (info.kind == Ir::ValueKind::Entry || info.var == Ir::NoVar) {
@@ -144,7 +144,7 @@ void Builder::EmitStateMachineTerminator(const Ir::Block& block) {
             const auto phi_in = program_.Incoming(phi);
             const u32 incoming =
                 cfg_block < phi_in.size() ? phi_in[cfg_block] : Ir::NoValue;
-            if (!V2EnvOff("BB_V2_CFG_STRUCT_OPT") && incoming == phi.result) {
+            if (cfg_struct_opt_ && incoming == phi.result) {
                 continue;
             }
             const Sirit::Id type = TypeOf(phi.type);
@@ -215,7 +215,7 @@ Sirit::Id Builder::BranchCondition(const Ir::Block& block) {
     if (program_.reg_model == nullptr && block.branch_cond == Ir::NoValue) {
         return ConstBool(true);
     }
-    const bool use_explicit_cond = block.branch_cond != Ir::NoValue && !V2EnvOff("BB_V2_SSA_OPT");
+    const bool use_explicit_cond = block.branch_cond != Ir::NoValue && ssa_opt_;
     switch (block.cond) {
     case Cfg::BranchCond::Scc0: {
         const Sirit::Id c = use_explicit_cond

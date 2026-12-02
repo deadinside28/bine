@@ -537,6 +537,15 @@ private:
     u32 user_data_mask_ = 0;
     bool user_data_vertex_ = false;
     bool buffer_offsets_ = true;
+    bool table_opt_ = true;
+    bool mem_live_wide_ = false;
+    bool gather_opt_ = true;
+    bool smart_interp_ = true;
+    bool uniform_bindless_push_ = true;
+    bool ssa_opt_ = true;
+    bool cfg_struct_opt_ = true;
+    bool fast_split_ballot_ = true;
+    bool cond_wave_sync_ = true;
 
     std::vector<u8> wave_masks_;
     Sirit::Id live_mask_{};

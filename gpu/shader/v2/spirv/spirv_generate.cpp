@@ -8,6 +8,7 @@
 #include <array>
 #include <cstdio>
 
+#include "shader/v2/host.h"
 #include "shader/v2/spirv/spirv_builder.h"
 
 namespace GcnV2::Spirv {
@@ -160,6 +161,15 @@ Builder::Builder(const Ir::Program& program, const Cfg::Program& cfg,
       user_data_mask_{stage_interface.user_data_mask},
       user_data_vertex_{stage_interface.user_data_vertex},
       buffer_offsets_{options.buffer_offsets && stage_interface.buffer_offsets},
+      table_opt_{!V2EnvOff("BB_V2_TABLE_OPT")},
+      mem_live_wide_{V2EnvOff("BB_V2_MEM_LIVE_WIDE")},
+      gather_opt_{!V2EnvOff("BB_V2_GATHER_OPT")},
+      smart_interp_{!V2EnvOff("BB_V2_SMART_INTERP")},
+      uniform_bindless_push_{!V2EnvOff("BB_V2_UNIFORM_BINDLESS_PUSH")},
+      ssa_opt_{!V2EnvOff("BB_V2_SSA_OPT")},
+      cfg_struct_opt_{!V2EnvOff("BB_V2_CFG_STRUCT_OPT")},
+      fast_split_ballot_{!V2EnvOff("BB_V2_FAST_SPLIT_BALLOT")},
+      cond_wave_sync_{!V2EnvOff("BB_V2_COND_WAVE_SYNC")},
       module_{0x00010300u}, ir_of_cfg_(cfg.blocks.size(), Ir::NoBlock),
       cfg_of_ir_(program.blocks.size(), Cfg::NoBlock), loops_(cfg.blocks.size()),
       controls_(cfg.blocks.size()), merge_owner_(cfg.blocks.size() + 1, Cfg::NoBlock),
