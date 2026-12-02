@@ -1316,7 +1316,8 @@ uint32_t IrEliminateLocalBallots(BineShaderIrHandle ir) {
     if (!V2EnvOff("BB_V2_SSA_OPT")) {
         Ir::OptimizeProgram(*ir->ptr);
     }
-    if (!V2EnvOff("BB_V2_LOCAL_PREDICATE")) {
+    if (V2EnvOn("BB_V2_LOCAL_PREDICATE") ||
+        (!V2EnvOff("BB_V2_SSA_OPT") && !V2EnvOff("BB_V2_LOCAL_PREDICATE"))) {
         Ir::EliminateLocalBallots(*ir->ptr);
         if (!V2EnvOff("BB_V2_SSA_OPT")) {
             Ir::OptimizeProgram(*ir->ptr);

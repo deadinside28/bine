@@ -162,7 +162,7 @@ bool ConstantBits(const Ir::Program& program, u32 value, u32& bits, u32 depth = 
 
 
 u32 Builder::MemLiveMask(u32 mem_index, bool for_gather) {
-    if (!for_gather && V2EnvOff("BB_V2_MEM_LIVE_WIDE")) {
+    if (!for_gather && mem_live_wide_) {
         return ~0u;
     }
     const std::vector<u32> res = MemResults(mem_index);
@@ -522,7 +522,7 @@ bool Builder::EmitTableMultiStore(const Ir::Inst& inst, const Ir::MemInfo& mem, 
 }
 
 Sirit::Id Builder::LoadTableWord(u32 slot, Sirit::Id byte_address) {
-    if (!V2EnvOff("BB_V2_TABLE_OPT")) {
+    if (!!table_opt_) {
         const TableBufferInfo desc = TableBufferDesc(slot);
         if (!desc.valid) {
             return ConstU32(0u);
@@ -566,7 +566,7 @@ Sirit::Id Builder::LoadTableSubDword(u32 slot, Sirit::Id byte_address, u32 bytes
     module_.AddCapability(bytes == 1 ? spv::Capability::StorageBuffer8BitAccess
                                      : spv::Capability::StorageBuffer16BitAccess);
     module_.AddExtension(bytes == 1 ? "SPV_KHR_8bit_storage" : "SPV_KHR_16bit_storage");
-    if (!V2EnvOff("BB_V2_TABLE_OPT")) {
+    if (!!table_opt_) {
         const TableBufferInfo desc = TableBufferDesc(slot);
         return EmitTableGuardedLoadU32(desc, byte_address, bytes, bytes);
     }
@@ -601,7 +601,7 @@ Sirit::Id Builder::LoadTableSubDword(u32 slot, Sirit::Id byte_address, u32 bytes
 Sirit::Id Builder::TableRangePointer(u32 slot, Sirit::Id byte_address, u32 bytes,
                                      Sirit::Id elem_type, Sirit::Id& in_range,
                                      bool require_dword_aligned) {
-    if (!V2EnvOff("BB_V2_TABLE_OPT")) {
+    if (!!table_opt_) {
         const TableBufferInfo desc = TableBufferDesc(slot);
         if (!desc.valid) {
             Fail("table_bounds", "buffer slot past table capacity");
@@ -650,7 +650,7 @@ Sirit::Id Builder::FlatWord(u32 index) {
     }
     const u32 entry = stage_interface_.table.push_dwords +
                       stage_interface_.table.flat_entry_index * stage_interface_.table.entry_dwords;
-    if (!V2EnvOff("BB_V2_TABLE_OPT")) {
+    if (!!table_opt_) {
         const TableBufferInfo desc = TableEntryDesc(entry);
         return EmitTableGuardedLoadU32(desc, ConstU32(index * 4u), 4u, 4u);
     }
@@ -774,7 +774,7 @@ bool Builder::EmitScalarLoad(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         }
         return true;
     }
-    if (!V2EnvOff("BB_V2_TABLE_OPT") && mem.words >= 2) {
+    if (!!table_opt_ && mem.words >= 2) {
         if (const u32 slot = MemSlot(inst); UsesTableBuffer(slot)) {
             return EmitTableMultiLoad(slot, address, mem.words, results, live_mask);
         }
@@ -872,7 +872,7 @@ bool Builder::EmitBufferLoad(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         }
         return true;
     }
-    if (!V2EnvOff("BB_V2_TABLE_OPT") && mem.words >= 2) {
+    if (!!table_opt_ && mem.words >= 2) {
         if (const u32 slot = MemSlot(inst); UsesTableBuffer(slot)) {
             return EmitTableMultiLoad(slot, address, mem.words, results, live_mask);
         }
@@ -938,7 +938,7 @@ bool Builder::EmitBufferStore(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         for (u32 word = 0; word < mem.data_words; ++word) {
             values[word] = AsU32(Value(args[mem.data_arg + word]));
         }
-        if (!V2EnvOff("BB_V2_TABLE_OPT") && mem.data_words >= 2) {
+        if (!!table_opt_ && mem.data_words >= 2) {
             return EmitTableMultiStore(inst, mem, slot, address, values);
         }
         for (u32 word = 0; word < mem.data_words; ++word) {
@@ -1408,7 +1408,7 @@ bool Builder::EmitImageGather(const Ir::Inst& inst, const Ir::MemInfo& mem, cons
                                      Ir::ImageModBit(Ir::ImageModLod))) != 0) {
         return Fail("image_modifier", "gather LZ with an LOD operand");
     }
-    const bool gather_opt = !V2EnvOff("BB_V2_GATHER_OPT");
+    const bool gather_opt = gather_opt_;
     const u32 gather_live = gather_opt ? (MemLiveMask(inst.imm, true) & 0xFu) : 0xFu;
     if (gather_opt && gather_live == 0u) {
         const std::vector<u32> dead_res = MemResults(inst.imm);
@@ -2371,7 +2371,7 @@ bool Builder::EmitInterp(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     const Core::StageInputAttr& input = stage_interface_.inputs[mem.attr];
     const bool manual = stage_interface_.manual_interpolation && !input.is_default &&
                         !input.is_flat &&
-                        (V2EnvOff("BB_V2_SMART_INTERP") || !input.force_hw_interp);
+                        (!smart_interp_ || !input.force_hw_interp);
     if (mem.interp_mode == 2) {
         if (input.is_default) {
             return Fail("interp_default_mov", std::to_string(mem.attr));

@@ -448,7 +448,7 @@ Sirit::Id Builder::BindlessIndex(bool image, u32 ordinal) {
         Ptr(spv::StorageClass::PushConstant, T(Basic::U32)), PushData(), ConstU32(member),
         ConstU32(ordinal));
     const Sirit::Id index = module_.OpLoad(T(Basic::U32), pointer);
-    if (V2EnvOff("BB_V2_UNIFORM_BINDLESS_PUSH")) {
+    if (!uniform_bindless_push_) {
         module_.Decorate(index, spv::Decoration::NonUniform);
     }
     return index;

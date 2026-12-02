@@ -56,8 +56,8 @@ void Builder::AnalyzeWaveSync() {
             }
         }
     }
-    wave_ballot_needed_ = needs_ballot && !V2EnvOff("BB_V2_FAST_SPLIT_BALLOT");
-    if (V2EnvOff("BB_V2_COND_WAVE_SYNC")) {
+    wave_ballot_needed_ = needs_ballot && fast_split_ballot_;
+    if (!cond_wave_sync_) {
         wave_sync_needed_ = true;
         return;
     }
