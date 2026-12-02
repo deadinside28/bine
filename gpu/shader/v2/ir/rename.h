@@ -55,6 +55,7 @@ private:
         }
 
         emit_block(cfg_block, ir_block, *this);
+        RecordTerminatorCond(ir_block);
 
         for (const Cfg::Edge& edge : cfg.blocks[cfg_block].succ) {
             if (edge.target == Cfg::NoBlock || edge.target >= program.block_of_cfg.size()) {
@@ -81,6 +82,7 @@ private:
         }
     }
 
+    void RecordTerminatorCond(Block& ir_block);
     void FinishPhis();
 
     const Cfg::Program& cfg;

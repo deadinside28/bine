@@ -139,6 +139,9 @@ void EliminateLocalBallots(Program& program) {
     bool has_vcc_branch = false;
     bool has_exec_branch = false;
     for (const Block& block : program.blocks) {
+        if (block.branch_cond != NoValue) {
+            continue;
+        }
         if (block.cond == Cfg::BranchCond::Vccz || block.cond == Cfg::BranchCond::Vccnz) {
             has_vcc_branch = true;
         } else if (block.cond == Cfg::BranchCond::Execz ||
@@ -270,6 +273,9 @@ void EliminateLocalBallots(Program& program) {
             return false;
         }
         const Block& block = program.blocks[use.block];
+        if (use.kind == UseKind::Branch) {
+            return false;
+        }
         if (use.kind == UseKind::Phi) {
             if (use.index >= block.phis.size()) {
                 return false;

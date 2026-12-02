@@ -37,6 +37,7 @@ using std::memset;
 #include "shader/v2/ir/dump.h"
 #include "shader/v2/ir/interp.h"
 #include "shader/v2/ir/local_predicate.h"
+#include "shader/v2/ir/opt.h"
 #include "shader/v2/ir/phi.h"
 #include "shader/v2/ir/program.h"
 #include "shader/v2/ir/register_model.h"
@@ -1971,6 +1972,225 @@ void TestPhase2SpirvQualityOptimizations() {
                "Single-mip gather_lz lowers to 1 native OpImageGather");
     }
 }
+
+void TestPhase3SpirvQualityOptimizations() {
+    Spirv::SpirvBackend backend;
+
+    // 1. OptimizeProgram + UseKind::Branch: local Ballot eliminated even when VCC branch exists!
+    {
+        const std::vector<Cfg::FlowInst> flow{
+            MakeCondBranch(Cfg::BranchCond::CarryNonZero, 8), // 0
+            MakeNormal(1),                                    // 4
+            MakeEnd(),                                        // 8
+        };
+        Cfg::Program cfg;
+        Expect(Cfg::Build(flow, cfg, nullptr), "Phase3 branch CFG");
+        Cfg::Dominators dom;
+        Expect(Cfg::ComputeDominators(cfg, dom, nullptr), "Phase3 branch Dom");
+        Cfg::LoopInfo loops;
+        Expect(Cfg::FindLoops(cfg, dom, loops, nullptr), "Phase3 branch Loops");
+        Cfg::Tree tree;
+        Expect(Cfg::Structure(cfg, dom, loops, tree, nullptr), "Phase3 branch Structure");
+
+        Ir::Program ir{&kWave32Model};
+        ir.block_of_cfg.assign(cfg.blocks.size(), Ir::NoBlock);
+        for (u32 i = 0; i + 1 < cfg.blocks.size(); ++i) {
+            Ir::Block b;
+            b.cfg_block = i;
+            b.order = i;
+            b.cond = cfg.blocks[i].cond;
+            b.succ = cfg.blocks[i].succ;
+            ir.block_of_cfg[i] = i;
+            ir.blocks.push_back(std::move(b));
+        }
+        Ir::Block& b0 = ir.blocks[0];
+        const u32 v0 = ir.AddValue(Ir::Type::B32, false, Ir::ValueKind::Entry, VectorVar(0));
+        const u32 c0 = ir.AddInst(b0, Ir::Op::Const, Ir::Type::B32, true, {}, 0u);
+        const u32 c1 = ir.AddInst(b0, Ir::Op::Const, Ir::Type::B32, true, {}, 1u);
+        const u32 cmp_br = ir.AddInst(b0, Ir::Op::ICmp, Ir::Type::U1, false, {v0, c0}, u32(Ir::IntCond::Ne));
+        const u32 bal_br = ir.AddInst(b0, Ir::Op::Ballot, Ir::Type::B64, true, {cmp_br});
+        ir.Value(bal_br).var = kWave32Model.carry_var;
+        b0.branch_cond = bal_br;
+
+        const u32 cmp_loc = ir.AddInst(b0, Ir::Op::ICmp, Ir::Type::U1, false, {v0, c1}, u32(Ir::IntCond::Eq));
+        const u32 bal_loc = ir.AddInst(b0, Ir::Op::Ballot, Ir::Type::B64, true, {cmp_loc});
+        ir.Value(bal_loc).var = kWave32Model.carry_var;
+        const u32 sel = ir.AddInst(b0, Ir::Op::LaneSelect, Ir::Type::B32, false, {bal_loc, c1, c0});
+        const u32 dup1 = ir.AddInst(b0, Ir::Op::IAdd, Ir::Type::B32, false, {sel, v0});
+        const u32 dup2 = ir.AddInst(b0, Ir::Op::IAdd, Ir::Type::B32, false, {v0, sel});
+        const u32 pair = ir.AddInst(b0, Ir::Op::Make64, Ir::Type::B64, false, {dup2, c0});
+        const u32 lo = ir.AddInst(b0, Ir::Op::Lo32, Ir::Type::B32, false, {pair});
+        (void)ir.AddInst(b0, Ir::Op::IMul, Ir::Type::B32, false, {dup1, c1});
+
+        Ir::Block& b2 = ir.blocks.back();
+        const u32 out_f = ir.AddInst(b2, Ir::Op::Bitcast, Ir::Type::F32, false, {lo});
+        Ir::MemInfo ex{};
+        ex.kind = Ir::MemKind::Export;
+        ex.space = Ir::MemSpace::Export;
+        ex.exp_target = 0;
+        ex.exp_en = 0x1u;
+        ex.words = 1u;
+        ex.data_words = 1u;
+        ex.data_arg = 0u;
+        const u32 ex_idx = u32(ir.mem.size());
+        ir.mem.push_back(ex);
+        ir.AddVoid(b2, Ir::Op::Export, {out_f}, ex_idx);
+
+        const Ir::UseIndex u_before = Ir::BuildUses(ir);
+        Expect(u_before.Count(bal_br) == 1u && u_before.UsesOf(bal_br)[0].kind == Ir::UseKind::Branch,
+               "BuildUses records UseKind::Branch for block.branch_cond");
+
+        Ir::OptimizeProgram(ir);
+        Ir::EliminateLocalBallots(ir);
+        Ir::OptimizeProgram(ir);
+
+        u32 live_ballots = 0u, live_iadds = 0u, live_make64 = 0u;
+        for (const Ir::Block& b : ir.blocks) {
+            for (const Ir::Inst& ins : b.insts) {
+                if (ins.op == Ir::Op::Ballot) ++live_ballots;
+                if (ins.op == Ir::Op::IAdd) ++live_iadds;
+                if (ins.op == Ir::Op::Make64) ++live_make64;
+            }
+        }
+        Expect(live_ballots == 1u, "Local Ballot eliminated alongside active VCC branch Ballot");
+        Expect(live_iadds == 1u, "Commutative IAdd CSE folds duplicate IAdd");
+        Expect(live_make64 == 0u, "Lo32(Make64(x, y)) -> x + DCE removes Make64");
+    }
+
+    // 2. BB_V2_CFG_STRUCT_OPT: 2-guard rotated loop header chain structures without state_machine_!
+    {
+        // PC 0 (header): if (c1) goto body(12) else guard1(4)
+        // PC 4 (guard1): if (c2) goto exit(16) else guard2(8)
+        // PC 8 (guard2): if (c3) goto exit(16) else body(12)
+        // PC 12 (body):  goto header(0)
+        // PC 16 (exit):  end
+        const std::vector<Cfg::FlowInst> flow{
+            MakeCondBranch(Cfg::BranchCond::CondNonZero, 12), // 0
+            MakeCondBranch(Cfg::BranchCond::CondNonZero, 16), // 4
+            MakeCondBranch(Cfg::BranchCond::CondNonZero, 16), // 8
+            MakeBranch(0),                                    // 12
+            MakeEnd(),                                        // 16
+        };
+        Cfg::Program cfg;
+        Expect(Cfg::Build(flow, cfg, nullptr), "Phase3 2-guard loop CFG");
+        Cfg::Dominators dom;
+        Expect(Cfg::ComputeDominators(cfg, dom, nullptr), "Phase3 2-guard loop Dom");
+        Cfg::LoopInfo loops;
+        Expect(Cfg::FindLoops(cfg, dom, loops, nullptr), "Phase3 2-guard loop Loops");
+        Cfg::Tree tree_opt, tree_old;
+        Expect(Cfg::Structure(cfg, dom, loops, tree_opt, nullptr), "Phase3 2-guard loop Structure opt");
+        Expect(!tree_opt.fallback, "BB_V2_CFG_STRUCT_OPT structures 2-guard rotated loop without fallback");
+        Cfg::Coverage cov;
+        std::string verr;
+        Expect(Cfg::VerifyTree(cfg, tree_opt, cov, &verr), "VerifyTree 2-guard loop: " + verr);
+        {
+            ScopedEnv rb{"BB_V2_CFG_STRUCT_OPT", "0"};
+            Expect(Cfg::Structure(cfg, dom, loops, tree_old, nullptr), "Phase3 2-guard loop Structure old");
+            Expect(tree_old.fallback, "BB_V2_CFG_STRUCT_OPT=0 falls back to state machine on 2-guard loop");
+        }
+    }
+
+    // 3. BB_V2_SMART_INTERP: mixed attribute 0 (force_hw_interp) + attribute 1 (manual MOV).
+    {
+        const std::vector<Cfg::FlowInst> flow{MakeNormal(0), MakeEnd()};
+        Cfg::Program cfg;
+        Expect(Cfg::Build(flow, cfg, nullptr), "Phase3 SmartInterp CFG");
+        Cfg::Dominators dom;
+        Expect(Cfg::ComputeDominators(cfg, dom, nullptr), "Phase3 SmartInterp Dom");
+        Cfg::LoopInfo loops;
+        Expect(Cfg::FindLoops(cfg, dom, loops, nullptr), "Phase3 SmartInterp Loops");
+        Cfg::Tree tree;
+        Expect(Cfg::Structure(cfg, dom, loops, tree, nullptr), "Phase3 SmartInterp Structure");
+
+        Ir::Program ir{&kWave32Model};
+        ir.block_of_cfg.assign(cfg.blocks.size(), 0);
+        Ir::Block blk;
+        blk.cfg_block = 0;
+        blk.order = 0;
+        const u32 bary_i = ir.AddInst(blk, Ir::Op::Const, Ir::Type::F32, false, {}, 0x3E800000u);
+        const u32 bary_j = ir.AddInst(blk, Ir::Op::Const, Ir::Type::F32, false, {}, 0x3E800000u);
+        const u32 zero = ir.AddInst(blk, Ir::Op::Const, Ir::Type::B32, false, {}, 0u);
+
+        Ir::MemInfo p1{};
+        p1.kind = Ir::MemKind::Interp;
+        p1.group = 0u;
+        p1.words = 1u;
+        p1.attr = 0u;
+        p1.chan = 0u;
+        p1.interp_mode = 0u;
+        const u32 p1_idx = u32(ir.mem.size());
+        ir.mem.push_back(p1);
+        const u32 r_p1 = ir.AddInst(blk, Ir::Op::Interp, Ir::Type::B32, false, {bary_i, zero}, p1_idx);
+
+        Ir::MemInfo p2 = p1;
+        p2.group = 1u;
+        p2.interp_mode = 1u;
+        const u32 p2_idx = u32(ir.mem.size());
+        ir.mem.push_back(p2);
+        const u32 r_p2 = ir.AddInst(blk, Ir::Op::Interp, Ir::Type::B32, false, {bary_j, r_p1}, p2_idx);
+
+        Ir::MemInfo mov{};
+        mov.kind = Ir::MemKind::Interp;
+        mov.group = 2u;
+        mov.words = 1u;
+        mov.attr = 1u;
+        mov.chan = 0u;
+        mov.interp_mode = 2u;
+        mov.interp_source = 2u;
+        const u32 mov_idx = u32(ir.mem.size());
+        ir.mem.push_back(mov);
+        const u32 r_mov = ir.AddInst(blk, Ir::Op::Interp, Ir::Type::B32, false, {}, mov_idx);
+
+        const u32 f0 = ir.AddInst(blk, Ir::Op::Bitcast, Ir::Type::F32, false, {r_p2});
+        const u32 f1 = ir.AddInst(blk, Ir::Op::Bitcast, Ir::Type::F32, false, {r_mov});
+        const u32 sum = ir.AddInst(blk, Ir::Op::FAdd, Ir::Type::F32, false, {f0, f1});
+        Ir::MemInfo ex{};
+        ex.kind = Ir::MemKind::Export;
+        ex.space = Ir::MemSpace::Export;
+        ex.group = 3u;
+        ex.exp_target = 0;
+        ex.exp_en = 0x1u;
+        ex.words = 1u;
+        ex.data_words = 1u;
+        ex.data_arg = 0u;
+        const u32 ex_idx = u32(ir.mem.size());
+        ir.mem.push_back(ex);
+        ir.AddVoid(blk, Ir::Op::Export, {sum}, ex_idx);
+        ir.blocks.push_back(std::move(blk));
+
+        Core::StageInterfaceDesc fstage{};
+        fstage.stage = Core::ShaderStage::Fragment;
+        fstage.subgroup_size = 64;
+        fstage.manual_interpolation = true;
+        fstage.barycentrics = Core::BarycentricExt::Khr;
+        Core::StageInputAttr a0{};
+        a0.location = 0u;
+        a0.interp_mode = Core::InterpMode::Smooth;
+        a0.force_hw_interp = true;
+        Core::StageInputAttr a1{};
+        a1.location = 1u;
+        a1.interp_mode = Core::InterpMode::Smooth;
+        a1.force_hw_interp = false;
+        fstage.inputs = {a0, a1};
+
+        Core::BackendOptions opts{};
+        opts.subgroup_size = 64;
+        const std::vector<u32> slots(4, Core::NoResourceSlot);
+
+        const auto smart = backend.Emit(ir, cfg, dom, tree, {}, slots, slots, fstage, opts);
+        Expect(smart.ok, "Phase3 smart hybrid interp emits: " + smart.reason);
+        ValidateSpirv(smart.binary, "Phase3_SmartInterp_Hybrid");
+        {
+            ScopedEnv rb{"BB_V2_SMART_INTERP", "0"};
+            const auto all_man = backend.Emit(ir, cfg, dom, tree, {}, slots, slots, fstage, opts);
+            Expect(all_man.ok, "Phase3 full manual interp emits");
+            ValidateSpirv(all_man.binary, "Phase3_SmartInterp_Rollback");
+            Expect(CountSpvOpcode(smart.binary, u32(spv::Op::OpFSub)) + 2u ==
+                       CountSpvOpcode(all_man.binary, u32(spv::Op::OpFSub)),
+                   "BB_V2_SMART_INTERP eliminates PerVertex FSub/FMA on force_hw_interp attr 0 while keeping PerVertexKHR on attr 1");
+        }
+    }
+}
 } // namespace
 
 int main() {
@@ -1981,6 +2201,7 @@ int main() {
     TestShaderCAbiTypesFlagsAndMinimalExample();
     TestPhase1SpirvQualityOptimizations();
     TestPhase2SpirvQualityOptimizations();
+    TestPhase3SpirvQualityOptimizations();
     if (failures != 0) {
         std::printf("shader-core-neutral-test: %d failure(s)\n", failures);
         return 1;
