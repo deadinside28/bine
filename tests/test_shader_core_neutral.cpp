@@ -1799,6 +1799,178 @@ void TestPhase1SpirvQualityOptimizations() {
         }
     }
 }
+
+void TestPhase2SpirvQualityOptimizations() {
+    Spirv::SpirvBackend backend;
+    const std::vector<Cfg::FlowInst> flow{MakeNormal(0), MakeEnd()};
+    Cfg::Program cfg;
+    Expect(Cfg::Build(flow, cfg, nullptr), "Phase2 CFG");
+    Cfg::Dominators dom;
+    Expect(Cfg::ComputeDominators(cfg, dom, nullptr), "Phase2 Dom");
+    Cfg::LoopInfo loops;
+    Expect(Cfg::FindLoops(cfg, dom, loops, nullptr), "Phase2 Loops");
+    Cfg::Tree tree;
+    Expect(Cfg::Structure(cfg, dom, loops, tree, nullptr), "Phase2 Structure");
+
+    // 1. BB_V2_MEM_LIVE_WIDE: BufferLoad x4 with only word 3 live -> 1 SSBO OpLoad instead of 4.
+    {
+        Ir::Program ir{&kWave32Model};
+        ir.block_of_cfg.assign(cfg.blocks.size(), 0);
+        Ir::Block blk;
+        blk.cfg_block = 0;
+        blk.order = 0;
+        blk.begin_pc = 0;
+        blk.end_pc = 8;
+        const u32 c0 = ir.AddInst(blk, Ir::Op::Const, Ir::Type::B32, true, {}, 0u, 0, 0);
+        for (u32 w = 0; w < 4; ++w) {
+            Ir::MemInfo ld{};
+            ld.kind = Ir::MemKind::BufferLoad;
+            ld.group = 0u;
+            ld.word = u8(w);
+            ld.words = 4u;
+            ld.size = 16u;
+            ld.flags = Ir::MemOffen;
+            ld.address_words = 1u;
+            ld.address_arg = 0u;
+            const u32 m_idx = u32(ir.mem.size());
+            ir.mem.push_back(ld);
+            const u32 r = ir.AddInst(blk, Ir::Op::BufferLoad, Ir::Type::B32, false, {c0}, m_idx);
+            if (w == 3u) {
+                const u32 f = ir.AddInst(blk, Ir::Op::Bitcast, Ir::Type::F32, false, {r});
+                Ir::MemInfo ex{};
+                ex.kind = Ir::MemKind::Export;
+                ex.space = Ir::MemSpace::Export;
+                ex.group = 1u;
+                ex.exp_target = 0;
+                ex.exp_en = 0x1u;
+                ex.words = 1u;
+                ex.data_words = 1u;
+                ex.data_arg = 0u;
+                const u32 ex_idx = u32(ir.mem.size());
+                ir.mem.push_back(ex);
+                ir.AddVoid(blk, Ir::Op::Export, {f}, ex_idx);
+            }
+        }
+        ir.blocks.push_back(std::move(blk));
+
+        Core::ResourceBindingDesc buf{};
+        buf.slot = 0u;
+        buf.kind = Core::ResourceKind::Buffer;
+        buf.usage_mask = Core::UsageLoad;
+        buf.binding = 0u;
+        const std::vector<Core::ResourceBindingDesc> res{buf};
+        const std::vector<u32> slots{0u, 0u, 0u, 0u, Core::NoResourceSlot};
+        const std::vector<u32> samplers(5, Core::NoResourceSlot);
+
+        Core::StageInterfaceDesc fstage{};
+        fstage.stage = Core::ShaderStage::Fragment;
+        fstage.subgroup_size = 64;
+        Core::BackendOptions opts{};
+        opts.subgroup_size = 64;
+        opts.buffer_offsets = false;
+
+        const auto live_res = backend.Emit(ir, cfg, dom, tree, res, slots, samplers, fstage, opts);
+        Expect(live_res.ok, "Phase2 live BufferLoad x4 emits: " + live_res.reason);
+        ValidateSpirv(live_res.binary, "Phase2_LiveBufferLoad");
+        {
+            ScopedEnv rb{"BB_V2_MEM_LIVE_WIDE", "0"};
+            const auto full_res = backend.Emit(ir, cfg, dom, tree, res, slots, samplers, fstage, opts);
+            Expect(full_res.ok, "Phase2 full BufferLoad x4 emits");
+            ValidateSpirv(full_res.binary, "Phase2_FullBufferLoad");
+            Expect(CountSpvOpcode(live_res.binary, 61u) + 3u <=
+                       CountSpvOpcode(full_res.binary, 61u),
+                   "BB_V2_MEM_LIVE_WIDE prunes 3 dead words from BufferLoad x4");
+        }
+    }
+
+    // 2. BB_V2_GATHER_OPT: dead texel pruning + single-mip native OpImageGather.
+    {
+        Ir::Program ir{&kWave32Model};
+        ir.block_of_cfg.assign(cfg.blocks.size(), 0);
+        Ir::Block blk;
+        blk.cfg_block = 0;
+        blk.order = 0;
+        blk.begin_pc = 0;
+        blk.end_pc = 8;
+        const u32 u_half = ir.AddInst(blk, Ir::Op::Const, Ir::Type::F32, false, {}, 0x3F000000u, 0, 0);
+        u32 g2 = Ir::NoValue;
+        for (u32 w = 0; w < 4; ++w) {
+            Ir::MemInfo gm{};
+            gm.kind = Ir::MemKind::ImageGather;
+            gm.space = Ir::MemSpace::Image;
+            gm.group = 0u;
+            gm.word = u8(w);
+            gm.words = 4u;
+            gm.dmask = 0x1u;
+            gm.image_mods = Ir::ImageModBit(Ir::ImageModLevel0);
+            gm.address_words = 2u;
+            gm.address_arg = 0u;
+            const u32 m_idx = u32(ir.mem.size());
+            ir.mem.push_back(gm);
+            const u32 r = ir.AddInst(blk, Ir::Op::ImageGather, Ir::Type::B32, false, {u_half, u_half}, m_idx);
+            if (w == 2u) {
+                g2 = r;
+            }
+        }
+        const u32 gf = ir.AddInst(blk, Ir::Op::Bitcast, Ir::Type::F32, false, {g2});
+        Ir::MemInfo ex{};
+        ex.kind = Ir::MemKind::Export;
+        ex.space = Ir::MemSpace::Export;
+        ex.group = 1u;
+        ex.exp_target = 0;
+        ex.exp_en = 0x1u;
+        ex.words = 1u;
+        ex.data_words = 1u;
+        ex.data_arg = 0u;
+        const u32 ex_idx = u32(ir.mem.size());
+        ir.mem.push_back(ex);
+        ir.AddVoid(blk, Ir::Op::Export, {gf}, ex_idx);
+        ir.blocks.push_back(std::move(blk));
+
+        Core::ResourceBindingDesc img{};
+        img.slot = 0u;
+        img.kind = Core::ResourceKind::Image;
+        img.dim = Core::ImageDim::Dim2D;
+        img.sample_class = Core::SampleClass::Float;
+        img.usage_mask = Core::UsageGather | Core::UsageGatherLevelZero;
+        img.binding = 0u;
+
+        Core::ResourceBindingDesc smp{};
+        smp.slot = 1u;
+        smp.kind = Core::ResourceKind::Sampler;
+        smp.usage_mask = Core::UsageGather | Core::UsageGatherLevelZero;
+        smp.binding = 1u;
+
+        std::vector<Core::ResourceBindingDesc> res{img, smp};
+        const std::vector<u32> slots{0u, 0u, 0u, 0u, Core::NoResourceSlot};
+        const std::vector<u32> samplers{1u, 1u, 1u, 1u, Core::NoResourceSlot};
+        Core::StageInterfaceDesc fstage{};
+        fstage.stage = Core::ShaderStage::Fragment;
+        fstage.subgroup_size = 64;
+        Core::BackendOptions opts{};
+        opts.subgroup_size = 64;
+
+        const auto pruned = backend.Emit(ir, cfg, dom, tree, res, slots, samplers, fstage, opts);
+        Expect(pruned.ok, "Phase2 pruned gather_lz emits: " + pruned.reason);
+        ValidateSpirv(pruned.binary, "Phase2_GatherLz_Pruned");
+        Expect(CountSpvOpcode(pruned.binary, 88u) == 1u,
+               "BB_V2_GATHER_OPT emits 1 sample when 1 of 4 gather_lz texels is live");
+        {
+            ScopedEnv rb{"BB_V2_GATHER_OPT", "0"};
+            const auto unpruned = backend.Emit(ir, cfg, dom, tree, res, slots, samplers, fstage, opts);
+            Expect(unpruned.ok && CountSpvOpcode(unpruned.binary, 88u) == 4u,
+                   "BB_V2_GATHER_OPT=0 emits all 4 samples");
+        }
+
+        res[0].opaque_frontend_key = 1ull;
+        const auto native_g = backend.Emit(ir, cfg, dom, tree, res, slots, samplers, fstage, opts);
+        Expect(native_g.ok, "Phase2 single-mip native gather emits: " + native_g.reason);
+        ValidateSpirv(native_g.binary, "Phase2_GatherLz_SingleMip");
+        Expect(CountSpvOpcode(native_g.binary, 96u) == 1u &&
+                   CountSpvOpcode(native_g.binary, 88u) == 0u,
+               "Single-mip gather_lz lowers to 1 native OpImageGather");
+    }
+}
 } // namespace
 
 int main() {
@@ -1808,6 +1980,7 @@ int main() {
     TestSyntheticNonGcnFrontendWithCompileAbi();
     TestShaderCAbiTypesFlagsAndMinimalExample();
     TestPhase1SpirvQualityOptimizations();
+    TestPhase2SpirvQualityOptimizations();
     if (failures != 0) {
         std::printf("shader-core-neutral-test: %d failure(s)\n", failures);
         return 1;

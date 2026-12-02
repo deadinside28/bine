@@ -11,6 +11,9 @@
 namespace GcnV2::Spirv {
 
 Sirit::Id Builder::CurrentLabel() const {
+    if (current_block_ == Ir::NoBlock) {
+        return entry_label_;
+    }
     if (current_block_ < block_exit_labels_.size() && block_exit_labels_[current_block_].value != 0) {
         return block_exit_labels_[current_block_];
     }

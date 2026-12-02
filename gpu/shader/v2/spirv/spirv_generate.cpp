@@ -761,6 +761,38 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
                               Basic::U64, Basic::I64, Basic::F16, Basic::F32, Basic::F64}) {
         Undef(T(basic));
     }
+    uses_ = Ir::BuildUses(program_);
+    has_observable_outputs_ = stage_interface_.motion_vectors || options_.injection != nullptr;
+    if (!has_observable_outputs_) {
+        for (const Ir::Block& blk : program_.blocks) {
+            for (const Ir::Inst& ins : blk.insts) {
+                switch (ins.op) {
+                case Ir::Op::Export:
+                case Ir::Op::BufferStore:
+                case Ir::Op::BufferAtomic:
+                case Ir::Op::ImageStore:
+                case Ir::Op::ImageAtomic:
+                case Ir::Op::SharedStore:
+                case Ir::Op::SharedAtomic:
+                case Ir::Op::DataAppend:
+                case Ir::Op::DataConsume:
+                case Ir::Op::EmitVertex:
+                case Ir::Op::EndPrimitive:
+                case Ir::Op::Demote:
+                    has_observable_outputs_ = true;
+                    break;
+                default:
+                    break;
+                }
+                if (has_observable_outputs_) {
+                    break;
+                }
+            }
+            if (has_observable_outputs_) {
+                break;
+            }
+        }
+    }
     AnalyzeWaveSync();
     if (!CollectControl(tree_.root)) {
         if (error != nullptr) {
