@@ -161,6 +161,31 @@ bool ConstantBits(const Ir::Program& program, u32 value, u32& bits, u32 depth = 
 } // namespace
 
 
+u32 Builder::MemLiveMask(u32 mem_index, bool for_gather) {
+    if (!for_gather && V2EnvOff("BB_V2_MEM_LIVE_WIDE")) {
+        return ~0u;
+    }
+    const std::vector<u32> res = MemResults(mem_index);
+    u32 mask = 0u;
+    for (u32 w = 0; w < res.size() && w < 32u; ++w) {
+        const u32 vid = res[w];
+        if (vid == Ir::NoValue || vid >= program_.values.size()) {
+            continue;
+        }
+        const auto& vinfo = program_.Value(vid);
+        const bool implicit_ctrl = program_.reg_model != nullptr && vinfo.var != Ir::NoVar &&
+                                   program_.reg_model->IsControlVar(u16(vinfo.var));
+        const bool spilled = state_machine_ && vid < sm_spill_.size() && sm_spill_[vid] != 0;
+        if (uses_.HasUses(vid) || implicit_ctrl || spilled) {
+            mask |= (1u << w);
+        }
+    }
+    if (mask == 0u && !has_observable_outputs_) {
+        return ~0u;
+    }
+    return mask;
+}
+
 std::vector<u32> Builder::MemResults(u32 mem_index) {
     const u32 group =
         mem_index < program_.mem.size() ? program_.mem[mem_index].group : mem_index;
@@ -310,7 +335,15 @@ Sirit::Id Builder::EmitTableGuardedLoadU32(const TableBufferInfo& desc, Sirit::I
 }
 
 bool Builder::EmitTableMultiLoad(u32 slot, Sirit::Id byte_address, u32 words,
-                                 std::span<const u32> results) {
+                                 std::span<const u32> results, u32 live_mask) {
+    if (live_mask == 0u) {
+        for (u32 i = 0; i < words; ++i) {
+            if (i < results.size() && results[i] != Ir::NoValue) {
+                SetValue(results[i], ConstU32(0u), T(Basic::U32));
+            }
+        }
+        return true;
+    }
     const TableBufferInfo desc = TableBufferDesc(slot);
     const Sirit::Id u32_type = T(Basic::U32);
     if (!desc.valid) {
@@ -377,6 +410,10 @@ bool Builder::EmitTableMultiLoad(u32 slot, Sirit::Id byte_address, u32 words,
     }
     std::vector<Sirit::Id> slow_vals(words);
     for (u32 w = 0; w < words; ++w) {
+        if (w < 32u && (live_mask & (1u << w)) == 0u) {
+            slow_vals[w] = ConstU32(0u);
+            continue;
+        }
         const Sirit::Id off_w = w == 0 ? off : AddU32(off, ConstU32(w * 4u));
         slow_vals[w] = EmitTableGuardedLoadU32(desc, off_w, 4u, 4u);
     }
@@ -390,6 +427,10 @@ bool Builder::EmitTableMultiLoad(u32 slot, Sirit::Id byte_address, u32 words,
     }
     for (u32 w = 0; w < words; ++w) {
         if (w < results.size() && results[w] != Ir::NoValue) {
+            if (w < 32u && (live_mask & (1u << w)) == 0u) {
+                SetValue(results[w], ConstU32(0u), u32_type);
+                continue;
+            }
             const Sirit::Id val = NoteType(
                 module_.OpPhi(u32_type, fast_vals[w], fast_bb, slow_vals[w], slow_end),
                 u32_type);
@@ -724,9 +765,18 @@ bool Builder::EmitScalarLoad(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         address = AddU32(address, offset);
     }
     const std::vector<u32> results = MemResults(inst.imm);
+    const u32 live_mask = MemLiveMask(inst.imm);
+    if (live_mask == 0u) {
+        for (u32 word = 0; word < mem.words; ++word) {
+            if (word < results.size() && results[word] != Ir::NoValue) {
+                SetValue(results[word], ConstU32(0u), T(Basic::U32));
+            }
+        }
+        return true;
+    }
     if (!V2EnvOff("BB_V2_TABLE_OPT") && mem.words >= 2) {
         if (const u32 slot = MemSlot(inst); UsesTableBuffer(slot)) {
-            return EmitTableMultiLoad(slot, address, mem.words, results);
+            return EmitTableMultiLoad(slot, address, mem.words, results, live_mask);
         }
     }
     if (AccessWordsEnabled() && mem.words >= 2) {
@@ -734,6 +784,12 @@ bool Builder::EmitScalarLoad(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         if (PlainWordBuffer(inst, mem, buffer)) {
             const Sirit::Id base = WordIndex(address);
             for (u32 word = 0; word < mem.words; ++word) {
+                if (word < 32u && (live_mask & (1u << word)) == 0u) {
+                    if (word < results.size() && results[word] != Ir::NoValue) {
+                        SetValue(results[word], ConstU32(0u), T(Basic::U32));
+                    }
+                    continue;
+                }
                 const Sirit::Id value = LoadWordAt(buffer, AddU32(base, ConstU32(word)));
                 if (word < results.size() && results[word] != Ir::NoValue) {
                     SetValue(results[word], value, T(Basic::U32));
@@ -743,9 +799,13 @@ bool Builder::EmitScalarLoad(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         }
     }
     for (u32 word = 0; word < mem.words; ++word) {
-        const Sirit::Id offset = word == 0 ? address : module_.OpIAdd(
-                                                         T(Basic::U32), address,
-                                                         ConstU32(word * 4));
+        if (word < 32u && (live_mask & (1u << word)) == 0u) {
+            if (word < results.size() && results[word] != Ir::NoValue) {
+                SetValue(results[word], ConstU32(0u), T(Basic::U32));
+            }
+            continue;
+        }
+        const Sirit::Id offset = word == 0 ? address : AddU32(address, ConstU32(word * 4));
         const Sirit::Id value = LoadWord(inst, mem, offset);
         if (value.value == 0) {
             return Fail("dynamic_resource", "scalar load without a buffer");
@@ -768,8 +828,17 @@ bool Builder::EmitBufferLoad(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     if ((mem.flags & (Ir::MemTyped | Ir::MemFormatted)) != 0) {
         return Fail("buffer_form", "formatted buffer requires platform emitter");
     }
-    const Sirit::Id address = BufferAddress(inst, mem);
     const std::vector<u32> results = MemResults(inst.imm);
+    const u32 live_mask = MemLiveMask(inst.imm);
+    if (live_mask == 0u) {
+        for (u32 word = 0; word < mem.words; ++word) {
+            if (word < results.size() && results[word] != Ir::NoValue) {
+                SetValue(results[word], ConstU32(0u), T(Basic::U32));
+            }
+        }
+        return true;
+    }
+    const Sirit::Id address = BufferAddress(inst, mem);
     if (mem.size == 1 || mem.size == 2) {
         const u32 bits = u32(mem.size) * 8;
         Sirit::Id value{};
@@ -805,7 +874,7 @@ bool Builder::EmitBufferLoad(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     }
     if (!V2EnvOff("BB_V2_TABLE_OPT") && mem.words >= 2) {
         if (const u32 slot = MemSlot(inst); UsesTableBuffer(slot)) {
-            return EmitTableMultiLoad(slot, address, mem.words, results);
+            return EmitTableMultiLoad(slot, address, mem.words, results, live_mask);
         }
     }
     if (AccessWordsEnabled() && mem.words >= 2) {
@@ -813,6 +882,12 @@ bool Builder::EmitBufferLoad(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         if (PlainWordBuffer(inst, mem, buffer)) {
             const Sirit::Id base = WordIndex(address);
             for (u32 word = 0; word < mem.words; ++word) {
+                if (word < 32u && (live_mask & (1u << word)) == 0u) {
+                    if (word < results.size() && results[word] != Ir::NoValue) {
+                        SetValue(results[word], ConstU32(0u), T(Basic::U32));
+                    }
+                    continue;
+                }
                 const Sirit::Id value = LoadWordAt(buffer, AddU32(base, ConstU32(word)));
                 if (word < results.size() && results[word] != Ir::NoValue) {
                     SetValue(results[word], value, T(Basic::U32));
@@ -822,6 +897,12 @@ bool Builder::EmitBufferLoad(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         }
     }
     for (u32 word = 0; word < mem.words; ++word) {
+        if (word < 32u && (live_mask & (1u << word)) == 0u) {
+            if (word < results.size() && results[word] != Ir::NoValue) {
+                SetValue(results[word], ConstU32(0u), T(Basic::U32));
+            }
+            continue;
+        }
         const Sirit::Id offset = word == 0 ? address : AddU32(address, ConstU32(word * 4));
         const Sirit::Id value = LoadWord(inst, mem, offset);
         if (word < results.size() && results[word] != Ir::NoValue) {
@@ -1322,12 +1403,27 @@ bool Builder::EmitImageGather(const Ir::Inst& inst, const Ir::MemInfo& mem, cons
     const bool level0 = (ctx.mods & Ir::ImageModBit(Ir::ImageModLevel0)) != 0;
     const u32 compare_index = (has_offset ? 1u : 0u) + (has_bias ? 1u : 0u);
     const u32 channel = std::countr_zero(u32(mem.dmask));
-    if (level0) {
-        if ((mem.image_mods & (Ir::ImageModBit(Ir::ImageModLodBias) |
-                               Ir::ImageModBit(Ir::ImageModDerivative) |
-                               Ir::ImageModBit(Ir::ImageModLod))) != 0) {
-            return Fail("image_modifier", "gather LZ with an LOD operand");
+    if (level0 && (mem.image_mods & (Ir::ImageModBit(Ir::ImageModLodBias) |
+                                     Ir::ImageModBit(Ir::ImageModDerivative) |
+                                     Ir::ImageModBit(Ir::ImageModLod))) != 0) {
+        return Fail("image_modifier", "gather LZ with an LOD operand");
+    }
+    const bool gather_opt = !V2EnvOff("BB_V2_GATHER_OPT");
+    const u32 gather_live = gather_opt ? (MemLiveMask(inst.imm, true) & 0xFu) : 0xFu;
+    if (gather_opt && gather_live == 0u) {
+        const std::vector<u32> dead_res = MemResults(inst.imm);
+        for (u32 r : dead_res) {
+            if (r != Ir::NoValue) {
+                SetValue(r, ConstU32(0u), T(Basic::U32));
+            }
         }
+        return true;
+    }
+    const bool single_mip_native = gather_opt && stage_ == Core::ShaderStage::Fragment &&
+                                   (mem.flags & Ir::MemUnrm) == 0 &&
+                                   ctx.resource != nullptr && !ctx.resource->cube_coords &&
+                                   (ctx.resource->opaque_frontend_key & 1ull) != 0ull;
+    if (level0 && !single_mip_native) {
         module_.AddCapability(spv::Capability::ImageQuery);
         const bool layered =
             ctx.arrayed || (ctx.resource != nullptr && ctx.resource->cube_coords);
@@ -1366,6 +1462,12 @@ bool Builder::EmitImageGather(const Ir::Inst& inst, const Ir::MemInfo& mem, cons
         };
         const std::vector<u32> results = MemResults(inst.imm);
         for (u32 texel = 0; texel < 4; ++texel) {
+            if (gather_opt && (gather_live & (1u << texel)) == 0u) {
+                if (texel < results.size() && results[texel] != Ir::NoValue) {
+                    SetValue(results[texel], ConstU32(0u), T(Basic::U32));
+                }
+                continue;
+            }
             const u32 dx = texel & 1u;
             const u32 dy = texel >> 1;
             std::vector<Sirit::Id> components{centre(base_x, width, dx),

@@ -20,6 +20,7 @@
 #include "shader/v2/cfg/dominators.h"
 #include "shader/v2/cfg/structure.h"
 #include "shader/v2/ir/program.h"
+#include "shader/v2/ir/uses.h"
 #include "shader/v2/spirv/spirv_backend.h"
 
 namespace GcnV2::Inject {
@@ -474,8 +475,9 @@ private:
                                  u32 align);
     Sirit::Id EmitTableGuardedLoadU32(const TableBufferInfo& desc, Sirit::Id byte_offset,
                                       u32 bytes, u32 align);
+    [[nodiscard]] u32 MemLiveMask(u32 mem_index, bool for_gather = false);
     [[nodiscard]] bool EmitTableMultiLoad(u32 slot, Sirit::Id byte_address, u32 words,
-                                          std::span<const u32> results);
+                                          std::span<const u32> results, u32 live_mask = ~0u);
     [[nodiscard]] bool EmitTableMultiStore(const Ir::Inst& inst, const Ir::MemInfo& mem,
                                            u32 slot, Sirit::Id byte_address,
                                            std::span<const Sirit::Id> values);
@@ -660,6 +662,8 @@ private:
     std::vector<u8> image_storage_;
     Sirit::Id lds_var_ = {};
     std::unordered_map<u32, std::vector<u32>> mem_results_;
+    Ir::UseIndex uses_;
+    bool has_observable_outputs_ = false;
 
     std::unordered_map<u32, Sirit::Id> vertex_inputs_;
     std::unordered_map<u32, Sirit::Id> vertex_attribute_vars_;
