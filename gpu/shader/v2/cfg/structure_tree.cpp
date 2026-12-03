@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // bbport translator v2: recursive structuring by immediate post-dominators and natural loops.
 #include "shader/v2/cfg/structure_internal.h"
+#include "shader/v2/host.h"
 
 #include <utility>
 
@@ -15,9 +16,10 @@ public:
     /// (LoopMerge). Only a retry after the plain structuring failed uses it, so a program that
     /// structured before keeps exactly its old tree (inFAMOUS 204f45fe changed shape otherwise).
     Builder(const Program& program_, const Dominators& dominators_, const LoopInfo& loops_,
-            bool rotated_headers_ = false)
+            bool rotated_headers_ = false, bool general_loop_guards_ = false)
         : program{program_}, dominators{dominators_}, loops{loops_},
-          visited(program_.blocks.size(), 0), rotated_headers{rotated_headers_} {}
+          visited(program_.blocks.size(), 0), rotated_headers{rotated_headers_},
+          general_loop_guards{general_loop_guards_} {}
 
     [[nodiscard]] bool Build(Node& root) {
         return BuildRegion(program.entry, program.exit, NoBlock, root);
@@ -74,6 +76,23 @@ private:
         }
         continuation = inside;
         return leaves && inside != NoBlock;
+    }
+
+    /// Follows a chain of 1..N loop-exit/continue guard blocks to the first non-guard body block.
+    [[nodiscard]] bool GuardChainContinuation(u32 loop, u32 block, u32& continuation) const {
+        u32 cur = block;
+        for (u32 depth = 0; depth < 16u; ++depth) {
+            u32 next = NoBlock;
+            if (!GuardContinuation(loop, cur, next)) {
+                if (depth == 0u) {
+                    return false;
+                }
+                continuation = cur;
+                return true;
+            }
+            cur = next;
+        }
+        return false;
     }
 
     /// A guard the loop header enters directly: the header branches to it, and one of its
@@ -150,11 +169,15 @@ private:
         // continuation. It does not apply when the other arm itself reaches the guard (a
         // plain if/else that joins at its fallthrough block).
         if (block == info.header) {
-            if (GuardContinuation(loop, a, continuation) && continuation == b &&
+            const auto header_guard_cont = [&](u32 arm, u32& out_cont) {
+                return general_loop_guards ? GuardChainContinuation(loop, arm, out_cont)
+                                           : GuardContinuation(loop, arm, out_cont);
+            };
+            if (header_guard_cont(a, continuation) && continuation == b &&
                 !ReachesWithoutLeaving(loop, b, a)) {
                 return b;
             }
-            if (GuardContinuation(loop, b, continuation) && continuation == a &&
+            if (header_guard_cont(b, continuation) && continuation == a &&
                 !ReachesWithoutLeaving(loop, a, b)) {
                 return a;
             }
@@ -163,6 +186,10 @@ private:
         // The header's guard is emitted from the header's first arm; its own pd is the loop
         // merge, but that arm breaks and never reaches it.
         if (!merge_inside && HeaderGuard(loop, block, continuation)) {
+            return continuation;
+        }
+        if (general_loop_guards && !merge_inside && GuardContinuation(loop, block, continuation) &&
+            continuation != block && continuation < visited.size() && visited[continuation] == 0) {
             return continuation;
         }
         return merge;
@@ -332,6 +359,7 @@ private:
     const LoopInfo& loops;
     std::vector<u8> visited;
     bool rotated_headers = false;
+    bool general_loop_guards = false;
     StructureStats stats;
     std::string reason;
 };
@@ -353,6 +381,14 @@ bool BuildStructured(const Program& program, const Dominators& dominators, const
     if (rotated.Build(root)) {
         stats = rotated.Stats();
         return true;
+    }
+    if (!V2EnvOff("BB_V2_CFG_STRUCT_OPT")) {
+        root = Node{NodeKind::Sequence};
+        Builder guarded{program, dominators, loops, true, true};
+        if (guarded.Build(root)) {
+            stats = guarded.Stats();
+            return true;
+        }
     }
     reason = builder.Reason();
     return false;

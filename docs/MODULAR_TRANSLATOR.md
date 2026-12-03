@@ -57,7 +57,7 @@ flowchart LR
 At the current stage of the 3-repository split:
 - **Already isolated:** `decode/` (GCN ISA table-driven decoder) and `gpu/gcn/` are structurally separate, and `cfg/` (except `exec.*`), SSA `ir/` (except `var.cpp`), `spirv/` ALU/control/interface/inject/motion are already ~35% platform-neutral (~21,895 lines in `gpu/shader/`).
 - **Remaining work for a full physical cut:**
-  1. **Decouple `ir/` and `cfg/` from GCN register names (`VarKind`):** `gpu/shader/v2/ir/program.h` currently hardcodes `VarKind::{Sgpr, Vgpr, Vcc, Exec, Scc, M0}`, `SgprCount = 104`, `VgprCount = 256`, and 64-bit `Exec`. Replacing these with a platform-supplied `RegisterModel` (register classes, bit widths, wave size) removes GCN assumptions from the core.
+  1. **Decouple `ir/` and `cfg/` from GCN register names (`RegisterModel` — implemented in `ir/register_model.h`):** `gpu/shader/v2/ir/register_model.h` (`BineShaderRegisterModel` / `RegisterModel`) replaces legacy hardcoded `VarKind::{Sgpr, Vgpr, Vcc, Exec, Scc, M0}` assumptions with platform-supplied register bank descriptors, bit widths, and wave size.
   2. **Abstract descriptor & flat-buffer inputs to `spirv/`:** `plan/plan.h` and `spirv_ready*.cpp` currently reference `Gcn::Buffer`, `Gcn::Sampler`, `Gcn::DataFormat`, and 4/8-dword SRTs. Introducing `ResourceBindingDesc` (`VkFormat`, `VkComponentMapping`, usage flags) and `IPlatformResourceModel` isolates `spirv_ready*.cpp` (4,735 lines), `plan/`, and `srt_walker.*` inside `bine-ps4`.
 
 ---

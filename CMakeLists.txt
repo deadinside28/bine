@@ -110,6 +110,7 @@ set(SHADER_CORE_SOURCES
     gpu/shader/v2/ir/integer_interpolation.cpp
     gpu/shader/v2/ir/integer_interpolation.h
     gpu/shader/v2/ir/local_predicate.cpp
+    gpu/shader/v2/ir/opt.cpp
     gpu/shader/v2/ir/local_predicate.h
     gpu/shader/v2/ir/mem.h
     gpu/shader/v2/ir/op.cpp

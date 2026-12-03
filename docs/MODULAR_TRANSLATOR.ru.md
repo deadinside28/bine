@@ -57,7 +57,7 @@ flowchart LR
 На текущем этапе разделения на 3 репозитория:
 - **Уже отделено:** декодер GCN ISA (`decode/`) и таблицы/регистры (`gpu/gcn/`) структурно обособлены, а `cfg/` (кроме `exec.*`), SSA `ir/` (кроме `var.cpp`) и `spirv/` (ALU, управление, интерфейс, `inject`, `motion`) уже примерно на 35 % платформенно-нейтральны (~21 895 строк в `gpu/shader/`).
 - **Что нужно доделать для полного физического разреза:**
-  1. **Отвязать `ir/` и `cfg/` от GCN-имён регистров (`VarKind`):** в `gpu/shader/v2/ir/program.h` сейчас зашиты `VarKind::{Sgpr, Vgpr, Vcc, Exec, Scc, M0}`, `SgprCount = 104`, `VgprCount = 256` и 64-битный `Exec`. Замена на платформенную модель `RegisterModel` (классы регистров, разрядность, размер волны) уберёт GCN-специфику из ядра.
+  1. **Отвязать `ir/` и `cfg/` от GCN-имён регистров (`RegisterModel` — реализовано в `ir/register_model.h`):** `gpu/shader/v2/ir/register_model.h` (`BineShaderRegisterModel` / `RegisterModel`) заменяет прежние жёстко зашитые `VarKind::{Sgpr, Vgpr, Vcc, Exec, Scc, M0}` на платформенно-задаваемые дескрипторы регистровых банков, разрядность и размер волны.
   2. **Обобщить интерфейс дескрипторов и плоских буферов на входе `spirv/`:** `plan/plan.h` и `spirv_ready*.cpp` сейчас ссылаются на `Gcn::Buffer`, `Gcn::Sampler`, `Gcn::DataFormat` и 4/8-dword SRT. Введение `ResourceBindingDesc` (`VkFormat`, `VkComponentMapping`, флаги использования) и `IPlatformResourceModel` изолирует `spirv_ready*.cpp` (4 735 строк), `plan/` и `srt_walker.*` внутри `bine-ps4`.
 
 ---
