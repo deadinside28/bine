@@ -47,7 +47,7 @@ bool Builder::BeginStoreGuard(const Ir::Inst& inst, const Ir::MemInfo& mem, Siri
         return Fail("exec_mask", "divergent store outside a block");
     }
     const Ir::Block& block = program_.blocks[current_block_];
-    if (IsLoopHeader(block.cfg_block) &&
+    if (!state_machine_ && IsLoopHeader(block.cfg_block) &&
         controls_[block.cfg_block].loop_body_label.value == 0) {
         if (has_exec) {
             return Fail("exec_mask", "divergent store in a loop header");
@@ -56,12 +56,7 @@ bool Builder::BeginStoreGuard(const Ir::Inst& inst, const Ir::MemInfo& mem, Siri
     }
     Sirit::Id cond = extra_cond;
     if (has_exec) {
-        const Sirit::Id exec = AsU64(Value(args[mem.exec_arg]));
-        const Sirit::Id lane = module_.OpUConvert(T(Basic::U64), SubgroupLane());
-        const Sirit::Id bit = module_.OpBitwiseAnd(
-            T(Basic::U64),
-            module_.OpShiftRightLogical(T(Basic::U64), exec, lane), ConstU64(1));
-        const Sirit::Id active = module_.OpINotEqual(T(Basic::Bool), bit, ConstU64(0));
+        const Sirit::Id active = LaneBit(args[mem.exec_arg]);
         cond = has_extra ? module_.OpLogicalAnd(T(Basic::Bool), active, extra_cond) : active;
     }
     if (from_out != nullptr) {
@@ -77,7 +72,7 @@ bool Builder::BeginStoreGuard(const Ir::Inst& inst, const Ir::MemInfo& mem, Siri
     module_.OpSelectionMerge(merge, spv::SelectionControlMask::MaskNone);
     module_.OpBranchConditional(cond, body, merge);
     AddLabel(body);
-    block_exit_labels_[current_block_] = merge;
+    block_exit_labels_[current_block_] = body;
     return true;
 }
 
@@ -85,6 +80,9 @@ void Builder::EndExecGuard(Sirit::Id merge) {
     if (merge.value != 0) {
         module_.OpBranch(merge);
         AddLabel(merge);
+        if (current_block_ != Ir::NoBlock) {
+            block_exit_labels_[current_block_] = merge;
+        }
     }
 }
 
@@ -95,6 +93,9 @@ Sirit::Id Builder::EndExecGuardValue(Sirit::Id merge, Sirit::Id body, Sirit::Id 
     }
     module_.OpBranch(merge);
     AddLabel(merge);
+    if (current_block_ != Ir::NoBlock) {
+        block_exit_labels_[current_block_] = merge;
+    }
     return module_.OpPhi(T(Basic::U32), value, body, ConstU32(0), from);
 }
 

@@ -3,6 +3,8 @@
 // bbport translator v2, step 3: SSA renaming for neutral IR programs.
 #include "shader/v2/ir/rename.h"
 
+#include "shader/v2/host.h"
+
 #include <utility>
 #include <vector>
 
@@ -51,6 +53,29 @@ void RenameContext::DefineVar(u32 var, u32 value) {
     auto& stack = stacks[var];
     changes.emplace_back(var, u32(stack.size()));
     stack.push_back(value);
+}
+
+void RenameContext::RecordTerminatorCond(Block& ir_block) {
+    if (ir_block.branch_cond != NoValue || program.reg_model == nullptr ||
+        V2EnvOff("BB_V2_SSA_OPT")) {
+        return;
+    }
+    switch (ir_block.cond) {
+    case Cfg::BranchCond::Scc0:
+    case Cfg::BranchCond::Scc1:
+        ir_block.branch_cond = ValueOfVar(program.reg_model->cond_var);
+        break;
+    case Cfg::BranchCond::Vccz:
+    case Cfg::BranchCond::Vccnz:
+        ir_block.branch_cond = ValueOfVar(program.reg_model->carry_var);
+        break;
+    case Cfg::BranchCond::Execz:
+    case Cfg::BranchCond::Execnz:
+        ir_block.branch_cond = ValueOfVar(program.reg_model->exec_var);
+        break;
+    default:
+        break;
+    }
 }
 
 void RenameContext::FinishPhis() {

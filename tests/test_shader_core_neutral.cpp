@@ -6,8 +6,11 @@
 #include <bit>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "bine/shader_frontend_abi.h"
@@ -34,6 +37,7 @@ using std::memset;
 #include "shader/v2/ir/dump.h"
 #include "shader/v2/ir/interp.h"
 #include "shader/v2/ir/local_predicate.h"
+#include "shader/v2/ir/opt.h"
 #include "shader/v2/ir/phi.h"
 #include "shader/v2/ir/program.h"
 #include "shader/v2/ir/register_model.h"
@@ -447,9 +451,240 @@ void TestNeutralCfgAndSsaPipeline() {
            "Interpreter evaluates converted Select to true branch value");
 }
 
+void ValidateSpirvStructure(std::span<const u32> words, std::string_view label) {
+    const std::string prefix = std::string(label) + ": ";
+    if (words.size() < 5u || words[0] != 0x07230203u) {
+        Expect(false, prefix + "invalid SPIR-V header");
+        return;
+    }
+    const u32 bound = words[3];
+    Expect(bound > 0u && words[4] == 0u, prefix + "header bound/schema");
+
+    std::unordered_set<u32> defined_ids;
+    std::unordered_set<u32> psb_ptr_types;
+    std::unordered_map<u32, u32> result_types;
+
+    struct SpvBlock {
+        u32 label = 0;
+        std::vector<u32> succs;
+        std::vector<std::pair<u32, std::vector<std::pair<u32, u32>>>> phis;
+        std::vector<u32> defs;
+        bool has_merge = false;
+        bool merge_just_before_term = true;
+        bool terminated = false;
+    };
+
+    bool in_function = false;
+    bool in_block = false;
+    bool seen_non_phi = false;
+    bool pending_merge = false;
+    u32 block_count_in_fn = 0;
+    std::vector<SpvBlock> fn_blocks;
+    std::unordered_map<u32, size_t> block_index_of;
+
+    auto finish_function = [&]() {
+        if (fn_blocks.empty()) {
+            return;
+        }
+        // Compute reachability from entry block 0.
+        std::vector<u8> reachable(fn_blocks.size(), 0);
+        std::vector<size_t> stack{0};
+        reachable[0] = 1;
+        while (!stack.empty()) {
+            const size_t cur = stack.back();
+            stack.pop_back();
+            for (const u32 s_lbl : fn_blocks[cur].succs) {
+                auto it = block_index_of.find(s_lbl);
+                Expect(it != block_index_of.end(), prefix + "branch target is a declared OpLabel");
+                if (it != block_index_of.end() && !reachable[it->second]) {
+                    reachable[it->second] = 1;
+                    stack.push_back(it->second);
+                }
+            }
+        }
+        // Build reachable predecessor sets per block and verify OpPhi predecessor lists.
+        for (size_t bi = 0; bi < fn_blocks.size(); ++bi) {
+            Expect(fn_blocks[bi].terminated, prefix + "every block ends with a terminator");
+            Expect(fn_blocks[bi].merge_just_before_term,
+                   prefix + "OpSelectionMerge/OpLoopMerge immediately precedes terminator");
+            if (!reachable[bi] || fn_blocks[bi].phis.empty()) {
+                continue;
+            }
+            std::unordered_set<u32> preds;
+            for (size_t pi = 0; pi < fn_blocks.size(); ++pi) {
+                if (!reachable[pi]) {
+                    continue;
+                }
+                for (const u32 s_lbl : fn_blocks[pi].succs) {
+                    if (s_lbl == fn_blocks[bi].label) {
+                        preds.insert(fn_blocks[pi].label);
+                    }
+                }
+            }
+            for (const auto& [phi_id, inc] : fn_blocks[bi].phis) {
+                (void)phi_id;
+                Expect(inc.size() == preds.size(),
+                       prefix + "OpPhi incoming count matches reachable predecessors");
+                std::unordered_set<u32> seen_parents;
+                for (const auto& [val_id, parent_lbl] : inc) {
+                    Expect(preds.contains(parent_lbl),
+                           prefix + "OpPhi parent is a reachable predecessor");
+                    Expect(seen_parents.insert(parent_lbl).second,
+                           prefix + "OpPhi has no duplicate predecessor labels");
+                    Expect(val_id > 0u && val_id < bound && defined_ids.contains(val_id),
+                           prefix + "OpPhi incoming value is defined");
+                }
+            }
+        }
+    };
+
+    size_t idx = 5u;
+    while (idx < words.size()) {
+        const u32 wc = words[idx] >> 16u;
+        const u32 op = words[idx] & 0xFFFFu;
+        if (wc == 0u || idx + wc > words.size()) {
+            Expect(false, prefix + "malformed SPIR-V instruction framing");
+            return;
+        }
+        // Track PhysicalStorageBuffer pointer types (OpTypePointer = 32, PSB = 5349).
+        if (op == 32u && wc >= 4u) {
+            const u32 res_id = words[idx + 1u];
+            const u32 sc = words[idx + 2u];
+            if (sc == 5349u) {
+                psb_ptr_types.insert(res_id);
+            }
+            defined_ids.insert(res_id);
+        } else if (op == 54u) { // OpFunction
+            in_function = true;
+            in_block = false;
+            block_count_in_fn = 0;
+            fn_blocks.clear();
+            block_index_of.clear();
+            if (wc >= 3u) {
+                defined_ids.insert(words[idx + 2u]);
+            }
+        } else if (op == 56u) { // OpFunctionEnd
+            Expect(!in_block, prefix + "OpFunctionEnd after terminator");
+            finish_function();
+            in_function = false;
+        } else if (op == 248u) { // OpLabel
+            Expect(in_function && !in_block && wc == 2u, prefix + "valid OpLabel placement");
+            const u32 lbl = words[idx + 1u];
+            Expect(lbl > 0u && lbl < bound && defined_ids.insert(lbl).second,
+                   prefix + "unique OpLabel id");
+            block_index_of[lbl] = fn_blocks.size();
+            fn_blocks.push_back(SpvBlock{.label = lbl, .succs = {}, .phis = {}, .defs = {}});
+            in_block = true;
+            seen_non_phi = false;
+            pending_merge = false;
+            ++block_count_in_fn;
+        } else if (in_block) {
+            SpvBlock& cur = fn_blocks.back();
+            const bool is_term =
+                (op == 249u || op == 250u || op == 251u || op == 252u || op == 253u ||
+                 op == 254u || op == 255u);
+            if (pending_merge && !is_term) {
+                cur.merge_just_before_term = false;
+            }
+            if (op == 245u) { // OpPhi
+                Expect(!seen_non_phi && wc >= 3u && (wc - 3u) % 2u == 0u,
+                       prefix + "OpPhi at start of block with pairs");
+                const u32 rtype = words[idx + 1u];
+                const u32 rid = words[idx + 2u];
+                Expect(rid > 0u && rid < bound && defined_ids.insert(rid).second,
+                       prefix + "unique OpPhi result id");
+                result_types[rid] = rtype;
+                std::vector<std::pair<u32, u32>> inc;
+                for (u32 k = 3u; k + 1u < wc; k += 2u) {
+                    inc.emplace_back(words[idx + k], words[idx + k + 1u]);
+                }
+                cur.phis.emplace_back(rid, std::move(inc));
+            } else if (op == 59u) { // OpVariable (Function scope in entry block)
+                Expect(block_count_in_fn == 1u && !seen_non_phi && wc >= 4u,
+                       prefix + "local OpVariable in entry block before code");
+                const u32 rtype = words[idx + 1u];
+                const u32 rid = words[idx + 2u];
+                Expect(rid > 0u && rid < bound && defined_ids.insert(rid).second,
+                       prefix + "unique local OpVariable id");
+                result_types[rid] = rtype;
+            } else if (op == 246u || op == 247u) { // OpLoopMerge / OpSelectionMerge
+                seen_non_phi = true;
+                Expect(!cur.has_merge, prefix + "at most one merge instruction per block");
+                cur.has_merge = true;
+                pending_merge = true;
+            } else if (is_term) {
+                seen_non_phi = true;
+                pending_merge = false;
+                cur.terminated = true;
+                if (op == 249u && wc == 2u) { // OpBranch
+                    cur.succs.push_back(words[idx + 1u]);
+                } else if (op == 250u && wc >= 4u) { // OpBranchConditional
+                    cur.succs.push_back(words[idx + 2u]);
+                    if (words[idx + 3u] != words[idx + 2u]) {
+                        cur.succs.push_back(words[idx + 3u]);
+                    }
+                } else if (op == 251u && wc >= 3u) { // OpSwitch
+                    cur.succs.push_back(words[idx + 2u]);
+                    for (u32 k = 4u; k < wc; k += 2u) {
+                        cur.succs.push_back(words[idx + k]);
+                    }
+                }
+                in_block = false;
+            } else {
+                seen_non_phi = true;
+                // Check PhysicalStorageBuffer OpLoad (61) and OpStore (62) Aligned mask (bit 1 = 2).
+                if (op == 61u && wc >= 4u) {
+                    const u32 rtype = words[idx + 1u];
+                    const u32 rid = words[idx + 2u];
+                    const u32 ptr = words[idx + 3u];
+                    Expect(rid > 0u && rid < bound && defined_ids.insert(rid).second,
+                           prefix + "unique OpLoad result id");
+                    result_types[rid] = rtype;
+                    if (auto it = result_types.find(ptr);
+                        it != result_types.end() && psb_ptr_types.contains(it->second)) {
+                        Expect(wc >= 6u && (words[idx + 4u] & 2u) != 0u &&
+                                   std::has_single_bit(words[idx + 5u]),
+                               prefix + "PhysicalStorageBuffer OpLoad has power-of-two Aligned");
+                    }
+                } else if (op == 62u && wc >= 3u) {
+                    const u32 ptr = words[idx + 1u];
+                    if (auto it = result_types.find(ptr);
+                        it != result_types.end() && psb_ptr_types.contains(it->second)) {
+                        Expect(wc >= 5u && (words[idx + 3u] & 2u) != 0u &&
+                                   std::has_single_bit(words[idx + 4u]),
+                               prefix + "PhysicalStorageBuffer OpStore has power-of-two Aligned");
+                    }
+                } else if (wc >= 3u &&
+                           (op == 12u || (op >= 65u && op <= 212u) || op == 57u)) {
+                    // Common value-producing ops: record result type & id.
+                    const u32 rtype = words[idx + 1u];
+                    const u32 rid = words[idx + 2u];
+                    if (rid > 0u && rid < bound) {
+                        defined_ids.insert(rid);
+                        result_types[rid] = rtype;
+                    }
+                }
+            }
+        } else if (wc >= 3u && op >= 19u && op <= 52u) {
+            // Global types, constants, undefs.
+            const u32 rid = (op >= 41u && op <= 51u) || op == 1u ? words[idx + 2u] : words[idx + 1u];
+            if (rid > 0u && rid < bound) {
+                defined_ids.insert(rid);
+                if ((op >= 41u && op <= 51u) || op == 1u) {
+                    result_types[rid] = words[idx + 1u];
+                }
+            }
+        } else if (op == 59u && wc >= 4u) { // Global OpVariable
+            defined_ids.insert(words[idx + 2u]);
+            result_types[words[idx + 2u]] = words[idx + 1u];
+        }
+        idx += wc;
+    }
+    Expect(idx == words.size(), prefix + "exact SPIR-V stream end");
+}
+
 void ValidateSpirv(std::span<const u32> words, std::string_view label) {
-    Expect(!words.empty() && words[0] == 0x07230203u,
-           std::string(label) + ": valid SPIR-V header magic");
+    ValidateSpirvStructure(words, label);
 #if BB_HAVE_SPIRV_TOOLS
     spvtools::SpirvTools tools{SPV_ENV_VULKAN_1_3};
     std::string msg;
@@ -1294,6 +1529,668 @@ void TestShaderCAbiTypesFlagsAndMinimalExample() {
     }
 }
 
+
+u32 CountSpvOpcode(std::span<const u32> words, u32 target_op) {
+    u32 count = 0;
+    for (size_t idx = 5u; idx < words.size();) {
+        const u32 wc = words[idx] >> 16u;
+        const u32 op = words[idx] & 0xFFFFu;
+        if (wc == 0u || idx + wc > words.size()) {
+            break;
+        }
+        if (op == target_op) {
+            ++count;
+        }
+        idx += wc;
+    }
+    return count;
+}
+
+u32 CountSpvDecoration(std::span<const u32> words, u32 decoration) {
+    u32 count = 0;
+    for (size_t idx = 5u; idx < words.size();) {
+        const u32 wc = words[idx] >> 16u;
+        const u32 op = words[idx] & 0xFFFFu;
+        if (wc == 0u || idx + wc > words.size()) {
+            break;
+        }
+        if (op == 71u && wc >= 3u && words[idx + 2u] == decoration) {
+            ++count;
+        }
+        idx += wc;
+    }
+    return count;
+}
+
+u32 CountSpvWorkgroupVars(std::span<const u32> words) {
+    u32 count = 0;
+    for (size_t idx = 5u; idx < words.size();) {
+        const u32 wc = words[idx] >> 16u;
+        const u32 op = words[idx] & 0xFFFFu;
+        if (wc == 0u || idx + wc > words.size()) {
+            break;
+        }
+        if (op == 59u && wc >= 4u && words[idx + 3u] == 4u) { // StorageClass::Workgroup = 4
+            ++count;
+        }
+        idx += wc;
+    }
+    return count;
+}
+
+struct ScopedEnv {
+    std::string name;
+    bool had_old = false;
+    std::string old_val;
+
+    ScopedEnv(const char* k, const char* v) : name(k) {
+        if (const char* cur = std::getenv(k)) {
+            had_old = true;
+            old_val = cur;
+        }
+        if (v != nullptr) {
+            setenv(k, v, 1);
+        } else {
+            unsetenv(k);
+        }
+    }
+    ~ScopedEnv() {
+        if (had_old) {
+            setenv(name.c_str(), old_val.c_str(), 1);
+        } else {
+            unsetenv(name.c_str());
+        }
+    }
+};
+
+void TestPhase1SpirvQualityOptimizations() {
+    const std::vector<Cfg::FlowInst> flow{MakeNormal(0), MakeEnd()};
+    Cfg::Program cfg;
+    Expect(Cfg::Build(flow, cfg, nullptr), "Phase1 CS CFG");
+    Cfg::Dominators dom;
+    Expect(Cfg::ComputeDominators(cfg, dom, nullptr), "Phase1 CS Dom");
+    Cfg::LoopInfo loops;
+    Expect(Cfg::FindLoops(cfg, dom, loops, nullptr), "Phase1 CS Loops");
+    Cfg::Tree tree;
+    Expect(Cfg::Structure(cfg, dom, loops, tree, nullptr), "Phase1 CS Structure");
+
+    auto build_cs = [&](bool with_ballot) {
+        Ir::Program ir{&kWave32Model};
+        ir.block_of_cfg.assign(cfg.blocks.size(), 0);
+        Ir::Block blk;
+        blk.cfg_block = 0;
+        blk.order = 0;
+        blk.begin_pc = 0;
+        blk.end_pc = 8;
+
+        const u32 tid = ir.AddValue(Ir::Type::B32, false, Ir::ValueKind::Entry, VectorVar(0));
+        const u32 zero = ir.AddInst(blk, Ir::Op::Const, Ir::Type::B32, true, {}, 0, 0, 0);
+        u32 payload = tid;
+        if (with_ballot) {
+            const u32 pred = ir.AddInst(
+                blk, Ir::Op::ICmp, Ir::Type::U1, false, {tid, zero}, u32(Ir::IntCond::Ne), 0, 0);
+            const u32 bal =
+                ir.AddInst(blk, Ir::Op::Ballot, Ir::Type::B64, true, {pred}, 0, 0, 0);
+            payload = ir.AddInst(blk, Ir::Op::Lo32, Ir::Type::B32, true, {bal}, 0, 0, 0);
+        }
+
+        Ir::MemInfo store_mem{};
+        store_mem.kind = Ir::MemKind::BufferStore;
+        store_mem.size = 4;
+        store_mem.data_words = 1;
+        store_mem.flags = Ir::MemOffen;
+        store_mem.address_arg = 0;
+        store_mem.data_arg = 1;
+        store_mem.group = 1;
+        const u32 sm_idx = u32(ir.mem.size());
+        ir.mem.push_back(store_mem);
+        ir.AddVoid(blk, Ir::Op::BufferStore, {zero, payload}, sm_idx);
+        ir.blocks.push_back(std::move(blk));
+        return ir;
+    };
+
+    Core::ResourceBindingDesc buf{};
+    buf.slot = 0;
+    buf.kind = Core::ResourceKind::Buffer;
+    buf.usage_mask = Core::UsageWrite;
+    buf.buffer_stride = 4;
+    buf.descriptor_set = 0;
+    buf.binding = 0;
+    const std::vector<Core::ResourceBindingDesc> resources{buf};
+    const std::vector<u32> node_slots{0u};
+    const std::vector<u32> node_samplers{Core::NoResourceSlot};
+
+    Core::StageInterfaceDesc stage{};
+    stage.stage = Core::ShaderStage::Compute;
+    stage.subgroup_size = 32;
+    stage.local_size = {64, 1, 1};
+    stage.system_inputs.push_back(Core::SystemValueBinding{
+        .kind = Core::SystemValueKind::LocalInvocationId,
+        .entry_var = VectorVar(0),
+        .component = 0,
+    });
+
+    Core::BackendOptions opts{};
+    opts.subgroup_size = 32;
+    Spirv::SpirvBackend backend;
+
+    const Ir::Program pure_ir = build_cs(false);
+    const auto pure_opt =
+        backend.Emit(pure_ir, cfg, dom, tree, resources, node_slots, node_samplers, stage, opts);
+    Expect(pure_opt.ok, "Phase1 pure CS emits: " + pure_opt.reason);
+    ValidateSpirv(pure_opt.binary, "Phase1_CS_NoWaveSync");
+    Expect(CountSpvWorkgroupVars(pure_opt.binary) == 0u &&
+               CountSpvOpcode(pure_opt.binary, 224u) == 0u,
+           "BB_V2_COND_WAVE_SYNC eliminates unused Workgroup LDS & entry barrier");
+
+    {
+        ScopedEnv rollback{"BB_V2_COND_WAVE_SYNC", "0"};
+        const auto pure_old = backend.Emit(pure_ir, cfg, dom, tree, resources, node_slots,
+                                           node_samplers, stage, opts);
+        Expect(pure_old.ok, "Phase1 pure CS rollback emits");
+        ValidateSpirv(pure_old.binary, "Phase1_CS_RollbackWaveSync");
+        Expect(CountSpvWorkgroupVars(pure_old.binary) == 1u &&
+                   CountSpvOpcode(pure_old.binary, 224u) == 1u,
+               "BB_V2_COND_WAVE_SYNC=0 restores legacy InitWaveSync");
+    }
+
+    const Ir::Program bal_ir = build_cs(true);
+    const auto bal_fast =
+        backend.Emit(bal_ir, cfg, dom, tree, resources, node_slots, node_samplers, stage, opts);
+    Expect(bal_fast.ok, "Phase1 fast ballot CS emits: " + bal_fast.reason);
+    ValidateSpirv(bal_fast.binary, "Phase1_CS_FastSplitBallot");
+    Expect(CountSpvOpcode(bal_fast.binary, 246u) == 1u &&
+               CountSpvOpcode(bal_fast.binary, 229u) == 0u,
+           "BB_V2_FAST_SPLIT_BALLOT uses 1 WaveRendezvous loop and 0 AtomicExchange");
+
+    {
+        ScopedEnv rollback{"BB_V2_FAST_SPLIT_BALLOT", "0"};
+        const auto bal_old = backend.Emit(bal_ir, cfg, dom, tree, resources, node_slots,
+                                          node_samplers, stage, opts);
+        Expect(bal_old.ok, "Phase1 slow ballot CS emits");
+        ValidateSpirv(bal_old.binary, "Phase1_CS_SlowSplitBallot");
+        Expect(CountSpvOpcode(bal_old.binary, 246u) == 3u &&
+                   CountSpvOpcode(bal_old.binary, 229u) == 2u,
+               "BB_V2_FAST_SPLIT_BALLOT=0 restores 3-rendezvous path");
+    }
+
+    // Bindless push-constant NonUniform check:
+    {
+        Ir::Program bir{&kWave32Model};
+        bir.block_of_cfg.assign(cfg.blocks.size(), 0);
+        Ir::Block bblk;
+        bblk.cfg_block = 0;
+        bblk.order = 0;
+        bblk.begin_pc = 0;
+        bblk.end_pc = 8;
+
+        const u32 uv = bir.AddInst(bblk, Ir::Op::Const, Ir::Type::F32, false, {}, 0x3F000000u, 0, 0);
+        Ir::MemInfo sm{};
+        sm.kind = Ir::MemKind::ImageSample;
+        sm.space = Ir::MemSpace::Image;
+        sm.group = 1u;
+        sm.word = 0;
+        sm.words = 1;
+        sm.dmask = 0x1u;
+        sm.address_arg = 0;
+        sm.address_words = 2;
+        const u32 sm_idx = u32(bir.mem.size());
+        bir.mem.push_back(sm);
+        const u32 sampled =
+            bir.AddInst(bblk, Ir::Op::ImageSample, Ir::Type::B32, false, {uv, uv}, sm_idx);
+
+        Ir::MemInfo ex{};
+        ex.kind = Ir::MemKind::Export;
+        ex.space = Ir::MemSpace::Export;
+        ex.exp_target = 0;
+        ex.exp_en = 0x1u;
+        ex.words = 1;
+        ex.data_words = 1;
+        ex.data_arg = 0;
+        const u32 ex_idx = u32(bir.mem.size());
+        bir.mem.push_back(ex);
+        bir.AddVoid(bblk, Ir::Op::Export, {sampled}, ex_idx);
+        bir.blocks.push_back(std::move(bblk));
+
+        Core::ResourceBindingDesc img{};
+        img.slot = 0;
+        img.kind = Core::ResourceKind::Image;
+        img.dim = Core::ImageDim::Dim2D;
+        img.sample_class = Core::SampleClass::Float;
+        img.usage_mask = Core::UsageSample;
+        img.bindless_eligible = true;
+        img.bindless_class = Core::BindlessImageClass::Plain2D;
+
+        Core::ResourceBindingDesc smp{};
+        smp.slot = 1;
+        smp.kind = Core::ResourceKind::Sampler;
+        smp.usage_mask = Core::UsageSample;
+        smp.bindless_eligible = true;
+
+        const std::vector<Core::ResourceBindingDesc> bres{img, smp};
+        const std::vector<u32> bslots{0u, Core::NoResourceSlot};
+        const std::vector<u32> bsamplers{1u, Core::NoResourceSlot};
+
+        Core::StageInterfaceDesc fstage{};
+        fstage.stage = Core::ShaderStage::Fragment;
+        fstage.subgroup_size = 64;
+        fstage.bindless.enabled = true;
+        fstage.bindless.set = 1u;
+        fstage.bindless.image_count = 1u;
+        fstage.bindless.sampler_count = 1u;
+        fstage.bindless.sampler_binding = 10u;
+        fstage.bindless.sampler_capacity = 64u;
+        fstage.bindless.image_bindings[u32(Core::BindlessImageClass::Plain2D)] = 0u;
+        fstage.bindless.image_capacities[u32(Core::BindlessImageClass::Plain2D)] = 256u;
+
+        Core::BackendOptions bopts{};
+        bopts.subgroup_size = 64;
+
+        const auto uni = backend.Emit(bir, cfg, dom, tree, bres, bslots, bsamplers, fstage, bopts);
+        Expect(uni.ok, "Phase1 uniform bindless emits: " + uni.reason);
+        ValidateSpirv(uni.binary, "Phase1_Bindless_Uniform");
+        Expect(CountSpvDecoration(uni.binary, 5300u) == 0u,
+               "BB_V2_UNIFORM_BINDLESS_PUSH omits NonUniform on PushData()[const][const]");
+        {
+            ScopedEnv rb{"BB_V2_UNIFORM_BINDLESS_PUSH", "0"};
+            const auto old_uni =
+                backend.Emit(bir, cfg, dom, tree, bres, bslots, bsamplers, fstage, bopts);
+            Expect(old_uni.ok && CountSpvDecoration(old_uni.binary, 5300u) == 2u,
+                   "BB_V2_UNIFORM_BINDLESS_PUSH=0 restores NonUniform on image & sampler indices");
+        }
+    }
+}
+
+void TestPhase2SpirvQualityOptimizations() {
+    Spirv::SpirvBackend backend;
+    const std::vector<Cfg::FlowInst> flow{MakeNormal(0), MakeEnd()};
+    Cfg::Program cfg;
+    Expect(Cfg::Build(flow, cfg, nullptr), "Phase2 CFG");
+    Cfg::Dominators dom;
+    Expect(Cfg::ComputeDominators(cfg, dom, nullptr), "Phase2 Dom");
+    Cfg::LoopInfo loops;
+    Expect(Cfg::FindLoops(cfg, dom, loops, nullptr), "Phase2 Loops");
+    Cfg::Tree tree;
+    Expect(Cfg::Structure(cfg, dom, loops, tree, nullptr), "Phase2 Structure");
+
+    // 1. BB_V2_MEM_LIVE_WIDE: BufferLoad x4 with only word 3 live -> 1 SSBO OpLoad instead of 4.
+    {
+        Ir::Program ir{&kWave32Model};
+        ir.block_of_cfg.assign(cfg.blocks.size(), 0);
+        Ir::Block blk;
+        blk.cfg_block = 0;
+        blk.order = 0;
+        blk.begin_pc = 0;
+        blk.end_pc = 8;
+        const u32 c0 = ir.AddInst(blk, Ir::Op::Const, Ir::Type::B32, true, {}, 0u, 0, 0);
+        for (u32 w = 0; w < 4; ++w) {
+            Ir::MemInfo ld{};
+            ld.kind = Ir::MemKind::BufferLoad;
+            ld.group = 0u;
+            ld.word = u8(w);
+            ld.words = 4u;
+            ld.size = 16u;
+            ld.flags = Ir::MemOffen;
+            ld.address_words = 1u;
+            ld.address_arg = 0u;
+            const u32 m_idx = u32(ir.mem.size());
+            ir.mem.push_back(ld);
+            const u32 r = ir.AddInst(blk, Ir::Op::BufferLoad, Ir::Type::B32, false, {c0}, m_idx);
+            if (w == 3u) {
+                const u32 f = ir.AddInst(blk, Ir::Op::Bitcast, Ir::Type::F32, false, {r});
+                Ir::MemInfo ex{};
+                ex.kind = Ir::MemKind::Export;
+                ex.space = Ir::MemSpace::Export;
+                ex.group = 1u;
+                ex.exp_target = 0;
+                ex.exp_en = 0x1u;
+                ex.words = 1u;
+                ex.data_words = 1u;
+                ex.data_arg = 0u;
+                const u32 ex_idx = u32(ir.mem.size());
+                ir.mem.push_back(ex);
+                ir.AddVoid(blk, Ir::Op::Export, {f}, ex_idx);
+            }
+        }
+        ir.blocks.push_back(std::move(blk));
+
+        Core::ResourceBindingDesc buf{};
+        buf.slot = 0u;
+        buf.kind = Core::ResourceKind::Buffer;
+        buf.usage_mask = Core::UsageLoad;
+        buf.binding = 0u;
+        const std::vector<Core::ResourceBindingDesc> res{buf};
+        const std::vector<u32> slots{0u, 0u, 0u, 0u, Core::NoResourceSlot};
+        const std::vector<u32> samplers(5, Core::NoResourceSlot);
+
+        Core::StageInterfaceDesc fstage{};
+        fstage.stage = Core::ShaderStage::Fragment;
+        fstage.subgroup_size = 64;
+        Core::BackendOptions opts{};
+        opts.subgroup_size = 64;
+        opts.buffer_offsets = false;
+
+        const auto live_res = backend.Emit(ir, cfg, dom, tree, res, slots, samplers, fstage, opts);
+        Expect(live_res.ok, "Phase2 live BufferLoad x4 emits: " + live_res.reason);
+        ValidateSpirv(live_res.binary, "Phase2_LiveBufferLoad");
+        {
+            ScopedEnv rb{"BB_V2_MEM_LIVE_WIDE", "0"};
+            const auto full_res = backend.Emit(ir, cfg, dom, tree, res, slots, samplers, fstage, opts);
+            Expect(full_res.ok, "Phase2 full BufferLoad x4 emits");
+            ValidateSpirv(full_res.binary, "Phase2_FullBufferLoad");
+            Expect(CountSpvOpcode(live_res.binary, 61u) + 3u <=
+                       CountSpvOpcode(full_res.binary, 61u),
+                   "BB_V2_MEM_LIVE_WIDE prunes 3 dead words from BufferLoad x4");
+        }
+    }
+
+    // 2. BB_V2_GATHER_OPT: dead texel pruning + single-mip native OpImageGather.
+    {
+        Ir::Program ir{&kWave32Model};
+        ir.block_of_cfg.assign(cfg.blocks.size(), 0);
+        Ir::Block blk;
+        blk.cfg_block = 0;
+        blk.order = 0;
+        blk.begin_pc = 0;
+        blk.end_pc = 8;
+        const u32 u_half = ir.AddInst(blk, Ir::Op::Const, Ir::Type::F32, false, {}, 0x3F000000u, 0, 0);
+        u32 g2 = Ir::NoValue;
+        for (u32 w = 0; w < 4; ++w) {
+            Ir::MemInfo gm{};
+            gm.kind = Ir::MemKind::ImageGather;
+            gm.space = Ir::MemSpace::Image;
+            gm.group = 0u;
+            gm.word = u8(w);
+            gm.words = 4u;
+            gm.dmask = 0x1u;
+            gm.image_mods = Ir::ImageModBit(Ir::ImageModLevel0);
+            gm.address_words = 2u;
+            gm.address_arg = 0u;
+            const u32 m_idx = u32(ir.mem.size());
+            ir.mem.push_back(gm);
+            const u32 r = ir.AddInst(blk, Ir::Op::ImageGather, Ir::Type::B32, false, {u_half, u_half}, m_idx);
+            if (w == 2u) {
+                g2 = r;
+            }
+        }
+        const u32 gf = ir.AddInst(blk, Ir::Op::Bitcast, Ir::Type::F32, false, {g2});
+        Ir::MemInfo ex{};
+        ex.kind = Ir::MemKind::Export;
+        ex.space = Ir::MemSpace::Export;
+        ex.group = 1u;
+        ex.exp_target = 0;
+        ex.exp_en = 0x1u;
+        ex.words = 1u;
+        ex.data_words = 1u;
+        ex.data_arg = 0u;
+        const u32 ex_idx = u32(ir.mem.size());
+        ir.mem.push_back(ex);
+        ir.AddVoid(blk, Ir::Op::Export, {gf}, ex_idx);
+        ir.blocks.push_back(std::move(blk));
+
+        Core::ResourceBindingDesc img{};
+        img.slot = 0u;
+        img.kind = Core::ResourceKind::Image;
+        img.dim = Core::ImageDim::Dim2D;
+        img.sample_class = Core::SampleClass::Float;
+        img.usage_mask = Core::UsageGather | Core::UsageGatherLevelZero;
+        img.binding = 0u;
+
+        Core::ResourceBindingDesc smp{};
+        smp.slot = 1u;
+        smp.kind = Core::ResourceKind::Sampler;
+        smp.usage_mask = Core::UsageGather | Core::UsageGatherLevelZero;
+        smp.binding = 1u;
+
+        std::vector<Core::ResourceBindingDesc> res{img, smp};
+        const std::vector<u32> slots{0u, 0u, 0u, 0u, Core::NoResourceSlot};
+        const std::vector<u32> samplers{1u, 1u, 1u, 1u, Core::NoResourceSlot};
+        Core::StageInterfaceDesc fstage{};
+        fstage.stage = Core::ShaderStage::Fragment;
+        fstage.subgroup_size = 64;
+        Core::BackendOptions opts{};
+        opts.subgroup_size = 64;
+
+        const auto pruned = backend.Emit(ir, cfg, dom, tree, res, slots, samplers, fstage, opts);
+        Expect(pruned.ok, "Phase2 pruned gather_lz emits: " + pruned.reason);
+        ValidateSpirv(pruned.binary, "Phase2_GatherLz_Pruned");
+        Expect(CountSpvOpcode(pruned.binary, 88u) == 1u,
+               "BB_V2_GATHER_OPT emits 1 sample when 1 of 4 gather_lz texels is live");
+        {
+            ScopedEnv rb{"BB_V2_GATHER_OPT", "0"};
+            const auto unpruned = backend.Emit(ir, cfg, dom, tree, res, slots, samplers, fstage, opts);
+            Expect(unpruned.ok && CountSpvOpcode(unpruned.binary, 88u) == 4u,
+                   "BB_V2_GATHER_OPT=0 emits all 4 samples");
+        }
+
+        res[0].opaque_frontend_key = 1ull;
+        const auto native_g = backend.Emit(ir, cfg, dom, tree, res, slots, samplers, fstage, opts);
+        Expect(native_g.ok, "Phase2 single-mip native gather emits: " + native_g.reason);
+        ValidateSpirv(native_g.binary, "Phase2_GatherLz_SingleMip");
+        Expect(CountSpvOpcode(native_g.binary, 96u) == 1u &&
+                   CountSpvOpcode(native_g.binary, 88u) == 0u,
+               "Single-mip gather_lz lowers to 1 native OpImageGather");
+    }
+}
+
+void TestPhase3SpirvQualityOptimizations() {
+    Spirv::SpirvBackend backend;
+
+    // 1. OptimizeProgram + UseKind::Branch: local Ballot eliminated even when VCC branch exists!
+    {
+        const std::vector<Cfg::FlowInst> flow{
+            MakeCondBranch(Cfg::BranchCond::CarryNonZero, 8), // 0
+            MakeNormal(1),                                    // 4
+            MakeEnd(),                                        // 8
+        };
+        Cfg::Program cfg;
+        Expect(Cfg::Build(flow, cfg, nullptr), "Phase3 branch CFG");
+        Cfg::Dominators dom;
+        Expect(Cfg::ComputeDominators(cfg, dom, nullptr), "Phase3 branch Dom");
+        Cfg::LoopInfo loops;
+        Expect(Cfg::FindLoops(cfg, dom, loops, nullptr), "Phase3 branch Loops");
+        Cfg::Tree tree;
+        Expect(Cfg::Structure(cfg, dom, loops, tree, nullptr), "Phase3 branch Structure");
+
+        Ir::Program ir{&kWave32Model};
+        ir.block_of_cfg.assign(cfg.blocks.size(), Ir::NoBlock);
+        for (u32 i = 0; i + 1 < cfg.blocks.size(); ++i) {
+            Ir::Block b;
+            b.cfg_block = i;
+            b.order = i;
+            b.cond = cfg.blocks[i].cond;
+            b.succ = cfg.blocks[i].succ;
+            ir.block_of_cfg[i] = i;
+            ir.blocks.push_back(std::move(b));
+        }
+        Ir::Block& b0 = ir.blocks[0];
+        const u32 v0 = ir.AddValue(Ir::Type::B32, false, Ir::ValueKind::Entry, VectorVar(0));
+        const u32 c0 = ir.AddInst(b0, Ir::Op::Const, Ir::Type::B32, true, {}, 0u);
+        const u32 c1 = ir.AddInst(b0, Ir::Op::Const, Ir::Type::B32, true, {}, 1u);
+        const u32 cmp_br = ir.AddInst(b0, Ir::Op::ICmp, Ir::Type::U1, false, {v0, c0}, u32(Ir::IntCond::Ne));
+        const u32 bal_br = ir.AddInst(b0, Ir::Op::Ballot, Ir::Type::B64, true, {cmp_br});
+        ir.Value(bal_br).var = kWave32Model.carry_var;
+        b0.branch_cond = bal_br;
+
+        const u32 cmp_loc = ir.AddInst(b0, Ir::Op::ICmp, Ir::Type::U1, false, {v0, c1}, u32(Ir::IntCond::Eq));
+        const u32 bal_loc = ir.AddInst(b0, Ir::Op::Ballot, Ir::Type::B64, true, {cmp_loc});
+        ir.Value(bal_loc).var = kWave32Model.carry_var;
+        const u32 sel = ir.AddInst(b0, Ir::Op::LaneSelect, Ir::Type::B32, false, {bal_loc, c1, c0});
+        const u32 dup1 = ir.AddInst(b0, Ir::Op::IAdd, Ir::Type::B32, false, {sel, v0});
+        const u32 dup2 = ir.AddInst(b0, Ir::Op::IAdd, Ir::Type::B32, false, {v0, sel});
+        const u32 pair = ir.AddInst(b0, Ir::Op::Make64, Ir::Type::B64, false, {dup2, c0});
+        const u32 lo = ir.AddInst(b0, Ir::Op::Lo32, Ir::Type::B32, false, {pair});
+        (void)ir.AddInst(b0, Ir::Op::IMul, Ir::Type::B32, false, {dup1, c1});
+
+        Ir::Block& b2 = ir.blocks.back();
+        const u32 out_f = ir.AddInst(b2, Ir::Op::Bitcast, Ir::Type::F32, false, {lo});
+        Ir::MemInfo ex{};
+        ex.kind = Ir::MemKind::Export;
+        ex.space = Ir::MemSpace::Export;
+        ex.exp_target = 0;
+        ex.exp_en = 0x1u;
+        ex.words = 1u;
+        ex.data_words = 1u;
+        ex.data_arg = 0u;
+        const u32 ex_idx = u32(ir.mem.size());
+        ir.mem.push_back(ex);
+        ir.AddVoid(b2, Ir::Op::Export, {out_f}, ex_idx);
+
+        const Ir::UseIndex u_before = Ir::BuildUses(ir);
+        Expect(u_before.Count(bal_br) == 1u && u_before.UsesOf(bal_br)[0].kind == Ir::UseKind::Branch,
+               "BuildUses records UseKind::Branch for block.branch_cond");
+
+        Ir::OptimizeProgram(ir);
+        Ir::EliminateLocalBallots(ir);
+        Ir::OptimizeProgram(ir);
+
+        u32 live_ballots = 0u, live_iadds = 0u, live_make64 = 0u;
+        for (const Ir::Block& b : ir.blocks) {
+            for (const Ir::Inst& ins : b.insts) {
+                if (ins.op == Ir::Op::Ballot) ++live_ballots;
+                if (ins.op == Ir::Op::IAdd) ++live_iadds;
+                if (ins.op == Ir::Op::Make64) ++live_make64;
+            }
+        }
+        Expect(live_ballots == 1u, "Local Ballot eliminated alongside active VCC branch Ballot");
+        Expect(live_iadds == 1u, "Commutative IAdd CSE folds duplicate IAdd");
+        Expect(live_make64 == 0u, "Lo32(Make64(x, y)) -> x + DCE removes Make64");
+    }
+
+    // 2. BB_V2_CFG_STRUCT_OPT: 2-guard rotated loop header chain structures without state_machine_!
+    {
+        // PC 0 (header): if (c1) goto body(12) else guard1(4)
+        // PC 4 (guard1): if (c2) goto exit(16) else guard2(8)
+        // PC 8 (guard2): if (c3) goto exit(16) else body(12)
+        // PC 12 (body):  goto header(0)
+        // PC 16 (exit):  end
+        const std::vector<Cfg::FlowInst> flow{
+            MakeCondBranch(Cfg::BranchCond::CondNonZero, 12), // 0
+            MakeCondBranch(Cfg::BranchCond::CondNonZero, 16), // 4
+            MakeCondBranch(Cfg::BranchCond::CondNonZero, 16), // 8
+            MakeBranch(0),                                    // 12
+            MakeEnd(),                                        // 16
+        };
+        Cfg::Program cfg;
+        Expect(Cfg::Build(flow, cfg, nullptr), "Phase3 2-guard loop CFG");
+        Cfg::Dominators dom;
+        Expect(Cfg::ComputeDominators(cfg, dom, nullptr), "Phase3 2-guard loop Dom");
+        Cfg::LoopInfo loops;
+        Expect(Cfg::FindLoops(cfg, dom, loops, nullptr), "Phase3 2-guard loop Loops");
+        Cfg::Tree tree_opt, tree_old;
+        Expect(Cfg::Structure(cfg, dom, loops, tree_opt, nullptr), "Phase3 2-guard loop Structure opt");
+        Expect(!tree_opt.fallback, "BB_V2_CFG_STRUCT_OPT structures 2-guard rotated loop without fallback");
+        Cfg::Coverage cov;
+        std::string verr;
+        Expect(Cfg::VerifyTree(cfg, tree_opt, cov, &verr), "VerifyTree 2-guard loop: " + verr);
+        {
+            ScopedEnv rb{"BB_V2_CFG_STRUCT_OPT", "0"};
+            Expect(Cfg::Structure(cfg, dom, loops, tree_old, nullptr), "Phase3 2-guard loop Structure old");
+            Expect(tree_old.fallback, "BB_V2_CFG_STRUCT_OPT=0 falls back to state machine on 2-guard loop");
+        }
+    }
+
+    // 3. BB_V2_SMART_INTERP: mixed attribute 0 (force_hw_interp) + attribute 1 (manual MOV).
+    {
+        const std::vector<Cfg::FlowInst> flow{MakeNormal(0), MakeEnd()};
+        Cfg::Program cfg;
+        Expect(Cfg::Build(flow, cfg, nullptr), "Phase3 SmartInterp CFG");
+        Cfg::Dominators dom;
+        Expect(Cfg::ComputeDominators(cfg, dom, nullptr), "Phase3 SmartInterp Dom");
+        Cfg::LoopInfo loops;
+        Expect(Cfg::FindLoops(cfg, dom, loops, nullptr), "Phase3 SmartInterp Loops");
+        Cfg::Tree tree;
+        Expect(Cfg::Structure(cfg, dom, loops, tree, nullptr), "Phase3 SmartInterp Structure");
+
+        Ir::Program ir{&kWave32Model};
+        ir.block_of_cfg.assign(cfg.blocks.size(), 0);
+        Ir::Block blk;
+        blk.cfg_block = 0;
+        blk.order = 0;
+        const u32 bary_i = ir.AddInst(blk, Ir::Op::Const, Ir::Type::F32, false, {}, 0x3E800000u);
+        const u32 bary_j = ir.AddInst(blk, Ir::Op::Const, Ir::Type::F32, false, {}, 0x3E800000u);
+        const u32 zero = ir.AddInst(blk, Ir::Op::Const, Ir::Type::B32, false, {}, 0u);
+
+        Ir::MemInfo p1{};
+        p1.kind = Ir::MemKind::Interp;
+        p1.group = 0u;
+        p1.words = 1u;
+        p1.attr = 0u;
+        p1.chan = 0u;
+        p1.interp_mode = 0u;
+        const u32 p1_idx = u32(ir.mem.size());
+        ir.mem.push_back(p1);
+        const u32 r_p1 = ir.AddInst(blk, Ir::Op::Interp, Ir::Type::B32, false, {bary_i, zero}, p1_idx);
+
+        Ir::MemInfo p2 = p1;
+        p2.group = 1u;
+        p2.interp_mode = 1u;
+        const u32 p2_idx = u32(ir.mem.size());
+        ir.mem.push_back(p2);
+        const u32 r_p2 = ir.AddInst(blk, Ir::Op::Interp, Ir::Type::B32, false, {bary_j, r_p1}, p2_idx);
+
+        Ir::MemInfo mov{};
+        mov.kind = Ir::MemKind::Interp;
+        mov.group = 2u;
+        mov.words = 1u;
+        mov.attr = 1u;
+        mov.chan = 0u;
+        mov.interp_mode = 2u;
+        mov.interp_source = 2u;
+        const u32 mov_idx = u32(ir.mem.size());
+        ir.mem.push_back(mov);
+        const u32 r_mov = ir.AddInst(blk, Ir::Op::Interp, Ir::Type::B32, false, {}, mov_idx);
+
+        const u32 f0 = ir.AddInst(blk, Ir::Op::Bitcast, Ir::Type::F32, false, {r_p2});
+        const u32 f1 = ir.AddInst(blk, Ir::Op::Bitcast, Ir::Type::F32, false, {r_mov});
+        const u32 sum = ir.AddInst(blk, Ir::Op::FAdd, Ir::Type::F32, false, {f0, f1});
+        Ir::MemInfo ex{};
+        ex.kind = Ir::MemKind::Export;
+        ex.space = Ir::MemSpace::Export;
+        ex.group = 3u;
+        ex.exp_target = 0;
+        ex.exp_en = 0x1u;
+        ex.words = 1u;
+        ex.data_words = 1u;
+        ex.data_arg = 0u;
+        const u32 ex_idx = u32(ir.mem.size());
+        ir.mem.push_back(ex);
+        ir.AddVoid(blk, Ir::Op::Export, {sum}, ex_idx);
+        ir.blocks.push_back(std::move(blk));
+
+        Core::StageInterfaceDesc fstage{};
+        fstage.stage = Core::ShaderStage::Fragment;
+        fstage.subgroup_size = 64;
+        fstage.manual_interpolation = true;
+        fstage.barycentrics = Core::BarycentricExt::Khr;
+        Core::StageInputAttr a0{};
+        a0.location = 0u;
+        a0.interp_mode = Core::InterpMode::Smooth;
+        a0.force_hw_interp = true;
+        Core::StageInputAttr a1{};
+        a1.location = 1u;
+        a1.interp_mode = Core::InterpMode::Smooth;
+        a1.force_hw_interp = false;
+        fstage.inputs = {a0, a1};
+
+        Core::BackendOptions opts{};
+        opts.subgroup_size = 64;
+        const std::vector<u32> slots(4, Core::NoResourceSlot);
+
+        const auto smart = backend.Emit(ir, cfg, dom, tree, {}, slots, slots, fstage, opts);
+        Expect(smart.ok, "Phase3 smart hybrid interp emits: " + smart.reason);
+        ValidateSpirv(smart.binary, "Phase3_SmartInterp_Hybrid");
+        {
+            ScopedEnv rb{"BB_V2_SMART_INTERP", "0"};
+            const auto all_man = backend.Emit(ir, cfg, dom, tree, {}, slots, slots, fstage, opts);
+            Expect(all_man.ok, "Phase3 full manual interp emits");
+            ValidateSpirv(all_man.binary, "Phase3_SmartInterp_Rollback");
+            Expect(CountSpvOpcode(smart.binary, u32(spv::Op::OpFSub)) + 2u ==
+                       CountSpvOpcode(all_man.binary, u32(spv::Op::OpFSub)),
+                   "BB_V2_SMART_INTERP eliminates PerVertex FSub/FMA on force_hw_interp attr 0 while keeping PerVertexKHR on attr 1");
+        }
+    }
+}
 } // namespace
 
 int main() {
@@ -1302,6 +2199,9 @@ int main() {
     TestNeutralSpirvEmissionAndValidation();
     TestSyntheticNonGcnFrontendWithCompileAbi();
     TestShaderCAbiTypesFlagsAndMinimalExample();
+    TestPhase1SpirvQualityOptimizations();
+    TestPhase2SpirvQualityOptimizations();
+    TestPhase3SpirvQualityOptimizations();
     if (failures != 0) {
         std::printf("shader-core-neutral-test: %d failure(s)\n", failures);
         return 1;

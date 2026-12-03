@@ -19,8 +19,6 @@ Third-party libraries and upstream components included in or adapted by `bine`:
   (https://github.com/IFreemz/shadPS4-Bloodborne-DLSS-FSR).
 - The libraries in `gpu/third_party/` (Vulkan-Headers, SPIRV-Headers, VMA, sirit, Dear ImGui,
   fmt, xxHash, half, httplib, fsr-vulkan, and others), each under its own license in its folder.
-- The stage specialization comparison (`gpu/shader/specialization.h`) adapted from
-  yharnam-pc@17edac0 by Edouard Durand (GPL-2.0-or-later).
 
 Contributors and upstream attribution:
 The canonical table of project authors, pull-request contributors, community-fork contributors,

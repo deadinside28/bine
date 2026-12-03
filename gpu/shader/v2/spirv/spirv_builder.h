@@ -20,6 +20,7 @@
 #include "shader/v2/cfg/dominators.h"
 #include "shader/v2/cfg/structure.h"
 #include "shader/v2/ir/program.h"
+#include "shader/v2/ir/uses.h"
 #include "shader/v2/spirv/spirv_backend.h"
 
 namespace GcnV2::Inject {
@@ -461,6 +462,25 @@ private:
     [[nodiscard]] bool EmitBarrier();
 
     [[nodiscard]] bool IsLoweredStageInst(const Ir::Inst& inst, const Ir::MemInfo& mem) const;
+    struct TableBufferInfo {
+        Sirit::Id base_u64{};
+        Sirit::Id base_lo{};
+        Sirit::Id size_u32{};
+        Sirit::Id non_null{};
+        bool valid = false;
+    };
+    TableBufferInfo TableEntryDesc(u32 entry);
+    TableBufferInfo TableBufferDesc(u32 slot);
+    Sirit::Id TableCheckRangeU32(const TableBufferInfo& desc, Sirit::Id byte_offset, u32 bytes,
+                                 u32 align);
+    Sirit::Id EmitTableGuardedLoadU32(const TableBufferInfo& desc, Sirit::Id byte_offset,
+                                      u32 bytes, u32 align);
+    [[nodiscard]] u32 MemLiveMask(u32 mem_index, bool for_gather = false);
+    [[nodiscard]] bool EmitTableMultiLoad(u32 slot, Sirit::Id byte_address, u32 words,
+                                          std::span<const u32> results, u32 live_mask = ~0u);
+    [[nodiscard]] bool EmitTableMultiStore(const Ir::Inst& inst, const Ir::MemInfo& mem,
+                                           u32 slot, Sirit::Id byte_address,
+                                           std::span<const Sirit::Id> values);
     Sirit::Id TableRangePointer(u32 slot, Sirit::Id byte_address, u32 bytes, Sirit::Id elem_type,
                                 Sirit::Id& in_range, bool require_dword_aligned = false);
     Sirit::Id ImageCoordinate(const Ir::Inst& inst, const Ir::MemInfo& mem, bool arrayed,
@@ -482,6 +502,9 @@ private:
     Sirit::Id SwizzledComponent(const std::array<Sirit::Id, 4>& components, u32 mrt, u32 dest);
     Sirit::Id SourcePresent(u32 mrt, u32 source, u32 exp_mask, bool compressed);
 
+    void AnalyzeWaveSync();
+    [[nodiscard]] bool NeedsWaveSync() const noexcept { return wave_sync_needed_; }
+    [[nodiscard]] bool NeedsWaveBallotSync() const noexcept { return wave_ballot_needed_; }
     void InitWaveSync();
     void WaveRendezvous();
     void CollectWaveMasks();
@@ -514,16 +537,32 @@ private:
     u32 user_data_mask_ = 0;
     bool user_data_vertex_ = false;
     bool buffer_offsets_ = true;
+    bool table_opt_ = true;
+    bool mem_live_wide_ = false;
+    bool gather_opt_ = true;
+    bool smart_interp_ = true;
+    bool uniform_bindless_push_ = true;
+    bool ssa_opt_ = true;
+    bool cfg_struct_opt_ = true;
+    bool fast_split_ballot_ = true;
+    bool cond_wave_sync_ = true;
 
     std::vector<u8> wave_masks_;
     Sirit::Id live_mask_{};
     Sirit::Id wave_scratch_{};
     Sirit::Id wave_counters_{};
     Sirit::Id wave_phase_{};
+    Sirit::Id wave_ballots_{};
+    Sirit::Id wave_ballot_slot_{};
+    bool wave_sync_needed_ = false;
+    bool wave_ballot_needed_ = false;
     Sirit::Id table_var_ = {};
     Sirit::Id table_push_ = {};
     Sirit::Id table_row_ = {};
     Sirit::Id table_row_io_ = {};
+    Sirit::Id table_row_base_ = {};
+    u64 table_row_base_epoch_ = ~u64{0};
+    std::unordered_map<u32, std::pair<u64, Sirit::Id>> table_words_;
 
     Sirit::Module module_;
 
@@ -632,6 +671,8 @@ private:
     std::vector<u8> image_storage_;
     Sirit::Id lds_var_ = {};
     std::unordered_map<u32, std::vector<u32>> mem_results_;
+    Ir::UseIndex uses_;
+    bool has_observable_outputs_ = false;
 
     std::unordered_map<u32, Sirit::Id> vertex_inputs_;
     std::unordered_map<u32, Sirit::Id> vertex_attribute_vars_;

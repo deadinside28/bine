@@ -9,7 +9,7 @@ All items below reflect planned engineering work; items not yet implemented or n
 ## Phase 1: Three-Repository Release & Validated Defaults
 
 1. **Repository Split & Licensing Finalization:**
-   - Publish `bine` (`LGPL-3.0-or-later` + GPLv3 §7(b)/§7(e) + Mod Exception + CLA/DCO), `bine-ps4` (`MPL-2.0`), and `bine-sdk` (`0BSD`).
+   - Publish `bine` (`LGPL-3.0-or-later` + GPLv3 §7(b)/§7(e) + Mod Exception + CLA/DCO), `bine-ps4` (`GPL-3.0-or-later`), and `bine-sdk` (`0BSD`).
    - Ship full git history (`git filter-repo`, without squashing) so human and multi-model AI authorship (`Co-Authored-By:`) remains completely transparent.
    - Physically decouple `RegisterModel` and `ResourceBindingDesc` in `gpu/shader/v2/` so `bine` core compiles with zero `#include "gcn/..."`.
 2. **Validated `D1` / `FSR4` Defaults & Fresh Bloodborne Deck PGO (Shipped 2026-11-26):**

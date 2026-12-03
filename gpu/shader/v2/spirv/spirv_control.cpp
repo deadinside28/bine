@@ -398,10 +398,15 @@ bool Builder::CollectControl(const Cfg::Node& node) {
         const u32 ir = ir_of_cfg_[node.header];
         if (ir != Ir::NoBlock) {
             for (const auto& inst : program_.blocks[ir].insts) {
-                if (((inst.op == Ir::Op::ImageStore || inst.op == Ir::Op::ImageAtomic ||
-                      inst.op == Ir::Op::SharedStore) && inst.imm < program_.mem.size() &&
+                if (((inst.op == Ir::Op::BufferStore || inst.op == Ir::Op::BufferAtomic ||
+                      inst.op == Ir::Op::ImageStore || inst.op == Ir::Op::ImageAtomic ||
+                      inst.op == Ir::Op::SharedStore || inst.op == Ir::Op::SharedAtomic) &&
+                     inst.imm < program_.mem.size() &&
                      program_.mem[inst.imm].exec_arg != Ir::NoArg) ||
                     inst.op == Ir::Op::Demote) {
+                    memory_guard = true;
+                }
+                if (table_ && Ir::IsMemoryOp(inst.op) && UsesTableBuffer(MemSlot(inst))) {
                     memory_guard = true;
                 }
                 if (inst.op == Ir::Op::LaneRegionBegin) {
@@ -416,7 +421,8 @@ bool Builder::CollectControl(const Cfg::Node& node) {
         // memory-guard loops take one.
         const bool ready_inline_read =
             custom_emitter_ != nullptr && custom_emitter_->RequiresInlineLoopControl();
-        if ((SplitComputeWave() || memory_guard || ready_inline_read || has_lane_region) &&
+        if (((SplitComputeWave() && NeedsWaveSync()) || memory_guard || ready_inline_read ||
+             has_lane_region) &&
             controls_[node.header].loop_body_label.value == 0) {
             // Rendezvous loops and memory EXEC guards need their own merge. Keep them inside
             // the guest loop without moving its OpLoopMerge off the back-edge target. An If
