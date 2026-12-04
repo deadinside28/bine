@@ -1178,23 +1178,95 @@ bool Builder::EmitAluConvert(const Ir::Inst& inst, std::span<const u32> args, Si
         return set(signed_op ? module_.OpConvertSToF(type, AsI32(arg(0)))
                              : module_.OpConvertUToF(type, AsU32(arg(0))));
     }
-    case Ir::Op::F32ToF16:
+    case Ir::Op::F32ToF16: {
         if (!need(1)) return false;
+        if (!state_machine_ && (inst.flags & Ir::FlagRoundZero) != 0 &&
+            inst.result < program_.values.size() && uses_.HasUses(inst.result)) {
+            bool all_pack_u16_rtz = true;
+            for (const Ir::Use& u : uses_.UsesOf(inst.result)) {
+                if (u.kind != Ir::UseKind::Inst || u.block >= program_.blocks.size() ||
+                    u.index >= program_.blocks[u.block].insts.size()) {
+                    all_pack_u16_rtz = false;
+                    break;
+                }
+                const Ir::Inst& usr = program_.blocks[u.block].insts[u.index];
+                if (usr.op != Ir::Op::PackU16 || program_.Args(usr).size() < 2) {
+                    all_pack_u16_rtz = false;
+                    break;
+                }
+                const auto uargs = program_.Args(usr);
+                for (u32 k = 0; k < 2; ++k) {
+                    if (uargs[k] >= program_.values.size()) {
+                        all_pack_u16_rtz = false;
+                        break;
+                    }
+                    const Ir::ValueInfo& vi = program_.Value(uargs[k]);
+                    if (vi.kind != Ir::ValueKind::Inst || vi.block >= program_.blocks.size()) {
+                        all_pack_u16_rtz = false;
+                        break;
+                    }
+                    const Ir::Inst& sibling = program_.blocks[vi.block].insts[vi.index];
+                    if (sibling.op != Ir::Op::F32ToF16 ||
+                        (sibling.flags & Ir::FlagRoundZero) == 0) {
+                        all_pack_u16_rtz = false;
+                        break;
+                    }
+                }
+                if (!all_pack_u16_rtz) {
+                    break;
+                }
+            }
+            if (all_pack_u16_rtz) {
+                return true;
+            }
+        }
         return set(module_.OpFConvert(T(Basic::F16), AsF32(arg(0))));
-    case Ir::Op::F16ToF32:
+    }
+    case Ir::Op::F16ToF32: {
         if (!need(1)) return false;
+        if (!state_machine_ && args[0] < program_.values.size()) {
+            const Ir::ValueInfo& src_info = program_.Value(args[0]);
+            if (src_info.kind == Ir::ValueKind::Inst && src_info.block < program_.blocks.size()) {
+                const Ir::Inst& def = program_.blocks[src_info.block].insts[src_info.index];
+                const auto def_args = program_.Args(def);
+                if (def.op == Ir::Op::UnpackF16 && def_args.size() == 1) {
+                    const bool high = (def.flags & Ir::FlagHigh) != 0;
+                    const Sirit::Id unpacked = module_.OpUnpackHalf2x16(
+                        Vec(T(Basic::F32), 2), AsU32(Value(def_args[0])));
+                    return set(module_.OpCompositeExtract(T(Basic::F32), unpacked, high ? 1u : 0u));
+                }
+            }
+        }
         return set(module_.OpFConvert(T(Basic::F32), AsF16(arg(0))));
+    }
     case Ir::Op::Pack2xF16: {
         if (!need(2)) return false;
-        // The same GLSL pack the old backend emits for V_CVT_PKRTZ_F16_F32; its RADV lowering
-        // is the hardware's truncating pack, which two rounding OpFConverts do not reproduce.
-        const std::vector<Sirit::Id> values{AsF32(arg(0)), AsF32(arg(1))};
-        const Sirit::Id pair =
-            module_.OpCompositeConstruct(Vec(T(Basic::F32), 2), values);
+        // GLSL.std.450 PackHalf2x16 maps directly to v_cvt_pkrtz_f16_f32 on RDNA2/3 and native
+        // half-pack instructions on NVIDIA without extra scalar OpFConvert instructions.
+        const std::array<Sirit::Id, 2> values{AsF32(arg(0)), AsF32(arg(1))};
+        const Sirit::Id pair = module_.OpCompositeConstruct(Vec(T(Basic::F32), 2),
+                                                            std::span<const Sirit::Id>(values));
         return set(module_.OpPackHalf2x16(T(Basic::U32), pair));
     }
     case Ir::Op::UnpackF16: {
         if (!need(1)) return false;
+        if (!state_machine_ && inst.result < program_.values.size()) {
+            if (!uses_.HasUses(inst.result)) {
+                return true;
+            }
+            bool all_f16_to_f32 = true;
+            for (const Ir::Use& u : uses_.UsesOf(inst.result)) {
+                if (u.kind != Ir::UseKind::Inst || u.block >= program_.blocks.size() ||
+                    u.index >= program_.blocks[u.block].insts.size() ||
+                    program_.blocks[u.block].insts[u.index].op != Ir::Op::F16ToF32) {
+                    all_f16_to_f32 = false;
+                    break;
+                }
+            }
+            if (all_f16_to_f32) {
+                return true;
+            }
+        }
         const bool high = (inst.flags & Ir::FlagHigh) != 0;
         Sirit::Id bits = AsU32(arg(0));
         if (high) {
@@ -1223,6 +1295,25 @@ bool Builder::EmitAluConvert(const Ir::Inst& inst, std::span<const u32> args, Si
     }
     case Ir::Op::PackU16: {
         if (!need(2)) return false;
+        if (!state_machine_ && args[0] < program_.values.size() &&
+            args[1] < program_.values.size()) {
+            const Ir::ValueInfo& v0 = program_.Value(args[0]);
+            const Ir::ValueInfo& v1 = program_.Value(args[1]);
+            if (v0.kind == Ir::ValueKind::Inst && v1.kind == Ir::ValueKind::Inst &&
+                v0.block < program_.blocks.size() && v1.block < program_.blocks.size()) {
+                const Ir::Inst& d0 = program_.blocks[v0.block].insts[v0.index];
+                const Ir::Inst& d1 = program_.blocks[v1.block].insts[v1.index];
+                if (d0.op == Ir::Op::F32ToF16 && d1.op == Ir::Op::F32ToF16 &&
+                    (d0.flags & Ir::FlagRoundZero) != 0 && (d1.flags & Ir::FlagRoundZero) != 0 &&
+                    program_.Args(d0).size() == 1 && program_.Args(d1).size() == 1) {
+                    const std::array<Sirit::Id, 2> vals{AsF32(Value(program_.Args(d0)[0])),
+                                                        AsF32(Value(program_.Args(d1)[0]))};
+                    const Sirit::Id pair = module_.OpCompositeConstruct(
+                        Vec(T(Basic::F32), 2), std::span<const Sirit::Id>(vals));
+                    return set(module_.OpPackHalf2x16(T(Basic::U32), pair));
+                }
+            }
+        }
         const Sirit::Id low = module_.OpUConvert(T(Basic::U32),
                                                   module_.OpUConvert(T(Basic::U16), AsU32(arg(0))));
         const Sirit::Id high = module_.OpShiftLeftLogical(

@@ -420,3 +420,11 @@ target_include_directories(wave8-branchless-bda-readonly-ssbo-test PRIVATE gpu)
 target_link_libraries(wave8-branchless-bda-readonly-ssbo-test PRIVATE bine_shader_core sirit)
 add_test(NAME wave8-branchless-bda-readonly-ssbo-test
     COMMAND wave8-branchless-bda-readonly-ssbo-test)
+
+add_executable(wave8-vgpr-sink-scoped-ballot-conv-test
+    tests/test_wave8_vgpr_sink_scoped_ballot_conv.cpp
+    gpu/shader/v2/cfg/verify.cpp gpu/shader/v2/ir/interp.cpp)
+target_compile_options(wave8-vgpr-sink-scoped-ballot-conv-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(wave8-vgpr-sink-scoped-ballot-conv-test PRIVATE gpu)
+target_link_libraries(wave8-vgpr-sink-scoped-ballot-conv-test PRIVATE bine_shader_core sirit)
+add_test(NAME wave8-vgpr-sink-scoped-ballot-conv-test COMMAND wave8-vgpr-sink-scoped-ballot-conv-test)

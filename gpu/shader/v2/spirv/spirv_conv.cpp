@@ -200,19 +200,22 @@ Sirit::Id Builder::ReadComponentConversion(Sirit::Id value, Core::NumberConversi
             T(Basic::F32));
     case Core::NumberConversion::Sint8ToSnormNz:
     case Core::NumberConversion::Sint16ToSnormNz: {
-        const u32 max_value = conversion == Core::NumberConversion::Sint8ToSnormNz ? 255u : 65535u;
+        const float inv_max =
+            conversion == Core::NumberConversion::Sint8ToSnormNz ? (1.0f / 255.0f)
+                                                                 : (1.0f / 65535.0f);
         const Sirit::Id odd = module_.OpIAdd(
             T(Basic::U32),
             module_.OpIMul(T(Basic::U32), AsU32(value), ConstU32(2)), ConstU32(1));
         const Sirit::Id numerator =
             module_.OpConvertSToF(T(Basic::F32), AsI32(odd));
-        return NoteType(module_.OpFDiv(T(Basic::F32), numerator, ConstF32(float(max_value))),
+        return NoteType(module_.OpFMul(T(Basic::F32), numerator, ConstF32(inv_max)),
                         T(Basic::F32));
     }
     case Core::NumberConversion::Uint32ToUnorm: {
         const Sirit::Id as_float = module_.OpConvertUToF(T(Basic::F32), AsU32(value));
         return NoteType(
-            module_.OpFDiv(T(Basic::F32), as_float, ConstF32(4294967295.0f)), T(Basic::F32));
+            module_.OpFMul(T(Basic::F32), as_float, ConstF32(1.0f / 4294967295.0f)),
+            T(Basic::F32));
     }
     case Core::NumberConversion::SrgbToNorm:
         break;
@@ -233,9 +236,9 @@ Sirit::Id Builder::WriteComponentConversion(Sirit::Id value, Core::NumberConvers
                               T(Basic::U32)));
     case Core::NumberConversion::UnormToUbnorm:
         return NoteType(
-            module_.OpFDiv(
+            module_.OpFMul(
                 T(Basic::F32),
-                module_.OpFAdd(T(Basic::F32), AsF32(value), ConstF32(1.0f)), ConstF32(2.0f)),
+                module_.OpFAdd(T(Basic::F32), AsF32(value), ConstF32(1.0f)), ConstF32(0.5f)),
             T(Basic::F32));
     case Core::NumberConversion::Sint8ToSnormNz:
     case Core::NumberConversion::Sint16ToSnormNz: {
@@ -248,7 +251,7 @@ Sirit::Id Builder::WriteComponentConversion(Sirit::Id value, Core::NumberConvers
         const Sirit::Id shifted = module_.OpFSub(T(Basic::F32), scaled, ConstF32(1.0f));
         return AsF32(NoteType(
             module_.OpConvertFToS(T(Basic::U32),
-                                  module_.OpFDiv(T(Basic::F32), shifted, ConstF32(2.0f))),
+                                  module_.OpFMul(T(Basic::F32), shifted, ConstF32(0.5f))),
             T(Basic::U32)));
     }
     case Core::NumberConversion::Uint32ToUnorm: {
@@ -298,8 +301,8 @@ Sirit::Id Builder::UfloatToF32(u32 mantissa_bits, Sirit::Id bits) {
         module_.OpFMul(
             T(Basic::F32), scale,
             module_.OpFAdd(T(Basic::F32), ConstF32(1.0f),
-                           module_.OpFDiv(T(Basic::F32), mantissa_f,
-                                          ConstF32(float(1u << mantissa_bits))))),
+                           module_.OpFMul(T(Basic::F32), mantissa_f,
+                                          ConstF32(1.0f / float(1u << mantissa_bits))))),
         T(Basic::F32));
     const Sirit::Id is_zero = module_.OpIEqual(T(Basic::Bool), exponent, ConstU32(0));
     const Sirit::Id is_special =
