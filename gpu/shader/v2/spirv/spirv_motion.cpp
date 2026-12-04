@@ -95,16 +95,9 @@ bool Builder::EmitVertexMotion() {
     AddLabel(store_label);
     const Sirit::Id store_address =
         address(positions_base, module_.OpIAdd(u32_type, store_base, slot), 16);
-    const Sirit::Id scalar_ptr = Ptr(spv::StorageClass::PhysicalStorageBuffer, u32_type);
-    for (u32 i = 0; i < 4; ++i) {
-        const Sirit::Id pointer = module_.OpConvertUToPtr(
-            scalar_ptr,
-            module_.OpIAdd(u64_type, store_address, ConstU64(u64(i) * 4)));
-        const Sirit::Id bits =
-            module_.OpBitcast(u32_type, module_.OpCompositeExtract(f32_type, position, i));
-        module_.OpAtomicExchange(u32_type, pointer, ConstU32(u32(spv::Scope::Device)),
-                                 ConstU32(0), bits);
-    }
+    const Sirit::Id vec4_ptr =
+        NoteType(module_.OpConvertUToPtr(f32x4_ptr, store_address), f32x4_ptr);
+    module_.OpStore(vec4_ptr, position, spv::MemoryAccessMask::Aligned, 16u);
     module_.OpBranch(store_merge);
     AddLabel(store_merge);
 
