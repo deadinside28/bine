@@ -19,6 +19,7 @@
 #include "shader/v2/cfg/cfg.h"
 #include "shader/v2/cfg/dominators.h"
 #include "shader/v2/cfg/structure.h"
+#include "shader/v2/host.h"
 #include "shader/v2/ir/program.h"
 #include "shader/v2/ir/uses.h"
 #include "shader/v2/spirv/spirv_backend.h"
@@ -98,6 +99,18 @@ public:
     }
     [[nodiscard]] bool TableDrawId() const noexcept {
         return table_draw_id_;
+    }
+    [[nodiscard]] bool BranchlessTableLoad() const noexcept {
+        return branchless_table_load_;
+    }
+    [[nodiscard]] bool ReadonlySsboDecor() const noexcept {
+        return readonly_ssbo_decor_;
+    }
+    void SetZeroBda(u64 zero_bda) noexcept {
+        zero_bda_const_ = zero_bda;
+    }
+    [[nodiscard]] u64 ZeroBda() const noexcept {
+        return zero_bda_const_;
     }
     [[nodiscard]] Sirit::Module& Module() noexcept {
         return module_;
@@ -473,6 +486,17 @@ private:
     TableBufferInfo TableBufferDesc(u32 slot);
     Sirit::Id TableCheckRangeU32(const TableBufferInfo& desc, Sirit::Id byte_offset, u32 bytes,
                                  u32 align);
+    [[nodiscard]] bool InLaneRegion() const noexcept {
+        return current_block_ != Ir::NoBlock && region_merge_.value > region_tail_.value;
+    }
+    [[nodiscard]] u64 TableSpineEpoch() const noexcept {
+        return current_block_ != Ir::NoBlock ? u64(current_block_)
+                                             : ((u64{1} << 63u) | label_epoch_);
+    }
+    [[nodiscard]] u64 TableActiveEpoch() const noexcept {
+        return InLaneRegion() ? ((u64{1} << 63u) | label_epoch_) : TableSpineEpoch();
+    }
+    [[nodiscard]] bool TryEmitZeroBda(Sirit::Id& out_zero_bda);
     Sirit::Id EmitTableGuardedLoadU32(const TableBufferInfo& desc, Sirit::Id byte_offset,
                                       u32 bytes, u32 align);
     [[nodiscard]] u32 MemLiveMask(u32 mem_index, bool for_gather = false);
@@ -717,6 +741,12 @@ private:
     u32 missing_id_ = Ir::NoValue;
     std::string missing_what_;
     std::string phase_;
+    bool branchless_table_load_ = V2EnvOn("BB_V2_BRANCHLESS_TABLE_LOAD");
+    bool readonly_ssbo_decor_ = V2EnvOn("BB_V2_READONLY_SSBO_DECOR");
+    u64 zero_bda_const_ = 0;
+    Sirit::Id zero_bda_cached_ = {};
+    u64 zero_bda_epoch_ = ~u64{0};
+    std::vector<u8> buffer_written_;
 };
 
 } // namespace GcnV2::Spirv
