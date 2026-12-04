@@ -113,7 +113,7 @@ const std::string& MemName(const Ir::Program& program, const Ir::MemInfo& mem) {
     return mem.name < program.mem_names.size() ? program.mem_names[mem.name] : unknown;
 }
 
-[[nodiscard]] u32 GeomInputVertices(Core::GeomInputPrim prim) noexcept {
+[[maybe_unused]] [[nodiscard]] u32 GeomInputVertices(Core::GeomInputPrim prim) noexcept {
     switch (prim) {
     case Core::GeomInputPrim::Points:
         return 1;
@@ -127,6 +127,107 @@ const std::string& MemName(const Ir::Program& program, const Ir::MemInfo& mem) {
         return 6;
     }
     return 3;
+}
+
+constexpr u64 kPinnedLaneLoadEpochBit = 1ull << 62;
+
+[[nodiscard]] bool IsTrivialFullOrZeroMask(const Ir::Program& program, u32 id,
+                                           Core::ShaderStage stage) noexcept {
+    if (id >= program.values.size()) {
+        return false;
+    }
+    const Ir::ValueInfo& info = program.values[id];
+    if (info.kind == Ir::ValueKind::Entry) {
+        return stage == Core::ShaderStage::Fragment && info.var != Ir::NoVar &&
+               program.IsExecVar(info.var) &&
+               (info.entry_bits == 0ull || info.entry_bits == ~u64{0});
+    }
+    if (info.kind != Ir::ValueKind::Inst || info.block >= program.blocks.size()) {
+        return false;
+    }
+    const Ir::Block& blk = program.blocks[info.block];
+    if (info.index >= blk.insts.size()) {
+        return false;
+    }
+    const Ir::Inst& def = blk.insts[info.index];
+    if (def.type != Ir::Type::B64) {
+        return false;
+    }
+    if (def.op == Ir::Op::Const && def.imm == 0u) {
+        return true;
+    }
+    if (def.op == Ir::Op::Make64) {
+        const auto args = program.Args(def);
+        if (args.size() == 2 && args[0] < program.values.size() &&
+            args[1] < program.values.size()) {
+            const Ir::ValueInfo& lo_i = program.values[args[0]];
+            const Ir::ValueInfo& hi_i = program.values[args[1]];
+            if (lo_i.kind == Ir::ValueKind::Inst && hi_i.kind == Ir::ValueKind::Inst &&
+                lo_i.block < program.blocks.size() && hi_i.block < program.blocks.size()) {
+                const Ir::Inst& lo = program.blocks[lo_i.block].insts[lo_i.index];
+                const Ir::Inst& hi = program.blocks[hi_i.block].insts[hi_i.index];
+                if (lo.op == Ir::Op::Const && hi.op == Ir::Op::Const) {
+                    return (lo.imm == 0u && hi.imm == 0u) ||
+                           (lo.imm == ~u32{0} && hi.imm == ~u32{0});
+                }
+            }
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] bool NeedsSubgroupLaneLoad(const Ir::Program& program, Core::ShaderStage stage,
+                                         u32 subgroup_size, bool lane_regions_emitted,
+                                         bool has_custom_emitter) noexcept {
+    if (stage == Core::ShaderStage::Compute && subgroup_size == 32) {
+        return false;
+    }
+    if (has_custom_emitter &&
+        (stage == Core::ShaderStage::TessControl || stage == Core::ShaderStage::TessEval)) {
+        return true;
+    }
+    for (const Ir::Block& block : program.blocks) {
+        for (const Ir::Inst& inst : block.insts) {
+            if (inst.op == Ir::Op::Nop) {
+                continue;
+            }
+            const auto args = program.Args(inst);
+            switch (inst.op) {
+            case Ir::Op::Mbcnt:
+            case Ir::Op::WriteLane:
+                return true;
+            case Ir::Op::LaneMask:
+            case Ir::Op::LaneRegionBegin:
+                if (args.empty() || !IsTrivialFullOrZeroMask(program, args[0], stage)) {
+                    return true;
+                }
+                break;
+            case Ir::Op::LaneSelect:
+                if (((inst.flags & Ir::FlagRegionMerge) == 0 || !lane_regions_emitted) &&
+                    (args.empty() || !IsTrivialFullOrZeroMask(program, args[0], stage))) {
+                    return true;
+                }
+                break;
+            default:
+                if (Ir::IsMemoryOp(inst.op) && inst.imm < program.mem.size()) {
+                    const Ir::MemInfo& mem = program.mem[inst.imm];
+                    if (mem.kind == Ir::MemKind::Swizzle ||
+                        mem.kind == Ir::MemKind::DataAppend ||
+                        mem.kind == Ir::MemKind::DataConsume ||
+                        mem.space == Ir::MemSpace::Gds) {
+                        return true;
+                    }
+                    if (mem.exec_arg != Ir::NoArg &&
+                        (mem.exec_arg >= args.size() ||
+                         !IsTrivialFullOrZeroMask(program, args[mem.exec_arg], stage))) {
+                        return true;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    return false;
 }
 
 } // namespace
@@ -677,15 +778,20 @@ bool Builder::EmitInst(const Ir::Block& block, const Ir::Inst& inst) {
 void Builder::AddLabel(Sirit::Id label) {
     module_.AddLabel(label);
     ++label_epoch_;
+    if ((label_epoch_ & kPinnedLaneLoadEpochBit) != 0 && lane_load_.value != 0) {
+        lane_load_epoch_ = label_epoch_;
+    }
 }
 
 bool Builder::EmitBlock(const Ir::Block& block) {
     current_block_ = block.order;
-    // Per-block memo: lane tests of one mask and the SubgroupLocalInvocationId load. The epoch
-    // also changes at every label a selection/lane region opens inside the block.
+    // Per-block memo: lane tests of one mask. SubgroupLocalInvocationId is function-invariant
+    // and remains cached across blocks and internal labels when preloaded in entry_label_.
     lane_bits_.clear();
-    lane_load_ = {};
-    lane_load_epoch_ = ~u64{0};
+    if ((label_epoch_ & kPinnedLaneLoadEpochBit) == 0) {
+        lane_load_ = {};
+        lane_load_epoch_ = ~u64{0};
+    }
     table_words_.clear();
     table_row_base_ = {};
     table_row_base_epoch_ = ~u64{0};
@@ -885,6 +991,11 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
         custom_emitter_->DeclareEntryLocals(*this);
         custom_emitter_->EmitEntryPrologue(*this);
     }
+    if (NeedsSubgroupLaneLoad(program_, stage_, subgroup_size_, LaneRegionsEmitted(),
+                              custom_emitter_ != nullptr)) {
+        label_epoch_ |= kPinnedLaneLoadEpochBit;
+        (void)SubgroupLane();
+    }
     if (SplitComputeWave() && NeedsWaveSync()) {
         InitWaveSync();
     }
@@ -993,6 +1104,7 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
     }
     module_.OpReturn();
     module_.OpFunctionEnd();
+    label_epoch_ &= ~kPinnedLaneLoadEpochBit;
 
     PatchPhis();
     if (forward_missing_ != 0) {

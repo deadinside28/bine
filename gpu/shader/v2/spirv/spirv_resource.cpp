@@ -117,6 +117,10 @@ Sirit::Id Builder::ConstantVar(u32 root) {
     module_.Decorate(var, spv::Decoration::DescriptorSet, 0u);
     module_.Decorate(var, spv::Decoration::Binding,
                      stage_interface_.constant_table_binding_base + key);
+    if (readonly_ssbo_decor_) {
+        module_.Decorate(var, spv::Decoration::NonWritable);
+        module_.Decorate(var, spv::Decoration::Restrict);
+    }
     constant_vars_.emplace(key, var);
     return var;
 }
@@ -234,6 +238,14 @@ Sirit::Id Builder::BufferVar(u32 slot) {
             : stage_interface_.resource_binding_base + slot;
     module_.Decorate(var, spv::Decoration::DescriptorSet, set);
     module_.Decorate(var, spv::Decoration::Binding, binding);
+    if (readonly_ssbo_decor_ && slot < resources_.size() &&
+        (resources_[slot].kind == Core::ResourceKind::Buffer ||
+         resources_[slot].kind == Core::ResourceKind::Constant) &&
+        (resources_[slot].usage_mask &
+         (Core::UsageWrite | Core::UsageStore | Core::UsageAtomic)) == 0 &&
+        (slot >= buffer_written_.size() || buffer_written_[slot] == 0)) {
+        module_.Decorate(var, spv::Decoration::NonWritable);
+    }
     buffer_vars_[slot] = var;
     return var;
 }
@@ -272,6 +284,10 @@ Sirit::Id Builder::UserDataVar() {
     module_.Name(user_data_var_, "user_data");
     module_.Decorate(user_data_var_, spv::Decoration::DescriptorSet, 0u);
     module_.Decorate(user_data_var_, spv::Decoration::Binding, user_data_binding_);
+    if (readonly_ssbo_decor_) {
+        module_.Decorate(user_data_var_, spv::Decoration::NonWritable);
+        module_.Decorate(user_data_var_, spv::Decoration::Restrict);
+    }
     return user_data_var_;
 }
 
@@ -502,6 +518,18 @@ Sirit::Id Builder::LoadSampler(const Ir::Inst& inst, const Ir::MemInfo& mem, u32
 
 bool Builder::DeclareResources() {
     buffer_vars_.assign(resources_.size(), {});
+    buffer_written_.assign(resources_.size(), 0);
+    for (const Ir::Block& block : program_.blocks) {
+        for (const Ir::Inst& inst : block.insts) {
+            if (inst.op == Ir::Op::BufferStore || inst.op == Ir::Op::BufferAtomic ||
+                inst.op == Ir::Op::DataAppend || inst.op == Ir::Op::DataConsume) {
+                const u32 slot = MemSlot(inst);
+                if (slot < buffer_written_.size()) {
+                    buffer_written_[slot] = 1;
+                }
+            }
+        }
+    }
     buffer_byte_vars_.assign(resources_.size(), {});
     buffer_half_vars_.assign(resources_.size(), {});
     image_vars_.assign(resources_.size(), {});

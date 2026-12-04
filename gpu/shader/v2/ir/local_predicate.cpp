@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "shader/v2/ir/local_predicate.h"
 
+#include <algorithm>
+#include <unordered_map>
 #include <vector>
 
+#include "shader/v2/host.h"
 #include "shader/v2/ir/op.h"
 #include "shader/v2/ir/uses.h"
 
@@ -43,7 +46,8 @@ const Inst* DefiningInst(const Program& program, u32 value_id) noexcept {
     if (val.index >= block.insts.size()) {
         return nullptr;
     }
-    return &block.insts[val.index];
+    const Inst& inst = block.insts[val.index];
+    return inst.op == Op::Nop ? nullptr : &inst;
 }
 
 bool IsConstMask(const Program& program, u32 value_id, bool& bit_out) noexcept {
@@ -126,6 +130,86 @@ u32 UnwrapEntryExecMask(const Program& program, u32 pred_id, bool block_divergen
     return pred_id;
 }
 
+void MarkScopedImplicitVarLiveness(const Program& program,
+                                   const std::vector<std::vector<u32>>& succ_ir,
+                                   const std::vector<u32>& idom_ir,
+                                   const std::vector<u8>& reads_at_end, bool is_carry,
+                                   std::vector<u8>& out_live_values) {
+    const u32 num_blocks = u32(program.blocks.size());
+    const size_t num_values = program.values.size();
+    const auto matches_var = [&](u32 var) noexcept {
+        return var != NoVar && (is_carry ? program.IsCarryVar(var) : program.IsExecVar(var));
+    };
+
+    std::vector<u32> last_def(num_blocks, NoValue);
+    for (u32 b = 0; b < num_blocks; ++b) {
+        const Block& blk = program.blocks[b];
+        for (auto it = blk.insts.rbegin(); it != blk.insts.rend(); ++it) {
+            if (it->op == Op::Nop || it->result >= num_values) {
+                continue;
+            }
+            if (matches_var(program.values[it->result].var)) {
+                last_def[b] = it->result;
+                break;
+            }
+        }
+        if (last_def[b] == NoValue) {
+            for (const Phi& phi : blk.phis) {
+                if (phi.result < num_values &&
+                    (matches_var(phi.var) || matches_var(program.values[phi.result].var))) {
+                    last_def[b] = phi.result;
+                    break;
+                }
+            }
+        }
+    }
+
+    std::vector<u8> live_in(num_blocks, 0);
+    std::vector<u8> live_out(num_blocks, 0);
+    bool fp_changed = true;
+    while (fp_changed) {
+        fp_changed = false;
+        for (u32 b = num_blocks; b-- > 0;) {
+            u8 out = 0;
+            for (const u32 s : succ_ir[b]) {
+                if (live_in[s] != 0) {
+                    out = 1;
+                    break;
+                }
+            }
+            const u8 need_end = (reads_at_end[b] != 0 || out != 0) ? 1 : 0;
+            const u8 in = (last_def[b] == NoValue && need_end != 0) ? 1 : 0;
+            if (out != live_out[b] || in != live_in[b]) {
+                live_out[b] = out;
+                live_in[b] = in;
+                fp_changed = true;
+            }
+        }
+    }
+
+    for (u32 b = 0; b < num_blocks; ++b) {
+        if (last_def[b] != NoValue && (reads_at_end[b] != 0 || live_out[b] != 0)) {
+            out_live_values[last_def[b]] = 1;
+        }
+        // Protect the nearest dominating definition when an implicit branch block has no local
+        // definition/Phi (matching Builder::BranchCondition's dominator walk on un-Phi'd IR).
+        if (reads_at_end[b] != 0 && last_def[b] == NoValue && b < idom_ir.size()) {
+            u32 cur = idom_ir[b];
+            for (u32 guard = 0; guard <= num_blocks && cur < num_blocks; ++guard) {
+                if (last_def[cur] != NoValue) {
+                    out_live_values[last_def[cur]] = 1;
+                    break;
+                }
+                const u32 next = idom_ir[cur];
+                if (next == cur || next == NoBlock) {
+                    break;
+                }
+                cur = next;
+            }
+        }
+    }
+}
+
 } // namespace
 
 void EliminateLocalBallots(Program& program) {
@@ -134,21 +218,132 @@ void EliminateLocalBallots(Program& program) {
     }
 
     const size_t num_values = program.values.size();
+    const u32 num_blocks = u32(program.blocks.size());
     std::vector<SeedKind> kind(num_values, SeedKind::None);
+
+    const bool ssa_opt_enabled = !V2EnvOff("BB_V2_SSA_OPT");
+    const bool scoped_local_ballot = V2EnvOn("BB_V2_SCOPED_LOCAL_BALLOT");
 
     bool has_vcc_branch = false;
     bool has_exec_branch = false;
-    for (const Block& block : program.blocks) {
-        if (block.branch_cond != NoValue) {
+    std::vector<u8> vcc_branch_at_end(num_blocks, 0);
+    std::vector<u8> exec_branch_at_end(num_blocks, 0);
+    for (u32 b = 0; b < num_blocks; ++b) {
+        const Block& block = program.blocks[b];
+        if (block.branch_cond != NoValue && ssa_opt_enabled) {
             continue;
         }
         if (block.cond == Cfg::BranchCond::Vccz || block.cond == Cfg::BranchCond::Vccnz) {
             has_vcc_branch = true;
+            vcc_branch_at_end[b] = 1;
         } else if (block.cond == Cfg::BranchCond::Execz ||
                    block.cond == Cfg::BranchCond::Execnz) {
             has_exec_branch = true;
+            exec_branch_at_end[b] = 1;
         }
     }
+
+    std::vector<u8> scoped_implicit_live;
+    if (scoped_local_ballot && (has_vcc_branch || has_exec_branch)) {
+        scoped_implicit_live.assign(num_values, 0);
+        std::unordered_map<u32, u32> cfg_to_ir;
+        cfg_to_ir.reserve(num_blocks);
+        for (u32 i = 0; i < num_blocks; ++i) {
+            if (program.blocks[i].cfg_block != NoBlock) {
+                cfg_to_ir[program.blocks[i].cfg_block] = i;
+            }
+        }
+        std::vector<std::vector<u32>> succ_ir(num_blocks);
+        std::vector<std::vector<u32>> pred_ir(num_blocks);
+        for (u32 b = 0; b < num_blocks; ++b) {
+            for (const Cfg::Edge& e : program.blocks[b].succ) {
+                u32 dst = NoBlock;
+                if (e.target < program.block_of_cfg.size() &&
+                    program.block_of_cfg[e.target] < num_blocks) {
+                    dst = program.block_of_cfg[e.target];
+                } else if (const auto it = cfg_to_ir.find(e.target); it != cfg_to_ir.end()) {
+                    dst = it->second;
+                } else if (program.blocks[b].cfg_block == NoBlock && e.target < num_blocks) {
+                    dst = e.target;
+                }
+                if (dst < num_blocks &&
+                    std::find(succ_ir[b].begin(), succ_ir[b].end(), dst) == succ_ir[b].end()) {
+                    succ_ir[b].push_back(dst);
+                    pred_ir[dst].push_back(b);
+                }
+            }
+        }
+
+        // Compute immediate dominators on reachable IR blocks from entry 0.
+        std::vector<u8> reachable(num_blocks, 0);
+        std::vector<u32> postorder;
+        postorder.reserve(num_blocks);
+        struct Frame {
+            u32 node;
+            size_t idx;
+        };
+        std::vector<Frame> dfs{{0u, 0u}};
+        reachable[0] = 1;
+        while (!dfs.empty()) {
+            Frame& top = dfs.back();
+            if (top.idx < succ_ir[top.node].size()) {
+                const u32 nxt = succ_ir[top.node][top.idx++];
+                if (!reachable[nxt]) {
+                    reachable[nxt] = 1;
+                    dfs.push_back({nxt, 0u});
+                }
+            } else {
+                postorder.push_back(top.node);
+                dfs.pop_back();
+            }
+        }
+        std::vector<u32> rpo(postorder.rbegin(), postorder.rend());
+        std::vector<u32> rpo_rank(num_blocks, NoBlock);
+        for (u32 i = 0; i < rpo.size(); ++i) {
+            rpo_rank[rpo[i]] = i;
+        }
+        std::vector<u32> idom_ir(num_blocks, NoBlock);
+        idom_ir[0] = 0;
+        const auto intersect = [&](u32 b1, u32 b2) {
+            while (b1 != b2) {
+                while (rpo_rank[b1] > rpo_rank[b2]) {
+                    b1 = idom_ir[b1];
+                }
+                while (rpo_rank[b2] > rpo_rank[b1]) {
+                    b2 = idom_ir[b2];
+                }
+            }
+            return b1;
+        };
+        bool dom_changed = true;
+        while (dom_changed) {
+            dom_changed = false;
+            for (size_t i = 1; i < rpo.size(); ++i) {
+                const u32 b = rpo[i];
+                u32 new_idom = NoBlock;
+                for (const u32 p : pred_ir[b]) {
+                    if (!reachable[p] || idom_ir[p] == NoBlock) {
+                        continue;
+                    }
+                    new_idom = new_idom == NoBlock ? p : intersect(p, new_idom);
+                }
+                if (new_idom != NoBlock && idom_ir[b] != new_idom) {
+                    idom_ir[b] = new_idom;
+                    dom_changed = true;
+                }
+            }
+        }
+
+        if (has_vcc_branch) {
+            MarkScopedImplicitVarLiveness(program, succ_ir, idom_ir, vcc_branch_at_end,
+                                          /*is_carry=*/true, scoped_implicit_live);
+        }
+        if (has_exec_branch) {
+            MarkScopedImplicitVarLiveness(program, succ_ir, idom_ir, exec_branch_at_end,
+                                          /*is_carry=*/false, scoped_implicit_live);
+        }
+    }
+
     const auto implicit_branch_reader = [&](u32 id) -> bool {
         if (id >= num_values) {
             return false;
@@ -156,6 +351,9 @@ void EliminateLocalBallots(Program& program) {
         const ValueInfo& val = program.values[id];
         if (val.var == NoVar || val.kind == ValueKind::Entry) {
             return false;
+        }
+        if (scoped_local_ballot) {
+            return id < scoped_implicit_live.size() && scoped_implicit_live[id] != 0;
         }
         return (has_vcc_branch && program.IsCarryVar(val.var)) ||
                (has_exec_branch && program.IsExecVar(val.var));
@@ -210,8 +408,8 @@ void EliminateLocalBallots(Program& program) {
                 }
             }
             for (const Inst& inst : block.insts) {
-                if (inst.result >= num_values || kind[inst.result] != SeedKind::None ||
-                    implicit_branch_reader(inst.result)) {
+                if (inst.op == Op::Nop || inst.result >= num_values ||
+                    kind[inst.result] != SeedKind::None || implicit_branch_reader(inst.result)) {
                     continue;
                 }
                 const auto args = program.Args(inst);
@@ -263,9 +461,9 @@ void EliminateLocalBallots(Program& program) {
 
     const auto is_eliminable = [&](u32 id) -> bool {
         return id < num_values &&
-               (kind[id] == SeedKind::Ballot || kind[id] == SeedKind::HalfLo ||
-                kind[id] == SeedKind::HalfHi || kind[id] == SeedKind::Combinator ||
-                kind[id] == SeedKind::Phi);
+                (kind[id] == SeedKind::Ballot || kind[id] == SeedKind::HalfLo ||
+                 kind[id] == SeedKind::HalfHi || kind[id] == SeedKind::Combinator ||
+                 kind[id] == SeedKind::Phi);
     };
 
     const auto is_local_use = [&](const Use& use) -> bool {
@@ -281,7 +479,7 @@ void EliminateLocalBallots(Program& program) {
                 return false;
             }
             const u32 res = block.phis[use.index].result;
-            if (res < num_values && !uses.HasUses(res)) {
+            if (res < num_values && !uses.HasUses(res) && !implicit_branch_reader(res)) {
                 return true;
             }
             return res < num_values && kind[res] == SeedKind::Phi;
@@ -290,6 +488,9 @@ void EliminateLocalBallots(Program& program) {
             return false;
         }
         const Inst& user = block.insts[use.index];
+        if (user.op == Op::Nop) {
+            return true;
+        }
         if (user.op == Op::LaneMask) {
             return use.arg == 0;
         }
@@ -475,7 +676,7 @@ void EliminateLocalBallots(Program& program) {
             }
         }
         for (const Inst& inst : block.insts) {
-            if (inst.result >= num_values) {
+            if (inst.op == Op::Nop || inst.result >= num_values) {
                 continue;
             }
             const SeedKind k = kind[inst.result];
@@ -510,8 +711,8 @@ void EliminateLocalBallots(Program& program) {
         resolved = false;
         for (const Block& block : program.blocks) {
             for (const Inst& inst : block.insts) {
-                if (inst.result >= num_values || kind[inst.result] != SeedKind::Combinator ||
-                    pred[inst.result] != NoValue) {
+                if (inst.op == Op::Nop || inst.result >= num_values ||
+                    kind[inst.result] != SeedKind::Combinator || pred[inst.result] != NoValue) {
                     continue;
                 }
                 const auto args = program.Args(inst);
@@ -535,7 +736,8 @@ void EliminateLocalBallots(Program& program) {
     // Rewrite surviving And/Or/Xor/Not combinators in-place to Type::U1.
     for (Block& block : program.blocks) {
         for (Inst& inst : block.insts) {
-            if (inst.result >= num_values || kind[inst.result] != SeedKind::Combinator) {
+            if (inst.op == Op::Nop || inst.result >= num_values ||
+                kind[inst.result] != SeedKind::Combinator) {
                 continue;
             }
             if (inst.op == Op::Make64 || inst.op == Op::Copy || inst.op == Op::Bitcast) {
@@ -611,7 +813,7 @@ void EliminateLocalBallots(Program& program) {
     for (Block& block : program.blocks) {
         for (Phi& phi : block.phis) {
             if (phi.result >= num_values || kind[phi.result] == SeedKind::Phi ||
-                uses.HasUses(phi.result)) {
+                uses.HasUses(phi.result) || implicit_branch_reader(phi.result)) {
                 continue;
             }
             const auto incoming = program.MutableIncoming(phi);
@@ -697,6 +899,7 @@ void EliminateLocalBallots(Program& program) {
                         --use_count[arg];
                     }
                 }
+                program.values[inst.result].var = NoVar;
                 inst.op = Op::Nop;
                 program.SetArgs(inst, {});
             }

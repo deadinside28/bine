@@ -103,7 +103,7 @@ constexpr std::array<std::array<f32, 4>, 4> FragmentDefaultValues{{
     {{1.0f, 1.0f, 1.0f, 1.0f}},
 }};
 
-[[nodiscard]] Core::ShaderStage VertexOutputStage(Core::ShaderStage stage) noexcept {
+[[maybe_unused]] [[nodiscard]] Core::ShaderStage VertexOutputStage(Core::ShaderStage stage) noexcept {
     return stage == Core::ShaderStage::TessEval ? Core::ShaderStage::TessEval
                                                 : Core::ShaderStage::Vertex;
 }
@@ -302,6 +302,51 @@ Sirit::Id Builder::TableCheckRangeU32(const TableBufferInfo& desc, Sirit::Id byt
     return ok;
 }
 
+bool Builder::TryEmitZeroBda(Sirit::Id& out_zero_bda) {
+    if (zero_bda_const_ != 0) {
+        out_zero_bda = ConstU64(zero_bda_const_);
+        return true;
+    }
+    const u64 spine_epoch = TableSpineEpoch();
+    const u64 active_epoch = TableActiveEpoch();
+    if (zero_bda_cached_.value != 0 &&
+        (zero_bda_epoch_ == spine_epoch || zero_bda_epoch_ == active_epoch)) {
+        out_zero_bda = zero_bda_cached_;
+        return true;
+    }
+    if (custom_emitter_ == nullptr) {
+        return false;
+    }
+    Sirit::Id lo{};
+    Sirit::Id hi{};
+    if (!custom_emitter_->TryReadPushWord(*this, 8u, lo) || lo.value == 0 ||
+        !custom_emitter_->TryReadPushWord(*this, 9u, hi) || hi.value == 0) {
+        return false;
+    }
+    const Sirit::Id lo_u32 = AsU32(lo);
+    const Sirit::Id hi_u32 = AsU32(hi);
+    u32 lo_bits = 0;
+    u32 hi_bits = 0;
+    if (WordConstant(lo_u32, lo_bits) && WordConstant(hi_u32, hi_bits)) {
+        const u64 combined = u64(lo_bits) | (u64(hi_bits) << 32u);
+        if (combined == 0) {
+            return false;
+        }
+        out_zero_bda = ConstU64(combined);
+        zero_bda_cached_ = out_zero_bda;
+        zero_bda_epoch_ = active_epoch;
+        return true;
+    }
+    const Sirit::Id u64_type = T(Basic::U64);
+    const Sirit::Id low64 = module_.OpUConvert(u64_type, lo_u32);
+    const Sirit::Id high64 = module_.OpShiftLeftLogical(
+        u64_type, module_.OpUConvert(u64_type, hi_u32), ConstU64(32u));
+    out_zero_bda = NoteType(module_.OpBitwiseOr(u64_type, low64, high64), u64_type);
+    zero_bda_cached_ = out_zero_bda;
+    zero_bda_epoch_ = active_epoch;
+    return true;
+}
+
 Sirit::Id Builder::EmitTableGuardedLoadU32(const TableBufferInfo& desc, Sirit::Id byte_offset,
                                            u32 bytes, u32 align) {
     const Sirit::Id u32_type = T(Basic::U32);
@@ -311,6 +356,18 @@ Sirit::Id Builder::EmitTableGuardedLoadU32(const TableBufferInfo& desc, Sirit::I
                                             : u32_type;
     const Sirit::Id off = AsU32(byte_offset);
     const Sirit::Id ok = TableCheckRangeU32(desc, off, bytes, align);
+    Sirit::Id zero_bda{};
+    if (branchless_table_load_ && TryEmitZeroBda(zero_bda)) {
+        const Sirit::Id raw_addr =
+            module_.OpIAdd(u64_type, desc.base_u64, module_.OpUConvert(u64_type, off));
+        const Sirit::Id safe_addr =
+            NoteType(module_.OpSelect(u64_type, ok, raw_addr, zero_bda), u64_type);
+        const Sirit::Id ptr_type = Ptr(spv::StorageClass::PhysicalStorageBuffer, elem_type);
+        const Sirit::Id element = NoteType(module_.OpConvertUToPtr(ptr_type, safe_addr), ptr_type);
+        const Sirit::Id raw = NoteType(
+            module_.OpLoad(elem_type, element, spv::MemoryAccessMask::Aligned, align), elem_type);
+        return bytes < 4u ? NoteType(module_.OpUConvert(u32_type, raw), u32_type) : raw;
+    }
     const Sirit::Id from_bb = current_block_ != Ir::NoBlock ? CurrentLabel() : entry_label_;
     const Sirit::Id load_bb = module_.OpLabel();
     const Sirit::Id merge_bb = module_.OpLabel();
@@ -356,6 +413,80 @@ bool Builder::EmitTableMultiLoad(u32 slot, Sirit::Id byte_address, u32 words,
     }
     const Sirit::Id u64_type = T(Basic::U64);
     const Sirit::Id off = AsU32(byte_address);
+    Sirit::Id zero_bda{};
+    if (branchless_table_load_ && TryEmitZeroBda(zero_bda)) {
+        const Sirit::Id base_addr =
+            module_.OpIAdd(u64_type, desc.base_u64, module_.OpUConvert(u64_type, off));
+        const auto is_word_live = [&](u32 idx) noexcept {
+            return idx >= 32u || (live_mask & (1u << idx)) != 0u;
+        };
+        for (u32 w = 0; w < words;) {
+            if (!is_word_live(w)) {
+                if (w < results.size() && results[w] != Ir::NoValue) {
+                    SetValue(results[w], ConstU32(0u), u32_type);
+                }
+                ++w;
+                continue;
+            }
+            u32 live_run = 1u;
+            while (w + live_run < words && is_word_live(w + live_run)) {
+                ++live_run;
+            }
+            const Sirit::Id off_w = w == 0 ? off : AddU32(off, ConstU32(w * 4u));
+            const Sirit::Id addr_w =
+                w == 0 ? base_addr
+                       : module_.OpIAdd(u64_type, desc.base_u64, module_.OpUConvert(u64_type, off_w));
+            if (live_run >= 4u) {
+                const Sirit::Id ok = TableCheckRangeU32(desc, off_w, 16u, 4u);
+                const Sirit::Id safe_addr =
+                    NoteType(module_.OpSelect(u64_type, ok, addr_w, zero_bda), u64_type);
+                const Sirit::Id v4 = Vec(u32_type, 4);
+                const Sirit::Id ptr_type = Ptr(spv::StorageClass::PhysicalStorageBuffer, v4);
+                const Sirit::Id ptr = NoteType(module_.OpConvertUToPtr(ptr_type, safe_addr), ptr_type);
+                const Sirit::Id vec =
+                    NoteType(module_.OpLoad(v4, ptr, spv::MemoryAccessMask::Aligned, 4u), v4);
+                for (u32 k = 0; k < 4u; ++k) {
+                    if (w + k < results.size() && results[w + k] != Ir::NoValue) {
+                        const Sirit::Id comp =
+                            NoteType(module_.OpCompositeExtract(u32_type, vec, k), u32_type);
+                        SetValue(results[w + k], comp, u32_type);
+                    }
+                }
+                w += 4u;
+            } else if (live_run >= 2u) {
+                const Sirit::Id ok = TableCheckRangeU32(desc, off_w, 8u, 4u);
+                const Sirit::Id safe_addr =
+                    NoteType(module_.OpSelect(u64_type, ok, addr_w, zero_bda), u64_type);
+                const Sirit::Id v2 = Vec(u32_type, 2);
+                const Sirit::Id ptr_type = Ptr(spv::StorageClass::PhysicalStorageBuffer, v2);
+                const Sirit::Id ptr = NoteType(module_.OpConvertUToPtr(ptr_type, safe_addr), ptr_type);
+                const Sirit::Id vec =
+                    NoteType(module_.OpLoad(v2, ptr, spv::MemoryAccessMask::Aligned, 4u), v2);
+                for (u32 k = 0; k < 2u; ++k) {
+                    if (w + k < results.size() && results[w + k] != Ir::NoValue) {
+                        const Sirit::Id comp =
+                            NoteType(module_.OpCompositeExtract(u32_type, vec, k), u32_type);
+                        SetValue(results[w + k], comp, u32_type);
+                    }
+                }
+                w += 2u;
+            } else {
+                const Sirit::Id word_ok = TableCheckRangeU32(desc, off_w, 4u, 4u);
+                const Sirit::Id safe_word_addr =
+                    NoteType(module_.OpSelect(u64_type, word_ok, addr_w, zero_bda), u64_type);
+                const Sirit::Id ptr_type = Ptr(spv::StorageClass::PhysicalStorageBuffer, u32_type);
+                const Sirit::Id ptr =
+                    NoteType(module_.OpConvertUToPtr(ptr_type, safe_word_addr), ptr_type);
+                const Sirit::Id val = NoteType(
+                    module_.OpLoad(u32_type, ptr, spv::MemoryAccessMask::Aligned, 4u), u32_type);
+                if (w < results.size() && results[w] != Ir::NoValue) {
+                    SetValue(results[w], val, u32_type);
+                }
+                w += 1u;
+            }
+        }
+        return true;
+    }
     const Sirit::Id all_valid = TableCheckRangeU32(desc, off, words * 4u, 4u);
     const Sirit::Id fast_bb = module_.OpLabel();
     const Sirit::Id slow_bb = module_.OpLabel();

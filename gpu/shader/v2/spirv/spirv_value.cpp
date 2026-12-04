@@ -10,7 +10,41 @@
 #include <bit>
 #include <algorithm>
 
+#include "shader/v2/host.h"
+
 namespace GcnV2::Spirv {
+
+namespace {
+
+[[nodiscard]] bool IsSinkLatencyTrigger(Ir::Op op) noexcept {
+    switch (op) {
+    case Ir::Op::ImageSample:
+    case Ir::Op::ImageGather:
+    case Ir::Op::ImageLoad:
+    case Ir::Op::Barrier:
+        return true;
+    default:
+        return false;
+    }
+}
+
+[[nodiscard]] bool IsSafeLazyEntryConsumerOp(Ir::Op op) noexcept {
+    switch (op) {
+    case Ir::Op::Make64:
+    case Ir::Op::IAdd:
+    case Ir::Op::Lo32:
+    case Ir::Op::Hi32:
+    case Ir::Op::ZeroExtend:
+    case Ir::Op::SignExtend:
+    case Ir::Op::ScalarLoad:
+    case Ir::Op::BufferLoad:
+        return true;
+    default:
+        return false;
+    }
+}
+
+} // namespace
 
 Sirit::Id Builder::T(Basic basic) {
     const u32 key = u32(basic);
@@ -531,6 +565,9 @@ bool Builder::EntryReachesLiveInst(u32 entry_id) const {
                program_.reg_model->IsControlVar(u16(var_id));
     };
     const auto inst_consumes_tainted = [&](const Ir::Inst& inst) -> bool {
+        if (inst.op == Ir::Op::Nop) {
+            return false;
+        }
         const auto args = program_.Args(inst);
         if (!Ir::IsMemoryOp(inst.op) || inst.imm >= program_.mem.size() ||
             !IsLoweredStageInst(inst, program_.mem[inst.imm])) {
@@ -562,6 +599,9 @@ bool Builder::EntryReachesLiveInst(u32 entry_id) const {
     for (bool progress = true; progress;) {
         progress = false;
         for (const auto& block : program_.blocks) {
+            if (block.branch_cond != Ir::NoValue && is_tainted(block.branch_cond)) {
+                return true;
+            }
             for (const auto& phi : block.phis) {
                 const auto inc = program_.Incoming(phi);
                 if (!std::any_of(inc.begin(), inc.end(), is_tainted)) {
@@ -618,6 +658,58 @@ void Builder::MaterializeEntry(u32 id) {
          program_.reg_model->IsAuxVar(var_id))) {
         SetValue(id, ConstInt(type, value.entry_bits), type);
         return;
+    }
+    if (current_block_ == Ir::NoBlock && !state_machine_ && V2EnvOn("BB_V2_SINK_BDA_ADDR")) {
+        bool used_by_phi_var = false;
+        for (const Ir::Block& blk : program_.blocks) {
+            for (const Ir::Phi& phi : blk.phis) {
+                if (phi.var == value.var) {
+                    used_by_phi_var = true;
+                    break;
+                }
+            }
+            if (used_by_phi_var) {
+                break;
+            }
+        }
+        if (!used_by_phi_var && !uses_.HasUses(id) && !EntryReachesLiveInst(id)) {
+            SetValue(id, Undef(type), type);
+            return;
+        }
+        u16 defer_uniform_idx = 0;
+        const bool is_sys_input = std::any_of(
+            stage_interface_.system_inputs.begin(), stage_interface_.system_inputs.end(),
+            [&](const Core::SystemValueBinding& sys) { return sys.entry_var == value.var; });
+        if (!used_by_phi_var && !is_sys_input && custom_emitter_ == nullptr &&
+            value.type == Ir::Type::B32 && value.uniform && program_.reg_model != nullptr &&
+            program_.reg_model->IsUniformReg(var_id, defer_uniform_idx) && uses_.Count(id) == 1u) {
+            const Ir::Use& u = uses_.UsesOf(id)[0];
+            if (u.kind == Ir::UseKind::Inst && u.block == 0u && !program_.blocks.empty() &&
+                !IsLoopHeader(CfgOfIr(0u)) && u.index < program_.blocks[0].insts.size()) {
+                const Ir::Block& entry_blk = program_.blocks[0];
+                const Ir::Inst& consumer = entry_blk.insts[u.index];
+                if ((consumer.flags & Ir::FlagRegionMerge) == 0 &&
+                    IsSafeLazyEntryConsumerOp(consumer.op)) {
+                    u32 region_depth = 0;
+                    bool seen_latency = false;
+                    for (u32 k = 0; k < u.index; ++k) {
+                        const Ir::Op op = entry_blk.insts[k].op;
+                        if (op == Ir::Op::LaneRegionBegin) {
+                            ++region_depth;
+                        } else if (op == Ir::Op::LaneRegionEnd && region_depth > 0) {
+                            --region_depth;
+                        } else if (IsSinkLatencyTrigger(op)) {
+                            seen_latency = true;
+                        }
+                    }
+                    if (region_depth == 0u && seen_latency) {
+                        // Defer materialization until Builder::Value(id) reaches the sunken address
+                        // construct after the high-latency texture/barrier sequence.
+                        return;
+                    }
+                }
+            }
+        }
     }
     if (custom_emitter_ != nullptr) {
         Sirit::Id custom{};

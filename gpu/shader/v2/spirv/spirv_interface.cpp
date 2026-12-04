@@ -701,6 +701,10 @@ Sirit::Id Builder::TableVar() {
     module_.Name(table_var_, "draw_table");
     module_.Decorate(table_var_, spv::Decoration::DescriptorSet, stage_interface_.table.set);
     module_.Decorate(table_var_, spv::Decoration::Binding, stage_interface_.table.binding);
+    if (readonly_ssbo_decor_) {
+        module_.Decorate(table_var_, spv::Decoration::NonWritable);
+        module_.Decorate(table_var_, spv::Decoration::Restrict);
+    }
     return table_var_;
 }
 
@@ -762,21 +766,25 @@ Sirit::Id Builder::TableRowInput() {
 
 Sirit::Id Builder::TableWord(u32 word) {
     const bool opt = table_opt_;
+    const u64 spine_epoch = TableSpineEpoch();
+    const u64 active_epoch = TableActiveEpoch();
     if (opt) {
         if (const auto it = table_words_.find(word);
-            it != table_words_.end() && it->second.first == label_epoch_) {
+            it != table_words_.end() &&
+            (it->second.first == spine_epoch || it->second.first == active_epoch)) {
             return it->second.second;
         }
     }
     Sirit::Id row_base{};
-    if (opt && table_row_base_.value != 0 && table_row_base_epoch_ == label_epoch_) {
+    if (opt && table_row_base_.value != 0 &&
+        (table_row_base_epoch_ == spine_epoch || table_row_base_epoch_ == active_epoch)) {
         row_base = table_row_base_;
     } else {
         const Sirit::Id row = TableRowIndex();
         row_base = MulU32(row, ConstU32(stage_interface_.table.row_dwords));
         if (opt) {
             table_row_base_ = row_base;
-            table_row_base_epoch_ = label_epoch_;
+            table_row_base_epoch_ = active_epoch;
         }
     }
     const Sirit::Id index = AddU32(row_base, ConstU32(word));
@@ -784,7 +792,7 @@ Sirit::Id Builder::TableWord(u32 word) {
         Ptr(spv::StorageClass::StorageBuffer, T(Basic::U32)), TableVar(), ConstU32(0u), index);
     const Sirit::Id loaded = NoteType(module_.OpLoad(T(Basic::U32), pointer), T(Basic::U32));
     if (opt) {
-        table_words_[word] = {label_epoch_, loaded};
+        table_words_[word] = {active_epoch, loaded};
     }
     return loaded;
 }
@@ -996,14 +1004,16 @@ bool Builder::EmitVertexSceneJitter() {
         return true;
     }
     const Sirit::Id f32 = T(Basic::F32);
+    const Sirit::Id vec2 = Vec(f32, 2);
     const Sirit::Id vec4 = Vec(f32, 4);
-    const Sirit::Id f32_ptr = Ptr(spv::StorageClass::PhysicalStorageBuffer, f32);
-    const Sirit::Id jx_ptr =
-        module_.OpConvertUToPtr(f32_ptr, ConstU64(stage_interface_.scene_jitter_address));
-    const Sirit::Id jy_ptr =
-        module_.OpConvertUToPtr(f32_ptr, ConstU64(stage_interface_.scene_jitter_address + 4u));
-    const Sirit::Id jx = module_.OpLoad(f32, jx_ptr, spv::MemoryAccessMask::Aligned, 4u);
-    const Sirit::Id jy = module_.OpLoad(f32, jy_ptr, spv::MemoryAccessMask::Aligned, 4u);
+    const Sirit::Id f32x2_ptr = Ptr(spv::StorageClass::PhysicalStorageBuffer, vec2);
+    const Sirit::Id jitter_ptr = NoteType(
+        module_.OpConvertUToPtr(f32x2_ptr, ConstU64(stage_interface_.scene_jitter_address)),
+        f32x2_ptr);
+    const Sirit::Id jitter =
+        NoteType(module_.OpLoad(vec2, jitter_ptr, spv::MemoryAccessMask::Aligned, 8u), vec2);
+    const Sirit::Id jx = module_.OpCompositeExtract(f32, jitter, 0u);
+    const Sirit::Id jy = module_.OpCompositeExtract(f32, jitter, 1u);
     const Sirit::Id pos = module_.OpLoad(vec4, PositionOutput());
     const Sirit::Id px = module_.OpCompositeExtract(f32, pos, 0u);
     const Sirit::Id py = module_.OpCompositeExtract(f32, pos, 1u);
