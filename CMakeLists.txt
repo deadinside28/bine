@@ -412,3 +412,11 @@ if (BINE_INSTALL)
             DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/bine-core")
     endif()
 endif()
+
+add_executable(wave8-branchless-bda-readonly-ssbo-test
+    tests/test_wave8_branchless_bda_readonly_ssbo.cpp)
+target_compile_options(wave8-branchless-bda-readonly-ssbo-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
+target_include_directories(wave8-branchless-bda-readonly-ssbo-test PRIVATE gpu)
+target_link_libraries(wave8-branchless-bda-readonly-ssbo-test PRIVATE bine_shader_core sirit)
+add_test(NAME wave8-branchless-bda-readonly-ssbo-test
+    COMMAND wave8-branchless-bda-readonly-ssbo-test)
