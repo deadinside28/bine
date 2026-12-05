@@ -910,7 +910,9 @@ bool Builder::EmitScalarLoad(const Ir::Inst& inst, const Ir::MemInfo& mem) {
             return EmitTableMultiLoad(slot, address, mem.words, results, live_mask);
         }
     }
-    if (AccessWordsEnabled() && mem.words >= 2) {
+    if (AccessWordsEnabled() && mem.words >= 2 &&
+        !(MemSlot(inst) == Core::NoResourceSlot && custom_emitter_ != nullptr &&
+          stage_ == Core::ShaderStage::Compute)) {
         Sirit::Id buffer{};
         if (PlainWordBuffer(inst, mem, buffer)) {
             const Sirit::Id base = WordIndex(address);
@@ -1008,7 +1010,9 @@ bool Builder::EmitBufferLoad(const Ir::Inst& inst, const Ir::MemInfo& mem) {
             return EmitTableMultiLoad(slot, address, mem.words, results, live_mask);
         }
     }
-    if (AccessWordsEnabled() && mem.words >= 2) {
+    if (AccessWordsEnabled() && mem.words >= 2 &&
+        !(MemSlot(inst) == Core::NoResourceSlot && custom_emitter_ != nullptr &&
+          stage_ == Core::ShaderStage::Compute)) {
         Sirit::Id buffer{};
         if (PlainWordBuffer(inst, mem, buffer)) {
             const Sirit::Id base = WordIndex(address);
