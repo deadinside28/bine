@@ -1554,8 +1554,26 @@ uint32_t SpvModEmitOpId(BineShaderSpvModuleHandle mod_h, uint32_t spv_op, uint32
         return m->OpGroupNonUniformBallotBitCount(
                    rt, I(0), static_cast<spv::GroupOperation>(W(1)), I(2))
             .value;
+    case spv::Op::OpPhi: {
+        std::vector<Sirit::Id> ops;
+        ops.reserve(word_count);
+        for (uint32_t i = 0; i < word_count; ++i) ops.push_back(I(i));
+        return m->OpPhi(rt, ops).value;
+    }
+    case spv::Op::OpAtomicExchange: return m->OpAtomicExchange(rt, I(0), I(1), I(2), I(3)).value;
+    case spv::Op::OpAtomicCompareExchange:
+        return m->OpAtomicCompareExchange(rt, I(0), I(1), I(2), I(3), I(4), I(5)).value;
+    case spv::Op::OpAtomicIIncrement: return m->OpAtomicIIncrement(rt, I(0), I(1), I(2)).value;
+    case spv::Op::OpAtomicIDecrement: return m->OpAtomicIDecrement(rt, I(0), I(1), I(2)).value;
     case spv::Op::OpAtomicIAdd: return m->OpAtomicIAdd(rt, I(0), I(1), I(2), I(3)).value;
     case spv::Op::OpAtomicISub: return m->OpAtomicISub(rt, I(0), I(1), I(2), I(3)).value;
+    case spv::Op::OpAtomicSMin: return m->OpAtomicSMin(rt, I(0), I(1), I(2), I(3)).value;
+    case spv::Op::OpAtomicUMin: return m->OpAtomicUMin(rt, I(0), I(1), I(2), I(3)).value;
+    case spv::Op::OpAtomicSMax: return m->OpAtomicSMax(rt, I(0), I(1), I(2), I(3)).value;
+    case spv::Op::OpAtomicUMax: return m->OpAtomicUMax(rt, I(0), I(1), I(2), I(3)).value;
+    case spv::Op::OpAtomicAnd: return m->OpAtomicAnd(rt, I(0), I(1), I(2), I(3)).value;
+    case spv::Op::OpAtomicOr: return m->OpAtomicOr(rt, I(0), I(1), I(2), I(3)).value;
+    case spv::Op::OpAtomicXor: return m->OpAtomicXor(rt, I(0), I(1), I(2), I(3)).value;
     default: return 0u;
     }
 }

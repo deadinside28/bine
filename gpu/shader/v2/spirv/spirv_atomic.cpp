@@ -39,6 +39,13 @@ bool Builder::EmitBufferAtomic(const Ir::Inst& inst, const Ir::MemInfo& mem) {
     const std::string_view name =
         mem.name < program_.mem_names.size() ? std::string_view(program_.mem_names[mem.name])
                                              : std::string_view("?");
+    if (custom_emitter_ != nullptr) {
+        bool handled = false;
+        const bool ok = custom_emitter_->TryEmitBufferStore(*this, inst, mem, handled);
+        if (handled) {
+            return ok;
+        }
+    }
     // BB_LAYER_MEMORY: a paged slot's binding is its record, not the V# range; the atomic
     // addressing has no page-table lowering here.
     if (const u32 paged_slot = MemSlot(inst);
