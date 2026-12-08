@@ -225,14 +225,19 @@ bool Rebuild(Record& record) {
 
 } // namespace
 
-bool Enabled() {
+namespace detail {
+
+[[gnu::noinline]] bool EnabledSlow() {
     static const bool on = [] {
         const char* value = std::getenv("BINE_SHADER_MODS_RELOAD");
         return value != nullptr && value[0] == '1' &&
                ImplicitProfile::Lookup("BINE_SHADER_MODS", "shader_mods") != nullptr;
     }();
+    g_enabled_state.store(on ? 2u : 1u, std::memory_order_release);
     return on;
 }
+
+} // namespace detail
 
 void NoteModule(VkShaderModule module, const uint32_t* code, size_t bytes) {
     std::scoped_lock lock{mutex};

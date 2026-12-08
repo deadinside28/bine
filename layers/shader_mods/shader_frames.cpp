@@ -4,6 +4,7 @@
 // bine shader mods: BINE_SHADER_FRAMES (shader_frames.h).
 
 #include "shader_frames.h"
+#include "drs_heap.h"
 
 #include "drs_profile.h"
 #include "synthesized_upscale.h"
@@ -43,6 +44,7 @@ namespace detail {
 std::atomic<bool> g_initialized{false};
 std::atomic<bool> g_capture_on{false};
 std::atomic<bool> g_capture_endless{false};
+std::atomic<bool> g_drs_lightweight{false};
 } // namespace detail
 
 namespace {
@@ -135,6 +137,7 @@ const Capture& Settings() {
     static const bool published = [] {
         detail::g_capture_on.store(capture.enabled, std::memory_order_relaxed);
         detail::g_capture_endless.store(capture.endless, std::memory_order_relaxed);
+        detail::g_drs_lightweight.store(capture.drs_lightweight, std::memory_order_relaxed);
         detail::g_initialized.store(true, std::memory_order_release);
         return true;
     }();
@@ -291,6 +294,7 @@ struct ViewInfo {
 
 std::shared_mutex mutex;
 std::mutex pool_mutex;
+std::atomic<bool> has_tracked_cmd_pools{false};
 constexpr size_t kCmdShardCount = 64;
 struct alignas(64) CommandShard {
     std::mutex mutex;
@@ -359,7 +363,6 @@ std::unordered_map<VkDescriptorPool, std::unordered_set<VkDescriptorSet>> descri
 /// from the layout the producing pass had while it was an attachment.
 std::unordered_map<VkImage, VkImageLayout> image_layouts;
 
-void ClearBindPointLocked(CommandRecord* record, VkPipelineBindPoint bind_point);
 
 void SetImageLayoutLocked(VkImage image, VkImageLayout layout) {
     if (image == VK_NULL_HANDLE) {
@@ -1671,6 +1674,10 @@ void BeginCommandBuffer(VkCommandBuffer command_buffer) {
     if (!Recording()) {
         return;
     }
+    if (DrsPerf::FramesSkipUnused() && Settings().drs_lightweight &&
+        DrsHeap::HeapMode(Device(command_buffer).device)) {
+        return;
+    }
     const FrameDeviceInfo device = DeviceInfoOf(command_buffer);
     {
         CommandShard& shard = ShardOf(command_buffer);
@@ -1691,6 +1698,10 @@ void BeginCommandBuffer(VkCommandBuffer command_buffer) {
 }
 
 void ResetCommandBuffer(VkCommandBuffer command_buffer) {
+    if (DrsPerf::FramesSkipUnused() && Settings().drs_lightweight &&
+        DrsHeap::HeapMode(Device(command_buffer).device)) {
+        return;
+    }
     {
         CommandShard& shard = ShardOf(command_buffer);
         std::scoped_lock guard{shard.mutex};
@@ -1720,6 +1731,10 @@ void ForgetCommandBuffer(VkCommandBuffer command_buffer) {
 
 void BeginRenderPass(VkCommandBuffer command_buffer, const VkRenderPassBeginInfo* info) {
     if (!Recording() || info == nullptr) {
+        return;
+    }
+    if (DrsPerf::FramesSkipUnused() && Settings().drs_lightweight &&
+        DrsHeap::HeapMode(Device(command_buffer).device)) {
         return;
     }
     PassRecord pass;
@@ -1833,6 +1848,10 @@ void EndRenderPass(VkCommandBuffer command_buffer) {
     if (!Recording()) {
         return;
     }
+    if (DrsPerf::FramesSkipUnused() && Settings().drs_lightweight &&
+        DrsHeap::HeapMode(Device(command_buffer).device)) {
+        return;
+    }
     std::unique_lock<std::mutex> cmd_guard;
     CommandRecord* record = LockCommandLocked(command_buffer, &cmd_guard);
     if (record != nullptr) {
@@ -1872,6 +1891,10 @@ void EndRenderPass(VkCommandBuffer command_buffer) {
 
 void BeginRendering(VkCommandBuffer command_buffer, const VkRenderingInfo* info) {
     if (!Recording() || info == nullptr) {
+        return;
+    }
+    if (DrsPerf::FramesSkipUnused() && Settings().drs_lightweight &&
+        DrsHeap::HeapMode(Device(command_buffer).device)) {
         return;
     }
     PassRecord pass;
@@ -1943,6 +1966,10 @@ void EndRendering(VkCommandBuffer command_buffer) {
     if (!Recording()) {
         return;
     }
+    if (DrsPerf::FramesSkipUnused() && Settings().drs_lightweight &&
+        DrsHeap::HeapMode(Device(command_buffer).device)) {
+        return;
+    }
     std::unique_lock<std::mutex> cmd_guard;
     CommandRecord* record = LockCommandLocked(command_buffer, &cmd_guard);
     if (record == nullptr) {
@@ -1980,6 +2007,9 @@ void EndRendering(VkCommandBuffer command_buffer) {
 
 void SetViewport(VkCommandBuffer command_buffer, uint32_t first, uint32_t count,
                  const VkViewport* viewports) {
+    if (DrsPerf::FramesSkipUnused() && Settings().drs_lightweight) {
+        return;
+    }
     if (!Recording() || viewports == nullptr || count == 0 || first != 0) {
         return;
     }
@@ -1997,6 +2027,9 @@ void SetViewport(VkCommandBuffer command_buffer, uint32_t first, uint32_t count,
 
 void SetScissor(VkCommandBuffer command_buffer, uint32_t first, uint32_t count,
                 const VkRect2D* scissors) {
+    if (DrsPerf::FramesSkipUnused() && Settings().drs_lightweight) {
+        return;
+    }
     if (!Recording() || scissors == nullptr || count == 0 || first != 0) {
         return;
     }
@@ -2014,6 +2047,9 @@ void SetScissor(VkCommandBuffer command_buffer, uint32_t first, uint32_t count,
 
 template <typename BarrierT>
 void RecordBarrierLayouts(uint32_t count, const BarrierT* barriers) {
+    if (DrsPerf::FramesSkipUnused() && Settings().drs_lightweight) {
+        return;
+    }
     if (!Recording() || barriers == nullptr || count == 0) {
         return;
     }
@@ -2033,6 +2069,9 @@ void ImageBarriers2(uint32_t count, const VkImageMemoryBarrier2* barriers) {
 
 void BindPipeline(VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point,
                   VkPipeline pipeline) {
+    if (DrsPerf::FramesSkipUnused() && Settings().drs_lightweight) {
+        return;
+    }
     if (!Recording()) {
         return;
     }
@@ -2073,6 +2112,9 @@ void BindPipeline(VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point
 
 void BindVertexBuffers(VkCommandBuffer command_buffer, uint32_t first, uint32_t count,
                        const VkBuffer* buffers) {
+    if (DrsPerf::FramesSkipUnused() && Settings().drs_lightweight) {
+        return;
+    }
     if (!Recording() || count == 0) {
         return;
     }
@@ -2560,7 +2602,12 @@ void NoteCommandBuffers(VkCommandPool pool, uint32_t count, const VkCommandBuffe
     if (buffers == nullptr || count == 0) {
         return;
     }
+    if (DrsPerf::FramesSkipUnused() && Settings().drs_lightweight &&
+        DrsHeap::HeapMode(Device(buffers[0]).device)) {
+        return;
+    }
     std::scoped_lock pool_guard{pool_mutex};
+    has_tracked_cmd_pools.store(true, std::memory_order_relaxed);
     std::unordered_set<VkCommandBuffer>& children = command_pool_buffers[pool];
     for (uint32_t i = 0; i < count; ++i) {
         children.insert(buffers[i]);
@@ -2573,6 +2620,9 @@ void NoteCommandBuffers(VkCommandPool pool, uint32_t count, const VkCommandBuffe
 }
 
 void ResetCommandPool(VkCommandPool pool) {
+    if (DrsPerf::FramesSkipUnused() && !has_tracked_cmd_pools.load(std::memory_order_relaxed)) {
+        return;
+    }
     std::scoped_lock pool_guard{pool_mutex};
     const auto it = command_pool_buffers.find(pool);
     if (it == command_pool_buffers.end()) {
@@ -3091,6 +3141,7 @@ void Reset() {
     {
         std::scoped_lock pool_guard{pool_mutex};
         command_pool_buffers.clear();
+        has_tracked_cmd_pools.store(false, std::memory_order_relaxed);
     }
     ClearAllCommandShards();
     Descriptors::Reset();
@@ -3152,6 +3203,15 @@ bool IsSwapchainImage(VkImage image) {
 
 FrameImage LookupView(VkImageView view, uint32_t fallback_format, VkImageLayout layout) {
     std::shared_lock guard{mutex};
+    return ImageOfViewLocked(view, fallback_format, layout);
+}
+
+FrameImage LookupViewAndSwapchain(VkImageView view, uint32_t fallback_format,
+                                  VkImageLayout layout, bool* out_is_swapchain) {
+    std::shared_lock guard{mutex};
+    if (out_is_swapchain != nullptr) {
+        *out_is_swapchain = IsSwapchainViewLocked(view);
+    }
     return ImageOfViewLocked(view, fallback_format, layout);
 }
 

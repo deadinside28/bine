@@ -80,7 +80,7 @@ pipeline="'$here/frame_contract.cpp' '$here/frame_plugin_host.cpp' '$here/frame_
 sources="$common $pipeline '$here/bine_shader_mods.cpp' '$here/shader_catalog.cpp' '$here/shader_frames.cpp' '$here/descriptor_buffer_tracker.cpp' '$here/synthesized_upscale.cpp' '$here/drs_spirv.cpp' '$here/drs_frame_verdict.cpp' '$here/drs_mixed_trace.cpp' '$here/drs_profile.cpp' '$here/drs_cbv_census.cpp' '$here/drs_proj_jitter.cpp' '$here/drs_heap.cpp' '$here/drs_target_pool.cpp' '$here/drs_pipeline_cache.cpp' '$here/drs_pass_common.cpp' '$here/drs_viewport.cpp' '$here/swapchain_upscale.cpp' '$here/hot_reload.cpp' '$here/shader_names.cpp' '$here/hidden_extensions.cpp' '$here/implicit_profile.cpp' '$here/overlay_model.cpp' '$here/overlay_input.cpp' '$here/overlay_ui.cpp' '$here/overlay_render.cpp' '$here/log.cpp'"
 tool_sources="$common '$here/catalog_main.cpp'"
 overlay_spv="$out/overlay"
-flags="-std=c++20 -O2 -fPIC -shared -fvisibility=hidden -Wall -Wextra $include -I'$overlay_spv'"
+flags="-std=c++20 -O2 -fPIC -shared -fvisibility=hidden -mtls-dialect=gnu2 -Wall -Wextra $include -I'$overlay_spv'"
 if [[ ${BINE_LAYER_PORTABLE:-0} = 1 ]]; then
     # SteamOS/pressure-vessel: link the C++ runtime into the layer so the host's container does not
     # have to provide the exact libstdc++ of the build machine. Explicitly not the default.

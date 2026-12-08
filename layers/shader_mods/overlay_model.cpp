@@ -73,6 +73,14 @@ std::atomic<bool> g_explicit_upscaler_atomic{false};
 std::atomic<const char*> g_plugin_atomic{nullptr};
 /// SuppressFramePlugin() for the hot path (every command checks DrsViewport::Active()).
 std::atomic<bool> g_suppress_plugin_atomic{false};
+std::atomic<uint32_t> g_publish_epoch{1};
+
+void BumpPublishEpoch() {
+    const uint32_t next = g_publish_epoch.fetch_add(1, std::memory_order_acq_rel) + 1u;
+    if (next == 0u) {
+        g_publish_epoch.fetch_add(1, std::memory_order_acq_rel);
+    }
+}
 } // namespace detail
 
 namespace {
@@ -355,6 +363,7 @@ void PublishLocked() {
         }
     }
     StoreRuntimeString(g_backend_atomic, backend_override);
+    detail::BumpPublishEpoch();
 }
 
 void InitializeLocked() {
@@ -734,6 +743,7 @@ void ResetForTest() {
     std::scoped_lock guard{g_mutex};
     g = MenuState{};
     g_initialized_atomic.store(false);
+    detail::BumpPublishEpoch();
     g_stable_strings.clear();
     g_plugin_reset_hook = nullptr;
     g_enabled_atomic.store(false);
