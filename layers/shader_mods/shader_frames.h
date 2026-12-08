@@ -39,6 +39,7 @@
 #include <vulkan/vulkan.h>
 
 #include "descriptor_buffer_tracker.h"
+#include "drs_perf_flags.h"
 #include "shader_roles.h"
 
 namespace BineShaderMods::Frames {
@@ -49,6 +50,7 @@ namespace detail {
 extern std::atomic<bool> g_initialized;
 extern std::atomic<bool> g_capture_on;
 extern std::atomic<bool> g_capture_endless;
+extern std::atomic<bool> g_drs_lightweight;
 bool EnabledSlow();
 bool EnabledEndless();
 bool RecordingActive();
@@ -67,6 +69,20 @@ inline bool Enabled() {
     return detail::g_capture_endless.load(std::memory_order_relaxed)
                ? detail::EnabledEndless()
                : true;
+}
+/// True when full frame pass/draw/pipeline capture is active (false in drs_lightweight mode when
+/// BINE_DRS_FRAMES_SKIP_UNUSED=1).
+inline bool FullCaptureEnabled() {
+    if (detail::g_initialized.load(std::memory_order_acquire) &&
+        DrsPerf::FramesSkipUnused() &&
+        detail::g_drs_lightweight.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    if (!Enabled()) {
+        return false;
+    }
+    return !(DrsPerf::FramesSkipUnused() &&
+             detail::g_drs_lightweight.load(std::memory_order_relaxed));
 }
 /// True while command buffers should still be recorded for the active capture window or plugin.
 inline bool Recording() {
@@ -335,6 +351,8 @@ void SwapchainExtent(uint32_t* width, uint32_t* height);
 bool IsSwapchainView(VkImageView view);
 bool IsSwapchainImage(VkImage image);
 FrameImage LookupView(VkImageView view, uint32_t fallback_format, VkImageLayout layout);
+FrameImage LookupViewAndSwapchain(VkImageView view, uint32_t fallback_format,
+                                  VkImageLayout layout, bool* out_is_swapchain);
 std::vector<VkImageView> LookupFramebuffer(VkFramebuffer framebuffer);
 void QueryBoundResources(VkCommandBuffer command_buffer, bool is_dispatch,
                          std::vector<FrameImage>* sampled, std::vector<FrameImage>* storage,

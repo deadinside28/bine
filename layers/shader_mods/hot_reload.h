@@ -11,14 +11,31 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
 #include <vulkan/vulkan.h>
 
+#include "drs_perf_flags.h"
+
 namespace BineShaderMods::HotReload {
 
-bool Enabled();
+namespace detail {
+inline std::atomic<uint8_t> g_enabled_state{0}; // 0 = uninit, 1 = off, 2 = on
+bool EnabledSlow();
+} // namespace detail
+
+inline bool Enabled() {
+    if (!DrsPerf::FastActive()) {
+        return detail::EnabledSlow();
+    }
+    const uint8_t s = detail::g_enabled_state.load(std::memory_order_relaxed);
+    if (s != 0) {
+        return s == 2;
+    }
+    return detail::EnabledSlow();
+}
 
 /// A shader module the game created, with its original SPIR-V.
 void NoteModule(VkShaderModule module, const uint32_t* code, size_t bytes);
