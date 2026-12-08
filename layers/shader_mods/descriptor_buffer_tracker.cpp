@@ -20,6 +20,7 @@
 
 #include <xxhash.h>
 
+#include "drs_perf_flags.h"
 #include "layer_state.h"
 
 namespace BineShaderMods::Descriptors {
@@ -152,23 +153,8 @@ enum class QueryMiss {
 
 std::atomic<bool> g_db_active{false};
 
-bool SkipUnusedDbHooks() {
-    static const bool enabled = [] {
-        const char* specific = std::getenv("BINE_DRS_FRAMES_SKIP_UNUSED");
-        if (specific != nullptr && specific[0] != '\0') {
-            return std::strcmp(specific, "0") != 0;
-        }
-        const char* master = std::getenv("BINE_DRS_PERF_R3");
-        if (master != nullptr && master[0] != '\0') {
-            return std::strcmp(master, "0") != 0;
-        }
-        return true;
-    }();
-    return enabled;
-}
-
 inline bool DbTrackingInactive() {
-    return SkipUnusedDbHooks() && !g_db_active.load(std::memory_order_relaxed);
+    return DrsPerf::FramesSkipUnused() && !g_db_active.load(std::memory_order_relaxed);
 }
 
 Stats stats;

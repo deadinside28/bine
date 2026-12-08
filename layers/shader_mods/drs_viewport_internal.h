@@ -29,6 +29,7 @@
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -36,6 +37,59 @@
 #include <vulkan/utility/vk_safe_struct.hpp>
 
 namespace BineShaderMods::DrsViewport {
+
+template <typename T>
+inline uint64_t HandleToU64(T h) {
+    if constexpr (std::is_pointer_v<T>) {
+        return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(h));
+    } else {
+        return static_cast<uint64_t>(h);
+    }
+}
+
+template <typename T>
+inline T U64ToHandle(uint64_t v) {
+    if constexpr (std::is_pointer_v<T>) {
+        return reinterpret_cast<T>(static_cast<uintptr_t>(v));
+    } else {
+        return static_cast<T>(v);
+    }
+}
+
+struct AtomicPipelineSlot {
+    static constexpr uint64_t kUnattempted = 0;
+    static constexpr uint64_t kAttemptedNull = UINT64_MAX;
+    std::atomic<uint64_t> state{kUnattempted};
+
+    AtomicPipelineSlot() = default;
+    AtomicPipelineSlot(const AtomicPipelineSlot& other)
+        : state(other.state.load(std::memory_order_relaxed)) {}
+    AtomicPipelineSlot& operator=(const AtomicPipelineSlot& other) {
+        state.store(other.state.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        return *this;
+    }
+    AtomicPipelineSlot(AtomicPipelineSlot&& other) noexcept
+        : state(other.state.load(std::memory_order_relaxed)) {}
+    AtomicPipelineSlot& operator=(AtomicPipelineSlot&& other) noexcept {
+        state.store(other.state.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        return *this;
+    }
+
+    VkPipeline Load(bool* out_attempted = nullptr) const {
+        const uint64_t v = state.load(std::memory_order_acquire);
+        if (out_attempted != nullptr) {
+            *out_attempted = (v != kUnattempted);
+        }
+        return (v == kUnattempted || v == kAttemptedNull)
+                   ? VK_NULL_HANDLE
+                   : U64ToHandle<VkPipeline>(v);
+    }
+    VkPipeline LoadVariant() const { return Load(nullptr); }
+    void StoreAttempted(VkPipeline p) {
+        const uint64_t bits = HandleToU64(p);
+        state.store(bits != 0 ? bits : kAttemptedNull, std::memory_order_release);
+    }
+};
 
 constexpr uint32_t kInternalSlots = 8;
 
@@ -217,18 +271,12 @@ struct GraphicsPipelineRecord {
     std::vector<PushAddressUboBinding> push_address_ubos;
     std::unordered_map<DrsBindingMask, VkPipeline, DrsBindingMaskHash> scaled_variants;
     std::unordered_map<DrsBindingMask, VkPipeline, DrsBindingMaskHash> unscaled_variants;
-    VkPipeline heap_scaled_variant = VK_NULL_HANDLE;
-    VkPipeline heap_scaled_obj_mv_variant = VK_NULL_HANDLE;
-    VkPipeline heap_scaled_mip_variant = VK_NULL_HANDLE;
-    VkPipeline heap_scaled_reactive_variant = VK_NULL_HANDLE;
-    VkPipeline heap_unscaled_variant = VK_NULL_HANDLE;
-    VkPipeline heap_post_variant = VK_NULL_HANDLE;
-    bool heap_scaled_attempted = false;
-    bool heap_scaled_obj_mv_attempted = false;
-    bool heap_scaled_mip_attempted = false;
-    bool heap_scaled_reactive_attempted = false;
-    bool heap_unscaled_attempted = false;
-    bool heap_post_attempted = false;
+    AtomicPipelineSlot heap_scaled;
+    AtomicPipelineSlot heap_scaled_obj_mv;
+    AtomicPipelineSlot heap_scaled_mip;
+    AtomicPipelineSlot heap_scaled_reactive;
+    AtomicPipelineSlot heap_unscaled;
+    AtomicPipelineSlot heap_post;
     bool is_descriptor_heap = false;
     std::vector<VkShaderModule> drs_modules;
     std::vector<VkPipeline> libraries;

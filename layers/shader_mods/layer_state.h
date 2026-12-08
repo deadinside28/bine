@@ -209,7 +209,7 @@ struct DeviceTlsCache {
     uint64_t epoch = 0;
 };
 
-[[gnu::tls_model("initial-exec")]] extern thread_local DeviceTlsCache g_device_cache;
+extern thread_local DeviceTlsCache g_device_cache;
 /// Bumped whenever a device is registered or destroyed, so a cached dispatch key cannot outlive
 /// its DeviceData.
 extern std::atomic<uint64_t> g_device_epoch;

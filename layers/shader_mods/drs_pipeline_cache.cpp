@@ -1185,24 +1185,18 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
         if (!rec.is_descriptor_heap) {
             return VK_NULL_HANDLE;
         }
-        const bool attempted =
+        const AtomicPipelineSlot& slot =
             scaled_viewport
                 ? (with_object_mv
-                       ? rec.heap_scaled_obj_mv_attempted
+                       ? rec.heap_scaled_obj_mv
                        : (with_reactive
-                              ? rec.heap_scaled_reactive_attempted
-                              : (with_mip_bias ? rec.heap_scaled_mip_attempted
-                                               : rec.heap_scaled_attempted)))
-                : (post_upscale ? rec.heap_post_attempted : rec.heap_unscaled_attempted);
+                              ? rec.heap_scaled_reactive
+                              : (with_mip_bias ? rec.heap_scaled_mip : rec.heap_scaled)))
+                : (post_upscale ? rec.heap_post : rec.heap_unscaled);
+        bool attempted = false;
+        const VkPipeline existing = slot.Load(&attempted);
         if (attempted) {
-            return scaled_viewport
-                       ? (with_object_mv
-                              ? rec.heap_scaled_obj_mv_variant
-                              : (with_reactive
-                                     ? rec.heap_scaled_reactive_variant
-                                     : (with_mip_bias ? rec.heap_scaled_mip_variant
-                                                      : rec.heap_scaled_variant)))
-                       : (post_upscale ? rec.heap_post_variant : rec.heap_unscaled_variant);
+            return existing;
         }
     }
     {
@@ -1216,24 +1210,18 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
         if (!rec.is_descriptor_heap) {
             return VK_NULL_HANDLE;
         }
-        const bool attempted =
+        const AtomicPipelineSlot& slot =
             scaled_viewport
                 ? (with_object_mv
-                       ? rec.heap_scaled_obj_mv_attempted
+                       ? rec.heap_scaled_obj_mv
                        : (with_reactive
-                              ? rec.heap_scaled_reactive_attempted
-                              : (with_mip_bias ? rec.heap_scaled_mip_attempted
-                                               : rec.heap_scaled_attempted)))
-                : (post_upscale ? rec.heap_post_attempted : rec.heap_unscaled_attempted);
+                              ? rec.heap_scaled_reactive
+                              : (with_mip_bias ? rec.heap_scaled_mip : rec.heap_scaled)))
+                : (post_upscale ? rec.heap_post : rec.heap_unscaled);
+        bool attempted = false;
+        const VkPipeline existing = slot.Load(&attempted);
         if (attempted) {
-            return scaled_viewport
-                       ? (with_object_mv
-                              ? rec.heap_scaled_obj_mv_variant
-                              : (with_reactive
-                                     ? rec.heap_scaled_reactive_variant
-                                     : (with_mip_bias ? rec.heap_scaled_mip_variant
-                                                      : rec.heap_scaled_variant)))
-                       : (post_upscale ? rec.heap_post_variant : rec.heap_unscaled_variant);
+            return existing;
         }
         const vku::safe_VkGraphicsPipelineCreateInfo* src =
             scaled_viewport && rec.scaled_create_info != nullptr ? rec.scaled_create_info.get()
@@ -1468,8 +1456,7 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
                 std::scoped_lock guard{state.mutex};
                 if (const auto it = state.graphics_pipelines.find(original);
                     it != state.graphics_pipelines.end()) {
-                    it->second.heap_scaled_obj_mv_attempted = true;
-                    it->second.heap_scaled_obj_mv_variant = VK_NULL_HANDLE;
+                    it->second.heap_scaled_obj_mv.StoreAttempted(VK_NULL_HANDLE);
                 }
                 return VK_NULL_HANDLE;
             }
@@ -1479,8 +1466,7 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
             std::scoped_lock guard{state.mutex};
             if (const auto it = state.graphics_pipelines.find(original);
                 it != state.graphics_pipelines.end()) {
-                it->second.heap_scaled_obj_mv_attempted = true;
-                it->second.heap_scaled_obj_mv_variant = VK_NULL_HANDLE;
+                it->second.heap_scaled_obj_mv.StoreAttempted(VK_NULL_HANDLE);
             }
             return VK_NULL_HANDLE;
         }
@@ -1600,8 +1586,7 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
             std::scoped_lock guard{state.mutex};
             if (auto it = state.graphics_pipelines.find(original);
                 it != state.graphics_pipelines.end()) {
-                it->second.heap_scaled_reactive_attempted = true;
-                it->second.heap_scaled_reactive_variant = VK_NULL_HANDLE;
+                it->second.heap_scaled_reactive.StoreAttempted(VK_NULL_HANDLE);
             }
             return VK_NULL_HANDLE;
         }
@@ -1803,24 +1788,16 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
         return VK_NULL_HANDLE;
     }
     GraphicsPipelineRecord& rec = it->second;
-    bool& attempted =
+    AtomicPipelineSlot& slot =
         scaled_viewport
             ? (with_object_mv
-                   ? rec.heap_scaled_obj_mv_attempted
+                   ? rec.heap_scaled_obj_mv
                    : (with_reactive
-                          ? rec.heap_scaled_reactive_attempted
-                          : (with_mip_bias ? rec.heap_scaled_mip_attempted
-                                           : rec.heap_scaled_attempted)))
-            : (post_upscale ? rec.heap_post_attempted : rec.heap_unscaled_attempted);
-    VkPipeline& slot =
-        scaled_viewport
-            ? (with_object_mv
-                   ? rec.heap_scaled_obj_mv_variant
-                   : (with_reactive
-                          ? rec.heap_scaled_reactive_variant
-                          : (with_mip_bias ? rec.heap_scaled_mip_variant
-                                           : rec.heap_scaled_variant)))
-            : (post_upscale ? rec.heap_post_variant : rec.heap_unscaled_variant);
+                          ? rec.heap_scaled_reactive
+                          : (with_mip_bias ? rec.heap_scaled_mip : rec.heap_scaled)))
+            : (post_upscale ? rec.heap_post : rec.heap_unscaled);
+    bool attempted = false;
+    const VkPipeline existing = slot.Load(&attempted);
     if (attempted) {
         if (variant != VK_NULL_HANDLE && d.destroy_pipeline != nullptr) {
             d.destroy_pipeline(device, variant, nullptr);
@@ -1835,10 +1812,9 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
                 d.destroy_shader_module(device, mod, nullptr);
             }
         }
-        return slot;
+        return existing;
     }
-    attempted = true;
-    slot = variant;
+    slot.StoreAttempted(variant);
     state.pipe_epoch.fetch_add(1, std::memory_order_acq_rel);
     if (variant != VK_NULL_HANDLE) {
         const uint32_t total = patched_shaders.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -2353,8 +2329,12 @@ void NoteGraphicsPipelines(VkDevice device, uint32_t count,
         }
         GlobalState& state = State();
         std::scoped_lock guard{state.mutex};
-        state.graphics_pipelines[pipelines[i]] = std::move(rec);
-        state.pipe_epoch.fetch_add(1, std::memory_order_acq_rel);
+        const auto [it, inserted] =
+            state.graphics_pipelines.insert_or_assign(pipelines[i], std::move(rec));
+        (void)it;
+        if (!inserted) {
+            state.pipe_epoch.fetch_add(1, std::memory_order_acq_rel);
+        }
     }
 }
 
@@ -2475,29 +2455,14 @@ void ForgetPipeline(VkDevice device, VkPipeline pipeline) {
                 git->second.drs_viewport_only != git->second.original) {
                 pipes_to_destroy_extra.push_back(git->second.drs_viewport_only);
             }
-            if (git->second.heap_scaled_variant != VK_NULL_HANDLE &&
-                git->second.heap_scaled_variant != git->second.original) {
-                pipes_to_destroy_extra.push_back(git->second.heap_scaled_variant);
-            }
-            if (git->second.heap_scaled_obj_mv_variant != VK_NULL_HANDLE &&
-                git->second.heap_scaled_obj_mv_variant != git->second.original) {
-                pipes_to_destroy_extra.push_back(git->second.heap_scaled_obj_mv_variant);
-            }
-            if (git->second.heap_scaled_mip_variant != VK_NULL_HANDLE &&
-                git->second.heap_scaled_mip_variant != git->second.original) {
-                pipes_to_destroy_extra.push_back(git->second.heap_scaled_mip_variant);
-            }
-            if (git->second.heap_scaled_reactive_variant != VK_NULL_HANDLE &&
-                git->second.heap_scaled_reactive_variant != git->second.original) {
-                pipes_to_destroy_extra.push_back(git->second.heap_scaled_reactive_variant);
-            }
-            if (git->second.heap_unscaled_variant != VK_NULL_HANDLE &&
-                git->second.heap_unscaled_variant != git->second.original) {
-                pipes_to_destroy_extra.push_back(git->second.heap_unscaled_variant);
-            }
-            if (git->second.heap_post_variant != VK_NULL_HANDLE &&
-                git->second.heap_post_variant != git->second.original) {
-                pipes_to_destroy_extra.push_back(git->second.heap_post_variant);
+            for (const AtomicPipelineSlot* slot :
+                 {&git->second.heap_scaled, &git->second.heap_scaled_obj_mv,
+                  &git->second.heap_scaled_mip, &git->second.heap_scaled_reactive,
+                  &git->second.heap_unscaled, &git->second.heap_post}) {
+                const VkPipeline p = slot->LoadVariant();
+                if (p != VK_NULL_HANDLE && p != git->second.original) {
+                    pipes_to_destroy_extra.push_back(p);
+                }
             }
             for (VkPipeline lib : git->second.owned_libraries) {
                 if (lib != VK_NULL_HANDLE) {
