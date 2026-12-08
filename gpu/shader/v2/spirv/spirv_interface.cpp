@@ -233,12 +233,16 @@ Sirit::Id Builder::FragCoordComponent(u32 component) {
     if (component >= 2) {
         return value;
     }
-    const Sirit::Id packed =
-        table_ ? TableWord(stage_interface_.table.push_dwords - 1u)
-               : module_.OpLoad(T(Basic::U32),
-                                module_.OpAccessChain(
-                                    Ptr(spv::StorageClass::PushConstant, T(Basic::U32)),
-                                    PushData(), ConstU32(7u)));
+    Sirit::Id packed{};
+    if (custom_emitter_ != nullptr && custom_emitter_->TryReadPushWord(*this, 7u, packed)) {
+    } else if (table_) {
+        packed = TableWord(stage_interface_.table.push_dwords - 1u);
+    } else {
+        packed = module_.OpLoad(
+            T(Basic::U32),
+            module_.OpAccessChain(Ptr(spv::StorageClass::PushConstant, T(Basic::U32)),
+                                  PushData(), ConstU32(7u)));
+    }
     const Sirit::Id dimension =
         component == 0
             ? module_.OpBitwiseAnd(T(Basic::U32), packed, ConstU32(0xFFFFu))
