@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "drs_proj_jitter.h"
+#include "drs_perf_flags.h"
 
 #include <algorithm>
 #include <array>
@@ -71,6 +72,15 @@ struct DeviceCache {
     std::unordered_map<uint64_t, SavedSlot> saved;
     std::unordered_map<uint64_t, ObjectMvLayout> obj_mv_layouts;
     std::unordered_map<uint64_t, uint32_t> obj_mv_probe_counts;
+    std::mutex scratch_mutex;
+    std::vector<uint8_t> sc_resolve;
+    std::vector<size_t> sc_heap_indices;
+    std::vector<DrsHeap::HeapUboDescriptorQuery> sc_heap_queries;
+    std::vector<size_t> sc_push_indices;
+    std::vector<uint64_t> sc_push_addrs;
+    std::vector<DrsHeap::ResolvedWritableHeapUbo> sc_resolved;
+    std::vector<DrsHeap::ResolvedWritableHeapUbo> sc_heap_res;
+    std::vector<DrsHeap::ResolvedWritableHeapUbo> sc_push_res;
 };
 
 uint64_t SavedSlotKey(VkBuffer buffer, VkDeviceSize offset, uint32_t byte_offset) {
@@ -519,8 +529,10 @@ CameraProbeHint MakeCameraProbeHint(const FramePatchState& state, uint64_t frame
 }
 
 void SubmitAndPatch(VkDevice device, uint64_t frame, const std::vector<DrawUboRef>& refs,
-                    bool cmd_y_flipped, FramePatchState* frame_state, bool shared_camera_only,
-                    bool apply_patch, SharedCameraSnapshot* out_shared_cam) {
+                    bool cmd_y_flipped, FramePatchState* frame_state,
+                    bool shared_camera_only, bool apply_patch,
+                    SharedCameraSnapshot* out_shared_cam,
+                    std::vector<ObjMvStateUpdate>* out_obj_mv_updates) {
     if (device == VK_NULL_HANDLE || refs.empty() || frame_state == nullptr ||
         DrsProfile::ForceOff() || (!apply_patch && out_shared_cam == nullptr)) {
         return;
@@ -564,7 +576,18 @@ void SubmitAndPatch(VkDevice device, uint64_t frame, const std::vector<DrawUboRe
     // Which references are worth resolving. Camera-only modes need one camera slice per frame;
     // patching modes must keep covering every slice they patch, so the first frame of projection
     // jitter (no key yet) still resolves everything.
-    std::vector<uint8_t> resolve;
+    std::unique_lock<std::mutex> sc_guard(cache->scratch_mutex, std::try_to_lock);
+    const bool use_cache_sc = DrsPerf::PipeFast() && sc_guard.owns_lock();
+    std::vector<uint8_t> loc_resolve;
+    std::vector<size_t> loc_heap_indices;
+    std::vector<DrsHeap::HeapUboDescriptorQuery> loc_heap_queries;
+    std::vector<size_t> loc_push_indices;
+    std::vector<uint64_t> loc_push_addrs;
+    std::vector<DrsHeap::ResolvedWritableHeapUbo> loc_resolved;
+    std::vector<DrsHeap::ResolvedWritableHeapUbo> loc_heap_res;
+    std::vector<DrsHeap::ResolvedWritableHeapUbo> loc_push_res;
+    auto& resolve = use_cache_sc ? cache->sc_resolve : loc_resolve;
+    resolve.clear();
     if (camera_probe) {
         bool key_matched = false;
         resolve.assign(refs.size(), 0);
@@ -607,10 +630,14 @@ void SubmitAndPatch(VkDevice device, uint64_t frame, const std::vector<DrawUboRe
         }
     }
 
-    std::vector<size_t> heap_indices;
-    std::vector<DrsHeap::HeapUboDescriptorQuery> heap_queries;
-    std::vector<size_t> push_indices;
-    std::vector<uint64_t> push_addrs;
+    auto& heap_indices = use_cache_sc ? cache->sc_heap_indices : loc_heap_indices;
+    auto& heap_queries = use_cache_sc ? cache->sc_heap_queries : loc_heap_queries;
+    auto& push_indices = use_cache_sc ? cache->sc_push_indices : loc_push_indices;
+    auto& push_addrs = use_cache_sc ? cache->sc_push_addrs : loc_push_addrs;
+    heap_indices.clear();
+    heap_queries.clear();
+    push_indices.clear();
+    push_addrs.clear();
 
     for (size_t i = 0; i < refs.size(); ++i) {
         if (camera_probe && resolve[i] == 0 && !refs[i].for_object_mv_probe) {
@@ -626,9 +653,11 @@ void SubmitAndPatch(VkDevice device, uint64_t frame, const std::vector<DrawUboRe
         }
     }
 
-    std::vector<DrsHeap::ResolvedWritableHeapUbo> resolved(refs.size());
+    auto& resolved = use_cache_sc ? cache->sc_resolved : loc_resolved;
+    resolved.assign(refs.size(), DrsHeap::ResolvedWritableHeapUbo{});
     if (!heap_queries.empty()) {
-        std::vector<DrsHeap::ResolvedWritableHeapUbo> heap_res(heap_queries.size());
+        auto& heap_res = use_cache_sc ? cache->sc_heap_res : loc_heap_res;
+        heap_res.resize(heap_queries.size());
         DrsHeap::ResolveAndMapHeapUboDescriptors(device, heap_queries.data(), heap_queries.size(),
                                                  heap_res.data());
         for (size_t k = 0; k < heap_indices.size(); ++k) {
@@ -636,7 +665,8 @@ void SubmitAndPatch(VkDevice device, uint64_t frame, const std::vector<DrawUboRe
         }
     }
     if (!push_addrs.empty()) {
-        std::vector<DrsHeap::ResolvedWritableHeapUbo> push_res(push_addrs.size());
+        auto& push_res = use_cache_sc ? cache->sc_push_res : loc_push_res;
+        push_res.resize(push_addrs.size());
         DrsHeap::ResolveAndMapBufferAddresses(device, push_addrs.data(), push_addrs.size(),
                                               push_res.data());
         for (size_t k = 0; k < push_indices.size(); ++k) {
@@ -651,6 +681,7 @@ void SubmitAndPatch(VkDevice device, uint64_t frame, const std::vector<DrawUboRe
     float cached_jx_ndc = 0.0f;
     float cached_jy_ndc = 0.0f;
 
+    {
     std::scoped_lock cache_guard{cache->mutex};
     for (size_t i = 0; i < refs.size(); ++i) {
         const DrawUboRef& ref = refs[i];
@@ -713,7 +744,7 @@ void SubmitAndPatch(VkDevice device, uint64_t frame, const std::vector<DrawUboRe
             const uint64_t phandle = reinterpret_cast<uint64_t>(ref.pipeline);
             auto oit = cache->obj_mv_layouts.find(phandle);
             if (oit == cache->obj_mv_layouts.end() || !oit->second.valid) {
-                ++cache->obj_mv_probe_counts[phandle];
+                const uint32_t tries = ++cache->obj_mv_probe_counts[phandle];
                 const MatrixSlot* vp0 = nullptr;
                 const MatrixSlot* vp1 = nullptr;
                 for (const MatrixSlot& slot : layout.slots) {
@@ -739,9 +770,14 @@ void SubmitAndPatch(VkDevice device, uint64_t frame, const std::vector<DrawUboRe
                     omv.prev_byte_offset = vp1->byte_offset;
                     omv.transposed = vp0->transposed;
                     cache->obj_mv_layouts[phandle] = omv;
+                    if (out_obj_mv_updates != nullptr) {
+                        out_obj_mv_updates->push_back(ObjMvStateUpdate{ref.pipeline, 2u});
+                    }
                     Log("bine-shader-mods: obj_mv: learned pipe=0x%llx s%u:b%u cur=0x%x prev=0x%x trans=%d\n",
                         static_cast<unsigned long long>(phandle), omv.set, omv.binding,
                         omv.cur_byte_offset, omv.prev_byte_offset, omv.transposed ? 1 : 0);
+                } else if (tries >= 4u && out_obj_mv_updates != nullptr) {
+                    out_obj_mv_updates->push_back(ObjMvStateUpdate{ref.pipeline, 1u});
                 }
             }
             if (!apply_patch || (shared_camera_only && !has_proj)) {
@@ -838,6 +874,7 @@ void SubmitAndPatch(VkDevice device, uint64_t frame, const std::vector<DrawUboRe
             RememberWrite(*cache, saved_key, local_m, out_m);
         }
     }
+    } // unlock cache->mutex
 
     if (out_shared_cam != nullptr && out_shared_cam->valid) {
         frame_state->camera_key = SharedCameraKey{out_shared_cam->pipeline, out_shared_cam->set,

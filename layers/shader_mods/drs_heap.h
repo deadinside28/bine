@@ -109,10 +109,18 @@ void NoteUpscaledSource(VkDevice device, VkImage image);
 /// True when the image is a DRS target that this frame's upscale already brought to full size.
 bool IsUpscaledSource(VkDevice device, VkImage image);
 
+uint64_t TableMutationEpoch();
+
 #ifdef VK_EXT_descriptor_heap
 void NoteBindResourceHeap(VkCommandBuffer cmd, const VkBindHeapInfoEXT* bind_info);
+void NoteBindResourceHeapFast(VkDevice device, VkCommandBuffer cmd,
+                              const VkBindHeapInfoEXT* bind_info);
 void NoteBindSamplerHeap(VkCommandBuffer cmd, const VkBindHeapInfoEXT* bind_info);
+void NoteBindSamplerHeapFast(VkDevice device, VkCommandBuffer cmd,
+                             const VkBindHeapInfoEXT* bind_info);
 void NotePushData(VkCommandBuffer cmd, const VkPushDataInfoEXT* push_data_info);
+void NotePushDataFast(VkDevice device, PFN_vkCmdPushDataEXT next_push, VkCommandBuffer cmd,
+                      const VkPushDataInfoEXT* push_data_info);
 #endif
 
 // Buffer device address interval map and heap UBO descriptor resolution in heap mode.
