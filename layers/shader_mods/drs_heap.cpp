@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <thread>
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
@@ -137,17 +138,21 @@ struct DeviceHeapState {
         VkDeviceAddress address = 0;
         VkDeviceSize size = 0;
     };
-    static constexpr size_t kFlatUboSlots = 32768;
+    static constexpr size_t kFlatUboSets = 8192;
     static constexpr size_t kFlatUboWays = 4;
-    struct alignas(32) FlatUboSlot {
-        std::atomic<uint32_t> seq{0};
-        uint32_t pad = 0;
+    struct FlatUboWay {
         std::atomic<uint64_t> hash{0};
         std::atomic<uint64_t> address{0};
         std::atomic<uint64_t> size{0};
+        std::atomic<uint8_t> valid{0};
     };
-    std::unique_ptr<FlatUboSlot[]> flat_ubo_table;
-    std::shared_mutex ubo_mutex;
+    struct alignas(64) FlatUboSet {
+        std::atomic<uint32_t> seq{0};
+        std::atomic<uint8_t> overflow{0};
+        FlatUboWay ways[kFlatUboWays];
+    };
+    std::unique_ptr<FlatUboSet[]> flat_ubo_table;
+    mutable std::shared_mutex ubo_mutex;
     std::unordered_map<uint64_t, UboDescriptorRange> hash_to_ubo_range;
 
     // Stable device-level sets of DRS render targets and pre-UI upscale sources; entries are
@@ -296,7 +301,7 @@ struct HeapCmdTlsCache {
     uint32_t next = 0;
 };
 
-[[gnu::tls_model("initial-exec")]] thread_local HeapCmdTlsCache tls_heap_cmd;
+thread_local HeapCmdTlsCache tls_heap_cmd;
 
 HeapCmdShard& CmdShardFor(GlobalHeapState& gs, VkCommandBuffer cmd) {
     const uintptr_t addr = reinterpret_cast<uintptr_t>(cmd);
@@ -335,9 +340,10 @@ void EraseCmdHeapState(GlobalHeapState& gs, VkCommandBuffer cmd) {
     ResetOrEraseCmdHeapState(gs, cmd, /*force_erase=*/true);
 }
 
-GlobalHeapState g_heap_state_instance;
-
-inline GlobalHeapState& State() { return g_heap_state_instance; }
+inline GlobalHeapState& State() {
+    static auto& s = *new GlobalHeapState();
+    return s;
+}
 
 struct DeviceFactsTlsCache {
     VkDevice device = VK_NULL_HANDLE;
@@ -346,7 +352,7 @@ struct DeviceFactsTlsCache {
     bool present = false;
     uint64_t epoch = 0;
 };
-[[gnu::tls_model("initial-exec")]] thread_local DeviceFactsTlsCache tls_device_facts;
+thread_local DeviceFactsTlsCache tls_device_facts;
 std::atomic<uint64_t> device_state_epoch{1};
 
 struct DeviceHeapFacts {
@@ -416,52 +422,81 @@ CommandHeapState* GetRecordingCmdHeapFast(GlobalHeapState& gs, VkDevice device,
     return ptr;
 }
 
-size_t FlatUboBaseSlot(uint64_t hash) {
+inline void SpinPause(uint32_t spins) {
+    if ((spins & 63u) == 0u) {
+        std::this_thread::yield();
+        return;
+    }
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#endif
+}
+
+size_t FlatUboBaseSet(uint64_t hash) {
     return static_cast<size_t>(hash ^ (hash >> 17) ^ (hash >> 33)) &
-           (DeviceHeapState::kFlatUboSlots - 1);
+           (DeviceHeapState::kFlatUboSets - 1);
 }
 
 void FlatUboUpsert(DeviceHeapState& dev, uint64_t hash, VkDeviceAddress addr, VkDeviceSize size) {
     if (!dev.flat_ubo_table) {
         return;
     }
-    const size_t base = FlatUboBaseSlot(hash);
-    size_t target = (base + ((hash >> 29) & (DeviceHeapState::kFlatUboWays - 1))) &
-                    (DeviceHeapState::kFlatUboSlots - 1);
-    size_t first_empty = SIZE_MAX;
-    for (size_t w = 0; w < DeviceHeapState::kFlatUboWays; ++w) {
-        const size_t idx = (base + w) & (DeviceHeapState::kFlatUboSlots - 1);
-        const auto& slot = dev.flat_ubo_table[idx];
-        const uint32_t s = slot.seq.load(std::memory_order_acquire);
-        if (s == 0) {
-            if (first_empty == SIZE_MAX) {
-                first_empty = idx;
-            }
+    auto& set = dev.flat_ubo_table[FlatUboBaseSet(hash)];
+    uint32_t s = set.seq.load(std::memory_order_relaxed);
+    uint32_t spins = 0;
+    for (;;) {
+        if ((s & 1u) != 0) {
+            SpinPause(++spins);
+            s = set.seq.load(std::memory_order_relaxed);
             continue;
         }
-        if ((s & 1u) == 0 && slot.hash.load(std::memory_order_relaxed) == hash) {
-            target = idx;
-            first_empty = SIZE_MAX;
+        if (set.seq.compare_exchange_weak(s, s + 1u, std::memory_order_acquire,
+                                           std::memory_order_relaxed)) {
             break;
         }
     }
-    if (first_empty != SIZE_MAX) {
-        target = first_empty;
+    size_t first_empty = SIZE_MAX;
+    bool updated_in_set = false;
+    for (size_t w = 0; w < DeviceHeapState::kFlatUboWays; ++w) {
+        auto& way = set.ways[w];
+        if (way.valid.load(std::memory_order_relaxed) == 0) {
+            if (first_empty == SIZE_MAX) {
+                first_empty = w;
+            }
+            continue;
+        }
+        if (way.hash.load(std::memory_order_relaxed) == hash) {
+            way.address.store(addr, std::memory_order_relaxed);
+            way.size.store(size, std::memory_order_relaxed);
+            updated_in_set = true;
+            break;
+        }
     }
-    auto& slot = dev.flat_ubo_table[target];
-    uint32_t s = slot.seq.load(std::memory_order_relaxed);
-    while ((s & 1u) != 0 ||
-           !slot.seq.compare_exchange_weak(s, s + 1u, std::memory_order_acq_rel,
-                                           std::memory_order_relaxed)) {
+    if (!updated_in_set && first_empty != SIZE_MAX) {
+        auto& way = set.ways[first_empty];
+        way.hash.store(hash, std::memory_order_relaxed);
+        way.address.store(addr, std::memory_order_relaxed);
+        way.size.store(size, std::memory_order_relaxed);
+        way.valid.store(1, std::memory_order_relaxed);
+        updated_in_set = true;
     }
-    slot.hash.store(hash, std::memory_order_relaxed);
-    slot.address.store(addr, std::memory_order_relaxed);
-    slot.size.store(size, std::memory_order_relaxed);
+    const bool overflowed = !updated_in_set;
+    if (overflowed) {
+        set.overflow.store(1, std::memory_order_relaxed);
+    }
     uint32_t next_even = s + 2u;
     if (next_even == 0u) {
         next_even = 2u;
     }
-    slot.seq.store(next_even, std::memory_order_release);
+    set.seq.store(next_even, std::memory_order_release);
+    if (overflowed) {
+        std::unique_lock ubo_guard{dev.ubo_mutex};
+        if (dev.hash_to_ubo_range.size() >= kMaxDescriptorHashes &&
+            dev.hash_to_ubo_range.find(hash) == dev.hash_to_ubo_range.end()) {
+            dev.hash_to_ubo_range.clear();
+        }
+        dev.hash_to_ubo_range[hash] = DeviceHeapState::UboDescriptorRange{addr, size};
+    }
 }
 
 bool FlatUboLookup(const DeviceHeapState& dev, uint64_t hash,
@@ -469,73 +504,96 @@ bool FlatUboLookup(const DeviceHeapState& dev, uint64_t hash,
     if (!dev.flat_ubo_table) {
         return false;
     }
-    const size_t base = FlatUboBaseSlot(hash);
-    for (size_t w = 0; w < DeviceHeapState::kFlatUboWays; ++w) {
-        const auto& slot =
-            dev.flat_ubo_table[(base + w) & (DeviceHeapState::kFlatUboSlots - 1)];
-        uint32_t s1 = slot.seq.load(std::memory_order_acquire);
+    const auto& set = dev.flat_ubo_table[FlatUboBaseSet(hash)];
+    uint32_t spins = 0;
+    for (;;) {
+        const uint32_t s1 = set.seq.load(std::memory_order_acquire);
         if (s1 == 0) {
+            return false;
+        }
+        if ((s1 & 1u) != 0) {
+            SpinPause(++spins);
             continue;
         }
-        while ((s1 & 1u) != 0) {
-            s1 = slot.seq.load(std::memory_order_acquire);
+        bool found = false;
+        VkDeviceAddress found_addr = 0;
+        VkDeviceSize found_size = 0;
+        for (size_t w = 0; w < DeviceHeapState::kFlatUboWays; ++w) {
+            const auto& way = set.ways[w];
+            if (way.valid.load(std::memory_order_relaxed) != 0 &&
+                way.hash.load(std::memory_order_relaxed) == hash) {
+                found = true;
+                found_addr = way.address.load(std::memory_order_relaxed);
+                found_size = way.size.load(std::memory_order_relaxed);
+                break;
+            }
         }
-        const uint64_t h = slot.hash.load(std::memory_order_relaxed);
-        const VkDeviceAddress a = slot.address.load(std::memory_order_relaxed);
-        const VkDeviceSize sz = slot.size.load(std::memory_order_relaxed);
+        const uint8_t ov = set.overflow.load(std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_acquire);
-        const uint32_t s2 = slot.seq.load(std::memory_order_relaxed);
-        if (s1 == s2 && h == hash) {
-            *out = DeviceHeapState::UboDescriptorRange{a, sz};
+        const uint32_t s2 = set.seq.load(std::memory_order_relaxed);
+        if (s1 != s2) {
+            continue;
+        }
+        if (found) {
+            *out = DeviceHeapState::UboDescriptorRange{found_addr, found_size};
             return true;
         }
+        if (ov == 0) {
+            return false;
+        }
+        break;
+    }
+    std::shared_lock ubo_guard{dev.ubo_mutex};
+    const auto uit = dev.hash_to_ubo_range.find(hash);
+    if (uit != dev.hash_to_ubo_range.end()) {
+        *out = uit->second;
+        return true;
     }
     return false;
 }
 
 void EnsureFlatBdaReady(DeviceHeapState& dhs, std::shared_lock<std::shared_mutex>* guard) {
-    if (!dhs.flat_bda_dirty.load(std::memory_order_acquire)) {
-        return;
-    }
-    guard->unlock();
-    {
-        std::unique_lock uguard{dhs.bda_mutex};
-        if (dhs.flat_bda_dirty.load(std::memory_order_relaxed)) {
-            dhs.flat_bda.clear();
-            dhs.flat_bda.reserve(dhs.bda_ranges.size());
-            for (const auto& [start, entry] : dhs.bda_ranges) {
-                DeviceHeapState::FlatBdaEntry fe{};
-                fe.start = start;
-                fe.size = entry.size;
-                fe.buffer = entry.buffer;
-                const auto bit = dhs.bda_buffers.find(entry.buffer);
-                if (bit != dhs.bda_buffers.end() && bit->second.memory != VK_NULL_HANDLE) {
-                    const auto mit = dhs.mapped_memories.find(bit->second.memory);
-                    if (mit != dhs.mapped_memories.end() && mit->second.pointer != nullptr &&
-                        bit->second.memory_offset >= mit->second.offset) {
-                        const VkDeviceSize map_rel =
-                            bit->second.memory_offset - mit->second.offset;
-                        VkDeviceSize avail = entry.size;
-                        bool ok = true;
-                        if (mit->second.size != VK_WHOLE_SIZE) {
-                            if (map_rel >= mit->second.size) {
-                                ok = false;
-                            } else {
-                                avail = std::min<VkDeviceSize>(avail, mit->second.size - map_rel);
+    while (dhs.flat_bda_dirty.load(std::memory_order_acquire)) {
+        guard->unlock();
+        {
+            std::unique_lock uguard{dhs.bda_mutex};
+            if (dhs.flat_bda_dirty.load(std::memory_order_relaxed)) {
+                dhs.flat_bda.clear();
+                dhs.flat_bda.reserve(dhs.bda_ranges.size());
+                for (const auto& [start, entry] : dhs.bda_ranges) {
+                    DeviceHeapState::FlatBdaEntry fe{};
+                    fe.start = start;
+                    fe.size = entry.size;
+                    fe.buffer = entry.buffer;
+                    const auto bit = dhs.bda_buffers.find(entry.buffer);
+                    if (bit != dhs.bda_buffers.end() && bit->second.memory != VK_NULL_HANDLE) {
+                        const auto mit = dhs.mapped_memories.find(bit->second.memory);
+                        if (mit != dhs.mapped_memories.end() && mit->second.pointer != nullptr &&
+                            bit->second.memory_offset >= mit->second.offset) {
+                            const VkDeviceSize map_rel =
+                                bit->second.memory_offset - mit->second.offset;
+                            VkDeviceSize avail = entry.size;
+                            bool ok = true;
+                            if (mit->second.size != VK_WHOLE_SIZE) {
+                                if (map_rel >= mit->second.size) {
+                                    ok = false;
+                                } else {
+                                    avail = std::min<VkDeviceSize>(avail, mit->second.size - map_rel);
+                                }
+                            }
+                            if (ok) {
+                                fe.mapped_ptr = mit->second.pointer + map_rel;
+                                fe.mapped_avail = avail;
                             }
                         }
-                        if (ok) {
-                            fe.mapped_ptr = mit->second.pointer + map_rel;
-                            fe.mapped_avail = avail;
-                        }
                     }
+                    dhs.flat_bda.push_back(fe);
                 }
-                dhs.flat_bda.push_back(fe);
+                dhs.flat_bda_dirty.store(false, std::memory_order_release);
             }
-            dhs.flat_bda_dirty.store(false, std::memory_order_release);
         }
+        *guard = std::shared_lock<std::shared_mutex>{dhs.bda_mutex};
     }
-    *guard = std::shared_lock<std::shared_mutex>{dhs.bda_mutex};
 }
 
 const DeviceHeapState::FlatBdaEntry* FindFlatBda(const DeviceHeapState& dhs,
@@ -663,8 +721,8 @@ uint64_t HashDescriptorForDevice(bool use_hash64, const uint32_t* words, uint32_
 }
 
 uint64_t HashDescriptorBytesForDevice(bool use_hash64, const void* addr, uint32_t word_count) {
-    if (DrsPerf::HeapFast() && (reinterpret_cast<uintptr_t>(addr) & 3u) == 0u) {
-        return HashDescriptorForDevice(use_hash64, static_cast<const uint32_t*>(addr), word_count);
+    if (word_count == 0 || word_count > 32) {
+        return 0;
     }
     uint32_t aligned_words[32];
     std::memcpy(aligned_words, addr, static_cast<size_t>(word_count) * 4u);
@@ -948,8 +1006,10 @@ void NoteDevice(VkDevice device, VkPhysicalDevice physical, VkInstance instance,
 
     auto state = std::make_unique<DeviceHeapState>();
     state->device = device;
-    state->flat_ubo_table =
-        std::make_unique<DeviceHeapState::FlatUboSlot[]>(DeviceHeapState::kFlatUboSlots);
+    if (DrsPerf::HeapFast()) {
+        state->flat_ubo_table =
+            std::make_unique<DeviceHeapState::FlatUboSet[]>(DeviceHeapState::kFlatUboSets);
+    }
     state->use_hash64 = shader_int64;
     state->destroy_buffer = destroy_buffer;
     state->free_memory = free_memory;
@@ -1620,10 +1680,10 @@ void BeginCommandBuffer(VkCommandBuffer cmd) {
     std::scoped_lock guard{shard.mutex};
     CommandHeapState* chs = LookupOrCreateCmdHeapLocked(shard, cmd);
     chs->ResetInPlace();
-    const uint64_t new_ep = gs.cmd_epoch.fetch_add(1, std::memory_order_acq_rel) + 1u;
+    const uint64_t cur_ep = gs.cmd_epoch.load(std::memory_order_acquire);
     const uint32_t slot = tls_heap_cmd.next & 1u;
     tls_heap_cmd.next = slot ^ 1u;
-    tls_heap_cmd.slots[slot] = HeapCmdTlsSlot{cmd, chs, facts.max_push_data_size, new_ep};
+    tls_heap_cmd.slots[slot] = HeapCmdTlsSlot{cmd, chs, facts.max_push_data_size, cur_ep};
 }
 
 void ResetCommandBuffer(VkCommandBuffer cmd) {

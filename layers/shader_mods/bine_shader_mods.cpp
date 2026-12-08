@@ -146,7 +146,7 @@ std::string FileName(uint64_t hash) {
 
 namespace detail {
 
-[[gnu::tls_model("initial-exec")]] thread_local DeviceTlsCache g_device_cache;
+thread_local DeviceTlsCache g_device_cache;
 std::atomic<uint64_t> g_device_epoch{1};
 
 DeviceData& DeviceSlow(void* key) {
@@ -1048,7 +1048,7 @@ VKAPI_ATTR void VKAPI_CALL CmdDraw(VkCommandBuffer cmdbuf, uint32_t vertex_count
     if (DrsViewport::Active() && DrsViewport::SkipDrawFast(cmdbuf)) {
         return;
     }
-    if (Frames::Enabled() &&
+    if (Frames::FullCaptureEnabled() &&
         Frames::Draw(cmdbuf, vertex_count, instance_count, false)) {
         return; // a frame plugin replaced this pass
     }
@@ -1079,7 +1079,7 @@ VKAPI_ATTR void VKAPI_CALL CmdDrawIndexed(VkCommandBuffer cmdbuf, uint32_t index
     if (DrsViewport::Active() && DrsViewport::SkipDrawFast(cmdbuf)) {
         return;
     }
-    if (Frames::Enabled() && Frames::Draw(cmdbuf, index_count, instance_count, true)) {
+    if (Frames::FullCaptureEnabled() && Frames::Draw(cmdbuf, index_count, instance_count, true)) {
         return;
     }
     Device(cmdbuf).cmd_draw_indexed(cmdbuf, index_count, instance_count, first_index,

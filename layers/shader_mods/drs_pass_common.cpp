@@ -3625,7 +3625,7 @@ void SyncHeapTableLocked(const GlobalState& state, VkDevice device, const Device
         uint64_t xh = 0;
         uint64_t sh = 0;
         for (VkImage img : ds.drs_scaled_images) {
-            uint64_t v = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(img));
+            uint64_t v = HandleToU64(img);
             v ^= v >> 33;
             v *= 0xff51afd7ed558ccdull;
             v ^= v >> 33;
