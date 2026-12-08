@@ -447,6 +447,64 @@ VkViewport ScaleViewport(const VkViewport& vp, float scale_x, float scale_y, flo
 }
 
 void ApplyActiveViewportScissor(VkCommandBuffer cmd) {
+    if (DrsPerf::CmdRecordFast()) {
+        GlobalState& state = State();
+        if (CommandState* cs = FastRecordingCommandState(state, cmd); cs != nullptr) {
+            if (!cs->in_pass) {
+                return;
+            }
+            cs->vp_sc_dirty = false;
+            if (cs->bound_graphics == VK_NULL_HANDLE) {
+                return;
+            }
+            if (cs->bound_pipe_has_dyn_vp_sc && cs->app_viewports_with_count.empty() &&
+                cs->app_scissors_with_count.empty() &&
+                (!cs->in_drs_pass || cs->cached_pass_scales_ready)) {
+                const bool has_vp0 =
+                    cs->app_viewports.size() == 1 && cs->app_viewport_set.size() >= 1 &&
+                    cs->app_viewport_set[0];
+                const bool has_sc0 =
+                    cs->app_scissors.size() == 1 && cs->app_scissor_set.size() >= 1 &&
+                    cs->app_scissor_set[0];
+                if ((has_vp0 || cs->app_viewports.empty()) &&
+                    (has_sc0 || cs->app_scissors.empty()) &&
+                    !(has_vp0 && cs->in_drs_pass && cs->pass_is_3d_scene &&
+                      cs->app_viewports[0].height < 0.0f && !cs->viewport_y_flipped)) {
+                    const bool want_jitter =
+                        cs->in_drs_pass && cs->pass_is_3d_scene && !cs->jitter_suppressed &&
+                        !cs->bound_pipe_depth_test_off && cs->cached_vp_jitter_mode &&
+                        cs->pass_render_w != 0 && cs->pass_display_w != 0;
+                    cs->viewport_jitter_applied = want_jitter;
+                    const DeviceData& d = Device(cmd);
+                    if (has_vp0 && d.cmd_set_viewport != nullptr) {
+                        const float jx =
+                            (want_jitter && cs->cached_pass_jitter_ready) ? cs->cached_pass_jx
+                                                                          : 0.0f;
+                        const float jy =
+                            (want_jitter && cs->cached_pass_jitter_ready) ? cs->cached_pass_jy
+                                                                          : 0.0f;
+                        const VkViewport vp =
+                            cs->in_drs_pass
+                                ? ScaleViewport(cs->app_viewports[0], cs->cached_pass_sx,
+                                                cs->cached_pass_sy, jx, jy)
+                                : cs->app_viewports[0];
+                        d.cmd_set_viewport(cmd, 0, 1, &vp);
+                    }
+                    if (has_sc0 && d.cmd_set_scissor != nullptr) {
+                        const VkRect2D sc =
+                            cs->in_drs_pass
+                                ? ScaleRect(cs->app_scissors[0], cs->cached_pass_sx,
+                                            cs->cached_pass_sy, cs->pass_render_w,
+                                            cs->pass_render_h, cs->pass_display_w,
+                                            cs->pass_display_h)
+                                : cs->app_scissors[0];
+                        d.cmd_set_scissor(cmd, 0, 1, &sc);
+                    }
+                    return;
+                }
+            }
+        }
+    }
     struct ViewportSpan {
         uint32_t first = 0;
         uint32_t count = 0;
@@ -2563,6 +2621,7 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
             ++cs.descriptor_generation;
             cs.mask_cache_valid = false;
             ResetPassDiagCounters(cs);
+            RefreshCommandPassFastState(&ds, cs);
             return;
         }
         if (inputs.swapchain_hit) {
@@ -3484,10 +3543,66 @@ void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
             }
         }
         cs.has_samplable_drs_images = any_other_drs_image;
+        RefreshCommandPassFastState(&ds, cs);
     }
 
     if (trigger_pre_ui_upscale) {
         TryRunSynthesizedUpscalerBeforeUi(cmd);
+        GlobalState& state = State();
+        std::shared_lock<std::shared_mutex> s_guard{state.mutex};
+        std::unique_lock<std::mutex> c_guard;
+        if (CommandState* cs_upd = LockCommandState(state, cmd, &c_guard, false);
+            cs_upd != nullptr) {
+            const auto ds_it = cs_upd->device != VK_NULL_HANDLE
+                                   ? state.device_frames.find(cs_upd->device)
+                                   : state.device_frames.end();
+            const DeviceFrameState* ds_ptr =
+                ds_it != state.device_frames.end() ? &ds_it->second : nullptr;
+            RefreshCommandPassFastState(ds_ptr, *cs_upd);
+        }
+    }
+}
+
+void RefreshCommandPassFastState(const DeviceFrameState* ds, CommandState& cs) {
+    if (cs.device != VK_NULL_HANDLE) {
+        cs.cached_vetoed = Verdict::Vetoed(cs.device);
+        cs.cached_census_capturing = DrsCbvCensus::IsCapturing(cs.device, cs.recorded_frame);
+    }
+    cs.cached_force_off = DrsProfile::ForceOff();
+    cs.cached_trace_enabled = TraceEnabled();
+    cs.cached_upscaled_in_frame =
+        cs.upscaled_in_cmd ||
+        (ds != nullptr && ds->upscaled_in_current_frame && ds->upscaled_frame == ds->current_frame);
+    if (cs.in_drs_pass && cs.pass_display_w != 0 && cs.pass_display_h != 0 &&
+        cs.pass_render_w != 0 && cs.pass_render_h != 0) {
+        cs.cached_pass_sx =
+            static_cast<float>(cs.pass_render_w) / static_cast<float>(cs.pass_display_w);
+        cs.cached_pass_sy =
+            static_cast<float>(cs.pass_render_h) / static_cast<float>(cs.pass_display_h);
+        cs.cached_pass_scales_ready = true;
+        if (cs.pass_is_3d_scene && !cs.jitter_suppressed && cs.cached_vp_jitter_mode) {
+            uint64_t eff_frame = cs.recorded_jitter_frame;
+            if (eff_frame == 0) {
+                eff_frame = ds != nullptr ? ds->current_frame : Frames::CurrentFrame();
+            }
+            const uint32_t phases =
+                FramePipeline::Synthesized::JitterPhases(cs.pass_render_w, cs.pass_display_w);
+            float jitter[2] = {0.0f, 0.0f};
+            float prev_jitter[2] = {0.0f, 0.0f};
+            FramePipeline::Synthesized::JitterPixels(eff_frame, phases, jitter, prev_jitter);
+            cs.cached_pass_jx = jitter[0];
+            cs.cached_pass_jy = jitter[1];
+            cs.cached_pass_jitter_ready = true;
+        } else {
+            cs.cached_pass_jx = 0.0f;
+            cs.cached_pass_jy = 0.0f;
+            cs.cached_pass_jitter_ready = false;
+        }
+    } else {
+        cs.cached_pass_scales_ready = false;
+        cs.cached_pass_jx = 0.0f;
+        cs.cached_pass_jy = 0.0f;
+        cs.cached_pass_jitter_ready = false;
     }
 }
 
@@ -3503,6 +3618,32 @@ void SyncHeapTableLocked(const GlobalState& state, VkDevice device, const Device
         uint32_t rw = 0, rh = 0, dw = 0, dh = 0;
         ResolveExtentsLocked(state, ds.scene_display_w_in_frame, ds.scene_display_h_in_frame, &rw,
                              &rh, &dw, &dh, &sx, &sy);
+    }
+    if (DrsPerf::HeapFast() && std::isnan(DrsProfile::MipBiasOverride())) {
+        const uint64_t mut_ep = DrsHeap::TableMutationEpoch();
+        const size_t cnt = ds.drs_scaled_images.size();
+        uint64_t xh = 0;
+        uint64_t sh = 0;
+        for (VkImage img : ds.drs_scaled_images) {
+            uint64_t v = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(img));
+            v ^= v >> 33;
+            v *= 0xff51afd7ed558ccdull;
+            v ^= v >> 33;
+            xh ^= v;
+            sh += v;
+        }
+        if (ds.heap_sync_mut_epoch == mut_ep && ds.heap_sync_img_count == cnt &&
+            ds.heap_sync_img_xor == xh && ds.heap_sync_img_sum == sh &&
+            std::fabs(ds.heap_sync_sx - sx) <= 1e-4f &&
+            std::fabs(ds.heap_sync_sy - sy) <= 1e-4f) {
+            return;
+        }
+        ds.heap_sync_mut_epoch = mut_ep;
+        ds.heap_sync_img_count = cnt;
+        ds.heap_sync_img_xor = xh;
+        ds.heap_sync_img_sum = sh;
+        ds.heap_sync_sx = sx;
+        ds.heap_sync_sy = sy;
     }
     if (DiagnosticsInterval() > 0) {
         // Diagnostics: a DRS target larger than the frame's scene extent (e.g. display-sized) is
@@ -3644,6 +3785,8 @@ void EndPassCommonLocked(VkCommandBuffer cmd, CommandState& cs) {
     cs.has_samplable_drs_images = !cs.drs_scaled_images.empty() || cs.ds_had_drs_scene_cached;
     ++cs.descriptor_generation;
     cs.mask_cache_valid = false;
+    cs.cached_pass_scales_ready = false;
+    cs.cached_pass_jitter_ready = false;
 }
 
 } // namespace BineShaderMods::DrsViewport

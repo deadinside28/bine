@@ -31,6 +31,7 @@
 #include "hot_reload.h"
 #include "hidden_extensions.h"
 #include "frame_plugin_host.h"
+#include "drs_perf_flags.h"
 #include "drs_profile.h"
 #include "drs_heap.h"
 #include "drs_viewport.h"
@@ -145,7 +146,7 @@ std::string FileName(uint64_t hash) {
 
 namespace detail {
 
-thread_local DeviceTlsCache g_device_cache;
+[[gnu::tls_model("initial-exec")]] thread_local DeviceTlsCache g_device_cache;
 std::atomic<uint64_t> g_device_epoch{1};
 
 DeviceData& DeviceSlow(void* key) {
@@ -758,19 +759,25 @@ VKAPI_ATTR void VKAPI_CALL DestroyPipeline(VkDevice device, VkPipeline pipeline,
 VKAPI_ATTR void VKAPI_CALL CmdBindPipeline(VkCommandBuffer cmdbuf, VkPipelineBindPoint point,
                                            VkPipeline pipeline) {
     VkPipeline actual = pipeline;
+    const bool drs_active = DrsViewport::Active();
+    bool need_after_bind = drs_active;
     {
-    DrsProfile::Scope prof_scope{DrsProfile::kBindPipeline};
-    if (Frames::Enabled()) {
-        Frames::BindPipeline(cmdbuf, point, pipeline);
-    }
-    actual = HotReload::Enabled() ? HotReload::Current(pipeline) : pipeline;
-    if (DrsViewport::Active()) {
-        actual = DrsViewport::OnBindPipeline(cmdbuf, point, actual);
-    }
+        DrsProfile::Scope prof_scope{DrsProfile::kBindPipeline};
+        if (Frames::FullCaptureEnabled()) {
+            Frames::BindPipeline(cmdbuf, point, pipeline);
+        }
+        actual = HotReload::Enabled() ? HotReload::Current(pipeline) : pipeline;
+        if (drs_active) {
+            if (DrsPerf::CmdRecordFast()) {
+                actual = DrsViewport::OnBindPipelineFast(cmdbuf, point, actual, &need_after_bind);
+            } else {
+                actual = DrsViewport::OnBindPipeline(cmdbuf, point, actual);
+            }
+        }
     }
     const PFN_vkCmdBindPipeline next = Device(cmdbuf).cmd_bind_pipeline;
     next(cmdbuf, point, actual);
-    if (DrsViewport::Active()) {
+    if (need_after_bind) {
         DrsViewport::AfterBindPipeline(cmdbuf, point, pipeline);
     }
 }
@@ -988,7 +995,7 @@ VKAPI_ATTR void VKAPI_CALL CmdClearDepthStencilImage(
 VKAPI_ATTR void VKAPI_CALL CmdBindVertexBuffers(VkCommandBuffer cmdbuf, uint32_t first,
                                                 uint32_t count, const VkBuffer* buffers,
                                                 const VkDeviceSize* offsets) {
-    if (Frames::Enabled()) {
+    if (Frames::FullCaptureEnabled()) {
         Frames::BindVertexBuffers(cmdbuf, first, count, buffers);
     }
     Device(cmdbuf).cmd_bind_vertex_buffers(cmdbuf, first, count, buffers, offsets);
@@ -999,7 +1006,7 @@ VKAPI_ATTR void VKAPI_CALL CmdBindVertexBuffers2(VkCommandBuffer cmdbuf, uint32_
                                                  const VkDeviceSize* offsets,
                                                  const VkDeviceSize* sizes,
                                                  const VkDeviceSize* strides) {
-    if (Frames::Enabled()) {
+    if (Frames::FullCaptureEnabled()) {
         Frames::BindVertexBuffers(cmdbuf, first, count, buffers);
     }
     Device(cmdbuf).cmd_bind_vertex_buffers2(cmdbuf, first, count, buffers, offsets, sizes,
@@ -1011,7 +1018,7 @@ VKAPI_ATTR void VKAPI_CALL CmdBindVertexBuffers2EXT(VkCommandBuffer cmdbuf, uint
                                                     const VkDeviceSize* offsets,
                                                     const VkDeviceSize* sizes,
                                                     const VkDeviceSize* strides) {
-    if (Frames::Enabled()) {
+    if (Frames::FullCaptureEnabled()) {
         Frames::BindVertexBuffers(cmdbuf, first, count, buffers);
     }
     Device(cmdbuf).cmd_bind_vertex_buffers2_ext(cmdbuf, first, count, buffers, offsets, sizes,
@@ -1021,10 +1028,24 @@ VKAPI_ATTR void VKAPI_CALL CmdBindVertexBuffers2EXT(VkCommandBuffer cmdbuf, uint
 VKAPI_ATTR void VKAPI_CALL CmdDraw(VkCommandBuffer cmdbuf, uint32_t vertex_count,
                                    uint32_t instance_count, uint32_t first_vertex,
                                    uint32_t first_instance) {
+    if (DrsPerf::FastActive()) {
+        if (DrsViewport::Active()) {
+            DrsViewport::BeforeDrawActive(cmdbuf);
+            if (DrsProfile::SkipActive() && DrsViewport::SkipDrawFast(cmdbuf)) {
+                return;
+            }
+        }
+        if (Frames::FullCaptureEnabled() &&
+            Frames::Draw(cmdbuf, vertex_count, instance_count, false)) {
+            return;
+        }
+        Device(cmdbuf).cmd_draw(cmdbuf, vertex_count, instance_count, first_vertex, first_instance);
+        return;
+    }
     if (DrsViewport::Active()) {
         DrsViewport::BeforeDraw(cmdbuf);
     }
-    if (DrsViewport::Active() && DrsViewport::SkipDraw(cmdbuf)) {
+    if (DrsViewport::Active() && DrsViewport::SkipDrawFast(cmdbuf)) {
         return;
     }
     if (Frames::Enabled() &&
@@ -1037,10 +1058,25 @@ VKAPI_ATTR void VKAPI_CALL CmdDraw(VkCommandBuffer cmdbuf, uint32_t vertex_count
 VKAPI_ATTR void VKAPI_CALL CmdDrawIndexed(VkCommandBuffer cmdbuf, uint32_t index_count,
                                           uint32_t instance_count, uint32_t first_index,
                                           int32_t vertex_offset, uint32_t first_instance) {
+    if (DrsPerf::FastActive()) {
+        if (DrsViewport::Active()) {
+            DrsViewport::BeforeDrawActive(cmdbuf);
+            if (DrsProfile::SkipActive() && DrsViewport::SkipDrawFast(cmdbuf)) {
+                return;
+            }
+        }
+        if (Frames::FullCaptureEnabled() &&
+            Frames::Draw(cmdbuf, index_count, instance_count, true)) {
+            return;
+        }
+        Device(cmdbuf).cmd_draw_indexed(cmdbuf, index_count, instance_count, first_index,
+                                        vertex_offset, first_instance);
+        return;
+    }
     if (DrsViewport::Active()) {
         DrsViewport::BeforeDraw(cmdbuf);
     }
-    if (DrsViewport::Active() && DrsViewport::SkipDraw(cmdbuf)) {
+    if (DrsViewport::Active() && DrsViewport::SkipDrawFast(cmdbuf)) {
         return;
     }
     if (Frames::Enabled() && Frames::Draw(cmdbuf, index_count, instance_count, true)) {
@@ -1056,7 +1092,7 @@ VKAPI_ATTR void VKAPI_CALL CmdDrawIndirect(VkCommandBuffer cmdbuf, VkBuffer buff
     if (DrsViewport::Active()) {
         DrsViewport::BeforeDraw(cmdbuf);
     }
-    if (Frames::Enabled() && Frames::DrawIndirect(cmdbuf, false, draw_count)) {
+    if (Frames::FullCaptureEnabled() && Frames::DrawIndirect(cmdbuf, false, draw_count)) {
         return;
     }
     Device(cmdbuf).cmd_draw_indirect(cmdbuf, buffer, offset, draw_count, stride);
@@ -1068,7 +1104,7 @@ VKAPI_ATTR void VKAPI_CALL CmdDrawIndexedIndirect(VkCommandBuffer cmdbuf, VkBuff
     if (DrsViewport::Active()) {
         DrsViewport::BeforeDraw(cmdbuf);
     }
-    if (Frames::Enabled() && Frames::DrawIndirect(cmdbuf, true, draw_count)) {
+    if (Frames::FullCaptureEnabled() && Frames::DrawIndirect(cmdbuf, true, draw_count)) {
         return;
     }
     Device(cmdbuf).cmd_draw_indexed_indirect(cmdbuf, buffer, offset, draw_count, stride);
@@ -1203,7 +1239,7 @@ VKAPI_ATTR void VKAPI_CALL CmdTraceRaysIndirect2KHR(
 
 VKAPI_ATTR void VKAPI_CALL CmdSetViewport(VkCommandBuffer cmdbuf, uint32_t first_viewport,
                                           uint32_t viewport_count, const VkViewport* viewports) {
-    if (Frames::Enabled()) {
+    if (Frames::FullCaptureEnabled()) {
         Frames::SetViewport(cmdbuf, first_viewport, viewport_count, viewports);
     }
     if (DrsViewport::Active()) {
@@ -1219,7 +1255,7 @@ VKAPI_ATTR void VKAPI_CALL CmdSetViewport(VkCommandBuffer cmdbuf, uint32_t first
 
 VKAPI_ATTR void VKAPI_CALL CmdSetScissor(VkCommandBuffer cmdbuf, uint32_t first_scissor,
                                          uint32_t scissor_count, const VkRect2D* scissors) {
-    if (Frames::Enabled()) {
+    if (Frames::FullCaptureEnabled()) {
         Frames::SetScissor(cmdbuf, first_scissor, scissor_count, scissors);
     }
     if (DrsViewport::Active()) {
@@ -1235,7 +1271,7 @@ VKAPI_ATTR void VKAPI_CALL CmdSetScissor(VkCommandBuffer cmdbuf, uint32_t first_
 
 VKAPI_ATTR void VKAPI_CALL CmdSetViewportWithCount(VkCommandBuffer cmdbuf, uint32_t viewport_count,
                                                    const VkViewport* viewports) {
-    if (Frames::Enabled()) {
+    if (Frames::FullCaptureEnabled()) {
         Frames::SetViewport(cmdbuf, 0, viewport_count, viewports);
     }
     if (DrsViewport::Active()) {
@@ -1252,7 +1288,7 @@ VKAPI_ATTR void VKAPI_CALL CmdSetViewportWithCount(VkCommandBuffer cmdbuf, uint3
 VKAPI_ATTR void VKAPI_CALL CmdSetViewportWithCountEXT(VkCommandBuffer cmdbuf,
                                                       uint32_t viewport_count,
                                                       const VkViewport* viewports) {
-    if (Frames::Enabled()) {
+    if (Frames::FullCaptureEnabled()) {
         Frames::SetViewport(cmdbuf, 0, viewport_count, viewports);
     }
     if (DrsViewport::Active()) {
@@ -1268,7 +1304,7 @@ VKAPI_ATTR void VKAPI_CALL CmdSetViewportWithCountEXT(VkCommandBuffer cmdbuf,
 
 VKAPI_ATTR void VKAPI_CALL CmdSetScissorWithCount(VkCommandBuffer cmdbuf, uint32_t scissor_count,
                                                   const VkRect2D* scissors) {
-    if (Frames::Enabled()) {
+    if (Frames::FullCaptureEnabled()) {
         Frames::SetScissor(cmdbuf, 0, scissor_count, scissors);
     }
     if (DrsViewport::Active()) {
@@ -1285,7 +1321,7 @@ VKAPI_ATTR void VKAPI_CALL CmdSetScissorWithCount(VkCommandBuffer cmdbuf, uint32
 VKAPI_ATTR void VKAPI_CALL CmdSetScissorWithCountEXT(VkCommandBuffer cmdbuf,
                                                      uint32_t scissor_count,
                                                      const VkRect2D* scissors) {
-    if (Frames::Enabled()) {
+    if (Frames::FullCaptureEnabled()) {
         Frames::SetScissor(cmdbuf, 0, scissor_count, scissors);
     }
     if (DrsViewport::Active()) {
@@ -1305,7 +1341,7 @@ VKAPI_ATTR void VKAPI_CALL CmdPipelineBarrier(
     uint32_t memory_barrier_count, const VkMemoryBarrier* memory_barriers,
     uint32_t buffer_memory_barrier_count, const VkBufferMemoryBarrier* buffer_memory_barriers,
     uint32_t image_memory_barrier_count, const VkImageMemoryBarrier* image_memory_barriers) {
-    if (Frames::Enabled()) {
+    if (Frames::FullCaptureEnabled()) {
         Frames::ImageBarriers(image_memory_barrier_count, image_memory_barriers);
     }
     if (DrsViewport::Active() && image_memory_barrier_count > 0) {
@@ -1331,7 +1367,7 @@ VKAPI_ATTR void VKAPI_CALL CmdPipelineBarrier(
 void DispatchPipelineBarrier2(VkCommandBuffer cmdbuf, const VkDependencyInfo* dependency_info,
                             PFN_vkCmdPipelineBarrier2 next_fn) {
     if (dependency_info != nullptr) {
-        if (Frames::Enabled()) {
+        if (Frames::FullCaptureEnabled()) {
             Frames::ImageBarriers2(dependency_info->imageMemoryBarrierCount,
                                    dependency_info->pImageMemoryBarriers);
         }
@@ -1392,6 +1428,13 @@ VKAPI_ATTR VkResult VKAPI_CALL BeginCommandBuffer(VkCommandBuffer cmdbuf,
         DrsHeap::BeginCommandBuffer(cmdbuf);
     }
     return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL EndCommandBuffer(VkCommandBuffer cmdbuf) {
+    if (DrsViewport::Active()) {
+        DrsViewport::EndCommandBuffer(cmdbuf);
+    }
+    return Device(cmdbuf).end_command_buffer(cmdbuf);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL ResetCommandBuffer(VkCommandBuffer cmdbuf,
@@ -2073,7 +2116,10 @@ VKAPI_ATTR VkResult VKAPI_CALL WriteResourceDescriptorsEXT(
         return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
     const VkResult result = write(device, resource_count, resources, descriptors);
-    if (result == VK_SUCCESS && DrsViewport::Active() && DrsHeap::HeapMode(device)) {
+    if (result == VK_SUCCESS && DrsViewport::Active()) {
+        if (!DrsPerf::HeapFast() && !DrsHeap::HeapMode(device)) {
+            return result;
+        }
         DrsHeap::NoteWrittenResourceDescriptors(device, resource_count, resources, descriptors);
     }
     return result;
@@ -2091,29 +2137,41 @@ VKAPI_ATTR VkResult VKAPI_CALL WriteSamplerDescriptorsEXT(
 
 VKAPI_ATTR void VKAPI_CALL CmdBindResourceHeapEXT(VkCommandBuffer command_buffer,
                                                   const VkBindHeapInfoEXT* bind_info) {
-    const auto bind = Device(command_buffer).cmd_bind_resource_heap_ext;
-    if (bind != nullptr) {
-        bind(command_buffer, bind_info);
+    const DeviceData& d = Device(command_buffer);
+    if (d.cmd_bind_resource_heap_ext != nullptr) {
+        d.cmd_bind_resource_heap_ext(command_buffer, bind_info);
     }
-    DrsHeap::NoteBindResourceHeap(command_buffer, bind_info);
+    if (DrsPerf::FastActive()) {
+        DrsHeap::NoteBindResourceHeapFast(d.device, command_buffer, bind_info);
+    } else {
+        DrsHeap::NoteBindResourceHeap(command_buffer, bind_info);
+    }
 }
 
 VKAPI_ATTR void VKAPI_CALL CmdBindSamplerHeapEXT(VkCommandBuffer command_buffer,
                                                  const VkBindHeapInfoEXT* bind_info) {
-    const auto bind = Device(command_buffer).cmd_bind_sampler_heap_ext;
-    if (bind != nullptr) {
-        bind(command_buffer, bind_info);
+    const DeviceData& d = Device(command_buffer);
+    if (d.cmd_bind_sampler_heap_ext != nullptr) {
+        d.cmd_bind_sampler_heap_ext(command_buffer, bind_info);
     }
-    DrsHeap::NoteBindSamplerHeap(command_buffer, bind_info);
+    if (DrsPerf::FastActive()) {
+        DrsHeap::NoteBindSamplerHeapFast(d.device, command_buffer, bind_info);
+    } else {
+        DrsHeap::NoteBindSamplerHeap(command_buffer, bind_info);
+    }
 }
 
 VKAPI_ATTR void VKAPI_CALL CmdPushDataEXT(VkCommandBuffer command_buffer,
                                           const VkPushDataInfoEXT* push_data_info) {
-    const auto push = Device(command_buffer).cmd_push_data_ext;
-    if (push != nullptr) {
-        push(command_buffer, push_data_info);
+    const DeviceData& d = Device(command_buffer);
+    if (d.cmd_push_data_ext != nullptr) {
+        d.cmd_push_data_ext(command_buffer, push_data_info);
     }
-    DrsHeap::NotePushData(command_buffer, push_data_info);
+    if (DrsPerf::FastActive()) {
+        DrsHeap::NotePushDataFast(d.device, d.cmd_push_data_ext, command_buffer, push_data_info);
+    } else {
+        DrsHeap::NotePushData(command_buffer, push_data_info);
+    }
 }
 #endif
 
@@ -3231,7 +3289,16 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical,
     descriptor_dispatch.get_binding_offset = data.get_descriptor_set_layout_binding_offset_ext;
     descriptor_dispatch.get_descriptor = data.get_descriptor_ext;
     Descriptors::SetDispatch(*device, descriptor_dispatch);
-    if (data.get_descriptor_ext != nullptr && instance != VK_NULL_HANDLE) {
+    const bool has_desc_buf_ext = [&] {
+        for (const char* ext : extensions) {
+            if (ext != nullptr && std::strcmp(ext, "VK_EXT_descriptor_buffer") == 0) {
+                return true;
+            }
+        }
+        return false;
+    }();
+    if ((!DrsPerf::FramesSkipUnused() || has_desc_buf_ext) &&
+        data.get_descriptor_ext != nullptr && instance != VK_NULL_HANDLE) {
         const auto get_properties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
             next_gipa(instance, "vkGetPhysicalDeviceProperties2"));
         if (get_properties2 != nullptr) {
@@ -3641,7 +3708,7 @@ bool IsOverlayHook(const char* name) {
 
 bool IsFrameHook(const char* name) {
     static const char* const names[] = {
-        "vkBeginCommandBuffer",       "vkResetCommandBuffer",
+        "vkBeginCommandBuffer",       "vkEndCommandBuffer",         "vkResetCommandBuffer",
         "vkFreeCommandBuffers",       "vkAllocateCommandBuffers",
         "vkResetCommandPool",         "vkDestroyCommandPool",
         "vkCmdBeginRenderPass",
@@ -3745,6 +3812,7 @@ PFN_vkVoidFunction Own(const char* name) {
         {"vkQueuePresentKHR", reinterpret_cast<PFN_vkVoidFunction>(&QueuePresent)},
         // BINE_SHADER_FRAMES hooks; vkGetDeviceProcAddr hides them when the variable is unset.
         {"vkBeginCommandBuffer", reinterpret_cast<PFN_vkVoidFunction>(&BeginCommandBuffer)},
+        {"vkEndCommandBuffer", reinterpret_cast<PFN_vkVoidFunction>(&EndCommandBuffer)},
         {"vkResetCommandBuffer", reinterpret_cast<PFN_vkVoidFunction>(&ResetCommandBuffer)},
         {"vkFreeCommandBuffers", reinterpret_cast<PFN_vkVoidFunction>(&FreeCommandBuffers)},
         {"vkAllocateCommandBuffers",

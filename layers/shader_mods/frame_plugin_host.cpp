@@ -262,6 +262,7 @@ bool LoadLocked(PluginState* state, const Frames::FrameDeviceInfo& device) {
         if (!LoadLibrary(state, path)) {
             UnloadLocked(state);
             state->failed.store(true);
+            Overlay::detail::BumpPublishEpoch();
             return false;
         }
     }
@@ -284,6 +285,7 @@ bool LoadLocked(PluginState* state, const Frames::FrameDeviceInfo& device) {
             static_cast<unsigned long long>(caps.required_channels));
         UnloadLocked(state);
         state->failed.store(true);
+            Overlay::detail::BumpPublishEpoch();
         return false;
     }
     state->caps = caps;
@@ -329,6 +331,7 @@ bool LoadLocked(PluginState* state, const Frames::FrameDeviceInfo& device) {
             static_cast<int>(init_result));
         UnloadLocked(state);
         state->failed.store(true);
+            Overlay::detail::BumpPublishEpoch();
         return false;
     }
     state->user_ctx = user_ctx;
@@ -716,6 +719,7 @@ void ResetPlugin() {
     WaitIdleLocked(&state);
     UnloadLocked(&state);
     state.failed.store(false);
+    Overlay::detail::BumpPublishEpoch();
 }
 
 void ForgetDevice(VkDevice device) {
@@ -727,6 +731,7 @@ void ForgetDevice(VkDevice device) {
     // A failed load/init belongs to no live device: the next device may try again (a successful
     // instance on another live device keeps running untouched).
     state.failed.store(false);
+    Overlay::detail::BumpPublishEpoch();
 }
 
 void SetCaptureMeta(float vs_jitter_ndc_x, float vs_jitter_ndc_y, float vs_jitter_px_x,

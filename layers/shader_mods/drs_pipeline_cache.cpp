@@ -801,6 +801,7 @@ VkPipeline GetOrCreateMaskedGraphicsVariant(VkPipeline original, const DrsBindin
     }
     if (scaled_viewport) {
         rec.last_scaled_variant = variant;
+        state.pipe_epoch.fetch_add(1, std::memory_order_acq_rel);
     }
     for (VkPipeline lib : owned_libraries) {
         rec.owned_libraries.push_back(lib);
@@ -1838,6 +1839,7 @@ VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewp
     }
     attempted = true;
     slot = variant;
+    state.pipe_epoch.fetch_add(1, std::memory_order_acq_rel);
     if (variant != VK_NULL_HANDLE) {
         const uint32_t total = patched_shaders.fetch_add(1, std::memory_order_relaxed) + 1;
         FramePipeline::Synthesized::SetDrsPatchedShaders(total);
@@ -1968,6 +1970,7 @@ VkPipeline GetOrCreateHeapComputeVariant(VkPipeline original, bool post_upscale)
     }
     attempted = true;
     slot = variant;
+    state.pipe_epoch.fetch_add(1, std::memory_order_acq_rel);
     if (variant != VK_NULL_HANDLE) {
         const uint32_t total = patched_shaders.fetch_add(1, std::memory_order_relaxed) + 1;
         FramePipeline::Synthesized::SetDrsPatchedShaders(total);
@@ -2345,9 +2348,13 @@ void NoteGraphicsPipelines(VkDevice device, uint32_t count,
             DeduplicatePushAddressUbos(&rec.push_address_ubos);
 #endif
         }
+        if (rec.push_address_ubos.empty()) {
+            rec.obj_mv_state.store(1u, std::memory_order_relaxed);
+        }
         GlobalState& state = State();
         std::scoped_lock guard{state.mutex};
         state.graphics_pipelines[pipelines[i]] = std::move(rec);
+        state.pipe_epoch.fetch_add(1, std::memory_order_acq_rel);
     }
 }
 
@@ -2501,6 +2508,7 @@ void ForgetPipeline(VkDevice device, VkPipeline pipeline) {
             const auto dit = state.devices.find(git->second.device);
             fns = dit != state.devices.end() ? dit->second.fns : CaptureDeviceFns(device);
             state.graphics_pipelines.erase(git);
+            state.pipe_epoch.fetch_add(1, std::memory_order_acq_rel);
             DrsProjJitter::ForgetPipeline(device, pipeline);
         } else {
             const auto cit = state.compute_pipelines.find(pipeline);

@@ -28,12 +28,29 @@
 
 #include <vulkan/vulkan.h>
 
+#include "overlay_model.h"
 #include "shader_frames.h"
+
+#include <atomic>
 
 namespace BineShaderMods::DrsViewport {
 
+namespace detail {
+extern std::atomic<uint64_t> g_active_cache;
+extern std::atomic<uint8_t> g_skip_draw_state; // 0 = uninit, 1 = off, 2 = on
+bool ComputeActiveSlow();
+bool SkipDrawSlow(VkCommandBuffer cmd);
+} // namespace detail
+
 /// Whether `scale_mode=drs_viewport` is active.
-bool Active();
+inline bool Active() {
+    const uint32_t ep = Overlay::detail::g_publish_epoch.load(std::memory_order_acquire);
+    const uint64_t cached = detail::g_active_cache.load(std::memory_order_relaxed);
+    if (static_cast<uint32_t>(cached >> 32) == ep && ep != 0u) {
+        return (cached & 1ull) != 0ull;
+    }
+    return detail::ComputeActiveSlow();
+}
 
 /// Whether the pre-UI upscaler has already executed in `frame`.
 bool UpscaledInFrame(uint64_t frame);
@@ -69,6 +86,7 @@ void NoteComputePipelines(VkDevice device, uint32_t count,
 void ForgetPipeline(VkDevice device, VkPipeline pipeline);
 
 void BeginCommandBuffer(VkCommandBuffer cmd);
+void EndCommandBuffer(VkCommandBuffer cmd);
 void ResetCommandBuffer(VkCommandBuffer cmd);
 void ForgetCommandBuffer(VkCommandBuffer cmd);
 void NoteCommandBuffers(VkCommandPool pool, uint32_t count, const VkCommandBuffer* buffers);
@@ -95,6 +113,8 @@ void OnClearDepthStencilImage(VkCommandBuffer cmd, VkImage image, uint32_t range
                               const VkImageSubresourceRange* ranges);
 
 VkPipeline OnBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline pipeline);
+VkPipeline OnBindPipelineFast(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline pipeline,
+                              bool* out_need_after_bind);
 void AfterBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline app_pipeline);
 void OnBindDescriptorSets(VkCommandBuffer cmd, VkPipelineBindPoint point);
 
@@ -107,8 +127,16 @@ void CmdSetScissorWithCount(VkCommandBuffer cmd, uint32_t count, const VkRect2D*
                             bool ext);
 
 void BeforeDraw(VkCommandBuffer cmd);
+void BeforeDrawActive(VkCommandBuffer cmd);
 /// Debug (skip_pass): true when the current pass of cmd must not draw.
 bool SkipDraw(VkCommandBuffer cmd);
+inline bool SkipDrawFast(VkCommandBuffer cmd) {
+    const uint8_t st = detail::g_skip_draw_state.load(std::memory_order_relaxed);
+    if (st == 1u) {
+        return false;
+    }
+    return detail::SkipDrawSlow(cmd);
+}
 bool AdjustDispatch(VkCommandBuffer cmd, uint32_t* group_x, uint32_t* group_y, uint32_t* group_z);
 void AfterDispatch(VkCommandBuffer cmd, bool was_drs);
 

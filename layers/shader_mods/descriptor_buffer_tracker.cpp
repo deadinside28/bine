@@ -7,6 +7,7 @@
 #include "descriptor_buffer_tracker.h"
 
 #include <algorithm>
+#include <atomic>
 #include <array>
 #include <cstdlib>
 #include <cstring>
@@ -148,6 +149,27 @@ enum class QueryMiss {
     kNoHostPtr,
     kNoHashMatch,
 };
+
+std::atomic<bool> g_db_active{false};
+
+bool SkipUnusedDbHooks() {
+    static const bool enabled = [] {
+        const char* specific = std::getenv("BINE_DRS_FRAMES_SKIP_UNUSED");
+        if (specific != nullptr && specific[0] != '\0') {
+            return std::strcmp(specific, "0") != 0;
+        }
+        const char* master = std::getenv("BINE_DRS_PERF_R3");
+        if (master != nullptr && master[0] != '\0') {
+            return std::strcmp(master, "0") != 0;
+        }
+        return true;
+    }();
+    return enabled;
+}
+
+inline bool DbTrackingInactive() {
+    return SkipUnusedDbHooks() && !g_db_active.load(std::memory_order_relaxed);
+}
 
 Stats stats;
 bool stats_printed = false;
@@ -359,6 +381,7 @@ void SetDispatch(VkDevice device, const Dispatch& dispatch) {
 }
 
 void NoteDescriptorSizes(const VkPhysicalDeviceDescriptorBufferPropertiesEXT& properties) {
+    g_db_active.store(true, std::memory_order_relaxed);
     std::scoped_lock guard{mutex};
     const auto set = [&](VkDescriptorType type, size_t size) {
         descriptor_sizes[static_cast<uint32_t>(type)] = size;
@@ -502,6 +525,14 @@ void NoteBuffer(VkDevice device, VkBuffer buffer, const VkBufferCreateInfo* info
     if ((info->usage & tracked_usage) == 0) {
         return;
     }
+    const VkBufferUsageFlags db_only_usage =
+        VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
+        VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT;
+    if ((info->usage & db_only_usage) != 0) {
+        g_db_active.store(true, std::memory_order_relaxed);
+    } else if (DbTrackingInactive()) {
+        return;
+    }
     BufferInfo entry;
     entry.device = device;
     entry.usage = info->usage;
@@ -514,6 +545,7 @@ void NoteBuffer(VkDevice device, VkBuffer buffer, const VkBufferCreateInfo* info
 }
 
 void ForgetBuffer(VkBuffer buffer) {
+    if (DbTrackingInactive()) { return; }
     std::scoped_lock guard{mutex};
     const auto it = buffers.find(buffer);
     if (it != buffers.end()) {
@@ -525,6 +557,7 @@ void ForgetBuffer(VkBuffer buffer) {
 }
 
 void NoteBufferMemory(VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize offset) {
+    if (DbTrackingInactive()) { return; }
     std::scoped_lock guard{mutex};
     if (StatsEnabledImpl()) {
         ++stats.note_buf_mem_calls;
@@ -537,6 +570,7 @@ void NoteBufferMemory(VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize offse
 }
 
 void NoteBufferAddress(VkBuffer buffer, VkDeviceAddress address) {
+    if (DbTrackingInactive()) { return; }
     std::scoped_lock guard{mutex};
     if (StatsEnabledImpl()) {
         ++stats.note_bda_calls;
@@ -553,6 +587,7 @@ void NoteBufferAddress(VkBuffer buffer, VkDeviceAddress address) {
 }
 
 void NoteMemoryMap(VkDeviceMemory memory, void* pointer, VkDeviceSize offset, VkDeviceSize size) {
+    if (DbTrackingInactive()) { return; }
     std::scoped_lock guard{mutex};
     if (StatsEnabledImpl()) {
         ++stats.map_mem_calls;
@@ -561,6 +596,7 @@ void NoteMemoryMap(VkDeviceMemory memory, void* pointer, VkDeviceSize offset, Vk
 }
 
 void ForgetMemoryMap(VkDeviceMemory memory) {
+    if (DbTrackingInactive()) { return; }
     std::scoped_lock guard{mutex};
     if (StatsEnabledImpl()) {
         ++stats.unmap_mem_calls;
@@ -574,6 +610,7 @@ void NoteDescriptorSetLayout(VkDevice device, VkDescriptorSetLayout set_layout,
         (info->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT) == 0) {
         return;
     }
+    g_db_active.store(true, std::memory_order_relaxed);
     Dispatch dispatch;
     {
         std::scoped_lock guard{mutex};
@@ -616,12 +653,14 @@ void NoteDescriptorSetLayout(VkDevice device, VkDescriptorSetLayout set_layout,
 }
 
 void ForgetDescriptorSetLayout(VkDescriptorSetLayout set_layout) {
+    if (DbTrackingInactive()) { return; }
     std::scoped_lock guard{mutex};
     set_layouts.erase(set_layout);
 }
 
 void NoteSetLayoutBindingOffset(VkDescriptorSetLayout set_layout, uint32_t binding,
                                 VkDeviceSize offset) {
+    if (DbTrackingInactive()) { return; }
     std::scoped_lock guard{mutex};
     const auto layout_it = set_layouts.find(set_layout);
     if (layout_it == set_layouts.end()) {
@@ -636,6 +675,7 @@ void NoteSetLayoutBindingOffset(VkDescriptorSetLayout set_layout, uint32_t bindi
 }
 
 void NoteSetLayoutSize(VkDescriptorSetLayout set_layout, VkDeviceSize size) {
+    if (DbTrackingInactive()) { return; }
     std::scoped_lock guard{mutex};
     const auto it = set_layouts.find(set_layout);
     if (it != set_layouts.end()) {
@@ -645,6 +685,7 @@ void NoteSetLayoutSize(VkDescriptorSetLayout set_layout, VkDeviceSize size) {
 
 void NotePipelineLayout(VkDevice device, VkPipelineLayout pipeline_layout,
                         const VkPipelineLayoutCreateInfo* info) {
+    if (DbTrackingInactive()) { return; }
     if (info == nullptr) {
         return;
     }
@@ -656,12 +697,14 @@ void NotePipelineLayout(VkDevice device, VkPipelineLayout pipeline_layout,
 }
 
 void ForgetPipelineLayout(VkPipelineLayout pipeline_layout) {
+    if (DbTrackingInactive()) { return; }
     std::scoped_lock guard{mutex};
     pipeline_layouts.erase(pipeline_layout);
 }
 
 void NoteDescriptor(VkDescriptorType type, const void* bytes, size_t size, VkImageView view,
                     VkImageLayout layout) {
+    g_db_active.store(true, std::memory_order_relaxed);
     bool storage = false;
     if (bytes == nullptr || size == 0 || view == VK_NULL_HANDLE || !ImageDescriptor(type, &storage)) {
         return;
@@ -686,6 +729,7 @@ void NoteDescriptor(VkDescriptorType type, const void* bytes, size_t size, VkIma
 
 void NoteUniformDescriptor(VkDescriptorType type, const void* bytes, size_t size,
                            VkDeviceAddress address, VkDeviceSize range) {
+    g_db_active.store(true, std::memory_order_relaxed);
     if (bytes == nullptr || size == 0 || address == 0 ||
         (type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
          type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)) {
@@ -702,6 +746,7 @@ void NoteUniformDescriptor(VkDescriptorType type, const void* bytes, size_t size
 }
 
 void ForgetImageView(VkDevice /*device*/, VkImageView view) {
+    if (DbTrackingInactive()) { return; }
     if (view == VK_NULL_HANDLE) {
         return;
     }
@@ -736,6 +781,7 @@ bool ResolveDescriptor(const void* bytes, size_t size, VkImageView* view, VkImag
 }
 
 void BeginCommandBuffer(VkCommandBuffer command_buffer) {
+    if (DbTrackingInactive()) { return; }
     if (command_buffer == VK_NULL_HANDLE) {
         return;
     }
@@ -744,12 +790,14 @@ void BeginCommandBuffer(VkCommandBuffer command_buffer) {
 }
 
 void ForgetCommandBuffer(VkCommandBuffer command_buffer) {
+    if (DbTrackingInactive()) { return; }
     std::scoped_lock guard{mutex};
     commands.erase(command_buffer);
 }
 
 void NotePushConstants(VkCommandBuffer command_buffer, uint32_t offset, uint32_t size,
                        const void* values) {
+    if (DbTrackingInactive()) { return; }
     if (command_buffer == VK_NULL_HANDLE || values == nullptr || size == 0 ||
         offset >= kMaxPushBytes) {
         return;
@@ -766,6 +814,7 @@ void NotePushConstants(VkCommandBuffer command_buffer, uint32_t offset, uint32_t
 
 void BindDescriptorBuffers(VkCommandBuffer command_buffer, uint32_t count,
                            const VkDescriptorBufferBindingInfoEXT* bindings) {
+    g_db_active.store(true, std::memory_order_relaxed);
     if (command_buffer == VK_NULL_HANDLE || count == 0 || bindings == nullptr) {
         return;
     }
@@ -852,6 +901,7 @@ void SetDescriptorBufferOffsets2(VkCommandBuffer command_buffer, VkPipelineBindP
 
 void DescriptorBufferImages(VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point,
                             VkPipelineLayout layout, std::vector<BoundImage>* images) {
+    if (DbTrackingInactive()) { return; }
     if (images == nullptr || command_buffer == VK_NULL_HANDLE) {
         return;
     }
@@ -1131,6 +1181,7 @@ void DescriptorBufferImages(VkCommandBuffer command_buffer, VkPipelineBindPoint 
 
 void DescriptorBufferUniforms(VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point,
                               VkPipelineLayout layout, std::vector<BoundUniform>* uniforms) {
+    if (DbTrackingInactive()) { return; }
     if (uniforms == nullptr || command_buffer == VK_NULL_HANDLE) {
         return;
     }
@@ -1260,6 +1311,7 @@ void ForgetDevice(VkDevice device) {
         view_descriptor_hashes.clear();
         uniform_descriptor_cache.clear();
         descriptor_sizes.clear();
+        g_db_active.store(false, std::memory_order_relaxed);
     }
 }
 
@@ -1278,6 +1330,7 @@ void Reset() {
     uniform_descriptor_cache.clear();
     descriptor_sizes.clear();
     stats = Stats{};
+    g_db_active.store(false, std::memory_order_relaxed);
 }
 
 } // namespace BineShaderMods::Descriptors

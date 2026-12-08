@@ -124,10 +124,16 @@ CameraProbeHint MakeCameraProbeHint(const FramePatchState& state, uint64_t frame
 /// references per frame while no key is known. Once a camera key is known, only references with
 /// that pipeline/set/binding are resolved (one or two descriptors). The probe state lives in
 /// `frame_state` and survives frame changes.
+struct ObjMvStateUpdate {
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    uint8_t state = 0; // 1 = exhausted_none, 2 = learned_valid
+};
+
 void SubmitAndPatch(VkDevice device, uint64_t frame, const std::vector<DrawUboRef>& refs,
                     bool cmd_y_flipped, FramePatchState* frame_state,
                     bool shared_camera_only = false, bool apply_patch = true,
-                    SharedCameraSnapshot* out_shared_cam = nullptr);
+                    SharedCameraSnapshot* out_shared_cam = nullptr,
+                    std::vector<ObjMvStateUpdate>* out_obj_mv_updates = nullptr);
 
 bool GetObjectMvLayout(VkDevice device, VkPipeline pipeline, ObjectMvLayout* out);
 bool IsObjectMvProbed(VkDevice device, VkPipeline pipeline);

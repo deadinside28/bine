@@ -82,6 +82,8 @@ extern std::atomic<int> g_upscaler_atomic;
 extern std::atomic<bool> g_explicit_upscaler_atomic;
 extern std::atomic<const char*> g_plugin_atomic;
 extern std::atomic<bool> g_suppress_plugin_atomic;
+extern std::atomic<uint32_t> g_publish_epoch;
+void BumpPublishEpoch();
 } // namespace detail
 
 inline bool Enabled() {
