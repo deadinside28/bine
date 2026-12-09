@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 bine contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// bine render: async atomic `.tmp` disk blob store (`bb:PipeCacheIO`).
+// bine render: async atomic `.tmp` disk blob store (`bine:PipeCacheIO`).
 #pragma once
 
 #include <condition_variable>

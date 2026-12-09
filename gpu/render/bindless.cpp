@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <vector>
 
 #include <tsl/robin_map.h>
@@ -83,7 +84,7 @@ struct State {
     bool ready = false;
 };
 
-std::mutex g_init_mutex{};
+std::shared_mutex g_state_mutex{};
 std::unique_ptr<State> g_state{};
 
 u64 HandleBits(vk::Sampler sampler) noexcept {
@@ -125,10 +126,9 @@ void EmitMemoEpochBump(const State& s) noexcept {
 }
 
 void BumpEpochs(const State& s, bool bump_table_reset) noexcept {
-    std::atomic_ref<uint64_t>(const_cast<uint64_t&>(g_shared.release_epoch))
-        .fetch_add(1ull, std::memory_order_release);
+    std::atomic_ref<uint64_t>(g_shared.release_epoch).fetch_add(1ull, std::memory_order_release);
     if (bump_table_reset) {
-        std::atomic_ref<uint64_t>(const_cast<uint64_t&>(g_shared.table_reset_epoch))
+        std::atomic_ref<uint64_t>(g_shared.table_reset_epoch)
             .fetch_add(1ull, std::memory_order_release);
     }
     EmitMemoEpochBump(s);
@@ -172,8 +172,8 @@ void WriteSampler(State& s, u32 index, vk::Sampler sampler) {
 }
 
 void Collect(State& s) {
-    const u64 known = std::atomic_ref<const uint64_t>(const_cast<const uint64_t&>(g_shared.gpu_tick))
-                          .load(std::memory_order_acquire);
+    const u64 known =
+        std::atomic_ref<const uint64_t>(g_shared.gpu_tick).load(std::memory_order_acquire);
     if (known == s.collected_gpu_tick) {
         return;
     }
@@ -197,8 +197,8 @@ u64 ImageKey(u64 view_id, vk::ImageLayout layout) noexcept {
 }
 
 void NoteRetireCheck(const State& s, u64 tick, bool is_sampler) noexcept {
-    const u64 gpu = std::atomic_ref<const uint64_t>(const_cast<const uint64_t&>(g_shared.gpu_tick))
-                        .load(std::memory_order_relaxed);
+    const u64 gpu =
+        std::atomic_ref<const uint64_t>(g_shared.gpu_tick).load(std::memory_order_relaxed);
     if (tick > gpu) {
         return;
     }
@@ -250,8 +250,8 @@ bool ReleaseViewLocked(State& s, u64 view_id, bool clear_now) {
     if (it == s.view_slots.end()) {
         return false;
     }
-    const u64 tick = std::atomic_ref<const uint64_t>(const_cast<const uint64_t&>(g_shared.tick))
-                         .load(std::memory_order_relaxed);
+    const u64 tick =
+        std::atomic_ref<const uint64_t>(g_shared.tick).load(std::memory_order_relaxed);
     const bool check = s.config.tick_check_wanted != 0u;
     bool released = false;
     for (u32 i = 0; i < BINE_GPU_BINDLESS_IMAGE_KIND_COUNT; ++i) {
@@ -275,12 +275,12 @@ bool ReleaseViewLocked(State& s, u64 view_id, bool clear_now) {
 } // namespace
 
 bool Initialize(const BineCore::Vulkan::Instance& instance, const BineGpuBindlessConfig& cfg) {
-    std::atomic_ref<uint32_t>(const_cast<uint32_t&>(g_shared.ready_tick_wanted))
+    std::atomic_ref<uint32_t>(g_shared.ready_tick_wanted)
         .store(cfg.ready_tick_wanted != 0u ? 1u : 0u, std::memory_order_release);
     if (cfg.requested == 0u) {
         return false;
     }
-    std::scoped_lock lock{g_init_mutex};
+    std::unique_lock state_lock{g_state_mutex};
     if (g_state != nullptr && g_state->ready) {
         return true;
     }
@@ -408,13 +408,10 @@ bool Initialize(const BineCore::Vulkan::Instance& instance, const BineGpuBindles
         reinterpret_cast<BineGpuVkDescriptorSetLayout>(static_cast<VkDescriptorSetLayout>(created->layout));
     g_shared.set =
         reinterpret_cast<BineGpuVkDescriptorSet>(static_cast<VkDescriptorSet>(created->set));
-    std::atomic_ref<uint64_t>(const_cast<uint64_t&>(g_shared.tick))
-        .store(1ull, std::memory_order_relaxed);
-    std::atomic_ref<uint64_t>(const_cast<uint64_t&>(g_shared.gpu_tick))
-        .store(0ull, std::memory_order_relaxed);
+    std::atomic_ref<uint64_t>(g_shared.tick).store(1ull, std::memory_order_relaxed);
+    std::atomic_ref<uint64_t>(g_shared.gpu_tick).store(0ull, std::memory_order_relaxed);
     g_state = std::move(created);
-    std::atomic_ref<uint32_t>(const_cast<uint32_t&>(g_shared.available))
-        .store(1u, std::memory_order_release);
+    std::atomic_ref<uint32_t>(g_shared.available).store(1u, std::memory_order_release);
 
     std::printf("V2 bindless: images %u in %u arrays, samplers %u, set %u\n", img_cap_total,
                 BINE_GPU_BINDLESS_IMAGE_KIND_COUNT, smp_cap, kBindlessSet);
@@ -422,9 +419,8 @@ bool Initialize(const BineCore::Vulkan::Instance& instance, const BineGpuBindles
 }
 
 void Shutdown() noexcept {
-    std::scoped_lock lock{g_init_mutex};
-    std::atomic_ref<uint32_t>(const_cast<uint32_t&>(g_shared.available))
-        .store(0u, std::memory_order_release);
+    std::unique_lock state_lock{g_state_mutex};
+    std::atomic_ref<uint32_t>(g_shared.available).store(0u, std::memory_order_release);
     g_shared.layout = BineGpuVkDescriptorSetLayout{};
     g_shared.set = BineGpuVkDescriptorSet{};
     if (!g_state) {
@@ -449,8 +445,8 @@ const BineGpuBindlessSharedState* SharedState() noexcept {
 }
 
 bool Available() noexcept {
-    return std::atomic_ref<const uint32_t>(const_cast<const uint32_t&>(g_shared.available))
-               .load(std::memory_order_acquire) != 0u;
+    return std::atomic_ref<const uint32_t>(g_shared.available).load(std::memory_order_acquire) !=
+           0u;
 }
 
 vk::DescriptorSetLayout Layout() noexcept {
@@ -472,8 +468,11 @@ u32 AcquireImage(u32 kind, u64 view_id, vk::ImageView view, vk::ImageLayout layo
     if (out_created != nullptr) {
         *out_created = false;
     }
-    if (!Available() || kind >= BINE_GPU_BINDLESS_IMAGE_KIND_COUNT || !view || view_id == 0 ||
-        !g_state) {
+    if (kind >= BINE_GPU_BINDLESS_IMAGE_KIND_COUNT || !view || view_id == 0) {
+        return InvalidIndex;
+    }
+    std::shared_lock state_lock{g_state_mutex};
+    if (!Available() || !g_state) {
         return InvalidIndex;
     }
     State& s = *g_state;
@@ -485,7 +484,11 @@ u32 AcquireExternalImage(u32 kind, vk::ImageView view, vk::ImageLayout layout, b
     if (out_created != nullptr) {
         *out_created = false;
     }
-    if (!Available() || kind >= BINE_GPU_BINDLESS_IMAGE_KIND_COUNT || !view || !g_state) {
+    if (kind >= BINE_GPU_BINDLESS_IMAGE_KIND_COUNT || !view) {
+        return InvalidIndex;
+    }
+    std::shared_lock state_lock{g_state_mutex};
+    if (!Available() || !g_state) {
         return InvalidIndex;
     }
     State& s = *g_state;
@@ -502,7 +505,11 @@ u32 AcquireExternalImage(u32 kind, vk::ImageView view, vk::ImageLayout layout, b
 }
 
 u32 AcquireSampler(u64 key, vk::Sampler sampler) {
-    if (!Available() || !sampler || key == 0 || !g_state) {
+    if (!sampler || key == 0) {
+        return InvalidIndex;
+    }
+    std::shared_lock state_lock{g_state_mutex};
+    if (!Available() || !g_state) {
         return InvalidIndex;
     }
     State& s = *g_state;
@@ -521,7 +528,11 @@ u32 AcquireSampler(u64 key, vk::Sampler sampler) {
 }
 
 bool ReleaseView(u64 view_id, bool v2_ready_cleared) {
-    if (!Available() || view_id == 0 || !g_state) {
+    if (view_id == 0) {
+        return false;
+    }
+    std::shared_lock state_lock{g_state_mutex};
+    if (!Available() || !g_state) {
         return false;
     }
     State& s = *g_state;
@@ -535,7 +546,11 @@ bool ReleaseView(u64 view_id, bool v2_ready_cleared) {
 }
 
 bool ReleaseExternalView(vk::ImageView view) {
-    if (!Available() || !view || !g_state) {
+    if (!view) {
+        return false;
+    }
+    std::shared_lock state_lock{g_state_mutex};
+    if (!Available() || !g_state) {
         return false;
     }
     State& s = *g_state;
@@ -554,13 +569,17 @@ bool ReleaseExternalView(vk::ImageView view) {
 }
 
 bool ReleaseSampler(vk::Sampler sampler) {
-    if (!Available() || !sampler || !g_state) {
+    if (!sampler) {
+        return false;
+    }
+    std::shared_lock state_lock{g_state_mutex};
+    if (!Available() || !g_state) {
         return false;
     }
     State& s = *g_state;
     std::scoped_lock lock{s.mutex};
-    const u64 tick = std::atomic_ref<const uint64_t>(const_cast<const uint64_t&>(g_shared.tick))
-                         .load(std::memory_order_relaxed);
+    const u64 tick =
+        std::atomic_ref<const uint64_t>(g_shared.tick).load(std::memory_order_relaxed);
     const u32 index = s.samplers->ReleaseKey(HandleBits(sampler), tick);
     if (index != InvalidIndex) {
         if (s.config.tick_check_wanted != 0u) {
@@ -574,7 +593,7 @@ bool ReleaseSampler(vk::Sampler sampler) {
 }
 
 void NotifyTick(u64 tick) noexcept {
-    auto ref = std::atomic_ref<uint64_t>(const_cast<uint64_t&>(g_shared.tick));
+    auto ref = std::atomic_ref<uint64_t>(g_shared.tick);
     u64 known = ref.load(std::memory_order_relaxed);
     while (known < tick &&
            !ref.compare_exchange_weak(known, tick, std::memory_order_release,
@@ -583,7 +602,7 @@ void NotifyTick(u64 tick) noexcept {
 }
 
 void NotifyGpuTick(u64 gpu_tick) noexcept {
-    auto ref = std::atomic_ref<uint64_t>(const_cast<uint64_t&>(g_shared.gpu_tick));
+    auto ref = std::atomic_ref<uint64_t>(g_shared.gpu_tick);
     u64 known = ref.load(std::memory_order_relaxed);
     while (known < gpu_tick &&
            !ref.compare_exchange_weak(known, gpu_tick, std::memory_order_release,
@@ -592,6 +611,7 @@ void NotifyGpuTick(u64 gpu_tick) noexcept {
 }
 
 void NoteRecordingTick(u64 recording_tick) noexcept {
+    std::shared_lock state_lock{g_state_mutex};
     if (Available() && g_state != nullptr) {
         g_state->recording_tick.store(recording_tick, std::memory_order_relaxed);
     }

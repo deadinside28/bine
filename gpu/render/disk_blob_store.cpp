@@ -55,8 +55,11 @@ void DiskBlobStore::Close() {
     if (!opened_) {
         return;
     }
-    writer_.request_stop();
-    cv_.notify_all();
+    {
+        std::lock_guard<std::mutex> lock{mutex_};
+        writer_.request_stop();
+        cv_.notify_all();
+    }
     if (writer_.joinable()) {
         writer_.join();
     }
@@ -87,10 +90,10 @@ bool DiskBlobStore::Save(std::string_view ext, std::string_view key, std::span<c
 }
 
 void DiskBlobStore::WriterLoop(std::stop_token stop) {
-    Common::SetCurrentThreadName("bb:PipeCacheIO");
+    Common::SetCurrentThreadName("bine:PipeCacheIO");
     std::unique_lock guard{mutex_};
     while (true) {
-        cv_.wait(guard, [&] { return stop.stop_requested() || !queue_.empty(); });
+        cv_.wait(guard, stop, [&] { return !queue_.empty(); });
         if (queue_.empty()) {
             return;
         }
