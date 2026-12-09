@@ -82,6 +82,114 @@ if (TARGET SPIRV-Headers AND NOT SIRIT_USE_SYSTEM_SPIRV_HEADERS)
     )
 endif()
 
+
+find_program(GLSLANG_COMPILER NAMES glslangValidator glslang REQUIRED)
+
+set(FFX_VK_PORTABLE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(FFX_VK_PORTABLE_BUILD_PROBE OFF CACHE BOOL "" FORCE)
+set(FFX_VK_PORTABLE_INSTALL OFF CACHE BOOL "" FORCE)
+set(_bine_saved_pic "${CMAKE_POSITION_INDEPENDENT_CODE}")
+set(_bine_saved_c_vis "${CMAKE_C_VISIBILITY_PRESET}")
+set(_bine_saved_cxx_vis "${CMAKE_CXX_VISIBILITY_PRESET}")
+set(_bine_saved_inl_vis "${CMAKE_VISIBILITY_INLINES_HIDDEN}")
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(CMAKE_C_VISIBILITY_PRESET hidden)
+set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
+add_subdirectory(gpu/third_party/fsr-vulkan EXCLUDE_FROM_ALL)
+set(CMAKE_POSITION_INDEPENDENT_CODE "${_bine_saved_pic}")
+if(_bine_saved_c_vis)
+    set(CMAKE_C_VISIBILITY_PRESET "${_bine_saved_c_vis}")
+else()
+    unset(CMAKE_C_VISIBILITY_PRESET)
+endif()
+if(_bine_saved_cxx_vis)
+    set(CMAKE_CXX_VISIBILITY_PRESET "${_bine_saved_cxx_vis}")
+else()
+    unset(CMAKE_CXX_VISIBILITY_PRESET)
+endif()
+if(_bine_saved_inl_vis)
+    set(CMAKE_VISIBILITY_INLINES_HIDDEN "${_bine_saved_inl_vis}")
+else()
+    unset(CMAKE_VISIBILITY_INLINES_HIDDEN)
+endif()
+
+set(BINE_SHADER_INCLUDE "${CMAKE_CURRENT_BINARY_DIR}/bbgpu_generated/include")
+set(BINE_OWN_SHADER_DIR "${BINE_SHADER_INCLUDE}/bbgpu/shaders")
+set(BINE_UPSCALE_SHADER_HEADERS "")
+function(add_bine_upscale_shader FILENAME SHADER_NAME)
+    set(OUT "${BINE_OWN_SHADER_DIR}/${SHADER_NAME}.h")
+    string(TOUPPER "${SHADER_NAME}" SYMBOL)
+    set(DEFINES ${ARGN})
+    list(TRANSFORM DEFINES PREPEND "-D")
+    add_custom_command(OUTPUT "${OUT}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${BINE_OWN_SHADER_DIR}"
+        COMMAND ${GLSLANG_COMPILER} --target-env vulkan1.3 -o "${OUT}" --vn "${SYMBOL}" ${DEFINES}
+                "-I${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/amd-fsr1"
+                "${CMAKE_CURRENT_SOURCE_DIR}/gpu/${FILENAME}"
+        COMMAND ${CMAKE_COMMAND} "-DHEADER_FILE=${OUT}" -P "${CMAKE_CURRENT_SOURCE_DIR}/gpu/upscale/shaders/header.cmake"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/gpu/${FILENAME}" VERBATIM)
+    list(APPEND BINE_UPSCALE_SHADER_HEADERS "${OUT}")
+    set(BINE_UPSCALE_SHADER_HEADERS "${BINE_UPSCALE_SHADER_HEADERS}" PARENT_SCOPE)
+endfunction()
+
+add_bine_upscale_shader(upscale/shaders/fullscreen.vert fullscreen_vert)
+add_bine_upscale_shader(upscale/shaders/camera_motion.comp camera_motion_comp)
+add_bine_upscale_shader(upscale/shaders/camera_motion.comp camera_motion_debug_comp DEBUG_OVERLAY=1)
+add_bine_upscale_shader(upscale/shaders/vbao.comp vbao_comp)
+add_bine_upscale_shader(upscale/shaders/vbao_blur.comp vbao_blur_comp)
+add_bine_upscale_shader(upscale/shaders/vbao_blur.comp vbao_blur_rgba_comp OUTPUT_RGBA=1)
+add_bine_upscale_shader(upscale/shaders/vbao_view.comp vbao_view_comp)
+add_bine_upscale_shader(upscale/shaders/upscale_merge.comp upscale_merge_comp)
+add_bine_upscale_shader(upscale/shaders/upscale_reactive.comp upscale_reactive_comp)
+add_bine_upscale_shader(upscale/shaders/taa.comp taa_comp)
+add_bine_upscale_shader(upscale/shaders/taa_sharpen.comp taa_sharpen_comp)
+add_bine_upscale_shader(upscale/shaders/taa_sharpen.comp taa_sharpen_ldr_comp LDR_OUTPUT=1)
+add_bine_upscale_shader(upscale/shaders/fsr1_easu.comp fsr1_easu_comp)
+add_bine_upscale_shader(upscale/shaders/fsr4_color.comp fsr4_decode_comp)
+add_bine_upscale_shader(upscale/shaders/fsr4_color.comp fsr4_encode_comp ENCODE=1)
+add_bine_upscale_shader(upscale/shaders/fsr4_color.comp fsr4_encode_to_ui_comp ENCODE_TO_UI=1)
+add_bine_upscale_shader(upscale/shaders/fsr4_reactive.comp fsr4_reactive_comp)
+add_bine_upscale_shader(upscale/shaders/fg_display_lut.comp fg_display_lut_comp)
+add_bine_upscale_shader(upscale/shaders/smaa.comp smaa_edges_comp PASS=0)
+add_bine_upscale_shader(upscale/shaders/smaa.comp smaa_weights_comp PASS=1)
+add_bine_upscale_shader(upscale/shaders/smaa.comp smaa_blend_comp PASS=2)
+add_bine_upscale_shader(upscale/shaders/depth_resample.frag depth_resample_frag)
+add_bine_upscale_shader(upscale/shaders/depth_resample.frag depth_stencil_resample_frag HAS_STENCIL=1)
+add_bine_upscale_shader(upscale/shaders/depth_resample.frag depth_stencil_bits_frag STENCIL_BITS=1)
+
+set(BINE_FFX_GPU_DIR "${CMAKE_CURRENT_SOURCE_DIR}/gpu/third_party/fsr-vulkan/upstream/ffx-1.1.4/sdk/include/FidelityFX/gpu")
+file(GLOB_RECURSE BINE_FFX_OWN_HEADERS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/gpu/upscale/shaders/ffx/*.h")
+function(add_bine_ffx_shader FILENAME SHADER_NAME)
+    set(OUT "${BINE_OWN_SHADER_DIR}/${SHADER_NAME}.h")
+    string(TOUPPER "${SHADER_NAME}" SYMBOL)
+    set(DEFINES ${ARGN})
+    list(TRANSFORM DEFINES PREPEND "-D")
+    add_custom_command(OUTPUT "${OUT}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${BINE_OWN_SHADER_DIR}"
+        COMMAND ${GLSLANG_COMPILER} --target-env vulkan1.2 -S comp -Os -o "${OUT}" --vn "${SYMBOL}"
+                -DFFX_GPU=1 -DFFX_GLSL=1 ${DEFINES}
+                "-I${CMAKE_CURRENT_SOURCE_DIR}/gpu/upscale/shaders/ffx" "-I${BINE_FFX_GPU_DIR}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/gpu/${FILENAME}"
+        COMMAND ${CMAKE_COMMAND} "-DHEADER_FILE=${OUT}" -P "${CMAKE_CURRENT_SOURCE_DIR}/gpu/upscale/shaders/header.cmake"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/gpu/${FILENAME}" ${BINE_FFX_OWN_HEADERS} VERBATIM)
+    list(APPEND BINE_UPSCALE_SHADER_HEADERS "${OUT}")
+    set(BINE_UPSCALE_SHADER_HEADERS "${BINE_UPSCALE_SHADER_HEADERS}" PARENT_SCOPE)
+endfunction()
+
+add_bine_ffx_shader(upscale/shaders/ffx/of_v5.comp ffx_of_v5 FFX_HALF=0 FFX_OPTICALFLOW_OPTION_HDR_COLOR_INPUT=0)
+add_bine_ffx_shader(upscale/shaders/ffx/of_v5.comp ffx_of_v5_hdr FFX_HALF=0 FFX_OPTICALFLOW_OPTION_HDR_COLOR_INPUT=1)
+add_bine_ffx_shader(upscale/shaders/ffx/of_v5.comp ffx_of_v5_16 FFX_HALF=1 FFX_OPTICALFLOW_OPTION_HDR_COLOR_INPUT=0)
+add_bine_ffx_shader(upscale/shaders/ffx/of_v5.comp ffx_of_v5_16_hdr FFX_HALF=1 FFX_OPTICALFLOW_OPTION_HDR_COLOR_INPUT=1)
+add_bine_ffx_shader(upscale/shaders/ffx/of_v5.comp ffx_of_v5_fast FFX_HALF=0 FFX_OPTICALFLOW_OPTION_HDR_COLOR_INPUT=0 BB_OF_LEVEL0_PREDICT=1)
+add_bine_ffx_shader(upscale/shaders/ffx/of_v5.comp ffx_of_v5_hdr_fast FFX_HALF=0 FFX_OPTICALFLOW_OPTION_HDR_COLOR_INPUT=1 BB_OF_LEVEL0_PREDICT=1)
+add_bine_ffx_shader(upscale/shaders/ffx/of_v5.comp ffx_of_v5_16_fast FFX_HALF=1 FFX_OPTICALFLOW_OPTION_HDR_COLOR_INPUT=0 BB_OF_LEVEL0_PREDICT=1)
+add_bine_ffx_shader(upscale/shaders/ffx/of_v5.comp ffx_of_v5_16_hdr_fast FFX_HALF=1 FFX_OPTICALFLOW_OPTION_HDR_COLOR_INPUT=1 BB_OF_LEVEL0_PREDICT=1)
+add_bine_ffx_shader(upscale/shaders/ffx/fi_interpolation.comp ffx_fi_interpolation FFX_HALF=0)
+add_bine_ffx_shader(upscale/shaders/ffx/fi_interpolation.comp ffx_fi_interpolation_check FFX_HALF=0 BB_FI_HARDWARE_BILINEAR=2)
+
+add_custom_target(bine_upscale_shaders DEPENDS ${BINE_UPSCALE_SHADER_HEADERS})
+
 # Platform-neutral translator core + SPIR-V backend (`bine_shader_core`).
 set(SHADER_CORE_SOURCES
     gpu/shader/core/resource_binding_desc.h
@@ -205,10 +313,32 @@ set(BINE_VULKAN_SOURCES
     gpu/vulkan/gpu_vulkan_c_abi.cpp)
 set_source_files_properties(${BINE_VULKAN_SOURCES} PROPERTIES
     COMPILE_OPTIONS "$<$<NOT:$<BOOL:${WIN32}>>:-fvisibility=hidden;-fvisibility-inlines-hidden>")
+set(BINE_UPSCALE_SOURCES
+    gpu/capture/frame_dumper.cpp
+    gpu/capture/renderdoc_capture.cpp
+    gpu/upscale/ffx_shaders.cpp
+    gpu/upscale/fg_profile.cpp
+    gpu/upscale/fsr411/fsr411.cpp
+    gpu/upscale/gpu_upscale_c_abi.cpp
+    gpu/upscale/upscaler_hints.cpp
+    gpu/upscale/v2_camera_tracker.cpp
+    gpu/upscale/vk_camera_motion.cpp
+    gpu/upscale/vk_dlss.cpp
+    gpu/upscale/vk_frame_generation.cpp
+    gpu/upscale/vk_fsr4.cpp
+    gpu/upscale/vk_fsr_amd.cpp
+    gpu/upscale/vk_object_motion.cpp
+    gpu/upscale/vk_scene_resolution.cpp
+    gpu/upscale/vk_smaa.cpp
+    gpu/upscale/vk_temporal_upscaler.cpp
+    gpu/upscale/vk_vbao.cpp)
+set_source_files_properties(${BINE_UPSCALE_SOURCES} PROPERTIES
+    COMPILE_OPTIONS "$<$<NOT:$<BOOL:${WIN32}>>:-fvisibility=hidden;-fvisibility-inlines-hidden>")
 add_library(bine_core SHARED
     ${BINE_COMMON_SOURCES}
     ${BINE_CAPTURE_SOURCES}
     ${BINE_VULKAN_SOURCES}
+    ${BINE_UPSCALE_SOURCES}
     gpu/memory/chunk_epoch.cpp
     gpu/render/bindless_index_pool.cpp
     gpu/render/pass_journal_state.cpp
@@ -220,6 +350,8 @@ add_library(bine_core SHARED
     gpu/shim/bbport_mod_sig.cpp
     gpu/shim/bbport_wait_trace.cpp)
 add_library(bine::core ALIAS bine_core)
+add_dependencies(bine_core bine_upscale_shaders)
+target_include_directories(bine_core PRIVATE "${BINE_SHADER_INCLUDE}")
 set_target_properties(bine_core PROPERTIES
     POSITION_INDEPENDENT_CODE ON
     OUTPUT_NAME "bine_core"
@@ -230,14 +362,15 @@ target_include_directories(bine_core PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim>
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/bine-core>)
-target_compile_definitions(bine_core PRIVATE NDEBUG)
+target_compile_definitions(bine_core PRIVATE NDEBUG VK_ENABLE_BETA_EXTENSIONS)
 target_compile_options(bine_core PRIVATE -Wno-deprecated-declarations -Wno-missing-field-initializers)
 if (NOT WIN32)
-    target_link_options(bine_core PRIVATE -Wl,--no-undefined)
+    target_link_options(bine_core PRIVATE -Wl,--no-undefined -Wl,--exclude-libs,ALL)
 endif()
 target_link_libraries(bine_core
     PUBLIC bine_shader_core Vulkan::Headers fmt::fmt Threads::Threads
-    PRIVATE Boost::headers GPUOpen::VulkanMemoryAllocator PkgConfig::XXHASH miniz::miniz tsl::robin_map ${CMAKE_DL_LIBS})
+    PRIVATE Boost::headers GPUOpen::VulkanMemoryAllocator PkgConfig::XXHASH miniz::miniz tsl::robin_map ${CMAKE_DL_LIBS}
+            $<BUILD_INTERFACE:ffx-vulkan::portable> $<BUILD_INTERFACE:ffx-vulkan::fsr4-v07-vulkan>)
 
 # Neutral tools.
 add_executable(bine-host tools/bine_host.cpp)
@@ -339,6 +472,17 @@ target_compile_options(test_gpu_vulkan_abi PRIVATE
 target_include_directories(test_gpu_vulkan_abi PRIVATE gpu gpu/shim include)
 target_link_libraries(test_gpu_vulkan_abi PRIVATE bine_core Vulkan::Headers)
 
+
+add_executable(test_gpu_upscale_abi
+    tests/test_gpu_upscale_abi.cpp
+    tests/test_gpu_upscale_abi_c99.c)
+set_source_files_properties(tests/test_gpu_upscale_abi_c99.c PROPERTIES
+    COMPILE_OPTIONS "-std=c99;-pedantic;-Wall;-Wextra;-Werror")
+target_compile_options(test_gpu_upscale_abi PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-UNDEBUG -Wall -Wextra -Werror>)
+target_include_directories(test_gpu_upscale_abi PRIVATE gpu gpu/shim include)
+target_link_libraries(test_gpu_upscale_abi PRIVATE bine_core Vulkan::Headers)
+
 enable_testing()
 foreach(_t IN ITEMS
     shader-core-neutral-test
@@ -354,7 +498,8 @@ foreach(_t IN ITEMS
     image-content-test
     upscaler-support-test
     btrace-test
-    test_gpu_vulkan_abi)
+    test_gpu_vulkan_abi
+    test_gpu_upscale_abi)
     add_test(NAME ${_t} COMMAND ${_t})
 endforeach()
 
