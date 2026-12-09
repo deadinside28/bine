@@ -27,7 +27,8 @@ public:
     void Wait(u64 tick);
 
     [[nodiscard]] u64 KnownGpuTick() const noexcept {
-        return std::atomic_ref<const u64>(state_.gpu_tick).load(std::memory_order_acquire);
+        return std::atomic_ref<u64>(const_cast<u64&>(state_.gpu_tick))
+            .load(std::memory_order_acquire);
     }
 
     [[nodiscard]] bool IsFree(u64 tick) const noexcept {
@@ -39,7 +40,8 @@ public:
     }
 
     [[nodiscard]] u64 CurrentTick() const noexcept {
-        return std::atomic_ref<const u64>(state_.current_tick).load(std::memory_order_acquire);
+        return std::atomic_ref<u64>(const_cast<u64&>(state_.current_tick))
+            .load(std::memory_order_acquire);
     }
 
     [[nodiscard]] vk::Semaphore Handle() const noexcept {

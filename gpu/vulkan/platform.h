@@ -4,8 +4,10 @@
 // Win32), debug messenger setup, object debug naming, and checked VkResult helpers.
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 #include <fmt/format.h>
@@ -37,10 +39,15 @@ concept VulkanHandleType = vk::isVulkanHandleType<T>::value;
 template <VulkanHandleType Handle>
 void SetObjectName(vk::Device device, const Handle& handle, std::string_view name) {
     const std::string terminated{name};
-    const vk::Result result = SetObjectNameRaw(
-        device, Handle::objectType,
-        reinterpret_cast<u64>(static_cast<typename Handle::NativeType>(handle)),
-        terminated.c_str());
+    const auto native = static_cast<typename Handle::NativeType>(handle);
+    u64 raw_handle = 0;
+    if constexpr (std::is_pointer_v<decltype(native)>) {
+        raw_handle = static_cast<u64>(reinterpret_cast<std::uintptr_t>(native));
+    } else {
+        raw_handle = static_cast<u64>(native);
+    }
+    const vk::Result result =
+        SetObjectNameRaw(device, Handle::objectType, raw_handle, terminated.c_str());
     if (result != vk::Result::eSuccess) {
         LOG_DEBUG(Render_Vulkan, "Could not set object debug name: {}", vk::to_string(result));
     }

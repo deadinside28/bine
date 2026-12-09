@@ -4,6 +4,7 @@
 // acquire/present synchronization with cached POD state (`BineVkSwapchainState`).
 #pragma once
 
+#include <string>
 #include <vector>
 
 #include "bine/gpu_vulkan_abi.h"
@@ -80,6 +81,7 @@ private:
 
     const Instance& instance;
     BineVkSwapchainConfig config_{};
+    std::string present_mode_name_storage_;
     BineVkSwapchainState state_{};
     vk::SurfaceKHR surface{};
     vk::SwapchainKHR swapchain{};

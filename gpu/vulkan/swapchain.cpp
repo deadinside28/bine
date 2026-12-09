@@ -80,6 +80,10 @@ struct ScopedQueueCallbackLock {
 
 Swapchain::Swapchain(const Instance& vk_instance, const BineVkSwapchainConfig& config)
     : instance{vk_instance}, config_{config} {
+    if (config_.present_mode_name != nullptr) {
+        present_mode_name_storage_ = config_.present_mode_name;
+        config_.present_mode_name = present_mode_name_storage_.c_str();
+    }
     bine_vk_swapchain_state_init(&state_);
     if (config_.create_surface != nullptr) {
         BineGpuVkSurfaceKHR raw_surf = VK_NULL_HANDLE;

@@ -133,10 +133,11 @@ std::atomic<const Instance*> g_stats_instance{nullptr};
 
 Instance::Instance(const BineVkInstanceConfig& config)
     : config_{config},
-      owns_handles_{true},
-      instance{CreateInstance(config_, &get_instance_proc_addr_)},
-      raw_instance_{*instance},
-      validation_enabled{config_.enable_validation != 0u} {
+      owns_handles_{true} {
+    CopyConfigPointers();
+    instance = CreateInstance(config_, &get_instance_proc_addr_);
+    raw_instance_ = *instance;
+    validation_enabled = config_.enable_validation != 0u;
     if (validation_enabled) {
         debug_callback = CreateDebugCallback(raw_instance_, config_.log_sink);
     }
@@ -175,6 +176,7 @@ Instance::Instance(ExternalWrapTag, const BineVkExternalDeviceDesc& desc,
     } else {
         bine_vk_instance_config_init(&config_);
     }
+    CopyConfigPointers();
     validation_enabled = config_.enable_validation != 0u;
 
     if (get_instance_proc_addr_ != nullptr && raw_instance_ && raw_device_ &&
@@ -725,8 +727,17 @@ void Instance::CreateDevice() {
     subgroup_clock = query.get<vk::PhysicalDeviceShaderClockFeaturesKHR>().shaderSubgroupClock;
 
 #ifdef VK_EXT_descriptor_heap
-    if (config_.descriptor_heap_wanted == BINE_VK_TRISTATE_ON) {
-        ext.descriptor_heap = enable(VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME);
+    vk::PhysicalDeviceDescriptorHeapFeaturesEXT descriptor_heap_feat{};
+    if (config_.descriptor_heap_wanted == BINE_VK_TRISTATE_ON &&
+        has(VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME)) {
+        const auto heap_query =
+            physical_device.getFeatures2<vk::PhysicalDeviceFeatures2,
+                                         vk::PhysicalDeviceDescriptorHeapFeaturesEXT>();
+        if (heap_query.get<vk::PhysicalDeviceDescriptorHeapFeaturesEXT>().descriptorHeap &&
+            enable(VK_EXT_DESCRIPTOR_HEAP_EXTENSION_NAME)) {
+            ext.descriptor_heap = true;
+            descriptor_heap_feat.descriptorHeap = VK_TRUE;
+        }
     }
 #endif
 
@@ -968,6 +979,9 @@ void Instance::CreateDevice() {
     link_if(ext.anti_lag, anti_lag);
     link_if(ext.device_fault, fault);
     link_if(pipeline_stats, pipeline_properties);
+#ifdef VK_EXT_descriptor_heap
+    link_if(ext.descriptor_heap, descriptor_heap_feat);
+#endif
 
     const size_t own_extensions = enabled.size();
     if (config_.query_extra_device_extensions != nullptr) {
@@ -1418,9 +1432,35 @@ vk::Format Instance::GetSupportedFormat(vk::Format format, vk::FormatFeatureFlag
     case vk::Format::eR8Srgb:
         return first_supported({vk::Format::eR8Unorm});
     case vk::Format::eR8G8Srgb:
-        return first_supported({vk::Format::eR8Unorm});
+        return first_supported({vk::Format::eR8G8Unorm});
     default:
         return format;
+    }
+}
+
+void Instance::CopyConfigPointers() {
+    if (config_.log_sink != nullptr && config_.log_sink->struct_size >= 8u &&
+        config_.log_sink->abi_version == BINE_BASE_ABI_VERSION) {
+        bine_log_sink_init(&owned_log_sink_);
+        std::memcpy(&owned_log_sink_, config_.log_sink,
+                    std::min<std::size_t>(sizeof(owned_log_sink_), config_.log_sink->struct_size));
+        owned_log_sink_.struct_size = static_cast<uint32_t>(sizeof(owned_log_sink_));
+        has_log_sink_ = true;
+        config_.log_sink = &owned_log_sink_;
+    } else {
+        config_.log_sink = nullptr;
+    }
+
+    if (config_.env_ops != nullptr && config_.env_ops->struct_size >= 8u &&
+        config_.env_ops->abi_version == BINE_BASE_ABI_VERSION) {
+        bine_env_ops_init(&owned_env_ops_);
+        std::memcpy(&owned_env_ops_, config_.env_ops,
+                    std::min<std::size_t>(sizeof(owned_env_ops_), config_.env_ops->struct_size));
+        owned_env_ops_.struct_size = static_cast<uint32_t>(sizeof(owned_env_ops_));
+        has_env_ops_ = true;
+        config_.env_ops = &owned_env_ops_;
+    } else {
+        config_.env_ops = nullptr;
     }
 }
 

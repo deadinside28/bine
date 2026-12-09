@@ -551,7 +551,13 @@ private:
             descriptor_heap;
     };
 
+    void CopyConfigPointers();
+
     BineVkInstanceConfig config_{};
+    BineLogSink owned_log_sink_{};
+    bool has_log_sink_{false};
+    BineEnvOps owned_env_ops_{};
+    bool has_env_ops_{false};
     bool owns_handles_{true};
     PFN_vkGetInstanceProcAddr get_instance_proc_addr_{nullptr};
     PFN_vkGetDeviceProcAddr get_device_proc_addr_{nullptr};
