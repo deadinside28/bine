@@ -81,6 +81,7 @@ std::array<Stream, MaxStreams> g_streams{};
 std::array<PassEntry, PassRingSize> g_pass_infos{};
 std::atomic<u32> g_next_pass_info{1};
 std::atomic<u32> g_num_streams{0};
+std::mutex g_streams_mutex{};
 std::once_flag g_init_once{};
 
 vk::Buffer g_marker_buffer{};
@@ -94,11 +95,11 @@ bool g_hw_marker_ready = false;
 
 void RefreshSharedFlagsLocked() noexcept {
     const bool active = g_hw_marker_ready && (g_cfg.enabled != 0u);
-    std::atomic_ref<uint32_t>(const_cast<uint32_t&>(g_shared.enabled))
+    std::atomic_ref<uint32_t>(g_shared.enabled)
         .store(active ? 1u : 0u, std::memory_order_release);
-    std::atomic_ref<uint32_t>(const_cast<uint32_t&>(g_shared.draw_crumbs_enabled))
+    std::atomic_ref<uint32_t>(g_shared.draw_crumbs_enabled)
         .store((active && g_cfg.draw_crumbs_enabled != 0u) ? 1u : 0u, std::memory_order_release);
-    std::atomic_ref<uint32_t>(const_cast<uint32_t&>(g_shared.internal_crumbs_enabled))
+    std::atomic_ref<uint32_t>(g_shared.internal_crumbs_enabled)
         .store((active && g_cfg.internal_crumbs_enabled != 0u) ? 1u : 0u,
                std::memory_order_release);
 }
@@ -623,30 +624,29 @@ const BineGpuBreadcrumbsSharedState* SharedState() noexcept {
 }
 
 bool Enabled() noexcept {
-    return std::atomic_ref<const uint32_t>(const_cast<const uint32_t&>(g_shared.enabled))
-               .load(std::memory_order_acquire) != 0u;
+    return std::atomic_ref<const uint32_t>(g_shared.enabled).load(std::memory_order_acquire) != 0u;
 }
 
 bool DrawCrumbsEnabled() noexcept {
-    return std::atomic_ref<const uint32_t>(
-               const_cast<const uint32_t&>(g_shared.draw_crumbs_enabled))
+    return std::atomic_ref<const uint32_t>(g_shared.draw_crumbs_enabled)
                .load(std::memory_order_acquire) != 0u;
 }
 
 bool InternalCrumbsEnabled() noexcept {
-    return std::atomic_ref<const uint32_t>(
-               const_cast<const uint32_t&>(g_shared.internal_crumbs_enabled))
+    return std::atomic_ref<const uint32_t>(g_shared.internal_crumbs_enabled)
                .load(std::memory_order_acquire) != 0u;
 }
 
 u32 NewStream(const BineCore::Vulkan::Instance& instance, const char* name) {
     std::call_once(g_init_once, [&] { InitHardware(instance); });
-    const u32 index = g_num_streams.fetch_add(1u, std::memory_order_acq_rel);
+    std::scoped_lock lock{g_streams_mutex};
+    const u32 index = g_num_streams.load(std::memory_order_relaxed);
     if (index >= MaxStreams) {
         return MaxStreams;
     }
     g_streams[index].name = (name != nullptr && name[0] != '\0') ? std::string{name} : "?";
     g_streams[index].ring = std::make_unique<Entry[]>(RingSize);
+    g_num_streams.store(index + 1u, std::memory_order_release);
     return index;
 }
 

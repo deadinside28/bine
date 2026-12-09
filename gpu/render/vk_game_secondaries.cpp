@@ -30,6 +30,7 @@ namespace {
 
 std::atomic<bool> g_enabled{false};
 std::atomic<u32> g_active_captures{0};
+std::atomic<u32> g_overflow_captures{0};
 
 constexpr std::size_t kActiveTidSlots = 32;
 std::array<std::atomic<u32>, kActiveTidSlots> g_recording_tids{};
@@ -71,6 +72,7 @@ void MarkTidRecording(u32 tid) noexcept {
             return;
         }
     }
+    g_overflow_captures.fetch_add(1u, std::memory_order_release);
     g_active_captures.fetch_add(1u, std::memory_order_release);
 }
 
@@ -82,6 +84,12 @@ void ClearTidRecording(u32 tid) noexcept {
             g_active_captures.fetch_sub(1u, std::memory_order_release);
             return;
         }
+    }
+    u32 cur_overflow = g_overflow_captures.load(std::memory_order_relaxed);
+    while (cur_overflow != 0u &&
+           !g_overflow_captures.compare_exchange_weak(cur_overflow, cur_overflow - 1u,
+                                                      std::memory_order_release,
+                                                      std::memory_order_relaxed)) {
     }
     u32 cur = g_active_captures.load(std::memory_order_relaxed);
     while (cur != 0u &&
@@ -192,8 +200,16 @@ bool Active() noexcept {
             return true;
         }
     }
-    ThreadRecorder* const rec = FindExistingRecorder(nullptr, self_tid);
-    return rec != nullptr && rec->recording;
+    if (g_overflow_captures.load(std::memory_order_acquire) == 0u) {
+        return false;
+    }
+    std::scoped_lock lock{g_mutex};
+    for (const auto& rec : g_recorders) {
+        if (rec->owner_tid == self_tid && rec->recording) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool Begin(const void* scheduler_token, const BineCore::Vulkan::Instance& instance,

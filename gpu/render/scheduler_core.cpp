@@ -349,7 +349,7 @@ void SchedulerCore::DeferPriorityOperation(u64 gpu_tick, BineGpuRenderVoidTaskFn
 }
 
 void SchedulerCore::PriorityOpsLoop(std::stop_token stop) {
-    Common::SetCurrentThreadName("bb:SchedOps");
+    Common::SetCurrentThreadName("bine:SchedOps");
     while (true) {
         VoidCallback op;
         {
