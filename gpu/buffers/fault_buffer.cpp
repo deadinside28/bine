@@ -136,6 +136,7 @@ int32_t CoreFaultBuffer::BeginScan(vk::CommandBuffer cmd, uint64_t current_tick,
     const uint64_t rb_offset = static_cast<uint64_t>(slot) * area_bytes_;
     uint8_t* slot_ptr = readback_->State().mapped_data + rb_offset;
     std::memset(slot_ptr, 0, static_cast<std::size_t>(area_bytes_));
+    readback_->Flush(rb_offset, sizeof(uint32_t));
 
     const auto make_barrier = [&](vk::PipelineStageFlags2 src_stage, vk::AccessFlags2 src_access,
                                   vk::PipelineStageFlags2 dst_stage, vk::AccessFlags2 dst_access) {

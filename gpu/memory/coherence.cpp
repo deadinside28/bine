@@ -11,7 +11,6 @@
 #include <sys/mman.h>
 #endif
 
-#include "memory/chunk_epoch.h"
 #include "shim/bine_host_bridge.h"
 
 namespace BineCore::Memory {
@@ -82,26 +81,14 @@ private:
 
 /* Heap-backed pthread TSD filter for untrapped runtime bumps (zero ELF PT_TLS footprint). */
 struct UntrappedThreadFilter {
-    static constexpr std::size_t kSlots = 8;
-    struct Entry {
-        uint64_t chunk{UINT64_MAX};
-        uint64_t obs_epoch{0};
-        uint32_t trap_epoch{0};
+    static constexpr std::size_t kSlots = 32u;
+    struct Slot {
+        uint32_t chunk{UINT32_MAX};
+        uint32_t expected_val{0u};
+        uint64_t obs_epoch{0ull};
+        bool untrapped{false};
     };
-    std::array<Entry, kSlots> ring{};
-    std::size_t cursor{0};
-
-    [[nodiscard]] bool SeenOrInsert(uint64_t chunk, uint64_t obs_epoch,
-                                    uint32_t trap_epoch) noexcept {
-        for (const auto& e : ring) {
-            if (e.chunk == chunk && e.obs_epoch == obs_epoch && e.trap_epoch == trap_epoch) {
-                return true;
-            }
-        }
-        ring[cursor] = Entry{chunk, obs_epoch, trap_epoch};
-        cursor = (cursor + 1u) % kSlots;
-        return false;
-    }
+    std::array<Slot, kSlots> slots{};
 };
 
 #ifndef _WIN32
@@ -174,16 +161,11 @@ int32_t ChunkEpochCore::Init(const BineGpuChunkEpochConfig& config,
     }
 
     if (shared_.table == nullptr) {
-        if (BbMem::ChunkEpoch::table != nullptr) {
-            shared_.table = reinterpret_cast<uint32_t*>(BbMem::ChunkEpoch::table);
-        } else {
-            uint32_t* allocated = ReserveZeroPages<uint32_t>(kNumSlots);
-            if (allocated == nullptr) {
-                return -1;
-            }
-            shared_.table = allocated;
-            BbMem::ChunkEpoch::table = reinterpret_cast<std::atomic<uint32_t>*>(allocated);
+        uint32_t* allocated = ReserveZeroPages<uint32_t>(kNumSlots);
+        if (allocated == nullptr) {
+            return -1;
         }
+        shared_.table = allocated;
     }
 
     if (config_.register_host_hooks != 0u) {
@@ -214,32 +196,50 @@ void ChunkEpochCore::BumpFromUntrappedRuntime(uint64_t address, uint64_t size) n
     if (raw_table == nullptr || size == 0ull || address >= kAddressLimit) {
         return;
     }
-    if (shared_.gate_enabled != 0u &&
+    if (shared_.gate_enabled == 0u || shared_.mode == BINE_GPU_CHUNK_EPOCH_SHADOW ||
         AtomicU32(shared_.trap_change_active).load(std::memory_order_acquire) != 0u) {
         Bump(address, size);
         return;
     }
-    const uint64_t first = address >> kChunkShift;
+    UntrappedThreadFilter* flt = GetUntrappedFilter();
+    if (flt == nullptr) {
+        Bump(address, size);
+        return;
+    }
+    const bool cache_untrapped = (config_.untrapped_bump_cache != 0u);
+    const uint32_t trap_ep =
+        AtomicU32(shared_.trap_change_epoch).load(std::memory_order_acquire);
+    const uint64_t submit_stamp =
+        (ops_.guest_submit_stamp != nullptr)
+            ? reinterpret_cast<const std::atomic<uint64_t>*>(ops_.guest_submit_stamp)
+                  ->load(std::memory_order_relaxed)
+            : 0ull;
+    const uint64_t cpu_ep = AtomicU64(shared_.cpu_change_epoch).load(std::memory_order_relaxed);
+    const uint64_t obs_epoch = (submit_stamp * 0x9E3779B97F4A7C15ull) ^
+                               (cpu_ep * 0xBF58476D1CE4E5B9ull) ^
+                               static_cast<uint64_t>(trap_ep) ^ 1ull;
+    auto* slots = reinterpret_cast<std::atomic<uint32_t>*>(raw_table);
     const uint64_t last =
         ((size > kAddressLimit - address) ? (kAddressLimit - 1ull) : (address + size - 1ull)) >>
         kChunkShift;
-    if (config_.untrapped_bump_cache == 0u || (last - first) > 4ull) {
-        Bump(address, size);
-        return;
-    }
-    UntrappedThreadFilter* filter = GetUntrappedFilter();
-    if (filter == nullptr) {
-        Bump(address, size);
-        return;
-    }
-    const uint64_t obs_epoch = AtomicU64(shared_.cpu_change_epoch).load(std::memory_order_acquire);
-    const uint32_t trap_epoch =
-        AtomicU32(shared_.trap_change_epoch).load(std::memory_order_acquire);
-    auto* slots = reinterpret_cast<std::atomic<uint32_t>*>(raw_table);
-    for (uint64_t chunk = first; chunk <= last; ++chunk) {
-        if (!filter->SeenOrInsert(chunk, obs_epoch, trap_epoch)) {
-            slots[chunk].fetch_add(1u, std::memory_order_acq_rel);
+    const std::size_t slot_mask = cache_untrapped ? (UntrappedThreadFilter::kSlots - 1u) : 7u;
+    for (uint64_t chunk = address >> kChunkShift; chunk <= last; ++chunk) {
+        auto& s = flt->slots[static_cast<std::size_t>(chunk & slot_mask)];
+        if (s.chunk == static_cast<uint32_t>(chunk) && s.obs_epoch == obs_epoch &&
+            slots[chunk].load(std::memory_order_relaxed) == s.expected_val) {
+            if (cache_untrapped) {
+                if (s.untrapped) {
+                    continue;
+                }
+            } else if (!IsTrapped(chunk << kChunkShift, uint64_t{1} << kChunkShift)) {
+                continue;
+            }
         }
+        const uint32_t next_val = slots[chunk].fetch_add(1u, std::memory_order_acq_rel) + 1u;
+        const bool is_untrapped =
+            cache_untrapped ? (!IsTrapped(chunk << kChunkShift, uint64_t{1} << kChunkShift))
+                            : false;
+        s = {static_cast<uint32_t>(chunk), next_val, obs_epoch, is_untrapped};
     }
 }
 
@@ -255,6 +255,7 @@ void ChunkEpochCore::BeginTrapChange() noexcept {
         return;
     }
     AtomicU32(shared_.trap_change_active).fetch_add(1u, std::memory_order_acq_rel);
+    AtomicU32(shared_.trap_change_epoch).fetch_add(1u, std::memory_order_acq_rel);
 }
 
 void ChunkEpochCore::EndTrapChange() noexcept {
@@ -694,11 +695,12 @@ void DirtyTrackerEngine::Region::WalkModified(uint64_t address, int64_t size, bo
 DirtyTrackerEngine::DirtyTrackerEngine(PageWatchEngine* watch,
                                        const BineGpuDirtyTrackerConfig& config)
     : watch_{watch},
-      config_{config},
-      regions_{std::make_unique<std::atomic<Region*>[]>(kNumRegions)} {}
+      regions_{std::make_unique<std::atomic<Region*>[]>(kNumRegions)} {
+    config_.Store(config);
+}
 
 void DirtyTrackerEngine::UpdateConfig(const BineGpuDirtyTrackerConfig& config) noexcept {
-    config_ = config;
+    config_.Store(config);
 }
 
 DirtyTrackerEngine::Region* DirtyTrackerEngine::GetOrCreateRegion(std::size_t index) {
@@ -743,6 +745,7 @@ void DirtyTrackerEngine::Change(uint64_t address, uint64_t size, bool gpu_side, 
     if (size == 0ull || address >= (uint64_t{1} << kAddressBits)) {
         return;
     }
+    const BineGpuDirtyTrackerConfig cfg = config_.Snapshot();
     std::size_t idx = static_cast<std::size_t>(address >> kRegionShift);
     uint64_t offset = address & (kRegionSize - 1ull);
     for (uint64_t rem = size; rem > 0ull && idx < kNumRegions; ++idx, offset = 0ull) {
@@ -750,7 +753,7 @@ void DirtyTrackerEngine::Change(uint64_t address, uint64_t size, bool gpu_side, 
         rem -= span;
         if (Region* r = regions_[idx].load(std::memory_order_acquire)) {
             std::scoped_lock lk{r->lock};
-            r->ApplyChange(r->base + offset, span, gpu_side, set_modified, config_);
+            r->ApplyChange(r->base + offset, span, gpu_side, set_modified, cfg);
         }
     }
 }
@@ -776,6 +779,7 @@ void DirtyTrackerEngine::Invalidate(uint64_t address, uint64_t size, BineGpuActi
     if (size == 0ull || address >= (uint64_t{1} << kAddressBits)) {
         return;
     }
+    const BineGpuDirtyTrackerConfig cfg = config_.Snapshot();
     std::size_t idx = static_cast<std::size_t>(address >> kRegionShift);
     uint64_t offset = address & (kRegionSize - 1ull);
     for (uint64_t rem = size; rem > 0ull && idx < kNumRegions; ++idx, offset = 0ull) {
@@ -788,10 +792,10 @@ void DirtyTrackerEngine::Invalidate(uint64_t address, uint64_t size, BineGpuActi
         bool need_flush = false;
         {
             std::scoped_lock lk{r->lock};
-            need_flush = (config_.readbacks_mode != BINE_GPU_READBACKS_DISABLED) &&
+            need_flush = (cfg.readbacks_mode != BINE_GPU_READBACKS_DISABLED) &&
                          r->Modified(true, offset, span);
             if (!need_flush) {
-                r->ApplyChange(r->base + offset, span, false, true, config_);
+                r->ApplyChange(r->base + offset, span, false, true, cfg);
             }
         }
         if (need_flush && on_flush != nullptr) {
@@ -809,7 +813,8 @@ void DirtyTrackerEngine::ForEachUpload(uint64_t address, uint64_t size, bool is_
         }
         return;
     }
-    const bool lock_free = (config_.lock_free_upload_check != 0u);
+    const BineGpuDirtyTrackerConfig cfg = config_.Snapshot();
+    const bool lock_free = (cfg.lock_free_upload_check != 0u);
     if (is_written && lock_free) {
         bool unsettled = false;
         std::size_t idx = static_cast<std::size_t>(address >> kRegionShift);
@@ -834,6 +839,15 @@ void DirtyTrackerEngine::ForEachUpload(uint64_t address, uint64_t size, bool is_
         }
     }
 
+    struct SpinLockListGuard {
+        std::vector<Region*> locked;
+        ~SpinLockListGuard() {
+            for (auto it = locked.rbegin(); it != locked.rend(); ++it) {
+                (*it)->lock.unlock();
+            }
+        }
+    } written_locks;
+
     {
         std::size_t idx = static_cast<std::size_t>(address >> kRegionShift);
         uint64_t offset = address & (kRegionSize - 1ull);
@@ -847,11 +861,15 @@ void DirtyTrackerEngine::ForEachUpload(uint64_t address, uint64_t size, bool is_
             if (!is_written && lock_free && !r->Modified(false, offset, span)) {
                 continue;
             }
-            r->lock.lock();
-            r->WalkModified(r->base + offset, static_cast<int64_t>(span), false, true, config_,
-                            on_range, user_data);
-            if (!is_written) {
-                r->lock.unlock();
+            if (is_written) {
+                r->lock.lock();
+                written_locks.locked.push_back(r);
+                r->WalkModified(r->base + offset, static_cast<int64_t>(span), false, true, cfg,
+                                on_range, user_data);
+            } else {
+                std::scoped_lock lk{r->lock};
+                r->WalkModified(r->base + offset, static_cast<int64_t>(span), false, true, cfg,
+                                on_range, user_data);
             }
         }
     }
@@ -869,8 +887,7 @@ void DirtyTrackerEngine::ForEachUpload(uint64_t address, uint64_t size, bool is_
         const uint64_t span = std::min(kRegionSize - offset, rem);
         rem -= span;
         if (Region* r = regions_[idx].load(std::memory_order_acquire)) {
-            r->ApplyChange(r->base + offset, span, true, true, config_);
-            r->lock.unlock();
+            r->ApplyChange(r->base + offset, span, true, true, cfg);
         }
     }
 }
@@ -880,6 +897,7 @@ void DirtyTrackerEngine::ForEachDownload(uint64_t address, uint64_t size, bool c
     if (size == 0ull || address >= (uint64_t{1} << kAddressBits)) {
         return;
     }
+    const BineGpuDirtyTrackerConfig cfg = config_.Snapshot();
     std::size_t idx = static_cast<std::size_t>(address >> kRegionShift);
     uint64_t offset = address & (kRegionSize - 1ull);
     for (uint64_t rem = size; rem > 0ull && idx < kNumRegions; ++idx, offset = 0ull) {
@@ -888,7 +906,7 @@ void DirtyTrackerEngine::ForEachDownload(uint64_t address, uint64_t size, bool c
         if (Region* r = regions_[idx].load(std::memory_order_acquire)) {
             std::scoped_lock lk{r->lock};
             r->WalkModified(r->base + offset, static_cast<int64_t>(span), true, clear_modified,
-                            config_, on_range, user_data);
+                            cfg, on_range, user_data);
         }
     }
 }
@@ -924,14 +942,27 @@ constexpr uint64_t HashNoteTuple(uint64_t address, uint64_t size, uint64_t tick)
     return h == 0ull ? 1ull : h;
 }
 
+inline void AtomicMax(std::atomic<uint64_t>& slot, uint64_t tick) noexcept {
+    uint64_t cur = slot.load(std::memory_order_relaxed);
+    while (cur < tick &&
+           !slot.compare_exchange_weak(cur, tick, std::memory_order_release,
+                                       std::memory_order_relaxed)) {
+    }
+}
+
+constexpr bool ValidAddressRange(uint64_t address, uint64_t size) noexcept {
+    constexpr uint64_t kLimit = uint64_t{1} << kAddressBits;
+    return size != 0ull && address < kLimit && size <= kLimit - address;
+}
+
 } // namespace
 
 void WriteTicksEngine::NotePages(uint64_t address, uint64_t size, uint64_t tick) {
-    if (size == 0ull || ((address + size - 1ull) >> kAddressBits) != 0ull) {
+    if (!ValidAddressRange(address, size)) {
         return;
     }
     const uint64_t digest = HashNoteTuple(address, size, tick);
-    if (last_note_digest_.exchange(digest, std::memory_order_acq_rel) == digest) {
+    if (last_note_digest_.load(std::memory_order_acquire) == digest) {
         return;
     }
     ChunkEpochCore::Instance().BumpGpuWriteEpoch();
@@ -947,12 +978,13 @@ void WriteTicksEngine::NotePages(uint64_t address, uint64_t size, uint64_t tick)
                 tbl.leaves[page >> kLeafBits].store(leaf, std::memory_order_release);
             }
         }
-        leaf[page & kLeafMask].store(tick, std::memory_order_release);
+        AtomicMax(leaf[page & kLeafMask], tick);
     }
+    last_note_digest_.store(digest, std::memory_order_release);
 }
 
 uint64_t WriteTicksEngine::NewestPages(uint64_t address, uint64_t size) const noexcept {
-    if (size == 0ull || ((address + size - 1ull) >> kAddressBits) != 0ull) {
+    if (!ValidAddressRange(address, size)) {
         return 0ull;
     }
     uint64_t newest = 0ull;
@@ -970,23 +1002,20 @@ uint64_t WriteTicksEngine::NewestPages(uint64_t address, uint64_t size) const no
 }
 
 void WriteTicksEngine::Note(uint64_t address, uint64_t size, uint64_t tick) {
-    if (size == 0ull) {
+    if (!ValidAddressRange(address, size)) {
         return;
     }
-    if (precise_) {
+    if (precise_ && size <= kSmallLimit) {
         const uint64_t last_g = (address + size - 1ull) >> kGranuleShift;
         for (uint64_t g = address >> kGranuleShift; g <= last_g; ++g) {
-            auto& slot = granules_[static_cast<std::size_t>(GranuleSlot(g, kGranuleBits))];
-            if (slot.load(std::memory_order_relaxed) < tick) {
-                slot.store(tick, std::memory_order_release);
-            }
+            AtomicMax(granules_[static_cast<std::size_t>(GranuleSlot(g, kGranuleBits))], tick);
         }
     }
     NotePages(address, size, tick);
 }
 
 uint64_t WriteTicksEngine::Newest(uint64_t address, uint64_t size) const noexcept {
-    if (size == 0ull) {
+    if (!ValidAddressRange(address, size)) {
         return 0ull;
     }
     const uint64_t page_tick = NewestPages(address, size);

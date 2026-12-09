@@ -295,9 +295,10 @@ void TestMemoryCoherenceAndWriteTicks() {
     const uint32_t te_before = shared->trap_change_epoch;
     api->chunk_epoch_begin_trap_change();
     assert(shared->trap_change_active == 1u);
+    assert(shared->trap_change_epoch == te_before + 1u);
     api->chunk_epoch_end_trap_change();
     assert(shared->trap_change_active == 0u);
-    assert(shared->trap_change_epoch == te_before + 1u);
+    assert(shared->trap_change_epoch == te_before + 2u);
 
     /* 2. PageWatch & DirtyTracker */
     struct WatchLog {

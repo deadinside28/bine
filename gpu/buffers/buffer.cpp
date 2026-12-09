@@ -71,7 +71,8 @@ constexpr vk::BufferUsageFlags kDefaultAllFlags =
     if (cfg.memory_type != BINE_GPU_MEM_DEVICE_LOCAL) {
         ci.preferredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     }
-    if (has_bda && cfg.size_bytes >= cfg.bda_dedicated_threshold) {
+    if (has_bda && cfg.bda_dedicated_threshold != 0ull &&
+        cfg.size_bytes >= cfg.bda_dedicated_threshold) {
         ci.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
     }
     switch (cfg.memory_type) {
@@ -495,6 +496,7 @@ bool CoreStreamBuffer::Map(uint64_t size, uint64_t alignment, bool allow_wait,
     uint64_t slot_off = 0ull;
     uint64_t slot_len = 0ull;
     uint64_t cur_lap = 0ull;
+    uint64_t cur_tick = 0ull;
     uint64_t wait_ns = 0ull;
     uint32_t waited = 0u;
     uint32_t wrapped = 0u;
@@ -507,6 +509,7 @@ bool CoreStreamBuffer::Map(uint64_t size, uint64_t alignment, bool allow_wait,
         slot_len = pending_size_;
         cur_lap = lap_;
         AdvanceLocked();
+        cur_tick = last_tick_;
     }
 
 #ifndef _WIN32
@@ -527,6 +530,7 @@ bool CoreStreamBuffer::Map(uint64_t size, uint64_t alignment, bool allow_wait,
     out_map.wait_ns = wait_ns;
     out_map.waited = waited;
     out_map.wrapped = wrapped;
+    out_map.last_tick = cur_tick;
     return true;
 }
 
@@ -596,6 +600,7 @@ bool CoreStreamBuffer::Reserve(uint64_t size, uint64_t alignment, bool allow_wai
     out_map.wait_ns = wait_ns;
     out_map.waited = waited;
     out_map.wrapped = wrapped;
+    out_map.last_tick = last_tick_;
     return true;
 }
 
@@ -621,6 +626,18 @@ void CoreStreamBuffer::GetCursors(uint64_t* out_last_tick, uint64_t* out_lap) co
     }
     if (out_lap != nullptr) {
         *out_lap = lap_;
+    }
+}
+
+void CoreStreamBuffer::Flush(uint64_t offset, uint64_t size) noexcept {
+    if (backing_) {
+        backing_->Flush(offset, size);
+    }
+}
+
+void CoreStreamBuffer::Invalidate(uint64_t offset, uint64_t size) noexcept {
+    if (backing_) {
+        backing_->Invalidate(offset, size);
     }
 }
 

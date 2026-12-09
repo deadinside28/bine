@@ -651,6 +651,7 @@ std::unique_ptr<CoreHostImage> CoreHostImage::Create(const Vulkan::Instance* ins
             out->state_.vk_image =
                 static_cast<BineGpuVkImage>(static_cast<VkImage>(entry.image));
             out->state_.size_bytes = entry.bytes;
+            out->state_.flags |= BINE_GPU_HOST_IMAGE_REUSED;
             g_recycled_bytes -= entry.bytes;
             g_recycled_pool.erase(g_recycled_pool.begin() + static_cast<std::ptrdiff_t>(idx));
             return out;
@@ -675,6 +676,7 @@ std::unique_ptr<CoreHostImage> CoreHostImage::Create(const Vulkan::Instance* ins
         TryTakeSpare(alloc, local_ci, spare_img, out->allocation_, spare_bytes)) {
         out->state_.vk_image = static_cast<BineGpuVkImage>(static_cast<VkImage>(spare_img));
         out->state_.size_bytes = spare_bytes;
+        out->state_.flags |= BINE_GPU_HOST_IMAGE_REUSED;
         return out;
     }
 

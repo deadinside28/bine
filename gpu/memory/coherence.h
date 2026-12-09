@@ -149,8 +149,38 @@ private:
 
     Region* GetOrCreateRegion(std::size_t index);
 
+    struct AtomicConfig {
+        std::atomic<uint32_t> readbacks_mode{BINE_GPU_READBACKS_DISABLED};
+        std::atomic<uint32_t> hot_pages_enabled{0u};
+        std::atomic<uint32_t> lock_free_upload_check{1u};
+        std::atomic<uint32_t> early_exit_enabled{1u};
+        std::atomic<uint64_t*> tracker_faults_counter{nullptr};
+        std::atomic<uint64_t*> hot_pages_counter{nullptr};
+
+        void Store(const BineGpuDirtyTrackerConfig& cfg) noexcept {
+            readbacks_mode.store(cfg.readbacks_mode, std::memory_order_relaxed);
+            hot_pages_enabled.store(cfg.hot_pages_enabled, std::memory_order_relaxed);
+            lock_free_upload_check.store(cfg.lock_free_upload_check, std::memory_order_relaxed);
+            early_exit_enabled.store(cfg.early_exit_enabled, std::memory_order_relaxed);
+            tracker_faults_counter.store(cfg.tracker_faults_counter, std::memory_order_relaxed);
+            hot_pages_counter.store(cfg.hot_pages_counter, std::memory_order_relaxed);
+        }
+
+        [[nodiscard]] BineGpuDirtyTrackerConfig Snapshot() const noexcept {
+            BineGpuDirtyTrackerConfig cfg{};
+            bine_gpu_dirty_tracker_config_init(&cfg);
+            cfg.readbacks_mode = readbacks_mode.load(std::memory_order_relaxed);
+            cfg.hot_pages_enabled = hot_pages_enabled.load(std::memory_order_relaxed);
+            cfg.lock_free_upload_check = lock_free_upload_check.load(std::memory_order_relaxed);
+            cfg.early_exit_enabled = early_exit_enabled.load(std::memory_order_relaxed);
+            cfg.tracker_faults_counter = tracker_faults_counter.load(std::memory_order_relaxed);
+            cfg.hot_pages_counter = hot_pages_counter.load(std::memory_order_relaxed);
+            return cfg;
+        }
+    };
+
     PageWatchEngine* watch_{nullptr};
-    BineGpuDirtyTrackerConfig config_{};
+    AtomicConfig config_{};
     std::mutex create_mutex_;
     std::vector<std::unique_ptr<std::array<Region, kRegionsPerBlock>>> blocks_;
     std::size_t pool_used_{0};

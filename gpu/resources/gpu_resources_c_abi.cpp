@@ -592,6 +592,25 @@ static void AbiStreamBufferGetCursors(BineGpuStreamBufferHandle stream, uint64_t
     }
 }
 
+static void AbiStreamBufferFlush(BineGpuStreamBufferHandle stream, uint64_t offset, uint64_t size) {
+    try {
+        if (CoreStreamBuffer* s = Unwrap(stream)) {
+            s->Flush(offset, size);
+        }
+    } catch (...) {
+    }
+}
+
+static void AbiStreamBufferInvalidate(BineGpuStreamBufferHandle stream, uint64_t offset,
+                                      uint64_t size) {
+    try {
+        if (CoreStreamBuffer* s = Unwrap(stream)) {
+            s->Invalidate(offset, size);
+        }
+    } catch (...) {
+    }
+}
+
 static int32_t AbiFaultBufferCreate(BineVkInstanceHandle instance,
                                     const BineGpuFaultBufferConfig* config,
                                     BineGpuFaultBufferHandle* out_fault,
@@ -1338,6 +1357,8 @@ BINE_API_EXPORT const BineGpuResourcesApi* bine_gpu_resources_get_api(void) {
             api.stream_buffer_reserve = AbiStreamBufferReserve;
             api.stream_buffer_touch = AbiStreamBufferTouch;
             api.stream_buffer_get_cursors = AbiStreamBufferGetCursors;
+            api.stream_buffer_flush = AbiStreamBufferFlush;
+            api.stream_buffer_invalidate = AbiStreamBufferInvalidate;
 
             api.fault_buffer_create = AbiFaultBufferCreate;
             api.fault_buffer_destroy = AbiFaultBufferDestroy;
