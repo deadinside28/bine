@@ -1,0 +1,35 @@
+// SPDX-FileCopyrightText: Copyright 2026 bine contributors
+// SPDX-License-Identifier: LGPL-3.0-or-later
+// bine buffers: platform-neutral BDA page-fault bitset scanner compute shader.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : enable
+
+layout(constant_id = 0) const uint PAGE_BITS = 12u;
+layout(constant_id = 1) const uint MAX_FAULTS = 1024u;
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) buffer FaultBitset {
+    uint fault_words[];
+};
+
+layout(std430, binding = 1) buffer FaultOutput {
+    uint fault_count;
+    uint pad0;
+    uint64_t fault_addrs[];
+};
+
+void main() {
+    const uint idx = gl_GlobalInvocationID.x;
+    uint bits = fault_words[idx];
+    fault_words[idx] = 0u;
+    while (bits != 0u) {
+        const int lsb = findLSB(bits);
+        bits &= (bits - 1u);
+        const uint out_idx = atomicAdd(fault_count, 1u);
+        if (out_idx + 1u >= MAX_FAULTS) {
+            return;
+        }
+        fault_addrs[out_idx] = uint64_t(idx * 32u + uint(lsb)) << PAGE_BITS;
+    }
+}
