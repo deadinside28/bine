@@ -230,7 +230,8 @@ bool SceneTargets::Attachment(const BineSceneNativeImageDesc& native_desc, u32 p
                               BineSceneTargetOut& out_target) {
     auto& e = GetOrCreate(native_desc, view_desc.base_mip, proxy_w, proxy_h, out_needs_native_fill);
     if (out_needs_native_fill) {
-        RecordCopy(native_desc, view_desc.base_mip, false);
+        // Caller must transition native_img first, then invoke RecordCopy and re-call Attachment.
+        return true;
     }
     const bool depth = (native_desc.flags & BINE_SCENE_IMAGE_IS_DEPTH) != 0u;
     const auto layout = depth ? vk::ImageLayout::eDepthStencilAttachmentOptimal
@@ -266,7 +267,8 @@ bool SceneTargets::Read(const BineSceneNativeImageDesc& native_desc, u32 proxy_w
                         BineSceneTargetOut& out_target) {
     auto& e = GetOrCreate(native_desc, 0u, proxy_w, proxy_h, out_needs_native_fill);
     if (out_needs_native_fill) {
-        RecordCopy(native_desc, 0u, false);
+        // Caller must transition native_img first, then invoke RecordCopy and re-call Read.
+        return true;
     }
     Transition(e, static_cast<vk::ImageAspectFlags>(native_desc.aspect_mask),
                vk::ImageLayout::eGeneral, dst_stages, dst_access);
