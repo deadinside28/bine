@@ -205,10 +205,24 @@ set(BINE_VULKAN_SOURCES
     gpu/vulkan/gpu_vulkan_c_abi.cpp)
 set_source_files_properties(${BINE_VULKAN_SOURCES} PROPERTIES
     COMPILE_OPTIONS "$<$<NOT:$<BOOL:${WIN32}>>:-fvisibility=hidden;-fvisibility-inlines-hidden>")
+set(BINE_GPU_RESOURCES_SOURCES
+    gpu/memory/coherence.cpp
+    gpu/buffers/buffer.cpp
+    gpu/buffers/fault_buffer.cpp
+    gpu/textures/format_class.cpp
+    gpu/textures/host_image.cpp
+    gpu/textures/image_view_sampler.cpp
+    gpu/textures/blitter_tiler.cpp
+    gpu/textures/view_trace.cpp
+    gpu/textures/texture_replace.cpp
+    gpu/resources/gpu_resources_c_abi.cpp)
+set_source_files_properties(${BINE_GPU_RESOURCES_SOURCES} PROPERTIES
+    COMPILE_OPTIONS "$<$<NOT:$<BOOL:${WIN32}>>:-fvisibility=hidden;-fvisibility-inlines-hidden>")
 add_library(bine_core SHARED
     ${BINE_COMMON_SOURCES}
     ${BINE_CAPTURE_SOURCES}
     ${BINE_VULKAN_SOURCES}
+    ${BINE_GPU_RESOURCES_SOURCES}
     gpu/memory/chunk_epoch.cpp
     gpu/render/bindless_index_pool.cpp
     gpu/render/pass_journal_state.cpp
@@ -277,6 +291,16 @@ target_compile_options(chunk-epoch-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(chunk-epoch-test PRIVATE gpu gpu/shim include)
 target_link_libraries(chunk-epoch-test PRIVATE bine_core)
 
+add_executable(test_gpu_resources_abi
+    tests/test_gpu_resources_abi.cpp
+    tests/test_gpu_resources_abi_c99.c)
+set_source_files_properties(tests/test_gpu_resources_abi_c99.c PROPERTIES
+    COMPILE_OPTIONS "-std=c99;-pedantic;-Wall;-Wextra;-Werror")
+target_compile_options(test_gpu_resources_abi PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-UNDEBUG -Wall -Wextra -Werror>)
+target_include_directories(test_gpu_resources_abi PRIVATE gpu gpu/shim include)
+target_link_libraries(test_gpu_resources_abi PRIVATE bine_core Vulkan::Headers miniz::miniz)
+
 add_executable(settings-test tests/test_settings.cpp)
 target_compile_options(settings-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(settings-test PRIVATE . gpu gpu/shim)
@@ -343,6 +367,7 @@ enable_testing()
 foreach(_t IN ITEMS
     shader-core-neutral-test
     chunk-epoch-test
+    test_gpu_resources_abi
     settings-test
     contributors-test
     mod-sig-test
