@@ -8,7 +8,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <mutex>
+#include <string>
 #include <string_view>
+#include <unordered_set>
 
 #include "bbgpu/shaders/fg_display_lut_comp.h"
 #include "common/thread.h"
@@ -76,6 +79,16 @@ const char* ProviderName(int provider) {
            : provider == BINE_FRAME_GEN_FSR3    ? "FSR 3.1 frame generation"
            : provider == BINE_FRAME_GEN_FSR_AMD ? "AMD's frame generation DLL"
                                                 : "none";
+}
+
+const char* InternStatusString(const std::string& s) {
+    if (s.empty()) {
+        return nullptr;
+    }
+    static std::mutex m;
+    static std::unordered_set<std::string> interned;
+    std::scoped_lock lock{m};
+    return interned.emplace(s).first->c_str();
 }
 
 } // namespace
@@ -152,12 +165,12 @@ void FrameGeneration::SyncSettings(int chosen_provider, int multiplier,
         if (dlss_max_count <= 0 || dlss_failed.load(std::memory_order_relaxed)) mask |= 1u << 1;
         if (!amd || !amd->Available() || amd_failed.load(std::memory_order_relaxed)) mask |= 1u << 2;
         out_status->failed_mask = mask;
-        out_status->fsr_problem = fsr_problem_str.empty() ? nullptr : fsr_problem_str.c_str();
+        out_status->fsr_problem = InternStatusString(fsr_problem_str);
         out_status->dlss_problem =
             (dlss_max_count > 0 && !dlss_failed.load(std::memory_order_relaxed))
                 ? nullptr
-                : (dlss_problem_str.empty() ? nullptr : dlss_problem_str.c_str());
-        out_status->amd_problem = amd_problem_str.empty() ? nullptr : amd_problem_str.c_str();
+                : InternStatusString(dlss_problem_str);
+        out_status->amd_problem = InternStatusString(amd_problem_str);
         out_status->amd_provider = amd ? amd->ProviderName() : nullptr;
     }
 }

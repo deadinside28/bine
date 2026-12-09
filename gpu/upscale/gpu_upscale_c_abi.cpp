@@ -63,7 +63,7 @@ template <typename T>
         return false;
     }
     std::memset(&local, 0, sizeof(local));
-    local.struct_size = out->struct_size;
+    local.struct_size = std::min<uint32_t>(static_cast<uint32_t>(sizeof(local)), out->struct_size);
     local.abi_version = BINE_GPU_UPSCALE_ABI_VERSION;
     return true;
 }
@@ -863,6 +863,7 @@ static BineFsr4Handle AbiFsr4Create(BineVkInstanceHandle instance,
         auto* inst = UnwrapInstance(instance);
         if (!inst) return nullptr;
         SyncBridge sync(sync_ops);
+        if (!sync.IsValid()) return nullptr;
         return reinterpret_cast<BineFsr4Handle>(
             new Fsr4Upscaler(*inst, sync, fsr411_assets_dir));
     } catch (...) {
@@ -989,6 +990,7 @@ static BineFsrAmdHandle AbiFsrAmdCreate(BineVkInstanceHandle instance,
         auto* inst = UnwrapInstance(instance);
         if (!inst) return nullptr;
         SyncBridge sync(sync_ops);
+        if (!sync.IsValid()) return nullptr;
         return reinterpret_cast<BineFsrAmdHandle>(new FsrAmd(*inst, sync));
     } catch (...) {
         return nullptr;
@@ -1080,6 +1082,7 @@ static BineFgAmdHandle AbiFgAmdCreate(BineVkInstanceHandle instance,
         auto* inst = UnwrapInstance(instance);
         if (!inst) return nullptr;
         SyncBridge sync(sync_ops);
+        if (!sync.IsValid()) return nullptr;
         return reinterpret_cast<BineFgAmdHandle>(new FgAmd(*inst, sync));
     } catch (...) {
         return nullptr;
@@ -1221,6 +1224,7 @@ static BineSmaaHandle AbiSmaaCreate(BineVkInstanceHandle instance,
         auto* inst = UnwrapInstance(instance);
         if (!inst) return nullptr;
         SyncBridge sync(sync_ops);
+        if (!sync.IsValid()) return nullptr;
         return reinterpret_cast<BineSmaaHandle>(new Smaa(*inst, sync));
     } catch (...) {
         return nullptr;
@@ -1264,6 +1268,7 @@ static BineVbaoHandle AbiVbaoCreate(BineVkInstanceHandle instance,
         auto* inst = UnwrapInstance(instance);
         if (!inst) return nullptr;
         SyncBridge sync(sync_ops);
+        if (!sync.IsValid()) return nullptr;
         return reinterpret_cast<BineVbaoHandle>(new Vbao(*inst, sync));
     } catch (...) {
         return nullptr;
@@ -1451,6 +1456,7 @@ static BineCameraMotionHandle AbiCameraMotionCreate(BineVkInstanceHandle instanc
         auto* inst = UnwrapInstance(instance);
         if (!inst) return nullptr;
         SyncBridge sync(sync_ops);
+        if (!sync.IsValid()) return nullptr;
         return reinterpret_cast<BineCameraMotionHandle>(new CameraMotion(*inst, sync));
     } catch (...) {
         return nullptr;
@@ -1534,6 +1540,7 @@ static BineObjectMotionHandle AbiObjectMotionCreate(BineVkInstanceHandle instanc
         BineObjectMotionConfig cfg{};
         if (!inst || !CopyInStruct(raw_cfg, cfg)) return nullptr;
         SyncBridge sync(sync_ops);
+        if (!sync.IsValid()) return nullptr;
         uint64_t p_bda = 0, pos_bda = 0;
         auto* om = new ObjectMotion(*inst, sync, cfg, p_bda, pos_bda);
         if (out_params_bda) *out_params_bda = p_bda;
@@ -1706,6 +1713,7 @@ static BineSceneTargetsHandle AbiSceneTargetsCreate(BineVkInstanceHandle instanc
         auto* inst = UnwrapInstance(instance);
         if (!inst) return nullptr;
         SyncBridge sync(sync_ops);
+        if (!sync.IsValid()) return nullptr;
         return reinterpret_cast<BineSceneTargetsHandle>(new SceneTargets(*inst, sync));
     } catch (...) {
         return nullptr;
@@ -1999,6 +2007,7 @@ static BineFrameGenHandle AbiFrameGenCreate(BineVkInstanceHandle instance,
         auto* inst = UnwrapInstance(instance);
         if (!inst) return nullptr;
         SyncBridge sync(sync_ops);
+        if (!sync.IsValid()) return nullptr;
         return reinterpret_cast<BineFrameGenHandle>(new FrameGeneration(*inst, sync));
     } catch (...) {
         return nullptr;
@@ -2184,6 +2193,7 @@ static BineUpscalerHandle AbiUpscalerCreate(BineVkInstanceHandle instance,
         BineUpscalerConfig cfg{};
         if (!inst || !CopyInStruct(raw_cfg, cfg)) return nullptr;
         SyncBridge sync(sync_ops);
+        if (!sync.IsValid()) return nullptr;
         return reinterpret_cast<BineUpscalerHandle>(
             new TemporalUpscaler(*inst, sync, reinterpret_cast<CameraMotion*>(camera_motion),
                                  reinterpret_cast<FrameGeneration*>(frame_gen), cfg));
@@ -2559,6 +2569,7 @@ static void AbiDumperDumpImages(BineVkInstanceHandle instance, const BineUpscale
         auto* inst = UnwrapInstance(instance);
         if (!inst || !cmdbuf || !images || image_count == 0) return;
         SyncBridge sync(sync_ops);
+        if (!sync.IsValid()) return;
         std::vector<Capture::FrameDumper::DumpItem> items;
         items.reserve(image_count);
         for (uint32_t i = 0; i < image_count; ++i) {
@@ -2593,6 +2604,7 @@ static void AbiDumperDumpFinalIfDue(BineVkInstanceHandle instance,
         auto* inst = UnwrapInstance(instance);
         if (!inst || !cmdbuf || !image) return;
         SyncBridge sync(sync_ops);
+        if (!sync.IsValid()) return;
         Capture::FrameDumper::DumpFinalFrameIfDue(
             *inst, sync, vk::CommandBuffer{static_cast<VkCommandBuffer>(cmdbuf)},
             vk::Image{reinterpret_cast<VkImage>(image)}, width, height,

@@ -32,4 +32,6 @@ void DumpFinalFrameIfDue(const Vulkan::Instance& instance, const Upscale::SyncBr
                          vk::CommandBuffer cmdbuf, vk::Image image, u32 width, u32 height,
                          vk::Format format, u64 gpu_frame_number);
 
+void ReleaseAllocatorPool(VmaAllocator allocator);
+
 } // namespace BineCore::Capture::FrameDumper

@@ -12,6 +12,7 @@
 #include "bbgpu/shaders/vbao_blur_rgba_comp.h"
 #include "bbgpu/shaders/vbao_comp.h"
 #include "bbgpu/shaders/vbao_view_comp.h"
+#include "shim/bb_env.h"
 #include "upscale/upscale_vk_helpers.h"
 
 namespace BineCore::Upscale {
@@ -94,7 +95,15 @@ void Vbao::RecordAoPass(const BineVbaoAoPassDesc& desc) {
             ? std::min((desc.render_height + scale - 1) / scale, desc.ao_target.height)
             : desc.ao_target.height;
 
-    const bool has_normals = desc.has_normals != 0 && desc.normals.image != nullptr &&
+    static const bool env_has_radius = bb_env("BB_VBAO_RADIUS") != nullptr;
+    static const float env_radius = float(bb_env_float("BB_VBAO_RADIUS", 1.5f));
+    static const bool env_has_thickness = bb_env("BB_VBAO_THICKNESS") != nullptr;
+    static const float env_thickness = float(bb_env_float("BB_VBAO_THICKNESS", 0.4f));
+    static const bool env_has_power = bb_env("BB_VBAO_POWER") != nullptr;
+    static const float env_power = float(bb_env_float("BB_VBAO_POWER", 1.5f));
+    static const bool use_normals = bb_env_float("BB_VBAO_NORMALS", 1.0f) != 0.0f;
+
+    const bool has_normals = use_normals && desc.has_normals != 0 && desc.normals.image != nullptr &&
                              desc.normals.width > 0 && desc.normals.height > 0;
     const vk::Image normals_img{static_cast<VkImage>(desc.normals.image)};
     const auto normals_format = static_cast<vk::Format>(desc.normals.format);
@@ -110,9 +119,9 @@ void Vbao::RecordAoPass(const BineVbaoAoPassDesc& desc) {
                          has_normals ? float(desc.normals.height) / float(desc.ao_target.height)
                                      : 1.0f},
         .depth_scale = float(scale),
-        .radius = desc.radius,
-        .thickness = desc.thickness,
-        .intensity = desc.power,
+        .radius = env_has_radius ? env_radius : desc.radius,
+        .thickness = env_has_thickness ? env_thickness : desc.thickness,
+        .intensity = env_has_power ? env_power : desc.power,
         .max_radius_px = 0.1f * float(height),
         .frame = desc.temporal ? ++frame : 0u,
         .normal_mode = has_normals ? 1u : 0u,
@@ -131,11 +140,18 @@ void Vbao::RecordAoPass(const BineVbaoAoPassDesc& desc) {
                                                  vk::Format::eR16G16B16A16Sfloat);
     }
 
+    static const bool env_has_blur = bb_env("BB_VBAO_BLUR") != nullptr;
+    static const s32 env_blur = s32(bb_env_float("BB_VBAO_BLUR", 2.0f));
+    static const bool env_has_blur_depth = bb_env("BB_VBAO_BLUR_DEPTH") != nullptr;
+    static const float env_blur_depth = float(bb_env_float("BB_VBAO_BLUR_DEPTH", 0.05f));
+    static const bool env_has_blur_normal = bb_env("BB_VBAO_BLUR_NORMAL") != nullptr;
+    static const float env_blur_normal = float(bb_env_float("BB_VBAO_BLUR_NORMAL", 8.0f));
+
     const BlurConstants blur_push{
         .size = push.size,
-        .radius = std::clamp<s32>(desc.blur_taps, 0, 4),
-        .tolerance = desc.blur_depth,
-        .normal_power = desc.blur_normal,
+        .radius = std::clamp<s32>(env_has_blur ? env_blur : desc.blur_taps, 0, 4),
+        .tolerance = env_has_blur_depth ? env_blur_depth : desc.blur_depth,
+        .normal_power = env_has_blur_normal ? env_blur_normal : desc.blur_normal,
     };
 
     const bool own_depth_view = desc.depth.view == nullptr;
