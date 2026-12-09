@@ -491,6 +491,10 @@ void FsrAmd::Reset() { impl->Reset(); }
 
 namespace {
 constexpr wchar_t FrameGenDllName[] = L"amd_fidelityfx_framegeneration_vk.dll";
+constexpr const char* FgProviderTypes[] = {
+    ".?AVffxProvider_MLFrameGeneration@@",
+    ".?AVffxProvider_Fsr3FrameGeneration@@",
+};
 } // namespace
 
 struct FgAmd::Impl {
@@ -546,6 +550,59 @@ struct FgAmd::Impl {
         if (bb_env_on("BB_FFX_FG_DEBUG")) {
             debug_flags = FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_TEAR_LINES |
                           FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_RESET_INDICATORS;
+        }
+        ListVersions(dir);
+        ForceProvider();
+    }
+
+    void ListVersions(const std::filesystem::path& dir) {
+        uint64_t count = 0;
+        ffxQueryDescGetVersions versions{};
+        versions.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
+        versions.createDescType = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
+        versions.device = &device_context;
+        versions.outputCount = &count;
+        if (query(nullptr, &versions.header) != FFX_API_RETURN_OK || count == 0) {
+            return;
+        }
+        std::vector<uint64_t> ids(count);
+        std::vector<const char*> names(count);
+        versions.versionIds = ids.data();
+        versions.versionNames = names.data();
+        query(nullptr, &versions.header);
+        const char* wanted = bb_env("BB_FFX_FG_VERSION");
+        for (uint64_t i = 0; i < count; ++i) {
+            const char* name = names[i] ? names[i] : "?";
+            if (wanted && wanted[0] && std::strstr(name, wanted) && !override_on) {
+                override_version.header.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
+                override_version.versionId = ids[i];
+                override_on = true;
+                std::printf("Frame generation: AMD %s chosen (BB_FFX_FG_VERSION)\n", name);
+            }
+        }
+        (void)dir;
+    }
+
+    void ForceProvider() {
+        const char* force = bb_env("BB_FFX_FG_ML");
+        if (!force || !force[0]) return;
+        const bool ml = force[0] != '0';
+        for (const wchar_t* name : {FrameGenDllName, L"amdvkffx64.dll"}) {
+            const HMODULE m = GetModuleHandleW(name);
+            if (!m) continue;
+            for (int i = 0; i < int(std::size(FgProviderTypes)); ++i) {
+                void** const slot = DeviceCheck(m, FgProviderTypes[i]);
+                if (!slot) continue;
+                void* const want = (i == 0) == ml ? reinterpret_cast<void*>(&CheckYes)
+                                                  : reinterpret_cast<void*>(&CheckNo);
+                DWORD old = 0;
+                if (VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old)) {
+                    *slot = want;
+                    VirtualProtect(slot, sizeof(void*), old, &old);
+                }
+                std::printf("Frame generation: %ls %s: device check forced to %s (BB_FFX_FG_ML)\n",
+                            name, FgProviderTypes[i], want == &CheckYes ? "yes" : "no");
+            }
         }
     }
 

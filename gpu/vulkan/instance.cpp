@@ -17,6 +17,7 @@
 #include <fmt/ranges.h>
 #include <vk_mem_alloc.h>
 
+#include "capture/frame_dumper.h"
 #include "vulkan/nv_emulation.h"
 #include "vulkan/vk_assert.h"
 
@@ -243,6 +244,9 @@ std::unique_ptr<Instance> Instance::WrapExternal(const BineVkExternalDeviceDesc&
 Instance::~Instance() {
     const Instance* expected = this;
     g_stats_instance.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+    if (allocator != nullptr) {
+        Capture::FrameDumper::ReleaseAllocatorPool(allocator);
+    }
     if (owns_handles_ && allocator != nullptr) {
         vmaDestroyAllocator(allocator);
         allocator = nullptr;

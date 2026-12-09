@@ -20,6 +20,7 @@ namespace BineCore::Capture::FrameDumper {
 namespace {
 
 struct DumpBuffer {
+    VmaAllocator allocator = nullptr;
     VkBuffer buffer = VK_NULL_HANDLE;
     VmaAllocation allocation = nullptr;
     VmaAllocationInfo info{};
@@ -107,22 +108,26 @@ void DumpImages(const Vulkan::Instance& instance, const Upscale::SyncBridge& syn
             .usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
         };
 
+        const VmaAllocator allocator = instance.GetAllocator();
         DumpBuffer pooled{};
         {
             std::scoped_lock lock{g_dump_pool_mutex};
             const auto it = std::find_if(g_dump_pool.begin(), g_dump_pool.end(),
-                                         [size](const DumpBuffer& b) { return b.size == size; });
+                                         [allocator, size](const DumpBuffer& b) {
+                                             return b.allocator == allocator && b.size == size;
+                                         });
             if (it != g_dump_pool.end()) {
                 pooled = *it;
                 g_dump_pool.erase(it);
             }
         }
         if (!pooled.buffer &&
-            vmaCreateBuffer(instance.GetAllocator(), &buffer_ci, &alloc_ci, &pooled.buffer,
+            vmaCreateBuffer(allocator, &buffer_ci, &alloc_ci, &pooled.buffer,
                             &pooled.allocation, &pooled.info) != VK_SUCCESS) {
             std::printf("Dump: no host memory for %s\n", safe_name);
             continue;
         }
+        pooled.allocator = allocator;
         pooled.size = size;
 
         const vk::BufferImageCopy region{
@@ -159,6 +164,27 @@ void DumpImages(const Vulkan::Instance& instance, const Upscale::SyncBridge& syn
     };
     cmdbuf.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &after});
     std::printf("Dump: frame %d -> %s\n", frame_index, dir.c_str());
+}
+
+void ReleaseAllocatorPool(VmaAllocator allocator) {
+    if (!allocator) {
+        return;
+    }
+    std::vector<DumpBuffer> to_destroy;
+    {
+        std::scoped_lock lock{g_dump_pool_mutex};
+        for (auto it = g_dump_pool.begin(); it != g_dump_pool.end();) {
+            if (it->allocator == allocator) {
+                to_destroy.push_back(*it);
+                it = g_dump_pool.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (const auto& b : to_destroy) {
+        vmaDestroyBuffer(allocator, b.buffer, b.allocation);
+    }
 }
 
 void DumpFinalFrameIfDue(const Vulkan::Instance& instance, const Upscale::SyncBridge& sync,
