@@ -244,11 +244,11 @@ std::shared_ptr<LoadedReplacementTexture> ParseDdsBytes(const std::vector<uint8_
                                file.begin() + static_cast<std::ptrdiff_t>(off + bytes));
         out->total_bytes += bytes;
         off += bytes;
-        w = std::max(1u, w / 2u);
-        h = std::max(1u, h / 2u);
         if (w == 1u && h == 1u) {
             break;
         }
+        w = std::max(1u, w / 2u);
+        h = std::max(1u, h / 2u);
     }
     if (out->mips.empty()) {
         return nullptr;
@@ -557,7 +557,11 @@ const void* TexReplaceEngine::RetainViewLocked(
         return nullptr;
     }
     const void* token = tex.get();
-    retained_[token] = tex;
+    auto& entry = retained_[token];
+    if (!entry.tex) {
+        entry.tex = tex;
+    }
+    ++entry.refs;
     out_view.handle = token;
     out_view.format = static_cast<uint32_t>(tex->format);
     out_view.width = tex->width;
@@ -632,7 +636,13 @@ void TexReplaceEngine::ReleaseView(const void* view_handle) noexcept {
         return;
     }
     std::scoped_lock lk{mutex_};
-    retained_.erase(view_handle);
+    if (const auto it = retained_.find(view_handle); it != retained_.end()) {
+        if (it->second.refs <= 1u) {
+            retained_.erase(it);
+        } else {
+            --it->second.refs;
+        }
+    }
 }
 
 void TexReplaceEngine::Poll(double now_seconds) {

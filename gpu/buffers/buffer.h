@@ -80,6 +80,8 @@ public:
                  BineGpuStreamMapResult& out_map);
     bool Touch(uint64_t offset, uint64_t size, uint64_t expected_lap, uint64_t tick) noexcept;
     void GetCursors(uint64_t* out_last_tick, uint64_t* out_lap) const noexcept;
+    void Flush(uint64_t offset, uint64_t size) noexcept;
+    void Invalidate(uint64_t offset, uint64_t size) noexcept;
 
 private:
     static constexpr uint32_t kSections = 64u;

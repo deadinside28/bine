@@ -82,6 +82,11 @@ private:
     const void* RetainViewLocked(std::shared_ptr<const LoadedReplacementTexture> tex,
                                  BineGpuReplacedTextureView& out_view);
 
+    struct RetainedEntry {
+        std::shared_ptr<const LoadedReplacementTexture> tex;
+        uint32_t refs{0};
+    };
+
     std::atomic<bool> enabled_{false};
     std::atomic<bool> apply_enabled_{false};
     std::atomic<bool> dump_enabled_{false};
@@ -96,7 +101,7 @@ private:
     std::unordered_map<std::string, std::shared_ptr<const LoadedReplacementTexture>> loaded_;
     std::unordered_set<std::string> dumped_;
     std::unordered_set<std::string> rejected_;
-    std::unordered_map<const void*, std::shared_ptr<const LoadedReplacementTexture>> retained_;
+    std::unordered_map<const void*, RetainedEntry> retained_;
     double last_poll_{0.0};
 };
 
