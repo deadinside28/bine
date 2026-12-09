@@ -347,12 +347,30 @@ set(BINE_GPU_RESOURCES_SOURCES
     gpu/resources/gpu_resources_c_abi.cpp)
 set_source_files_properties(${BINE_GPU_RESOURCES_SOURCES} PROPERTIES
     COMPILE_OPTIONS "$<$<NOT:$<BOOL:${WIN32}>>:-fvisibility=hidden;-fvisibility-inlines-hidden>")
+set(BINE_GPU_RENDER_SOURCES
+    gpu/render/bindless.cpp
+    gpu/render/direct_submit_batch.cpp
+    gpu/render/disk_blob_store.cpp
+    gpu/render/gpl_pipeline_cache.cpp
+    gpu/render/gpl_spirv_cache.cpp
+    gpu/render/gpu_render_c_abi.cpp
+    gpu/render/pipeline_gpl.cpp
+    gpu/render/scheduler_core.cpp
+    gpu/render/submit_coalescer.cpp
+    gpu/render/submit_mutex.cpp
+    gpu/render/vk_breadcrumbs.cpp
+    gpu/render/vk_game_secondaries.cpp
+    gpu/render/vk_low_latency.cpp
+    gpu/render/vk_submit_sync.cpp)
+set_source_files_properties(${BINE_GPU_RENDER_SOURCES} PROPERTIES
+    COMPILE_OPTIONS "$<$<NOT:$<BOOL:${WIN32}>>:-fvisibility=hidden;-fvisibility-inlines-hidden>")
 add_library(bine_core SHARED
     ${BINE_COMMON_SOURCES}
     ${BINE_CAPTURE_SOURCES}
     ${BINE_VULKAN_SOURCES}
     ${BINE_UPSCALE_SOURCES}
     ${BINE_GPU_RESOURCES_SOURCES}
+    ${BINE_GPU_RENDER_SOURCES}
     gpu/memory/chunk_epoch.cpp
     gpu/render/bindless_index_pool.cpp
     gpu/render/pass_journal_state.cpp
@@ -507,6 +525,17 @@ target_compile_options(test_gpu_upscale_abi PRIVATE
 target_include_directories(test_gpu_upscale_abi PRIVATE gpu gpu/shim include)
 target_link_libraries(test_gpu_upscale_abi PRIVATE bine_core Vulkan::Headers)
 
+
+add_executable(test_gpu_render_abi
+    tests/test_gpu_render_abi.cpp
+    tests/test_gpu_render_abi_c99.c)
+set_source_files_properties(tests/test_gpu_render_abi_c99.c PROPERTIES
+    COMPILE_OPTIONS "-std=c99;-pedantic;-Wall;-Wextra;-Werror")
+target_compile_options(test_gpu_render_abi PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-UNDEBUG -Wall -Wextra -Werror>)
+target_include_directories(test_gpu_render_abi PRIVATE gpu gpu/shim include)
+target_link_libraries(test_gpu_render_abi PRIVATE bine_core Vulkan::Headers)
+
 enable_testing()
 foreach(_t IN ITEMS
     shader-core-neutral-test
@@ -524,7 +553,8 @@ foreach(_t IN ITEMS
     upscaler-support-test
     btrace-test
     test_gpu_vulkan_abi
-    test_gpu_upscale_abi)
+    test_gpu_upscale_abi
+    test_gpu_render_abi)
     add_test(NAME ${_t} COMMAND ${_t})
 endforeach()
 
