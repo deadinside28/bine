@@ -11,8 +11,8 @@ namespace Class {
 
 #define BINE_LOG_CLASS(name, text) constexpr auto name = text
 
-// gpu/common/path_util.cpp is the only core call site today.
 BINE_LOG_CLASS(Common_Filesystem, "Common.Filesystem");
+BINE_LOG_CLASS(Render_Vulkan, "Render.Vulkan");
 
 #undef BINE_LOG_CLASS
 

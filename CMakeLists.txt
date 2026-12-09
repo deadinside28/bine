@@ -44,6 +44,24 @@ if (NOT tsl-robin-map_FOUND)
     add_library(tsl::robin_map ALIAS tsl_robin_map)
 endif()
 find_package(Threads REQUIRED)
+find_package(VulkanMemoryAllocator CONFIG QUIET)
+if (NOT TARGET GPUOpen::VulkanMemoryAllocator)
+    find_path(VMA_INCLUDE_DIR vk_mem_alloc.h PATH_SUFFIXES vma QUIET)
+    if (VMA_INCLUDE_DIR)
+        add_library(GPUOpen::VulkanMemoryAllocator INTERFACE IMPORTED)
+        target_include_directories(GPUOpen::VulkanMemoryAllocator INTERFACE "${VMA_INCLUDE_DIR}")
+    else()
+        include(FetchContent)
+        FetchContent_Declare(VulkanMemoryAllocator
+            GIT_REPOSITORY https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.git
+            GIT_TAG v3.2.1
+            SOURCE_SUBDIR include)
+        FetchContent_MakeAvailable(VulkanMemoryAllocator)
+        add_library(bine_vma_headers INTERFACE)
+        target_include_directories(bine_vma_headers INTERFACE "${vulkanmemoryallocator_SOURCE_DIR}/include")
+        add_library(GPUOpen::VulkanMemoryAllocator ALIAS bine_vma_headers)
+    endif()
+endif()
 pkg_check_modules(SPIRV_TOOLS IMPORTED_TARGET SPIRV-Tools)
 
 find_package(SPIRV-Headers CONFIG QUIET)
@@ -173,9 +191,24 @@ set(BINE_CAPTURE_SOURCES
     gpu/capture/binecap_serialize.cpp
     gpu/capture/btrace.cpp
     gpu/capture/image_diff.cpp)
+set(BINE_VULKAN_SOURCES
+    gpu/vulkan/vk_common.cpp
+    gpu/vulkan/platform.cpp
+    gpu/vulkan/nv_emulation.cpp
+    gpu/vulkan/shader_module.cpp
+    gpu/vulkan/timeline.cpp
+    gpu/vulkan/command_pool.cpp
+    gpu/vulkan/descriptor_heap.cpp
+    gpu/vulkan/staging_pool.cpp
+    gpu/vulkan/swapchain.cpp
+    gpu/vulkan/instance.cpp
+    gpu/vulkan/gpu_vulkan_c_abi.cpp)
+set_source_files_properties(${BINE_VULKAN_SOURCES} PROPERTIES
+    COMPILE_OPTIONS "$<$<NOT:$<BOOL:${WIN32}>>:-fvisibility=hidden;-fvisibility-inlines-hidden>")
 add_library(bine_core SHARED
     ${BINE_COMMON_SOURCES}
     ${BINE_CAPTURE_SOURCES}
+    ${BINE_VULKAN_SOURCES}
     gpu/memory/chunk_epoch.cpp
     gpu/render/bindless_index_pool.cpp
     gpu/render/pass_journal_state.cpp
@@ -204,7 +237,7 @@ if (NOT WIN32)
 endif()
 target_link_libraries(bine_core
     PUBLIC bine_shader_core Vulkan::Headers fmt::fmt Threads::Threads
-    PRIVATE Boost::headers PkgConfig::XXHASH miniz::miniz tsl::robin_map ${CMAKE_DL_LIBS})
+    PRIVATE Boost::headers GPUOpen::VulkanMemoryAllocator PkgConfig::XXHASH miniz::miniz tsl::robin_map ${CMAKE_DL_LIBS})
 
 # Neutral tools.
 add_executable(bine-host tools/bine_host.cpp)
@@ -296,6 +329,16 @@ target_compile_options(btrace-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(btrace-test PRIVATE gpu gpu/shim include)
 target_link_libraries(btrace-test PRIVATE bine_core PkgConfig::XXHASH)
 
+add_executable(test_gpu_vulkan_abi
+    tests/test_gpu_vulkan_abi.cpp
+    tests/test_gpu_vulkan_abi_c99.c)
+set_source_files_properties(tests/test_gpu_vulkan_abi_c99.c PROPERTIES
+    COMPILE_OPTIONS "-std=c99;-pedantic;-Wall;-Wextra;-Werror")
+target_compile_options(test_gpu_vulkan_abi PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-UNDEBUG -Wall -Wextra -Werror>)
+target_include_directories(test_gpu_vulkan_abi PRIVATE gpu gpu/shim include)
+target_link_libraries(test_gpu_vulkan_abi PRIVATE bine_core Vulkan::Headers)
+
 enable_testing()
 foreach(_t IN ITEMS
     shader-core-neutral-test
@@ -310,7 +353,8 @@ foreach(_t IN ITEMS
     pass-journal-test
     image-content-test
     upscaler-support-test
-    btrace-test)
+    btrace-test
+    test_gpu_vulkan_abi)
     add_test(NAME ${_t} COMMAND ${_t})
 endforeach()
 
