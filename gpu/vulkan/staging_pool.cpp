@@ -50,19 +50,31 @@ StagingBufferPool::StagingBufferPool(const Instance& vk_instance,
                                      const BineVkStagingPoolConfig& config)
     : instance_{vk_instance},
       timeline_{reinterpret_cast<Semaphore*>(config.timeline)} {
-    if (config.tick_ops != nullptr && config.tick_ops->current_tick != nullptr &&
-        config.tick_ops->is_free != nullptr) {
+    if (config.tick_ops != nullptr && config.tick_ops->struct_size >= 8u &&
+        config.tick_ops->abi_version == BINE_GPU_VULKAN_ABI_VERSION &&
+        config.tick_ops->current_tick != nullptr && config.tick_ops->is_free != nullptr) {
         has_custom_ticks_ = true;
-        tick_ops_ = *config.tick_ops;
+        bine_vk_staging_tick_ops_init(&tick_ops_);
+        std::memcpy(&tick_ops_, config.tick_ops,
+                    std::min<std::size_t>(sizeof(tick_ops_), config.tick_ops->struct_size));
+        tick_ops_.struct_size = static_cast<uint32_t>(sizeof(tick_ops_));
     }
-    if (config.buffer_ops != nullptr && config.buffer_ops->alloc != nullptr &&
-        config.buffer_ops->free_buf != nullptr) {
+    if (config.buffer_ops != nullptr && config.buffer_ops->struct_size >= 8u &&
+        config.buffer_ops->abi_version == BINE_GPU_VULKAN_ABI_VERSION &&
+        config.buffer_ops->alloc != nullptr && config.buffer_ops->free_buf != nullptr) {
         has_custom_buffers_ = true;
-        buffer_ops_ = *config.buffer_ops;
+        bine_vk_staging_buffer_ops_init(&buffer_ops_);
+        std::memcpy(&buffer_ops_, config.buffer_ops,
+                    std::min<std::size_t>(sizeof(buffer_ops_), config.buffer_ops->struct_size));
+        buffer_ops_.struct_size = static_cast<uint32_t>(sizeof(buffer_ops_));
     }
 
-    u64 keep_bytes = config.keep_upload_bytes;
-    if (keep_bytes == 0ull) {
+    u64 keep_bytes = 0ull;
+    if (config.keep_upload_bytes == UINT64_MAX) {
+        keep_bytes = 0ull;
+    } else if (config.keep_upload_bytes != 0ull) {
+        keep_bytes = config.keep_upload_bytes;
+    } else {
         const s64 keep_mb = bine_env_int(instance_.GetEnvOps(), "BB_STAGING_KEEP_MB", 512ll);
         keep_bytes = static_cast<u64>(std::max<s64>(0ll, keep_mb)) * kMiB;
     }
