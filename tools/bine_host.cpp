@@ -66,7 +66,8 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    const BineCoreApi* core_api = BineHost::EnsureStandaloneCoreApi(bine_shader_core_get_api());
+    const BineCoreApi* core_api =
+        bine_core_host_ensure_standalone_core_api(bine_shader_core_get_api());
     if (!core_api) {
         std::fprintf(stderr, "bine-host: failed to initialize BineCoreApi\n");
         return 1;
@@ -83,7 +84,7 @@ int main(int argc, char** argv) {
         if (const BineGuestMemoryOps* mem = mod->get_memory_ops()) {
             if (mem->struct_size >= sizeof(BineGuestMemoryOps) &&
                 mem->abi_version == BINE_FRONTEND_ABI_VERSION) {
-                BineHost::RegisterGuestMemory(mem);
+                bine_core_host_register_guest_memory(mem);
             }
         }
     }
@@ -91,7 +92,7 @@ int main(int argc, char** argv) {
         if (const BineGameHints* hints = mod->get_game_hints()) {
             if (hints->struct_size >= sizeof(BineGameHints) &&
                 hints->abi_version == BINE_FRONTEND_ABI_VERSION) {
-                BineHost::RegisterGameHints(hints);
+                bine_core_host_register_game_hints(hints);
             }
         }
     }
@@ -99,7 +100,7 @@ int main(int argc, char** argv) {
         if (const BineModHostOps* mods = mod->get_mod_host_ops()) {
             if (mods->struct_size >= sizeof(BineModHostOps) &&
                 mods->abi_version == BINE_FRONTEND_ABI_VERSION) {
-                BineHost::RegisterModHost(mods);
+                bine_core_host_register_mod_host(mods);
             }
         }
     }
@@ -107,7 +108,7 @@ int main(int argc, char** argv) {
         if (const BineRuntimeServices* svc = mod->get_runtime_services()) {
             if (svc->struct_size >= sizeof(BineRuntimeServices) &&
                 svc->abi_version == BINE_FRONTEND_ABI_VERSION) {
-                BineHost::RegisterRuntimeServices(svc);
+                bine_core_host_register_runtime_services(svc);
             }
         }
     }
