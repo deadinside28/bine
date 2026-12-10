@@ -7,24 +7,30 @@ import math
 import os
 from pathlib import Path
 import re
-import shlex
 
 from .game import Game
+from . import upscalers
 from .storage import ROOT, config_dir, data_dir, games_profiles_dir, layer_tools, read_json, write_json
 
 PRESETS = {"quality": .67, "balanced": .59, "performance": .50, "ultra": .33}
 FSR4_LIBRARY = "libbine_upscaler_fsr4.so"
 
 
+# Vertical 2:3 posters first (Steam library art); the wide header is only a last-resort fallback.
+POSTER_NAMES = ("library_600x900", "library_600x900_2x", "library_capsule", "p")
+FALLBACK_NAMES = ("header", "library_hero")
+
+
 def steam_cover(caches, appid):
-    for cache in caches:
-        for name in ("library_600x900", "library_600x900_2x", "header", "library_hero", "library_capsule"):
-            candidates = [cache / f"{appid}_{name}.jpg", cache / appid / f"{name}.jpg",
-                          cache / appid / f"{name}.png"]
-            candidates.extend(sorted((cache / appid).glob(f"*/{name}.jpg")))
-            candidates.extend(sorted((cache / appid).glob(f"*/{name}.png")))
-            if cover := next((path for path in candidates if path.is_file()), None):
-                return cover
+    for names in (POSTER_NAMES, FALLBACK_NAMES):
+        for cache in caches:
+            for name in names:
+                candidates = [cache / f"{appid}_{name}.jpg", cache / f"{appid}_{name}.png",
+                              cache / appid / f"{name}.jpg", cache / appid / f"{name}.png"]
+                candidates.extend(sorted((cache / appid).glob(f"*/{name}.jpg")))
+                candidates.extend(sorted((cache / appid).glob(f"*/{name}.png")))
+                if cover := next((path for path in candidates if path.is_file()), None):
+                    return cover
     return None
 
 
@@ -113,11 +119,8 @@ def fsr4_backend():
     override = os.environ.get("BINE_LAUNCHER_FSR4_BACKEND")
     if override:
         return str(Path(override).expanduser().resolve())
-    for directory in (data_dir() / "layers", ROOT / "out/layers"):
-        candidate = directory / FSR4_LIBRARY
-        if candidate.is_file():
-            return str(candidate)
-    return FSR4_LIBRARY
+    path = upscalers.library_path("fsr4")
+    return str(path) if path else FSR4_LIBRARY
 
 
 def _boolean(values, key, default):
@@ -155,6 +158,8 @@ def load_settings(path):
         configured = mode or values.get("upscaler_role") in ("synthesized", "layer", "on", "1")
         configured = configured or "upscaler" in values.get("plugin", "")
         backend = "fsr31" if backend or configured else "off"
+    elif backend_id := upscalers.backend_id(backend):
+        backend = backend_id
     elif "fsr4" in Path(backend).name.lower():
         backend = "fsr4"
     return PcSettings(_boolean(values, "enabled", "1"), backend,
@@ -180,9 +185,13 @@ def save_settings(game, path, settings, previous=None):
     if "overlay_key" not in existing:
         values["overlay_key"] = "Insert"
     if new or settings.backend != previous.backend:
-        if settings.backend in ("off", "fsr31", "fsr4"):
-            values["upscaler_backend"] = {"off": "none", "fsr31": "fsr3",
-                                          "fsr4": fsr4_backend()}[settings.backend]
+        value = {"off": "none", "fsr31": "fsr3"}.get(settings.backend)
+        if value is None and settings.backend == "fsr4":
+            value = fsr4_backend()
+        elif value is None and (lib := upscalers.library_path(settings.backend)):
+            value = str(lib)
+        if value is not None:
+            values["upscaler_backend"] = value
             values["overlay_upscaler"] = "off" if settings.backend == "off" else "external"
             values["upscaler_role"] = "off" if settings.backend == "off" else "synthesized"
     if new or settings.drs != previous.drs or settings.backend != previous.backend:
@@ -213,16 +222,6 @@ def save_settings(game, path, settings, previous=None):
     return replace(settings, drs=settings.drs and settings.backend != "off")
 
 
-def steam_launch_options(settings, path=None):
-    # The profile folder is portable, so the layer must be told where it is.
-    prefix = f"BINE_MODS_CONFIG_DIR={shlex.quote(str(profiles_dir()))}"
-    if not settings.enabled:
-        return f"{prefix} DISABLE_BINE_MODS=1 %command%"
-    if path and _boolean(_values(path), "diagnostics", "0"):
-        return f"{prefix} BINE_UPSCALER_DIAGNOSTICS=1 %command%"
-    return f"{prefix} %command%"
-
-
 def pc_launch(game, settings):
     if not game.path.is_file():
         raise FileNotFoundError(game.path)
@@ -233,3 +232,29 @@ def pc_launch(game, settings):
     if not settings.enabled:
         env["DISABLE_BINE_MODS"] = "1"
     return command, env
+
+
+def link_layer_profile(path):
+    """Expose a saved portable profile to the implicit Vulkan layer's default lookup folder.
+
+    The layer reads <config>/bine/games when BINE_MODS_CONFIG_DIR is unset, so a symlink there
+    lets Steam-started games pick the portable profile up without any manual launch options.
+    Never replaces a regular file; returns the link path or None (best effort).
+    """
+    path = Path(path).resolve()
+    try:
+        folder = Path(layer_tools()["profiles_dir"]())
+        link = folder / path.name
+        if folder.resolve() == path.parent:
+            return None
+        folder.mkdir(parents=True, exist_ok=True)
+        if link.is_symlink():
+            if link.resolve() == path:
+                return link
+            link.unlink()
+        elif link.exists():
+            return None
+        link.symlink_to(path)
+        return link
+    except OSError:
+        return None

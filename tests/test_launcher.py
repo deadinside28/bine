@@ -5,6 +5,7 @@ from dataclasses import replace
 import importlib.util
 import json
 import os
+import re
 from pathlib import Path
 import struct
 import sys
@@ -19,13 +20,13 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from launcher import storage
+from launcher import pc_games, storage, upscalers
 from launcher.game import Game
 from launcher.i18n import localized, tr
 from launcher.module_provider import LaunchOptions
 from launcher.modules import ModuleGameSettings, ModuleRegistry, PROVIDERS, discover_modules, module_from_path
 from launcher.pc_games import (PcLibrary, PcSettings, discover_steam_games, load_settings,
-                               profile_path, save_settings, steam_launch_options)
+                               profile_path, save_settings)
 from launcher.providers.ps4 import parse_param_sfo, scan_games
 
 
@@ -134,11 +135,8 @@ class LauncherTest(unittest.TestCase):
         self.assertIn("plugin=/example/custom.so\n", result)
         self.assertIn("overlay_key=Home\n", result)
         self.assertEqual(result.count("enabled="), 1)
-        prefix = f"BINE_MODS_CONFIG_DIR={self.root / 'portable/config/games'}"
-        self.assertEqual(steam_launch_options(settings, profile),
-                         f"{prefix} BINE_UPSCALER_DIAGNOSTICS=1 %command%")
-        self.assertEqual(steam_launch_options(replace(settings, enabled=False)),
-                         f"{prefix} DISABLE_BINE_MODS=1 %command%")
+        import launcher.pc_games as pc_games
+        self.assertFalse(hasattr(pc_games, "steam_launch_options"))
         local_profile = profile_path(game, profile.parent)
         save_settings(game, local_profile, PcSettings())
         self.assertEqual(local_profile.name, "exe_Game.exe.conf")
@@ -228,10 +226,14 @@ class LauncherTest(unittest.TestCase):
                 self.assertTrue(window.nav.pop())
 
                 body = window.root_box
+                self.assertEqual(window.footer.get_row_at_index(0).key, ("upscalers", ""))
                 window.footer.emit("row-activated", window.footer.get_row_at_index(0))
+                self.assertEqual(window.root.get_title(), "Upscalers")
+                self.assertTrue((self.root / "portable/upscalers").is_dir())
+                window.footer.emit("row-activated", window.footer.get_row_at_index(1))
                 self.assertEqual(window.root.get_title(), "Modules")
-                self.assertEqual(window.footer.get_row_at_index(1).key, ("about", ""))
-                self.assertIsNone(window.footer.get_row_at_index(2))
+                self.assertEqual(window.footer.get_row_at_index(2).key, ("about", ""))
+                self.assertIsNone(window.footer.get_row_at_index(3))
                 self.assertTrue((self.root / "portable/modules").is_dir())
                 self.assertTrue((self.root / "portable/config").is_dir())
                 module = window.registry.connect(self.manifest())
@@ -247,11 +249,112 @@ class LauncherTest(unittest.TestCase):
                 window.registry.update(module.id, enabled=False)
                 window._rebuild_sidebar()
                 self.assertIsNone(window.libraries.get_row_at_index(1))
-                window.footer.emit("row-activated", window.footer.get_row_at_index(1))
+                window.footer.emit("row-activated", window.footer.get_row_at_index(2))
                 self.assertEqual(window.root.get_title(), "About")
+                page = window.root_content
+                self.assertEqual(len(page.expanders), 3)
+                self.assertFalse(any(row.get_expanded() for row in page.expanders))
                 while GLib.MainContext.default().pending():
                     GLib.MainContext.default().iteration(False)
                 window.destroy()
+
+
+class PolishTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        patcher = patch.dict(os.environ, {"BINE_HOME": str(self.root / "portable")})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(storage.reset)
+        storage.reset()
+
+    def test_version_is_0_1_0(self):
+        self.assertEqual((storage.ROOT / "VERSION").read_text().strip(), "0.1.0")
+        self.assertIn("0.1.0", (storage.ROOT / "CMakeLists.txt").read_text().split("LANGUAGES")[0])
+
+    def test_poster_covers_prefer_vertical_art(self):
+        cache = self.root / "librarycache"
+        for name in ("header", "library_capsule"):
+            (cache / "7").mkdir(parents=True, exist_ok=True)
+            (cache / "7" / f"{name}.jpg").write_bytes(b"x")
+        self.assertEqual(pc_games.steam_cover([cache], "7").name, "library_capsule.jpg")
+        (cache / "7_library_600x900.jpg").write_bytes(b"x")
+        self.assertEqual(pc_games.steam_cover([cache], "7").name, "7_library_600x900.jpg")
+        (cache / "8").mkdir()
+        (cache / "8" / "header.jpg").write_bytes(b"x")
+        self.assertEqual(pc_games.steam_cover([cache], "8").name, "header.jpg")
+        self.assertIsNone(pc_games.steam_cover([cache], "9"))
+
+    def test_grid_uses_2x3_posters(self):
+        source = (storage.ROOT / "launcher/views/games_grid.py").read_text()
+        match = re.search(r"POSTER_WIDTH, POSTER_HEIGHT = (\d+), (\d+)", source)
+        self.assertEqual(int(match[1]) * 3, int(match[2]) * 2)
+        self.assertLessEqual(int(match[1]), 160)
+
+    def test_no_steam_launch_options_in_settings_page(self):
+        source = (storage.ROOT / "launcher/views/game_settings_page.py").read_text()
+        class_source = source.split("class ModuleSettingsPage")[0]
+        for text in ("Steam launch", "%command%", "steam_launch_options", "_copy"):
+            self.assertNotIn(text, class_source)
+
+    def test_upscaler_registry_and_load(self):
+        storage.ensure_layout()
+        self.assertTrue(storage.upscalers_dir().is_dir())
+        items = {item.id: item for item in upscalers.registry()}
+        self.assertEqual(items["fsr31"].status, "Built in")
+        self.assertFalse(items["xess"].connected)
+        self.assertEqual([item.id for item in upscalers.available()], ["fsr31"])
+        plugin = self.root / "libvendor.so"
+        plugin.write_bytes(b"\x7fELF")
+        self.assertEqual(upscalers.load(plugin), "libvendor")
+        folder = self.root / "xess_pkg"
+        folder.mkdir()
+        (folder / "libxess.so").write_bytes(b"\x7fELF")
+        self.assertEqual(upscalers.load(folder, "xess"), "xess")
+        archive = self.root / "fsr411.zip"
+        with zipfile.ZipFile(archive, "w") as bundle:
+            bundle.writestr("pack/shaders/a.spv", b"spv")
+        self.assertEqual(upscalers.load(archive, "fsr411"), "fsr411")
+        self.assertTrue((storage.upscalers_dir() / "fsr411/shaders/a.spv").is_file())
+        ids = [item.id for item in upscalers.available()]
+        self.assertEqual(ids, ["fsr31", "fsr411", "xess", "libvendor"])
+        self.assertEqual(upscalers.backend_id(str(upscalers.library_path("xess"))), "xess")
+        evil = self.root / "evil.zip"
+        with zipfile.ZipFile(evil, "w") as bundle:
+            bundle.writestr("../../escape.so", b"x")
+        with self.assertRaises(ValueError):
+            upscalers.load(evil)
+        self.assertFalse((self.root / "escape.so").exists())
+        with self.assertRaises(ValueError):
+            upscalers.load(self.root / "libvendor.so", "../bad")
+        upscalers.remove("libvendor")
+        self.assertNotIn("libvendor", [item.id for item in upscalers.available()])
+
+    def test_profile_roundtrip_with_loaded_upscaler(self):
+        folder = self.root / "xess_pkg"
+        folder.mkdir()
+        (folder / "libxess.so").write_bytes(b"\x7fELF")
+        upscalers.load(folder, "xess")
+        game = Game("steam:5", "G", self.root, steam_id="5")
+        path = self.root / "p.conf"
+        pc_games.save_settings(game, path, PcSettings(True, "xess", .59, True, True, 0))
+        self.assertEqual(pc_games.load_settings(path).backend, "xess")
+        self.assertIn("libxess.so", path.read_text())
+
+    def test_about_page_attribution_is_complete_and_structured(self):
+        from launcher.views import about_page
+        tables = about_page.authors_tables()
+        self.assertTrue(all(tables.values()))
+        text = (storage.ROOT / "AUTHORS.md").read_text()
+        names = list(about_page.contributors())
+        listed = sum(1 for line in text.splitlines()
+                     if line.startswith("|") and not line.startswith("|---")
+                     and line.split("|")[1].strip() not in ("Handle", "Assistant"))
+        self.assertEqual(len(names), listed)
+        self.assertIn("deadinside28", names)
+        self.assertIn("Khronos Group", [c[0] for c in tables["libraries"]])
 
 
 class PortableLayoutTest(unittest.TestCase):

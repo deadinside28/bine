@@ -24,9 +24,11 @@ def icon_button(icon, label, callback):
 def cover_widget(game, width, height):
     cover = Gtk.Box(css_classes=["game-cover"])
     cover.set_size_request(width, height)
+    cover.set_overflow(Gtk.Overflow.HIDDEN)  # clips the poster to the rounded corners
     if game.cover:
         try:
-            pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(game.cover), 500, 500, True)
+            pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(game.cover), 2 * width, 2 * height, True)
+            # Poster art is 2:3; a wide header fallback is cropped by ContentFit.COVER below
             picture = Gtk.Picture(paintable=Gdk.Texture.new_for_pixbuf(pixbuf), can_shrink=True,
                                   content_fit=Gtk.ContentFit.COVER, hexpand=True, vexpand=True)
             cover.append(picture)

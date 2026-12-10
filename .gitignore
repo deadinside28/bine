@@ -56,3 +56,4 @@ packaging/runtime-paths.nix
 # launcher portable data (when run from a checkout)
 /modules/
 /config/
+/upscalers/
