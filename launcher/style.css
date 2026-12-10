@@ -5,25 +5,60 @@
   padding: 3px;
 }
 
+/* Steam-style vertical poster card (2:3 cover + compact caption). */
 .game-card {
   background: alpha(currentColor, 0.045);
   border: 1px solid alpha(currentColor, 0.08);
-  border-radius: 14px;
-  padding: 8px;
-  transition: background-color 140ms ease, border-color 140ms ease;
+  border-radius: 12px;
+  padding: 0;
+  transition: background-color 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
 }
 
 .game-card:hover, .game-card:focus-visible {
   background: alpha(@accent_color, 0.12);
   border-color: alpha(@accent_color, 0.55);
+  box-shadow: 0 4px 14px alpha(black, 0.28);
+}
+
+.game-card:active {
+  background: alpha(@accent_color, 0.2);
+}
+
+.game-caption {
+  padding: 6px 8px 7px;
+}
+
+.game-title {
+  font-weight: 600;
+  font-size: 0.92em;
 }
 
 .game-cover {
   background: linear-gradient(145deg, alpha(@accent_color, 0.24), alpha(currentColor, 0.07));
   color: @accent_color;
-  border-radius: 9px;
+  border-radius: 11px 11px 0 0;
 }
 
 .game-cover picture {
-  border-radius: 9px;
+  border-radius: 0;
+}
+
+.version-pill {
+  background: alpha(@accent_color, 0.18);
+  color: @accent_color;
+  border-radius: 999px;
+  padding: 2px 12px;
+  font-weight: 700;
+}
+
+.status-pill {
+  border-radius: 999px;
+  padding: 1px 10px;
+  font-size: 0.85em;
+  background: alpha(currentColor, 0.08);
+}
+
+.status-pill.connected {
+  background: alpha(@success_color, 0.2);
+  color: @success_color;
 }
