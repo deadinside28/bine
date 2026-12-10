@@ -23,6 +23,7 @@ class Module:
     games_dir: str = ""
     enabled: bool = True
     source: str = ""
+    authors: tuple[str, ...] = ()  # attribution/credits shown on the About page
 
 
 @dataclass(frozen=True)

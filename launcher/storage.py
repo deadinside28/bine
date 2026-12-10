@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import runpy
-import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -21,9 +20,11 @@ def layer_tools():
 # Everything the launcher stores lives in plain, visible folders under one portable root:
 #   <root>/modules/  unpacked frontend modules      <root>/config/  launcher settings, game profiles
 #   <root>/upscalers/  loaded upscaler backends and plugins
-# Nothing is written to ~/.local/share/bine or ~/.config/bine.
+# Nothing is written to ~/.local/share/bine or ~/.config/bine, and nothing is created until the user
+# presses "Create folder" or saves a config/module.
 
-FALLBACK_DIRNAME = "bine-data"
+HOME_DIRNAME = "bine"  # visible ~/bine for a regular launch
+APPIMAGE_DIRNAME = "bine-data"  # next to the .AppImage
 _home_override = None
 _resolved = None  # (root, notice)
 
@@ -66,25 +67,22 @@ def _can_create(directory):
     return directory.is_dir() and os.access(directory, os.W_OK | os.X_OK)
 
 
-def _default_base():
-    appimage = os.environ.get("APPIMAGE")
-    if appimage:
-        return Path(appimage).expanduser().resolve().parent
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent
-    return ROOT
-
-
 def resolve_root():
-    """Return (portable_root, notice). Priority: --home, BINE_HOME, AppImage dir, binary dir."""
+    """Return (portable_root, notice).
+
+    Priority: --home, BINE_HOME, <AppImage dir>/bine-data (when writable), then the visible ~/bine.
+    """
     explicit = _home_override or os.environ.get("BINE_HOME", "").strip()
     if explicit:
         return Path(explicit).expanduser().resolve(), None
-    base = _default_base()
-    if _can_create(base) and (_can_create(base / "modules") and _can_create(base / "config")):
-        return base, None
-    fallback = Path.home() / FALLBACK_DIRNAME
-    return fallback, f"{base}\0{fallback}"
+    visible = Path.home() / HOME_DIRNAME
+    appimage = os.environ.get("APPIMAGE")
+    if appimage:
+        base = Path(appimage).expanduser().resolve().parent
+        if _can_create(base):
+            return base / APPIMAGE_DIRNAME, None
+        return visible, f"{base}\0{visible}"
+    return visible, None
 
 
 def portable_root():
@@ -125,6 +123,27 @@ def ensure_layout():
     """Create modules/, upscalers/ and config/ when missing (raises OSError if the root is not writable)."""
     for directory in (modules_dir(), upscalers_dir(), config_dir()):
         directory.mkdir(parents=True, exist_ok=True)
+
+
+def folder_exists(path):
+    return Path(path).is_dir()
+
+
+def create_folder(path):
+    """Create a launcher folder on explicit user request; returns True when it was newly created."""
+    path = Path(path)
+    existed = path.is_dir()
+    path.mkdir(parents=True, exist_ok=True)
+    return not existed
+
+
+def display_path(path):
+    """Path with the home directory abbreviated to ~."""
+    path = Path(path)
+    try:
+        return "~/" + path.relative_to(Path.home()).as_posix()
+    except ValueError:
+        return str(path)
 
 
 def read_json(path, default):

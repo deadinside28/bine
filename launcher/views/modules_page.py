@@ -3,12 +3,12 @@
 
 from pathlib import Path
 
-from gi.repository import Adw, Gio, Gtk, Pango
+from gi.repository import Adw, Gtk, Pango
 
 from ..i18n import localized, tr
 from ..modules import MANIFEST, discover_modules, is_archive
 from ..storage import modules_dir
-from .common import button, choose_path, content_box, icon_button, message, preferences_group, scroll
+from .common import FolderCard, button, choose_path, content_box, icon_button, message, preferences_group, scroll
 
 
 class ModulesPage:
@@ -35,18 +35,15 @@ class ModulesPage:
         actions.append(menu)
         actions.append(button("Find modules", self._discover))
         self.body.append(actions)
-        where = preferences_group("Portable modules folder")
-        self.location = Adw.ActionRow(title=tr("Modules folder"), subtitle=str(modules_dir()),
-                                      subtitle_selectable=True)
-        self.location.add_suffix(button("Open folder", self._open_folder))
-        where.add(self.location)
-        self.body.append(where)
+        self.card = FolderCard(window, "Modules folder", modules_dir)
+        self.body.append(self.card.group)
         self.rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
         self.body.append(self.rows)
         self.widget = scroll(Adw.Clamp(maximum_size=740, child=self.body))
         self._refresh()
 
     def _refresh(self):
+        self.card.refresh()
         while child := self.rows.get_first_child():
             self.rows.remove(child)
         if not self.registry.modules:
@@ -85,14 +82,6 @@ class ModulesPage:
             row = Adw.ActionRow(title=module.name, subtitle=module.source or localized(module.tab_title))
             row.add_suffix(button("Connect", lambda module=module: self._connect(module)))
             group.add(row)
-
-    def _open_folder(self):
-        try:
-            modules_dir().mkdir(parents=True, exist_ok=True)
-        except OSError as error:
-            message(self.window, "Operation failed", str(error))
-            return
-        Gtk.FileLauncher.new(Gio.File.new_for_path(str(modules_dir()))).launch(self.window, None, None, None)
 
     def _connect(self, source):
         try:
