@@ -12,6 +12,7 @@ from .common import choose_path, icon_button, message
 from .game_settings_page import ModuleSettingsPage, PcSettingsPage
 from .games_grid import GamesGrid
 from .modules_page import ModulesPage
+from .upscalers_page import UpscalersPage
 
 
 class MainWindow(Adw.ApplicationWindow):
@@ -85,6 +86,7 @@ class MainWindow(Adw.ApplicationWindow):
                                         child=self.libraries)
         sidebar.append(scrolling)
         sidebar.append(self.footer)
+        self.footer.append(self._row(("upscalers", ""), tr("Upscalers"), "view-fullscreen-symbolic"))
         self.footer.append(self._row(("modules", ""), tr("Modules"), "application-x-addon-symbolic"))
         self.footer.append(self._row(("about", ""), tr("About"), "help-about-symbolic"))
         return sidebar
@@ -142,6 +144,9 @@ class MainWindow(Adw.ApplicationWindow):
             title = localized(module.tab_title)
             widget = GamesGrid(self, lambda: provider.games(module),
                                lambda game: self._open_module(module, provider, game))
+        elif section == "upscalers":
+            title = tr("Upscalers")
+            widget = UpscalersPage(self).widget
         elif section == "modules":
             title = tr("Modules")
             widget = (ModulesPage(self, self.registry, self._rebuild_sidebar).widget if self.registry

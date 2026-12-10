@@ -3,11 +3,8 @@
 
 import os
 
-ABOUT_DESCRIPTION = (
-    "bine is a translation layer. Its three repositories provide the translation core, "
-    "Vulkan layer and launcher (bine), the platform frontend, and public interfaces "
-    "and examples (bine-sdk)."
-)
+ABOUT_DESCRIPTION = "Modular translation layer and upscaling pipeline"
+LICENSE_ID = "LGPL-3.0-or-later"
 
 RU = {
     "PC Games": "ПК игры",
@@ -32,7 +29,33 @@ RU = {
     "Performance": "Производительность",
     "Ultra Performance": "Максимальная производительность",
     "Custom": "Пользовательский",
-    "DRS viewport": "DRS (область рендеринга)",
+    "DRS (render resolution scaling)": "DRS (снижение разрешения рендера)",
+    "Dynamically lowers the internal scene resolution to the selected upscaler preset":
+        "Динамически снижает внутреннее разрешение сцены под выбранный пресет апскейлера",
+    "This upscaler is not loaded. Add it in the Upscalers tab.":
+        "Этот апскейлер не загружен. Добавьте его на вкладке «Апскейлеры».",
+    "Upscalers": "Апскейлеры",
+    "Load…": "Подгрузить…",
+    "Archive (.zip, .tar.gz, .tar.zst)…": "Архив (.zip, .tar.gz, .tar.zst)…",
+    "Folder…": "Папка…",
+    "Plugin (.so)…": "Плагин (.so)…",
+    "Choose an upscaler archive": "Выберите архив апскейлера",
+    "Choose an upscaler folder": "Выберите папку апскейлера",
+    "Choose an upscaler plugin": "Выберите плагин апскейлера",
+    "Portable upscalers folder": "Портативная папка апскейлеров",
+    "Upscalers folder": "Папка апскейлеров",
+    "Loaded upscalers appear in each game's settings.": "Подгруженные апскейлеры появятся в настройках каждой игры.",
+    "Built in": "Встроен",
+    "Connected": "Подключён",
+    "Not loaded": "Не загружен",
+    "Delete": "Удалить",
+    "Authors and development": "Авторы и разработка",
+    "Main author": "Основной автор",
+    "AI assistants": "AI-ассистенты",
+    "Contributors and upstream projects": "Контрибьюторы и upstream-проекты",
+    "Community contributors": "Участники сообщества",
+    "Upstream projects and core authors": "Upstream-проекты и основные авторы",
+    "Third-party libraries and licenses": "Сторонние библиотеки и лицензии",
     "In-game overlay": "Игровой оверлей",
     "Sharpness": "Резкость",
     "Install the Vulkan layer to use these settings.": "Установите слой Vulkan, чтобы применить эти настройки.",
@@ -46,7 +69,6 @@ RU = {
     "Save": "Сохранить",
     "Play": "Запустить",
     "Saved": "Сохранено",
-    "Steam launch options": "Параметры запуска Steam",
     "Copy": "Копировать",
     "Copied": "Скопировано",
     "Connect module…": "Подключить модуль…",
@@ -77,11 +99,7 @@ RU = {
     "Active modules": "Активные модули",
     "No active modules": "Нет активных модулей",
     "Version {version}": "Версия {version}",
-    ABOUT_DESCRIPTION: (
-        "bine — прослойка трансляции. В трёх репозиториях находятся ядро трансляции, "
-        "слой Vulkan и лаунчер (bine), фронтенд платформы и публичные интерфейсы "
-        "с примерами (bine-sdk)."
-    ),
+    ABOUT_DESCRIPTION: "Модульная прослойка трансляции и конвейер апскейлинга",
     "Open sidebar": "Открыть боковую панель",
     "Operation failed": "Не удалось выполнить действие",
     "Game process exited with status {status}": "Процесс игры завершился с кодом {status}",

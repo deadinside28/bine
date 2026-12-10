@@ -20,6 +20,7 @@ def layer_tools():
 # --- Portable layout -------------------------------------------------------------------------
 # Everything the launcher stores lives in plain, visible folders under one portable root:
 #   <root>/modules/  unpacked frontend modules      <root>/config/  launcher settings, game profiles
+#   <root>/upscalers/  loaded upscaler backends and plugins
 # Nothing is written to ~/.local/share/bine or ~/.config/bine.
 
 FALLBACK_DIRNAME = "bine-data"
@@ -103,6 +104,10 @@ def modules_dir():
     return portable_root() / "modules"
 
 
+def upscalers_dir():
+    return portable_root() / "upscalers"
+
+
 def config_dir():
     return portable_root() / "config"
 
@@ -117,8 +122,8 @@ def data_dir():
 
 
 def ensure_layout():
-    """Create modules/ and config/ when missing (raises OSError if the root is not writable)."""
-    for directory in (modules_dir(), config_dir()):
+    """Create modules/, upscalers/ and config/ when missing (raises OSError if the root is not writable)."""
+    for directory in (modules_dir(), upscalers_dir(), config_dir()):
         directory.mkdir(parents=True, exist_ok=True)
 
 

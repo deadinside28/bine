@@ -20,6 +20,7 @@ The launcher is portable and keeps its data in visible folders. It never touches
 ```
 <portable_root>/
 ├── modules/            unpacked modules, e.g. modules/bine-ps4/bine_module.json + libraries
+├── upscalers/          loaded upscaler backends: upscalers/<id>/ (.so plugins, .spv shaders)
 └── config/
     ├── modules.json    registry of connected modules
     ├── pc_games.json   manually added PC games
@@ -27,22 +28,30 @@ The launcher is portable and keeps its data in visible folders. It never touches
     └── games/          Vulkan layer game profiles (*.conf)
 ```
 
-`modules/` and `config/` are created on first start. If the chosen AppImage or binary folder is
+`modules/`, `upscalers/` and `config/` are created on first start. If the chosen AppImage or binary folder is
 read-only, the launcher falls back to `~/bine-data` (still visible, not hidden) and shows a
 notice in the window; pass `--home` or set `BINE_HOME` to choose another place. Copying or
 moving the whole folder keeps the setup intact: paths inside the portable root are stored
 relative to `config/`.
 
-Because the Vulkan layer's profile folder is portable too, the launcher passes
-`BINE_MODS_CONFIG_DIR=<portable_root>/config/games` to games it starts and includes it in the
-copied Steam launch options.
+The Vulkan layer is an implicit layer, so Steam games need no launch options: saved profiles live in
+`<portable_root>/config/games` and the launcher links them into the layer's default profile folder.
+Games the launcher starts itself get `BINE_MODS_CONFIG_DIR=<portable_root>/config/games`.
+
+## Upscalers
+
+The **Upscalers** tab (above Modules and About) lists the built-in FSR 3.1 and loadable backends
+(FSR 4.0 v07, FSR 4.1.1, XeSS, DLSS, custom `frame_plugin.h` `.so` plugins or `.spv` folders).
+**Load…** unpacks an archive (zip-slip safe), folder or `.so` into `<portable_root>/upscalers/<id>/`;
+**Open folder** shows it and **Delete** removes a loaded upscaler. The game settings dropdown lists
+the built-in upscaler plus the ones really loaded.
 
 ## PC library
 
 The launcher reads Steam's library folders, app manifests and cached covers. **Add game…**
 adds a local executable. Manual entries are saved in
 `<portable_root>/config/pc_games.json`. Use the game's settings page to save a
-Vulkan profile, copy the Steam launch options, or start a local executable. Windows executables
+Vulkan profile (upscaler, preset, DRS, overlay) or start a local executable. Windows executables
 added manually use `wine` from PATH.
 
 Run the following command after building bine to register the Vulkan layer for your account.

@@ -7,6 +7,9 @@ from ..i18n import tr
 from .common import content_box, cover_widget, icon_button, scroll
 
 
+POSTER_WIDTH, POSTER_HEIGHT = 150, 225  # 2:3, like the Steam library
+
+
 class GamesGrid(Gtk.Box):
     def __init__(self, window, load_games, open_game, add=None):
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
@@ -28,9 +31,9 @@ class GamesGrid(Gtk.Box):
         self.stack = Gtk.Stack(vexpand=True)
         self.empty = Adw.StatusPage(icon_name="applications-games-symbolic")
         self.grid = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=True,
-                                min_children_per_line=1, max_children_per_line=8,
-                                row_spacing=12, column_spacing=12, valign=Gtk.Align.START,
-                                margin_start=22, margin_end=22, margin_bottom=22)
+                                min_children_per_line=2, max_children_per_line=12,
+                                row_spacing=10, column_spacing=8, valign=Gtk.Align.START,
+                                halign=Gtk.Align.CENTER, margin_start=14, margin_end=14, margin_bottom=18)
         self.grid.set_filter_func(self._matches)
         self.grid.connect("child-activated", lambda _box, child: self.open_game(child.game))
         self.search.connect("search-changed", lambda _entry: self._filter())
@@ -70,20 +73,22 @@ class GamesGrid(Gtk.Box):
         for game in games:
             child = Gtk.FlowBoxChild()
             child.add_css_class("game-card")
+            child.set_overflow(Gtk.Overflow.HIDDEN)
             child.game = game
             child.search_text = f"{game.title} {game.detail} {game.path}".casefold()
             child.set_tooltip_text(game.title)
             child.update_property([Gtk.AccessibleProperty.LABEL], [game.title])
-            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, width_request=120)
-            box.append(cover_widget(game, 120, 166))
-            title = Gtk.Label(label=game.title, ellipsize=Pango.EllipsizeMode.END, xalign=0)
-            title.add_css_class("heading")
-            box.append(title)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0, width_request=POSTER_WIDTH)
+            box.append(cover_widget(game, POSTER_WIDTH, POSTER_HEIGHT))
+            caption = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1, css_classes=["game-caption"])
+            title = Gtk.Label(label=game.title, ellipsize=Pango.EllipsizeMode.END, xalign=0,
+                              max_width_chars=1, css_classes=["game-title"])
+            caption.append(title)
             if game.detail:
-                detail = Gtk.Label(label=game.detail, ellipsize=Pango.EllipsizeMode.END, xalign=0)
-                detail.add_css_class("dim-label")
-                detail.add_css_class("caption")
-                box.append(detail)
+                detail = Gtk.Label(label=game.detail, ellipsize=Pango.EllipsizeMode.END, xalign=0,
+                                   max_width_chars=1, css_classes=["dim-label", "caption"])
+                caption.append(detail)
+            box.append(caption)
             child.set_child(box)
             self.games.append(child)
             self.grid.append(child)
