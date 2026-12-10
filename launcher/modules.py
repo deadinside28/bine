@@ -34,6 +34,17 @@ def _path(value, base):
     return str((base / Path(value).expanduser()).resolve()) if value else ""
 
 
+def _authors(entry):
+    """`authors` (or `credits`) of a manifest: a text or a list of texts, as a tuple."""
+    value = entry.get("authors", entry.get("credits", ()))
+    if isinstance(value, str):
+        value = (value,)
+    if not isinstance(value, (list, tuple)) or not all(isinstance(item, str) and "\0" not in item
+                                                       for item in value):
+        raise ValueError("authors: expected text or a list of texts")
+    return tuple(item.strip() for item in value if item.strip())
+
+
 def _module(entry, base):
     if not isinstance(entry, dict):
         raise ValueError("Module manifest must be a JSON object")
@@ -66,7 +77,7 @@ def _module(entry, base):
     return Module(identifier, _text(entry, "name", identifier), titles,
                   _text(entry, "icon", "applications-games-symbolic"), _text(entry, "version"),
                   kind, provider, _path(_text(entry, "library_path"), base), tuple(command),
-                  _path(_text(entry, "games_dir"), base), enabled, _text(entry, "source"))
+                  _path(_text(entry, "games_dir"), base), enabled, _text(entry, "source"), _authors(entry))
 
 
 def check_abi(manifest_path):

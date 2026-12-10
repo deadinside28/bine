@@ -6,7 +6,7 @@ from gi.repository import Adw, Gtk, Pango
 from ..i18n import tr
 from ..module_provider import Launch, LaunchOptions
 from .. import upscalers
-from ..pc_games import (PRESETS, PcSettings, link_layer_profile, load_settings, pc_launch,
+from ..pc_games import (PRESETS, PcSettings, auto_drs, link_layer_profile, load_settings, pc_launch,
                         profile_path, save_settings)
 from ..storage import layer_tools
 from .common import (button, content_box, copy_text, cover_widget, launch_process, message,
@@ -65,14 +65,11 @@ class PcSettingsPage:
         self.backend = _combo(group, "Upscaler", self.backends,
                               list(dict(self.backends)).index(self.saved.backend))
         self.presets = [(scale, tr(title)) for scale, title in
-                        zip(PRESETS.values(), ("Quality", "Balanced", "Performance", "Ultra Performance"))]
+                        zip(PRESETS.values(), ("Native (Native AA)", "Quality", "Balanced", "Performance", "Ultra Performance"))]
         if self.saved.scale not in dict(self.presets):
             self.presets.append((self.saved.scale, f"{tr('Custom')} · {self.saved.scale:g}"))
         self.preset = _combo(group, "Quality preset", self.presets,
                              list(dict(self.presets)).index(self.saved.scale))
-        self.drs = _switch(group, "DRS (render resolution scaling)", self.saved.drs)
-        self.drs.set_subtitle(tr("Dynamically lowers the internal scene resolution to the selected upscaler preset"))
-        self._drs_touched, self._auto_drs = False, False
         self.overlay = _switch(group, "In-game overlay", self.saved.overlay)
         self.overlay.set_subtitle("Insert")
         self.sharpness = Adw.SpinRow.new_with_range(0, 1, .05)
@@ -86,28 +83,20 @@ class PcSettingsPage:
         if not game.steam_id:
             actions.append(button("Play", self._play))
         body.append(actions)
-        self.drs.connect("notify::active", self._drs_toggled)
         self._last_backend = self.saved.backend
         self.backend.connect("notify::selected", lambda *_args: self._backend_changed())
         self.enabled.connect("notify::active", lambda *_args: self._sync())
         self._sync()
 
     def _settings(self):
-        return PcSettings(self.enabled.get_active(), self.backends[self.backend.get_selected()][0],
-                          self.presets[self.preset.get_selected()][0], self.drs.get_active(),
+        # DRS has no switch: it follows the upscaler and preset (off for Off/Native, on otherwise).
+        backend = self.backends[self.backend.get_selected()][0]
+        scale = self.presets[self.preset.get_selected()][0]
+        return PcSettings(self.enabled.get_active(), backend, scale, auto_drs(backend, scale),
                           self.overlay.get_active(), self.sharpness.get_value())
-
-    def _drs_toggled(self, *_args):
-        if not self._auto_drs:
-            self._drs_touched = True
 
     def _backend_changed(self):
         backend = self.backends[self.backend.get_selected()][0]
-        # Turning an upscaler on enables DRS unless the user already chose a value themselves.
-        if self._last_backend == "off" and backend != "off" and not self._drs_touched:
-            self._auto_drs = True
-            self.drs.set_active(True)
-            self._auto_drs = False
         self._last_backend = backend
         self._sync()
 
@@ -116,7 +105,6 @@ class PcSettingsPage:
         scalable = settings.enabled and settings.backend != "off"
         self.backend.set_sensitive(settings.enabled)
         self.preset.set_sensitive(scalable)
-        self.drs.set_sensitive(scalable)
         self.overlay.set_sensitive(settings.enabled)
         self.sharpness.set_sensitive(scalable)
         backend = settings.backend
