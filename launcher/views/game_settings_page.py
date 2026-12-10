@@ -6,7 +6,7 @@ from gi.repository import Adw, Gtk, Pango
 from ..i18n import tr
 from ..module_provider import Launch, LaunchOptions
 from .. import upscalers
-from ..pc_games import (PRESETS, PcSettings, auto_drs, link_layer_profile, load_settings, pc_launch,
+from ..pc_games import (PRESETS, drop_duplicate_links, PcSettings, auto_drs, link_layer_profile, load_settings, pc_launch,
                         profile_path, save_settings)
 from ..storage import layer_tools
 from .common import (button, content_box, copy_text, cover_widget, launch_process, message,
@@ -115,6 +115,7 @@ class PcSettingsPage:
     def _save(self, announce=True):
         try:
             self.saved = save_settings(self.game, self.path, self._settings(), self.saved)
+            drop_duplicate_links(self.game, self.path)
             link_layer_profile(self.path)
         except (OSError, ValueError) as error:
             message(self.window, "Operation failed", str(error))
@@ -126,7 +127,7 @@ class PcSettingsPage:
     def _play(self):
         if self._save(announce=False):
             try:
-                argv, env = pc_launch(self.game, self.saved)
+                argv, env = pc_launch(self.game, self.saved, self.path)
                 launch_process(self.window, Launch(argv, env, self.game.path.parent))
             except OSError as error:
                 message(self.window, "Operation failed", str(error))
