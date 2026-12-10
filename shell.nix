@@ -1,4 +1,5 @@
-# Build environment: `nix-shell native_probe/shell.nix --run 'bash native_probe/run.sh'`
+# SPDX-License-Identifier: LGPL-3.0-or-later
+# Build and launcher environment.
 { pkgs ? import <nixpkgs> {} }:
 let
   # libdecor (window frames on GNOME's Wayland) without its GTK 3 plugin (GTK 3, tinysparql, ICU:
@@ -19,7 +20,9 @@ let
 in
 pkgs.mkShell {
   packages = with pkgs; [
-    gcc gnumake cmake ninja pkg-config python3 binutils
+    gcc gnumake cmake ninja pkg-config binutils
+    (python3.withPackages (ps: [ ps.pygobject3 ]))
+    gtk4 libadwaita gobject-introspection
     vulkan-headers vulkan-loader sdl3
     # GPU library (gpu/): shadPS4 video core dependencies
     ffmpeg-headless boost fmt magic-enum robin-map xxhash vulkan-memory-allocator glslang spirv-cross spirv-tools xbyak zydis spirv-headers miniz libx11 libxcb libxau xorgproto wayland alsa-lib

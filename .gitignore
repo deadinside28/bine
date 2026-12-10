@@ -53,3 +53,6 @@ packaging/runtime-paths.nix
 /docs/route*.txt
 /docs/route_run.log
 !examples/mods/*/textures/*.png
+# launcher portable data (when run from a checkout)
+/modules/
+/config/
