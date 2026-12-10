@@ -1,0 +1,235 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Steam and manual libraries and the Vulkan layer's game profiles."""
+
+from dataclasses import dataclass, replace
+import hashlib
+import math
+import os
+from pathlib import Path
+import re
+import shlex
+
+from .game import Game
+from .storage import ROOT, config_dir, data_dir, games_profiles_dir, layer_tools, read_json, write_json
+
+PRESETS = {"quality": .67, "balanced": .59, "performance": .50, "ultra": .33}
+FSR4_LIBRARY = "libbine_upscaler_fsr4.so"
+
+
+def steam_cover(caches, appid):
+    for cache in caches:
+        for name in ("library_600x900", "library_600x900_2x", "header", "library_hero", "library_capsule"):
+            candidates = [cache / f"{appid}_{name}.jpg", cache / appid / f"{name}.jpg",
+                          cache / appid / f"{name}.png"]
+            candidates.extend(sorted((cache / appid).glob(f"*/{name}.jpg")))
+            candidates.extend(sorted((cache / appid).glob(f"*/{name}.png")))
+            if cover := next((path for path in candidates if path.is_file()), None):
+                return cover
+    return None
+
+
+def discover_steam_games(roots=None):
+    cli = layer_tools()
+    roots = cli["steam_roots"](None) if roots is None else list(map(Path, roots))
+    caches = [root / "appcache/librarycache" for root in roots]
+    return [
+        Game(f"steam:{appid}", entry["name"], Path(entry["game_path"] or entry["library_path"]),
+             steam_cover(caches, appid), f"Steam AppID {appid}", appid)
+        for entry in cli["discover_games"](roots)
+        if (appid := entry["appid"]).isascii() and appid.isdecimal() and entry["name"]
+    ]
+
+
+class PcLibrary:
+    def __init__(self, path=None):
+        self.path = Path(path) if path is not None else config_dir() / "pc_games.json"
+
+    def manual_games(self):
+        for entry in read_json(self.path, []):
+            path = Path(entry["path"])
+            key = hashlib.sha256(os.fsencode(path)).hexdigest()[:16]
+            yield Game(f"local:{key}", entry["title"], path,
+                       Path(entry["cover"]) if entry.get("cover") else None)
+
+    def games(self):
+        return sorted([*discover_steam_games(), *self.manual_games()],
+                      key=lambda game: game.title.casefold())
+
+    def add(self, path, title=None, cover=None):
+        path = Path(path).expanduser().resolve()
+        entries = read_json(self.path, [])
+        entries = [entry for entry in entries if Path(entry["path"]) != path]
+        entries.append({"path": str(path), "title": title or path.stem,
+                        "cover": str(cover) if cover else ""})
+        write_json(self.path, entries)
+
+
+def _values(path):
+    result = {}
+    for line in layer_tools()["read_profile_lines"](path):
+        key = layer_tools()["profile_key"](line)
+        if key:
+            # The layer implements last-assignment-wins.
+            result[key] = line.partition("=")[2].strip()
+    return result
+
+
+def _matches(values, keys, target):
+    return any(target in [item.strip().replace("\\", "/").rsplit("/", 1)[-1].casefold()
+                          for item in values.get(key, "").split(",")] for key in keys)
+
+
+def profiles_dir():
+    """Portable profile folder; the layer is pointed at it via BINE_MODS_CONFIG_DIR."""
+    override = os.environ.get("BINE_MODS_CONFIG_DIR")
+    return Path(override) if override else games_profiles_dir()
+
+
+def profile_path(game, folder=None):
+    folder = Path(folder) if folder is not None else profiles_dir()
+    stem = f"steam_{game.steam_id}" if game.steam_id else f"exe_{game.path.name}"
+    # Vulkan's implicit profile lookup rejects a filename with special characters.
+    if not re.fullmatch(r"[A-Za-z0-9._+-]+", stem) or ".." in stem or len(stem) > 195:
+        stem = game.id.replace(":", "_")
+    canonical = folder / f"{stem}.conf"
+    if canonical.is_file():
+        return canonical
+    if not game.steam_id:
+        legacy = folder / f"{game.path.stem}.conf"
+        if re.fullmatch(r"[A-Za-z0-9._+-]+", game.path.stem) and legacy.is_file():
+            return legacy
+    for path in sorted(folder.glob("*.conf")):
+        values = _values(path)
+        if game.steam_id:
+            if _matches(values, ("steam_id", "match_steam_id", "steam_app_id"), game.steam_id):
+                return path
+        elif any(_matches(values, ("exe", "match_exe"), name.casefold())
+                 for name in (game.path.name, game.path.stem)):
+            return path
+    return canonical
+
+
+def fsr4_backend():
+    override = os.environ.get("BINE_LAUNCHER_FSR4_BACKEND")
+    if override:
+        return str(Path(override).expanduser().resolve())
+    for directory in (data_dir() / "layers", ROOT / "out/layers"):
+        candidate = directory / FSR4_LIBRARY
+        if candidate.is_file():
+            return str(candidate)
+    return FSR4_LIBRARY
+
+
+def _boolean(values, key, default):
+    return values.get(key, default).casefold() in ("1", "on", "yes", "true")
+
+
+def _number(values, key, default):
+    try:
+        number = float(values.get(key, default))
+        return number if math.isfinite(number) else default
+    except ValueError:
+        return default
+
+
+@dataclass(frozen=True)
+class PcSettings:
+    enabled: bool = False
+    backend: str = "off"
+    scale: float = .67
+    drs: bool = False
+    overlay: bool = True
+    sharpness: float = 0
+
+
+def load_settings(path):
+    path = Path(path)
+    values = _values(path)
+    if not values:
+        return PcSettings()
+    backend = values.get("upscaler_backend", "")
+    mode = values.get("overlay_upscaler", "").lower()
+    if mode in ("off", "none", "0") or backend in ("off", "none", "spatial"):
+        backend = "off"
+    elif backend in ("fsr3", "fsr31", ""):
+        configured = mode or values.get("upscaler_role") in ("synthesized", "layer", "on", "1")
+        configured = configured or "upscaler" in values.get("plugin", "")
+        backend = "fsr31" if backend or configured else "off"
+    elif "fsr4" in Path(backend).name.lower():
+        backend = "fsr4"
+    return PcSettings(_boolean(values, "enabled", "1"), backend,
+                      min(1., max(.25, _number(values, "render_scale", .67))),
+                      values.get("scale_mode") in ("drs_viewport", "drs"),
+                      _boolean(values, "overlay", "1"),
+                      min(1., max(0., _number(values, "sharpness", 0.))))
+
+
+def save_settings(game, path, settings, previous=None):
+    path = Path(path)
+    new = not path.is_file()
+    previous = load_settings(path) if previous is None else previous
+    fields = {
+        "enabled": ("enabled", str(int(settings.enabled))),
+        "overlay": ("overlay", str(int(settings.overlay))),
+        "sharpness": ("sharpness", f"{settings.sharpness:.2f}"),
+        "render_scale": ("scale", f"{settings.scale:.3g}"),
+    }
+    values = {key: value for key, (field, value) in fields.items()
+              if new or getattr(settings, field) != getattr(previous, field)}
+    existing = _values(path)
+    if "overlay_key" not in existing:
+        values["overlay_key"] = "Insert"
+    if new or settings.backend != previous.backend:
+        if settings.backend in ("off", "fsr31", "fsr4"):
+            values["upscaler_backend"] = {"off": "none", "fsr31": "fsr3",
+                                          "fsr4": fsr4_backend()}[settings.backend]
+            values["overlay_upscaler"] = "off" if settings.backend == "off" else "external"
+            values["upscaler_role"] = "off" if settings.backend == "off" else "synthesized"
+    if new or settings.drs != previous.drs or settings.backend != previous.backend:
+        values["scale_mode"] = ("drs_viewport" if settings.drs and settings.backend != "off"
+                                else "native_split")
+    if new:
+        values["name"] = " ".join(game.title.splitlines())
+        if game.steam_id:
+            values["steam_id"] = game.steam_id
+        else:
+            values["exe"] = game.path.name
+    if any("\n" in value or "\r" in value for value in values.values()):
+        raise ValueError("Invalid line break in profile value")
+    if not values:
+        return settings
+    cli = layer_tools()
+    lines = []
+    remaining = dict(values)
+    for line in cli["read_profile_lines"](path):
+        key = cli["profile_key"](line)
+        if key in values:
+            if key in remaining:
+                lines.append(f"{key}={remaining.pop(key)}")
+        else:
+            lines.append(line)
+    lines.extend(f"{key}={value}" for key, value in remaining.items())
+    cli["atomic_write"](path, ("\n".join(lines) + "\n").encode("utf-8"), 0o600)
+    return replace(settings, drs=settings.drs and settings.backend != "off")
+
+
+def steam_launch_options(settings, path=None):
+    # The profile folder is portable, so the layer must be told where it is.
+    prefix = f"BINE_MODS_CONFIG_DIR={shlex.quote(str(profiles_dir()))}"
+    if not settings.enabled:
+        return f"{prefix} DISABLE_BINE_MODS=1 %command%"
+    if path and _boolean(_values(path), "diagnostics", "0"):
+        return f"{prefix} BINE_UPSCALER_DIAGNOSTICS=1 %command%"
+    return f"{prefix} %command%"
+
+
+def pc_launch(game, settings):
+    if not game.path.is_file():
+        raise FileNotFoundError(game.path)
+    command = (str(game.path),)
+    if game.path.suffix.casefold() == ".exe":
+        command = ("wine", *command)
+    env = {"BINE_MODS_CONFIG_DIR": str(profiles_dir())}
+    if not settings.enabled:
+        env["DISABLE_BINE_MODS"] = "1"
+    return command, env

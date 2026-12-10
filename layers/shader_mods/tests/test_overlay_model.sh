@@ -7,7 +7,7 @@
 set -euo pipefail
 mkdir -p /tmp/opencode
 here=$(cd "$(dirname "$0")" && pwd)
-layer_dir=${1:-$here/../../out/layers}
+layer_dir=${1:-$here/../../../out/layers}
 if [[ ! -f $layer_dir/libbine_upscaler.so ]]; then
     echo "no upscaler build in $layer_dir; run: bash layers/shader_mods/build.sh" >&2
     exit 2
@@ -34,4 +34,6 @@ env "${clean_env[@]}" HOME="$work" "$work/test_overlay_model" "$work" scale_only
 env "${clean_env[@]}" HOME="$work" "$work/test_overlay_model" "$work" scale_saved
 # A third-party frame plugin (a denoiser) must not be replaced or suppressed by the menu.
 env "${clean_env[@]}" HOME="$work" "$work/test_overlay_model" "$work" denoiser
+env "${clean_env[@]}" HOME="$work" "$work/test_overlay_model" "$work" hidden_menu
+env "${clean_env[@]}" HOME="$work" "$work/test_overlay_model" "$work" hidden_menu_off
 echo "test_overlay_model: OK"
