@@ -1,67 +1,65 @@
-# Status and Capabilities (November 2026)
+# Status and Capabilities (December 2026)
 
 > **Russian version:** [STATUS_AND_CAPABILITIES.ru.md](STATUS_AND_CAPABILITIES.ru.md)
 
-This document is an engineering snapshot of `bine` as of November 2026: what works today, what did not pan out or remains gated behind experimental flags, and what the runtime supports out of the box.
+This document is an engineering snapshot of the `bine` graphics meta-engine and translation-layer ecosystem as of **December 2026**: completed C99 ABI isolation across all three repositories, verified Desktop PC and Steam Deck benchmarks, active execution/precompilation subsystems, and current limitations for contributors.
 
 ---
 
 ## 1. What Works Today
 
-### Bloodborne on Steam Deck (15 W TDP, AC Power, 2026-11-26)
-- **Performance (`640×400 → 1280×800`, 11 optimizations in `default 1`):**
-  - `LTO` without PGO: **`44.7 FPS`** (`FPS_MEDIAN6`, `.sum` **`42.60 FPS`**).
-  - With fresh **`LTO + BB-Deck PGO`** (A/B 3 pairs `A B B A A B`):
-    - **Base `FPS_MEDIAN6`:** **`47.2 FPS`** (`.sum` **`46.85 FPS`**, peak **`47.9 FPS`**; **`+5.6%`** / **`+10.0%`** over no-PGO).
-    - **FSR 3.1:** **`46.95 FPS`**.
-    - **FSR 4.1.2 `lite_lossy`:** **`41.30 FPS`** median (peak **`42.9 FPS`**).
-    - **FSR 4.1.2 `lite_lossy` + Frame Generation (`BB_FG_OPTICAL_FLOW=0`):** **`38.30 base / ~76.6 presented FPS`**.
-- **D1 Direct Executor (`BB_GAME_VK_DIRECT=1`):** Covers **95.7%–96.9%** of draws in Bloodborne without Stage A/B fallback, with `0` pipeline/register mismatches under `DIRECT=verify` and `0` `GPU_RESET`.
-- **`v2 Ready` Shader Compression:** `ps bb10e440` reduced from **`6,633 → 1,154` instructions** (`29.0 → 6.3 KiB`, branches **`319 → 2`**); across 309 PS: **`801k → 255k` instructions (`−68%`)**, shaders `>32 KiB`: **`54 → 3`**.
-- **HostPrep v2 (`BB_GAME_VK_DIRECT_HOST_PREP_V2=1`) & DrawCacheOpt:** Cuts `ready_flat_prep` compute dispatch time (`cs fefebf9f`) by **52%–83%** (`1.12–3.56 ms → 0.55–0.60 ms/frame`), reduces `DrawCache` misses by **64.2%** (`75.3% → 91.2%`), and cuts `record_draw` CPU time by **`2.1 µs/draw`**.
+### 1.1. Completed 3-Repository C99 ABI & Symbol Isolation (December 2026)
+- **`bine-sdk` (`ccb63cf`, `0BSD`):** 14 pure C99 ABI headers in `include/bine/` (`base.h`, `sdk.h`, `mod_api.h`, `dev_inspector.h`, `dev_module.h`, `frontend.h`, `frame_plugin.h`, `frame_pipeline_sdk.h`, `upscaler_backend_abi.h`, `shader_frontend_abi.h`, `gpu_vulkan_abi.h`, `gpu_resources_abi.h`, `gpu_upscale_abi.h`, `gpu_render_abi.h`).
+- **`bine` (`0ded8b0`, `LGPL-3.0-or-later`; `layers/shader_mods/` `MIT`):** Standalone GPU core, shader translator core (`bine_shader_core`), and universal PC Vulkan layer. Enforced by `cmake/bine_core.map`, `libbine_core.so` exports **only 15 C symbols** (`bine_gpu_{vulkan,resources,upscale,render}_get_api`, `bine_shader_core_get_api`, `bine_core_host_register_{guest_memory,mod_host,game_hints,runtime_services}`, `bine_core_host_ensure_standalone_core_api`, and 5 VMA C functions `vmaCreateBuffer`, `vmaCreateImage`, `vmaDestroyBuffer`, `vmaDestroyImage`, `vmaInvalidateAllocation`) with **zero mangled `_Z*` C++ symbols**.
+- **`bine-ps4` (`2b544cb`, `GPL-3.0-or-later`):** PS4 translation-layer frontend executing guest x86-64 code directly. Enforced by `cmake/bine_ps4.map`, `libbine_ps4.so` exports **only 4 C symbols** (`BineFrontendGetModule`, `bine_dev_register_module`, `bine_dev_register_export`, `bine_dev_log_stub`) and compiles with **zero `#include` of `bine` C++ headers**.
 
-### inFAMOUS Second Son (Steam Deck & PC)
-- **Shader Translator v2:** **10,374** inFAMOUS programs scanned; **100%** valid SPIR-V at both `subgroup_size=64` (AMD) and `subgroup_size=32` (NVIDIA) with **`0` `spirv-val` errors**.
-- **Steam Deck (Bridge, 13k draws/frame):** **`6.3 FPS`** (heavily CPU-bound).
-- **Vulkan Validation, NVIDIA Turing & DCC (`PC`):** Runs on PC with **`0` VUIDs** under `VK_LAYER_KHRONOS_validation` and **`0` errors** under `BB_EMULATE_NV_LIMITS=turing`. `BB_IMAGE_DCC_RT=1` achieves **100% DCC (`48/48`)** at `960×540` and **`35/43`** at `1280×720`.
-- **CPU Relief on PC:** Enabling the 9-flag D1 stack without `HOOK_DIRECT` (`NOHOOK_9`) cuts `bb:GpuComm` thread load by **−11.3 to −12.2 percentage points** (`73.8%–80.2% → 62.5%–68.0%`).
-- *(For the detailed inFAMOUS tunnel and bridge bottleneck audit, see [GAMES_INFAMOUS.md](https://github.com/deadinside28/bine-ps4/blob/main/docs/GAMES_INFAMOUS.md).)*
+### 1.2. Verified December 2026 Benchmarks (Post-Split C99 ABI Build)
 
-### Mod SDK (`v1..v2`) & Developer Tooling
-- **C99 SDK (`bine-sdk`):** `include/bine/{sdk,mod_api,dev_inspector,dev_module,frame_plugin,upscaler_backend_abi,frontend}.h` (plus legacy `frame_pipeline_sdk.h`, `0BSD`) for external HLE dev modules (`BB_DEV_MODULES`), draw semantic queries, live shader injection parameters, unified frame plugins, and dynamic `dlopen`/`LoadLibrary` loading of standalone `libbine_ps4.so` via `BineFrontendGetModule`.
-- **Mod System:** TOML manifests (`mod.toml` / `enabled.toml`), texture replacement, custom post-processing passes (`mod_passes`), `v2` shader DSL injections (`*.inject.glsl` with `vertex_pos` and `mod_params[0..3]`), Lua scripting, and Ed25519 package signing.
-- **In-Game Overlay & Frame Debugger (`F8`):** Inspects draw calls, semantic badges (`[Scene3D]`, `[Skinned]`, `[Instanced]`, `[Translucent]`, `[SurfaceUV]`), and exports mod templates.
+#### Desktop PC (`Ryzen 7 5700X3D + Radeon RX 7800 XT`, Native `2560×1080`, LTO)
+- ***Bloodborne*:** **`86.4–87.9 FPS`** (`1% low` **`65.9 FPS`**, **`93.1%` D1** direct coverage, **`0`** steady-state shader/pipeline compiles; cold → warm startup **`+86 s → +50 s`**).
+- ***inFAMOUS: Second Son* (Bridge scene, `12.3k` draws/frame):** Boots and renders cleanly with full HUD and `0` validation VUIDs (cold → warm startup **`+73 s → +26 s`**; steady-state throughput is currently gated by the `PA_CL_UCP_0` `stage_state_hash` compile storm).
 
-### Universal PC Vulkan Layer (`VkLayer_bine_shader_mods`, non-PS4 games — *WIP*)
-- **Upscaler replacement & injection (`libbine_upscaler.so`, *in active development*):** Works independently of PS4 frontends on regular Vulkan / DXVK / VKD3D-Proton PC games. Supports shader mods, Dynamic Resolution Scaling (DRS) viewport/UV rewriting, negative DXVK viewport heights `(0, H, W, -H)`, `VK_EXT_graphics_pipeline_library` (nested and mixed stage/library pipelines), `VK_KHR_maintenance5` inline `VkShaderModuleCreateInfo`, `vkCmdPushDescriptorSetWithTemplate*`, fail-safe frame verdict veto (`BINE_DRS_UNRESOLVED_VETO=1`), and hiding `VK_EXT_descriptor_heap` during DRS.
-- **RT Denoiser replacement (`libbine_rt_denoiser.so`, *in active development*):** Built on the same frame-plugin and shader-catalog (`bine-shader-catalog` / `intercept_roles`) pipeline to intercept ray-tracing denoising passes in non-PS4 PC games and swap them with custom/lighter denoisers.
-- **Verification:** All layer regression suites (`test_drs_viewport` including `verdict` mode, `test_classify`, `test_layer_catalog`, `test_descriptor_advanced`, `test_upscaler_metaphor`, `test_frame_pipeline_sdk`) pass under `VK_LAYER_KHRONOS_validation` with **`0` VUIDs**; stabilization on real DXVK/VKD3D titles continues.
+#### Steam Deck (`1280×800`, FSR 3)
+- ***Bloodborne*:** **`40.7 FPS`** (LTO) → **`42.8 FPS`** (peak **`43.0 FPS`**, LTO + PGO, **`91.7 µs/draw`**, **`−37.4%` CPU/draw**).
+- ***inFAMOUS: Second Son* (Bridge scene, `12.3k` draws/frame):** **`5.2 FPS`**, clean scene rendering and full HUD, **`0`** GPU faults or resets.
 
-### GPL Shader Precompilation (`VK_EXT_graphics_pipeline_library`, `BB_SHADER_PRECOMPILE_GPL=1` by default)
-- **Recipe-free pipeline:** 4-part `GplManager` libraries (`LinkFast ~5.5–9.3 µs`), `V2FrontEndCache`, game-agnostic `v2_stage_synth`, and `ShaderScanner` backed by `gpl_spirv_cache.bin` + `gpl_states.bin` (non-blocking 5 s periodic flush) without `shader_recipes.bin`.
-- **Bloodborne on Steam Deck (clean cache, no recipes):** Non-blocking background cold scan (`BB_SHADER_PRECOMPILE_SYNC=0`, ~53–56 s across 9,847 programs); **warm startup in `1.28 s`** (2,642 entries, ~40× faster than cold scan), **`0` in-level shader/pipeline compiles**, and `0` `GPU_RESET`.
-- **inFAMOUS Second Son (PC):** `0` new VUIDs under `VK_LAYER_KHRONOS_validation`, async recipe-free startup, and valid `gpl_states.bin` persistence.
+### 1.3. D1 / R2 / Zero-CP Direct Execution & `V2Ready`
+- **Zero-CP / D1 Fast Path (`BB_GAME_VK_DIRECT=1`):** Pre-dispatches descriptor and flat-argument preparation (`PREDISPATCH` lookahead & compact modes in `gpu/render/game_vk_prep_arena.cpp`), keeps compatible render passes open across pre-recorded secondary command buffers (`keep_open` via `Scheduler::CanAppendPreRecordedSecondaries`), executes Set 2 BDA page-table and GPU `T#`/`S#` table updates in `V2Ready::PreparePass`, and falls back automatically to the PM4 Stage A/B pipeline whenever a draw or compute packet falls outside D1 admission criteria.
+- **`V2Ready` Shader Compression & Validation:** **20,221** offline corpus shaders (*Bloodborne* + *inFAMOUS*) compile to **100% valid SPIR-V** (`0` `spirv-val` errors) at both `subgroup_size=64` (AMD) and `subgroup_size=32` (NVIDIA); across 309 *Bloodborne* pixel shaders, instruction counts drop by **`−68%`** (`801k → 255k`).
 
-### Windows Cross-Compilation (`x86_64-w64-mingw32`)
-- **Clean Build:** `bb-probe.exe` cross-compiles cleanly with `x86_64-w64-mingw32` (**`0` Linux dependencies**).
+### 1.4. 4-Cache GPL Shader Precompilation (`BB_SHADER_PRECOMPILE_GPL=1`)
+- **Persistent 4-Cache Architecture:** `ShaderScanner` (`gpu/platforms/ps4/render/shader_scanner.cpp`) and `GplManager` (`gpu/render/pipeline_gpl.cpp`) persist four specialized disk caches per title without needing pre-baked `shader_recipes.bin`:
+  1. `gpl_spirv_cache.bin` — background-scanned SPIR-V modules (`gpu/render/gpl_spirv_cache.cpp`);
+  2. `gpl_spirv_runtime.bin` — runtime-specialized SPIR-V stage variants;
+  3. `gpl_states.bin` — observed vertex/fragment/attachment GPL state tuples (`gpu/platforms/ps4/render/gpl_state_cache.cpp`);
+  4. `gpl_pipelines.bin` — serialized driver pipeline cache blobs (`gpu/render/gpl_pipeline_cache.cpp`).
+- **Two-Tier Linking:** Draws link in microseconds via `GplManager::LinkFast` (`0` in-level frame hitches) while background workers asynchronously upgrade hot combinations via full LTO `GplManager::LinkOptimized`.
+
+### 1.5. Universal PC Vulkan Layer (`VkLayer_bine_shader_mods` / `VK_LAYER_BINE_implicit`)
+- **RADV `VK_EXT_descriptor_heap` DRS (`DrsHeap` + `DrsSpirv::RewriteHeapTable`):** Full dynamic resolution scaling on modern DXVK/VKD3D-Proton + RADV `VK_EXT_descriptor_heap` without hiding the heap extension—using FNV-1a descriptor-word hashing into dual 64-entry **PRE/POST** BDA `TableBuffer`s (`layers/shader_mods/drs_heap.cpp`), synthetic `std140` UBO descriptor aliasing (`layers/shader_mods/drs_spirv.cpp`), negative fragment mip bias (`DrsHeap::MipBiasAddress`), mapped-UBO projection jitter (`DrsProjJitter::SubmitAndPatch`), and `DrsHeap::RestoreAppHeapState`.
+- **End-to-End PC Game Support:** Verified on DX11 → DXVK → RADV `VK_EXT_descriptor_heap` workloads (*Metaphor: ReFantazio*, `layers/shader_mods/tests/test_upscaler_metaphor.cpp`) with `libbine_upscaler.so` + `libbine_upscaler_fsr3.so` (FSR 3.1.4), crisp 1:1 offscreen/onscreen UI (`drs_ui_layers_native`), and `0` VUIDs under `VK_LAYER_KHRONOS_validation`. See [PC_VULKAN_LAYER.md](PC_VULKAN_LAYER.md) and [UPSCALER_INTEGRATION_PATHS.md](UPSCALER_INTEGRATION_PATHS.md).
+
+### 1.6. Mod SDK, Tooling & Windows Cross-Compilation
+- **Mod System & Overlay:** TOML manifests, texture replacement (`gpu/textures/texture_replace.cpp`), V2 shader DSL injections (`gpu/shader/v2/inject.cpp`), Lua scripting, Ed25519 package signing (`gpu/shim/bbport_mod_sig.cpp`), and live Frame Debugger (`F8` / `Insert`).
+- **Windows Cross-Compilation:** Clean `x86_64-w64-mingw32` builds across core and frontend targets (`0` Linux-only dependencies).
 
 ---
 
-## 2. What Did NOT Pan Out & Current Limitations
+## 2. Current Limitations & High-Impact Contributor Targets
 
-| Area | Status / limitation |
+| Area | Current Status / Limitation |
 |---|---|
-| **Selective `Wave32` on RDNA2 (Steam Deck)** | `BB_V2_STRUCTURED_EXEC` + `BB_V2_STRUCTURED_EXEC_LOOP` + `BB_V2_AUTO_WAVE32_SELECTIVE` produce 100% valid SPIR-V across 20,221 shaders, but on RDNA2 Deck (Bloodborne, `1600 MHz`) `Wave32` is still **−1.36%** slower (`36.80 → 36.30 FPS`). Kept `default 0` on RDNA2; remains valuable for NVIDIA (`subgroup_size=32`). |
-| **Optical Flow in Frame Generation** | FSR 3.1 Optical Flow consumed a major share of the FG budget (up to **~44%** of FG time in earlier profiling; `~0.39 ms/frame` on PC 720p→1080p). Disabled via `BB_FG_OPTICAL_FLOW=0` without visual degradation; FG needs particle/translucent motion vectors and HUD-less output instead. |
-| **Compute & `DrawIndexIndirect` in D1** | Not yet on the D1 direct path. Compute dispatches (~920/frame in inFAMOUS bridge) and `DrawIndexIndirect` (`rec_indirect = 31k` per 120 frames in inFAMOUS bridge) still fall back to Stage B. |
-| **`HOOK_DIRECT` (`BB_GAME_VK_DIRECT_HOOK_DIRECT`)** | Works cleanly on Bloodborne (`100%` direct, `−51.4 pp` total CPU, `−0.45 W`), and `no_ab` on inFAMOUS was recovered to `94.0%`, kept **`default 0`** until broader multi-title validation is complete. |
-| **Universal PC Vulkan Layer (Upscalers & RT Denoisers — *WIP*)** | In active stabilization on real DXVK/VKD3D PC titles. When descriptor bindings cannot be attributed (`sampled.empty()`), 2D sampling is left unscaled and `BINE_DRS_UNRESOLVED_VETO=1` falls back cleanly to native; full MRT/R11G11B10 DRS chains and RT denoiser swap profiles are under active development. |
-| **Shader Precompilation (GPL)** | Enabled by default (`BB_SHADER_PRECOMPILE_GPL=1`) on drivers supporting `VK_EXT_graphics_pipeline_library` (`1.28 s` warm startup, `0` in-level compiles). First cold launch runs a background scan (~53–56 s on Steam Deck); a `VK_EXT_shader_object` path for non-GPL drivers remains on the roadmap. |
+| **`PA_CL_UCP_0..5` & `stage_state_hash` Compile Storm** | `VertexStageHash` (`gpu/platforms/ps4/render/stage_state_hash.h`) currently hashes user clip-plane equations (`PA_CL_UCP_0..5`) into `stage_state_hash`. In *inFAMOUS: Second Son*, per-frame clip-plane updates continuously spawn new VS SPIR-V variants. Moving clip planes to a dynamic UBO/push slot + `VK_EXT_extended_dynamic_state3` clip-enable mask is the #1 FPS unlock for *inFAMOUS*. |
+| **`plan_dynamic` Descriptor Shapes** | Read-only dynamic constant/buffer descriptors run on Ready via `BB_V2_READY_DYNAMIC_BDA` (`default 1`), but writable or non-linear dynamic resource uses (`plan_dynamic` in `gpu/render/shader_v2.cpp`) still refuse `V2Ready` and fall back to slower binding paths. |
+| **Vertex-Stage `sampler:vgpr`** | Vertex shaders indexing `S#` sampler descriptors dynamically from a VGPR (`sampler:vgpr` in `gpu/platforms/ps4/shader/v2/plan/build.cpp`) refuse `V2Ready`; lowering via subgroup-uniform `readfirstlane` waterfall loops or bindless sampler indexing remains open. |
+| **Compute & `DrawIndexIndirect` in D1** | Direct compute dispatches (~920/frame on the *inFAMOUS* bridge) and `DrawIndexIndirect` (`rec_indirect`) are not yet recorded on the D1 secondary fast path and fall back to PM4 Stage B. |
+| **Selective `Wave32` on RDNA2 (Steam Deck)** | Generates 100% valid SPIR-V across 20,221 shaders and powers NVIDIA (`subgroup_size=32`), but measures `−1.36%` slower on RDNA2 Steam Deck; kept `default 0` on RDNA2. |
+| **Optical Flow in Frame Generation** | `gpu/upscale/shaders/ffx/of_v5.comp` takes a disproportionate share of the FG frame budget on handhelds and is disabled by default (`BB_FG_OPTICAL_FLOW=0`) without visual loss; external optical-flow plugins connect via `BINE_FRAME_CHANNEL_OPTICAL_FLOW_HINT`. |
 
 ---
 
 ## 3. Supported Hardware & Environments
 
-- **Linux (Desktop & Steam Deck / SteamOS):** Primary target (`RADV` / Mesa Vulkan 1.3, SDL3, AppImage packaging).
-- **NVIDIA GPUs:** Validated via `BB_EMULATE_NV_LIMITS=turing` (`subgroup_size=32`, `VK_KHR_fragment_shader_barycentric`, no `VK_AMD_*` extensions); DLSS bridge supported.
-- **Windows:** Supported build target (`gpu/vulkan/win32/`, launcher and packaging).
+- **Linux (Desktop PC & Steam Deck / SteamOS):** Primary target (Mesa `RADV` Vulkan 1.3+, `VK_EXT_graphics_pipeline_library`, `VK_EXT_descriptor_heap`, SDL3, AppImage packaging).
+- **NVIDIA GPUs:** Validated against the NVIDIA Turing limit profile (`BB_EMULATE_NV_LIMITS=turing` in `gpu/vulkan/nv_emulation.cpp`: `subgroup_size=32`, `VK_KHR_fragment_shader_barycentric`, no `VK_AMD_*` extensions) with DLSS Super Resolution & Frame Generation bridge (`gpu/dlss_bridge/`).
+- **Windows:** Supported build target (`gpu/vulkan/platform.cpp`, `gpu/platform/win32/`, desktop launcher and packaging).
