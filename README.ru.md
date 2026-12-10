@@ -1,68 +1,71 @@
-# `bine` — кроссплатформенный Vulkan мета-движок
+# `bine` — кроссплатформенный Vulkan мета-движок и ядро прослойки трансляции
 
 > **English version:** [README.md](README.md)
 
 ## 1. Что такое `bine`?
 
-`bine` — кроссплатформенный графический Vulkan **мета-движок (meta-engine)**: модульный графический рантайм, ядро трансляции шейдеров, универсальный слой подмены апскейлеров и RT-денойзеров, а также платформа моддинга. Он работает сразу в двух направлениях на базе единой архитектуры:
+`bine` — кроссплатформенный графический Vulkan **мета-движок (meta-engine) и ядро прослойки трансляции**: модульный рантайм Vulkan, платформенно-нейтральное ядро трансляции шейдеров, универсальный ПК-слой подмены апскейлеров и RT-денойзеров, а также платформа моддинга. Он работает сразу в двух направлениях на базе единой архитектуры:
 
-1. **Нативное исполнение и подключаемые фронтенды** (первый — PlayStation 4 через [`bine-ps4`](https://github.com/deadinside28/bine-ps4) поверх `0BSD` C ABI из [`bine-sdk`](https://github.com/deadinside28/bine-sdk), с расширением под другие консольные и графические фронтенды) — прямой запуск x86-64 кода без эмуляции CPU.
-2. **Универсальный Vulkan-слой для обычных ПК-игр (не-PS4: Vulkan / DXVK / VKD3D-Proton — *в активной разработке*):** независимый неявный Vulkan-слой (`VkLayer_bine_shader_mods`), который переносит плагинную архитектуру кадра `bine`, **подмену и инъекцию апскейлеров** (`libbine_upscaler.so`), **подмену RT-денойзеров** (`libbine_rt_denoiser.so`), шейдерные моды и живой оверлей по `Insert` в обычные ПК-игры без правки их бинарников.
+1. **Фронтенды прослойки трансляции и нативное исполнение** (первый — PlayStation 4 через прослойку трансляции [`bine-ps4`](https://github.com/deadinside28/bine-ps4) поверх `0BSD` C99 ABI из [`bine-sdk`](https://github.com/deadinside28/bine-sdk), с расширением под другие консольные и графические фронтенды) — **прямой нативный запуск x86-64 кода** в сочетании с HLE-трансляцией системных и графических вызовов в Vulkan 1.3.
+2. **Универсальный Vulkan-слой для обычных ПК-игр (`VkLayer_bine_shader_mods` / `VK_LAYER_BINE_implicit`):** независимый неявный/явный Vulkan-слой под лицензией MIT (`layers/shader_mods/`), переносящий C99-архитектуру плагинов кадра `bine`, **подмену и DRS-инъекцию темпоральных апскейлеров** (`libbine_upscaler.so` + `libbine_upscaler_fsr3.so` / FSR 4 / внешние бэкенды, включая DRS поверх RADV `VK_EXT_descriptor_heap`), **подмену RT-денойзеров** (`libbine_rt_denoiser.so`), шейдерные SPIR-V моды и живой оверлей по `Insert` в обычные ПК-игры на Vulkan, DXVK (D3D8–11) и VKD3D-Proton (D3D12) без модификации их бинарников.
+
+### Навигация по инженерной документации
+
+- **[Архитектура ПК-слоя Vulkan (`docs/PC_VULKAN_LAYER.ru.md`)](docs/PC_VULKAN_LAYER.ru.md):** двухслотовый явный/неявный перехват, DRS на RADV `VK_EXT_descriptor_heap` (`DrsHeap` + `DrsSpirv::RewriteHeapTable`), кейс *Metaphor: ReFantazio* (DX11/DXVK) и шаблон профилей ПК-игр.
+- **[Пути интеграции апскейлеров (`docs/UPSCALER_INTEGRATION_PATHS.ru.md`)](docs/UPSCALER_INTEGRATION_PATHS.ru.md):** матрица принятия решений и детальный разбор всех 4 путей (штатный апскейлер, перехват TAA на примере *inFAMOUS: Second Son*, гибридный синтез скоростей/джиттера/mip-bias в *Bloodborne* и пространственные fallback-режимы).
+- **[Конвейер кадра и единый C99 Plugin ABI (`docs/FRAME_PIPELINE_AND_PLUGIN_API.ru.md`)](docs/FRAME_PIPELINE_AND_PLUGIN_API.ru.md):** спецификация контрактов `include/bine/frame_plugin.h` и `include/bine/upscaler_backend_abi.h`.
+- **[Модульный транслятор шейдеров v2 (`docs/MODULAR_TRANSLATOR.ru.md`)](docs/MODULAR_TRANSLATOR.ru.md):** завершённое физическое разделение ядра и фронтенда через `include/bine/shader_frontend_abi.h`, `V2Ready` и 4-кэшевая GPL-прекомпиляция.
+- **[Статус и возможности — декабрь 2026 (`docs/STATUS_AND_CAPABILITIES.ru.md`)](docs/STATUS_AND_CAPABILITIES.ru.md):** актуальные замеры на ПК и Steam Deck, статус D1 / Zero-CP и текущие задачи для контрибьюторов.
 
 Основные подсистемы `bine`:
 
-- **Импорт гостевой памяти и модель когерентности:** отслеживание виртуальной памяти, чанковый/страничный импорт в Vulkan, кэши буферов и текстур, ловушки записи и эпохи когерентности.
-- **Конвейер проходов и исполнитель D1:** быстрая запись Vulkan-команд (`GameVkDirect`) с пулом secondary command buffers, плоской подготовкой дескрипторов (`HostPrep` / `Ready`) и совместимым fallback-путём.
-- **Универсальный Vulkan-слой для ПК-игр (`layers/shader_mods/`, *WIP*):** (см. [FRAME_PIPELINE_AND_PLUGIN_API.ru.md](docs/FRAME_PIPELINE_AND_PLUGIN_API.ru.md))
-  - **Подмена и инъекция апскейлеров в обычные ПК-игры (`libbine_upscaler.so`):** замена штатных апскейлеров либо инъекция синтезированного pre-UI темпорального апскейлера (FSR 3.1 / FSR 4 / DLSS) через переписывание DRS viewport/UV (`drs_viewport` / `swapchain_upscale`), вьюпорт-джиттер, `VK_EXT_graphics_pipeline_library`, `VK_KHR_maintenance5` и fail-safe вето кадра.
-  - **Подмена RT-денойзеров (`libbine_rt_denoiser.so`, *WIP*):** перехват проходов денойзинга трассировки лучей в ПК-играх на Vulkan/DXVK/VKD3D через классификацию ролей (`intercept_roles`, `shader_catalog`, `bine-shader-catalog`) для замены встроенных денойзеров на альтернативные или облегчённые реализации.
-- **Встроенные апскейлеры и генерация кадров:** FSR 3.1, FSR 4.1.x (включая INT8 Lite для портативных устройств), DLSS-мост и Frame Generation.
-- **Модульный транслятор шейдеров (v2):** платформенно-нейтральный SSA IR, структуризатор потока управления, DSL инъекций модов и подключаемые бэкенды генерации кода (сейчас — Vulkan SPIR-V 1.3).
-- **Система модов, оверлей и лаунчер:** TOML-манифесты модов, Lua SDK, подпись пакетов Ed25519, ImGui-оверлей с отладчиком кадра (`F8`) и десктопный лаунчер.
+- **Импорт гостевой памяти и модель когерентности:** отслеживание диапазонов виртуальной памяти, чанковый/страничный импорт в Vulkan, кэши буферов и текстур, GPU-сканер отказов и эпохи когерентности (`gpu/memory/`, `gpu/buffers/`, `gpu/textures/`, `gpu/resources/`).
+- **Примитивы рендера, GPL и Bindless:** пул вторичных командных буферов (`vk_game_secondaries.cpp`), глобальные bindless-массивы (`bindless.cpp`), 4-частный `GplManager` (`LinkFast` + `LinkOptimized`) и дисковые кэши (`gpu/render/`).
+- **Универсальный ПК-слой Vulkan (`layers/shader_mods/`):** режим zero-launch-options, DRS на RADV `VK_EXT_descriptor_heap` (`DrsHeap`), проекционный и вьюпортный Halton-джиттер, защитное вето `DrsViewport::Verdict`, `libbine_upscaler.so` и `libbine_rt_denoiser.so`.
+- **Встроенные апскейлеры и генерация кадров (`gpu/upscale/`):** портативный Vulkan FSR 3.1 (`TemporalUpscaler`), FSR 4 / FSR 4.1.1 (`Fsr4Upscaler`, `Fsr411::Upscaler` FP8/INT8/INT8-Lite), мост DLSS (`gpu/dlss_bridge/`), SMAA, VBAO и Frame Generation.
+- **Модульный транслятор шейдеров (`v2`, `gpu/shader/`):** платформенно-нейтральный структуризатор CFG (`exec_lift`), `Uniform`/`Varying` SSA IR (`BineShaderRegisterModel`), DSL инъекций модов и генератор Vulkan SPIR-V 1.3 (`bine_shader_core`) с нулём зависимостей от GCN/PS4.
 
 ---
 
-## 2. Архитектура 3 репозиториев и принцип чистого C ABI
+## 2. Архитектура 3 репозиториев и физическая C99 ABI-изоляция
 
-Проект разделяется на три самостоятельных репозитория со строгой изоляцией на этапе сборки и исполнения:
+По состоянию на декабрь 2026 года физический разрез на 3 репозитория полностью завершён и жёстко контролируется version-скриптами линковщика (`cmake/bine_core.map` и `cmake/bine_ps4.map`):
 
 ```mermaid
 flowchart LR
-    subgraph SDK["bine-sdk (0BSD)"]
-        H1["include/bine/sdk.h\ninclude/bine/mod_api.h"]
-        H2["include/bine/dev_inspector.h\ninclude/bine/dev_module.h"]
-        H3["include/bine/frame_plugin.h\ninclude/bine/upscaler_backend_abi.h"]
-        H4["include/bine/frontend.h\nframe_pipeline_sdk.h (legacy)"]
+    subgraph SDK["bine-sdk (ccb63cf, 0BSD — 14 заголовков C99)"]
+        H1["base.h · sdk.h · mod_api.h\ndev_inspector.h · dev_module.h"]
+        H2["frontend.h · shader_frontend_abi.h\nframe_plugin.h · upscaler_backend_abi.h\nframe_pipeline_sdk.h"]
+        H3["gpu_vulkan_abi.h · gpu_resources_abi.h\ngpu_upscale_abi.h · gpu_render_abi.h"]
     end
 
-    subgraph CORE["bine (LGPL-3.0-or-later)"]
-        R["Рендерер и D1-исполнитель"]
-        M["Память и когерентность"]
-        V["Vulkan-бэкенд и слой"]
-        U["Апскейлеры (FSR3/4, DLSS) и FG"]
-        T["Ядро транслятора v2 и бэкенд SPIR-V"]
-        MOD["Рантайм модов и оверлей"]
+    subgraph CORE["bine (0ded8b0, LGPL-3.0-or-later + MIT слой)"]
+        LIB["libbine_core.so (15 C-символов через cmake/bine_core.map)\nVulkan · Resources · Upscale · Render · Shader Core · VMA (5)"]
+        SH["bine_shader_core (gpu/shader/)\nCFG · SSA IR · Mod DSL · SPIR-V 1.3"]
+        LAY["VkLayer_bine_shader_mods (layers/shader_mods/, MIT)\nDRS Heap/Viewport · libbine_upscaler.so · libbine_rt_denoiser.so"]
+        HOST["bine-host · bine-replay · bb-gpu-capabilities"]
     end
 
-    subgraph PS4["bine-ps4 (GPL-3.0-or-later)"]
-        L["Загрузчик Orbis ELF/SELF и HLE"]
-        G["libGnm (42/42) и PM4 CP"]
-        F["GCN-декодер, mem/ и SRT-план"]
-        P["Профили и патчи игр PS4"]
+    subgraph PS4["bine-ps4 (2b544cb, GPL-3.0-or-later)"]
+        FE["libbine_ps4.so (4 C-символа через cmake/bine_ps4.map)\nBineFrontendGetModule + 3 символа bine_dev_*"]
+        ORB["Загрузчик Orbis ELF/SELF · HLE · libGnm · Zero-CP / D1"]
+        GCN["gpu/gcn/ и gpu/platforms/ps4/shader/v2/\nДекодер GCN · План SRT · V2Ready"]
     end
 
     CORE -->|"компиляция: #include"| SDK
-    PS4 -->|"компиляция: ТОЛЬКО #include"| SDK
-    CORE -.->|"dlopen / LoadLibrary\nBineFrontendGetModule()"| PS4
+    PS4 -->|"компиляция: ТОЛЬКО #include\n(НОЛЬ C++-заголовков bine)"| SDK
+    HOST -.->|"dlopen / LoadLibrary\nBineFrontendGetModule()"| FE
+    FE -.->|"Чистые C99-таблицы\nbine_gpu_*_get_api / bine_shader_core_get_api"| LIB
 ```
 
-### Правила границ
+### Правила границ и изоляции символов
 
-1. **`bine-sdk` (`0BSD`):** содержит только чистые C99-заголовки (`<stdint.h>`, `<stddef.h>`, опционально `vulkan.h`), минимальный пример фронтенда, примеры модов и инструменты подписи/упаковки Ed25519. Не зависит ни от `bine`, ни от `bine-ps4`.
-2. **`bine-ps4` (`GPL-3.0-or-later`):** на этапе компиляции видит **только** `bine-sdk/include` и собственные каталоги. Любой прямой `#include` C++-заголовков `bine` (`LGPL-3.0-or-later`) в `bine-ps4` строго запрещён.
-3. **`bine` (`LGPL-3.0-or-later`):** собирает автономные цели ядра (`libbine_core.so`, `bine_shader_core`, `bine-replay`, `bb-gpu-capabilities`, `VkLayer_bine_shader_mods`) без `bine-ps4` и загружает `libbine_ps4.so` / `bine_ps4.dll` динамически (`dlopen` / `LoadLibrary`) по контракту `BineFrontendGetModule` из `include/bine/frontend.h` (при этом монорепо-скрипт `build.sh` по-прежнему собирает `bb-probe` + `libbbgpu.so` вместе с `libbine_ps4.so`).
-
-> **Примечание по границе `v0.1.0`:** В `v0.1.0` репозиторий `bine` поставляет платформенно-нейтральное ядро транслятора (`BineCore`), `bine-host`, `bine-replay` и `VkLayer_bine_shader_mods`, тогда как полный PS4-рантайм и GCN/Vulkan-рендерер (`libbbgpu.so` + `bb-probe`) живут в `bine-ps4` и линкуются с `BineCore` + `BineSdk`.
+1. **`bine-sdk` (`ccb63cf`, `0BSD`):** содержит **14 чистых C99 ABI-заголовков** в `include/bine/` (`base.h`, `sdk.h`, `mod_api.h`, `dev_inspector.h`, `dev_module.h`, `frontend.h`, `frame_plugin.h`, `frame_pipeline_sdk.h`, `upscaler_backend_abi.h`, `shader_frontend_abi.h`, `gpu_vulkan_abi.h`, `gpu_resources_abi.h`, `gpu_upscale_abi.h`, `gpu_render_abi.h`). Не зависит ни от `bine`, ни от `bine-ps4`.
+2. **`bine` (`0ded8b0`, `LGPL-3.0-or-later`; `layers/shader_mods/` `MIT`):** собирается полностью автономно (`libbine_core.so`, `bine_shader_core`, `bine-host`, `bine-replay`, `bb-gpu-capabilities`, `VkLayer_bine_shader_mods`) без `bine-ps4`. Согласно `cmake/bine_core.map`, библиотека `libbine_core.so` экспортирует **ровно 15 C-символов** (ноль манглированных `_Z*` C++-символов):
+   - 5 точек получения C99 API подсистем: `bine_gpu_vulkan_get_api`, `bine_gpu_resources_get_api`, `bine_gpu_upscale_get_api`, `bine_gpu_render_get_api`, `bine_shader_core_get_api`;
+   - 5 функций регистрации мостов хоста: `bine_core_host_register_guest_memory`, `bine_core_host_register_mod_host`, `bine_core_host_register_game_hints`, `bine_core_host_register_runtime_services`, `bine_core_host_ensure_standalone_core_api`;
+   - 5 функций C API аллокатора VMA над `BineGpuVmaAllocator`: `vmaCreateBuffer`, `vmaCreateImage`, `vmaDestroyBuffer`, `vmaDestroyImage`, `vmaInvalidateAllocation`.
+3. **`bine-ps4` (`2b544cb`, `GPL-3.0-or-later`):** фронтенд прослойки трансляции PlayStation 4 / Orbis. Содержит **ноль** `#include` C++-заголовков `bine` (на этапе сборки видит исключительно `0BSD` C99-заголовки `bine-sdk` и собственные каталоги). Согласно `cmake/bine_ps4.map`, `libbine_ps4.so` экспортирует **ровно 4 C-символа**: `BineFrontendGetModule`, `bine_dev_register_module`, `bine_dev_register_export` и `bine_dev_log_stub`.
 
 ---
 
@@ -70,35 +73,37 @@ flowchart LR
 
 | Репозиторий | Лицензия | Дополнительные условия и управление |
 |---|---|---|
-| **`bine`** | `LGPL-3.0-or-later` | GPLv3 §7(b) — сохранение таблицы атрибуции (`AUTHORS.md`), GPLv3 §7(e) — защита имени `bine`, а также явное **исключение для закрытых модов**: пользовательские моды, использующие документированный Mod API (`bine-sdk`), могут распространяться под любой лицензией. Вклад принимается по **CLA + DCO**. |
-| **`bine-ps4`** | `GPL-3.0-or-later` | GNU General Public License v3.0 или новее с дополнительными условиями ст. 7 по сохранению атрибуции и имени (`ADDITIONAL_TERMS.md`). Независимый PS4/Orbis фронтенд-модуль, подключаемый строго через `bine-sdk` (`0BSD`). |
-| **`bine-sdk`** | `0BSD` | Разрешительная лицензия Zero-Clause BSD (C99 ABI, минимальный пример фронтенда, примеры модов), позволяющая авторам модов, разработчикам фронтендов (DXVK/D3D) и любых плагинов подключать заголовки без лицензионных барьеров. |
+| **`bine`** | `LGPL-3.0-or-later` (`layers/shader_mods/` — `MIT`) | GPLv3 §7(b) — сохранение таблицы атрибуции (`AUTHORS.md`), GPLv3 §7(e) — защита имени `bine` (`ADDITIONAL_TERMS.md`), а также явное **исключение для закрытых модов (Mod Exception)**: пользовательские моды, использующие документированный Mod API (`bine-sdk`), могут распространяться под любой лицензией. Вклад принимается по **CLA + DCO**. |
+| **`bine-ps4`** | `GPL-3.0-or-later` | GNU General Public License v3.0 или новее с дополнительными условиями ст. 7 по сохранению атрибуции и имени (`ADDITIONAL_TERMS.md`). Независимый PS4/Orbis фронтенд прослойки трансляции, подключаемый строго через `bine-sdk` (`0BSD`). |
+| **`bine-sdk`** | `0BSD` | Разрешительная лицензия Zero-Clause BSD (14 C99 ABI-заголовков, минимальный пример фронтенда, примеры модов), позволяющая авторам модов, разработчикам фронтендов и сторонних плагинов апскейлеров/денойзеров подключать заголовки без лицензионных барьеров. |
 
-*(Опциональные GPL-модули при использовании сторонними разработчиками живут в отдельных репозиториях и отдельных процессах.)*
+*(Опциональные GPL-модули при использовании сторонними разработчиками изолированы за границей `0BSD` C99 ABI либо живут в отдельных репозиториях и отдельных процессах.)*
 
 ---
 
-## 4. Карта модулей ядра `bine` (целевая структура)
+## 4. Карта модулей ядра `bine`
 
 | Каталог / область в `bine` | Назначение |
 |---|---|
-| `gpu/layer/`, `gpu/memory/`, `gpu/buffers/` | Импорт гостевой памяти, `page_watch`, эпохи чанков, кэш буферов, модель когерентности |
-| `gpu/textures/`, `gpu/render/` | Кэш текстур, конвейер проходов, `PipelineCache`, `Bindless`, `GameVkDirectory` / `GameVkExecute` |
-| `gpu/vulkan/`, `layers/shader_mods/` | Примитивы Vulkan (device/swapchain/commands) и универсальный Vulkan-слой модов/DRS |
-| `gpu/upscale/`, `gpu/dlss_bridge/`, `gpu/patches/fsr-vulkan/` | Темпоральные апскейлеры (FSR 3.1, FSR 4.1.1 Lite/Quality, DLSS) и Frame Generation |
-| `gpu/shader/v2/` (ядро + бэкенды) | Нейтральный CFG-структуризатор, `exec_lift`, SSA IR (`Uniform`/`Varying`), оптимизации, `inject` и бэкенд SPIR-V 1.3 |
-| `gpu/shim/` (ядровая часть), `gpu/capture/`, `gpu/common/` | Окно SDL3, ImGui-оверлей, отладчик кадра, захват `.binecap`, TOML-профили знаний |
-| `frontends/frame_host/`, `launcher/`, `packaging/` | Хост внешних Vulkan-фронтендов (`libbine_frame.so`), лаунчер, сборка AppImage / Windows |
+| `include/bine/`, `cmake/bine_core.map` | 14 `0BSD` C99-заголовков SDK и строгий скрипт экспорта 15 C-символов `libbine_core.so` |
+| `gpu/vulkan/` | Устройство/экземпляр Vulkan 1.3, swapchain, timeline-семафоры, пулы команд и staging, descriptor heap, `NvEmulation` и `gpu_vulkan_c_abi.cpp` |
+| `gpu/memory/`, `gpu/buffers/`, `gpu/textures/`, `gpu/resources/` | Эпохи чанков, когерентность памяти, буферы VMA, GPU-сканер отказов, хостовые образы, блиттер/тайлер, подмена текстур и `gpu_resources_c_abi.cpp` |
+| `gpu/render/` | Пулы bindless-дескрипторов, `GplManager` (`LinkFast` / `LinkOptimized`), `gpl_spirv_cache.cpp`, `gpl_pipeline_cache.cpp`, вторичные командные буферы и `gpu_render_c_abi.cpp` |
+| `gpu/upscale/`, `gpu/dlss_bridge/`, `gpu/third_party/fsr-vulkan/` | `TemporalUpscaler` (FSR 3.1 / TAA / FSR 1), `Fsr4Upscaler`, `Fsr411::Upscaler`, `FsrAmd`, `Dlss`, `FrameGeneration`, `CameraMotion`, `ObjectMotion`, `SceneTargets`, `Smaa`, `Vbao` и `gpu_upscale_c_abi.cpp` |
+| `gpu/shader/core/`, `gpu/shader/v2/` | `bine_shader_core`: C99-мост (`shader_c_abi.cpp`), структуризатор CFG и `exec_lift`, `Uniform`/`Varying` SSA IR, DSL инъекций модов и генератор SPIR-V 1.3 |
+| `layers/shader_mods/` | Универсальный ПК-слой Vulkan (`VkLayer_bine_shader_mods` / `VK_LAYER_BINE_implicit`), `DrsHeap`, `DrsViewport`, `DrsSpirv`, `libbine_upscaler.so`, `libbine_upscaler_fsr3.so`, `libbine_rt_denoiser.so` и `layers/shader_mods/tools/bine-mod-ctl` |
+| `gpu/shim/`, `gpu/capture/`, `gpu/common/`, `tools/` | Загрузчик фронтендов (`bine_frontend_loader.cpp`), мост хоста (`bine_host_bridge.cpp`), захват/реплей `.binecap`, `tools/bine_host.cpp`, `tools/bine_replay.cpp` и `tools/gpu_capabilities.c` |
 
 ---
 
-## 5. Принцип чистого C ABI
+## 5. Ключевой принцип архитектуры: чистый C99 ABI между всеми подсистемами
 
-Любое взаимодействие между репозиториями идёт через плоские C99 POD-структуры и таблицы указателей на функции из `bine-sdk`:
+Любое взаимодействие между ядром `bine`, фронтендами прослойки трансляции (`bine-ps4`) и внешними плагинами кадра/апскейлеров проходит исключительно через версионированные C99 POD-таблицы (`struct_size` / `abi_version`) из `include/bine/`:
 
-- **Память и ловушки:** `BineGuestMemoryOps` абстрагирует чтение/запись гостевой памяти, клампинг VMA и защиту страниц, чтобы ядро `bine` не зависело от символов `runtime_memory_*` при линковке.
-- **Подсказки игр и профили знаний:** специфичные для PS4-игр параметры (`bine-ps4`) передаются в ядро через `BineCoreApi::set_game_hints`, а универсальный TOML-парсер профилей знаний (`Lookup`, `ResolveShaderAlias`) переносится в `bine`, чтобы инъекции шейдеров и Lua-моды работали на всех фронтендах.
-- **Граница транслятора шейдеров:** фронтенды декодируют гостевую ISA в нейтральный IR и план ресурсов через C ABI границу (подробнее в [MODULAR_TRANSLATOR.ru.md](docs/MODULAR_TRANSLATOR.ru.md)).
+- **C99-таблицы Vulkan, ресурсов, рендера и апскейла:** `gpu_vulkan_abi.h` (`bine_gpu_vulkan_get_api`), `gpu_resources_abi.h` (`bine_gpu_resources_get_api`), `gpu_render_abi.h` (`bine_gpu_render_get_api`) и `gpu_upscale_abi.h` (`bine_gpu_upscale_get_api`) работают через непрозрачные дескрипторы (`BineGpuInstanceHandle`, `BineTemporalUpscalerHandle`, `BineGplManagerHandle` и др.) без зависимости от раскладки C++-классов.
+- **Сервисы хоста и мосты гостевой памяти:** структуры `BineGuestMemoryOps`, `BineModHostOps`, `BineGameHints` и `BineRuntimeServicesOps` (`include/bine/frontend.h`, `gpu/shim/bine_host_bridge.cpp`) регистрируют ловушки страниц гостевой памяти и профили знаний игр без прямой линковки ядра к символам фронтенда.
+- **Граница транслятора шейдеров:** фронтенды декодируют гостевую ISA в `bine_shader_core` строго через `include/bine/shader_frontend_abi.h` (`BineShaderFrontendGetVtable` ↔ `bine_shader_core_get_api` и `BineSpirvCustomEmitterVtable`; подробнее в [docs/MODULAR_TRANSLATOR.ru.md](docs/MODULAR_TRANSLATOR.ru.md)).
+- **Граница плагинов кадра и бэкендов апскейлеров:** `include/bine/frame_plugin.h` (`BineFramePluginGetVtable`) и `include/bine/upscaler_backend_abi.h` (`bine_upscaler_backend_get_v1`) изолируют внешние апскейлеры (FSR 3.1.4, FSR 4, XeSS) и RT-денойзеры от LGPL-бинарников ядра (см. [docs/PC_VULKAN_LAYER.ru.md](docs/PC_VULKAN_LAYER.ru.md) и [docs/UPSCALER_INTEGRATION_PATHS.ru.md](docs/UPSCALER_INTEGRATION_PATHS.ru.md)).
 
 ---
 
