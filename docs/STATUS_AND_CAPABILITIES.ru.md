@@ -1,67 +1,65 @@
-# Статус и возможности (ноябрь 2026)
+# Статус и возможности (декабрь 2026)
 
 > **English version:** [STATUS_AND_CAPABILITIES.md](STATUS_AND_CAPABILITIES.md)
 
-Инженерный срез состояния `bine` на ноябрь 2026 года: что работает, что не оправдало ожиданий или остаётся под экспериментальными флагами, и что поддерживается сейчас.
+Инженерный срез состояния графического мета-движка и экосистемы прослойки трансляции `bine` на **декабрь 2026 года**: завершённая физическая C99 ABI-изоляция трёх репозиториев, верифицированные бенчмарки на настольном ПК и Steam Deck, активные подсистемы D1 / Zero-CP / GPL и актуальные ограничения для контрибьюторов.
 
 ---
 
 ## 1. Что работает сейчас
 
-### Bloodborne на Steam Deck (15 Вт TDP, от сети, 26.11.2026)
-- **Производительность (`640×400 → 1280×800`, 11 оптимизаций в `default 1`):**
-  - `LTO` без PGO: **`44,7 FPS`** (`FPS_MEDIAN6`, `.sum` **`42,60 FPS`**).
-  - Со свежим **`LTO + BB-Deck PGO`** (A/B 3 пары `A B B A A B`):
-    - **База `FPS_MEDIAN6`:** **`47,2 FPS`** (`.sum` **`46,85 FPS`**, пик **`47,9 FPS`**; **`+5,6 %`** / **`+10,0 %`** к сборке без PGO).
-    - **FSR 3.1:** **`46,95 FPS`**.
-    - **FSR 4.1.2 `lite_lossy`:** медиана **`41,30 FPS`** (пик **`42,9 FPS`**).
-    - **FSR 4.1.2 `lite_lossy` + Frame Generation (`BB_FG_OPTICAL_FLOW=0`):** **`38,30 base / ~76,6 presented FPS`**.
-- **Прямой исполнитель D1 (`BB_GAME_VK_DIRECT=1`):** покрывает **95,7 %–96,9 %** draw в Bloodborne без fallback на Stage A/B, с `0` расхождений под `DIRECT=verify` и `0` `GPU_RESET`.
-- **Сжатие шейдеров `v2 Ready`:** `ps bb10e440` сокращён с **`6 633 → 1 154` инструкций** (`29,0 → 6,3 КиБ`, ветки **`319 → 2`**); по 309 PS: **`801k → 255k` инструкций (`−68 %`)**, шейдеров `>32 КиБ`: **`54 → 3`**.
-- **HostPrep v2 (`BB_GAME_VK_DIRECT_HOST_PREP_V2=1`) и DrawCacheOpt:** снижает время compute-диспатча `ready_flat_prep` (`cs fefebf9f`) на **52 %–83 %** (`1,12–3,56 мс → 0,55–0,60 мс/кадр`), сокращает промахи `DrawCache` на **64,2 %** (`75,3 % → 91,2 %`) и ускоряет `record_draw` на **`−2,1 мкс/draw`**.
+### 1.1. Завершённая C99 ABI-изоляция 3 репозиториев (декабрь 2026)
+- **`bine-sdk` (`ccb63cf`, `0BSD`):** 14 чистых C99 ABI-заголовков в `include/bine/` (`base.h`, `sdk.h`, `mod_api.h`, `dev_inspector.h`, `dev_module.h`, `frontend.h`, `frame_plugin.h`, `frame_pipeline_sdk.h`, `upscaler_backend_abi.h`, `shader_frontend_abi.h`, `gpu_vulkan_abi.h`, `gpu_resources_abi.h`, `gpu_upscale_abi.h`, `gpu_render_abi.h`).
+- **`bine` (`0ded8b0`, `LGPL-3.0-or-later`; `layers/shader_mods/` — `MIT`):** автономное GPU-ядро, ядро транслятора шейдеров (`bine_shader_core`) и универсальный ПК-слой Vulkan. Через `cmake/bine_core.map` библиотека `libbine_core.so` экспортирует **ровно 15 C-символов** (`bine_gpu_{vulkan,resources,upscale,render}_get_api`, `bine_shader_core_get_api`, `bine_core_host_register_{guest_memory,mod_host,game_hints,runtime_services}`, `bine_core_host_ensure_standalone_core_api` и 5 C-функций VMA `vmaCreateBuffer`, `vmaCreateImage`, `vmaDestroyBuffer`, `vmaDestroyImage`, `vmaInvalidateAllocation`) и **ноль манглированных `_Z*` C++-символов**.
+- **`bine-ps4` (`2b544cb`, `GPL-3.0-or-later`):** фронтенд прослойки трансляции PS4 с прямым нативным запуском x86-64 кода. Через `cmake/bine_ps4.map` библиотека `libbine_ps4.so` экспортирует **ровно 4 C-символа** (`BineFrontendGetModule`, `bine_dev_register_module`, `bine_dev_register_export`, `bine_dev_log_stub`) и собирается с **нулём `#include` C++-заголовков `bine`**.
 
-### inFAMOUS Second Son (Steam Deck и ПК)
-- **Транслятор шейдеров v2:** просканировано **10 374** программы inFAMOUS; **100 %** валидного SPIR-V при `subgroup_size=64` (AMD) и `subgroup_size=32` (NVIDIA) с **`0` ошибок `spirv-val`**.
-- **Steam Deck (мост, 13k draw/кадр):** **`6,3 FPS`** (жёсткий CPU-упор).
-- **Vulkan Validation, NVIDIA Turing и DCC (ПК):** на ПК проходит `VK_LAYER_KHRONOS_validation` с **`0` VUID** и эмуляцию NVIDIA Turing (`BB_EMULATE_NV_LIMITS=turing`) с **`0` ошибок**. `BB_IMAGE_DCC_RT=1` даёт **100 % DCC (`48/48`)** на `960×540` и **`35/43`** на `1280×720`.
-- **Разгрузка CPU на ПК:** стек из 9 флагов без `HOOK_DIRECT` (`NOHOOK_9`) снижает нагрузку потока `bb:GpuComm` на **−11,3…−12,2 п.п.** (`73,8 %–80,2 % → 62,5 %–68,0 %`).
-- *(Подробный аудит тоннеля и моста inFAMOUS см. в [GAMES_INFAMOUS.ru.md](https://github.com/deadinside28/bine-ps4/blob/main/docs/GAMES_INFAMOUS.ru.md).)*
+### 1.2. Верифицированные замеры производительности (декабрь 2026, сборка поверх C99 ABI)
 
-### Mod SDK (`v1..v2`) и инструменты разработчика
-- **C99 SDK (`bine-sdk`):** `include/bine/{sdk,mod_api,dev_inspector,dev_module,frame_plugin,upscaler_backend_abi,frontend}.h` (и legacy `frame_pipeline_sdk.h`, `0BSD`) для внешних HLE-модулей (`BB_DEV_MODULES`), запросов семантики draw, живых параметров инъекций шейдеров, единых плагинов кадра и динамической `dlopen`/`LoadLibrary`-загрузки автономной `libbine_ps4.so` через `BineFrontendGetModule`.
-- **Система модов:** TOML-манифесты (`mod.toml` / `enabled.toml`), замена текстур, пользовательские пост-проходы (`mod_passes`), DSL-инъекции шейдеров v2 (`*.inject.glsl` с `vertex_pos` и `mod_params[0..3]`), Lua-скриптинг и подпись пакетов Ed25519.
-- **Оверлей и отладчик кадра (`F8`):** просмотр draw, бейджей семантики (`[Scene3D]`, `[Skinned]`, `[Instanced]`, `[Translucent]`, `[SurfaceUV]`) и экспорт шаблона мода.
+#### Настольный ПК (`Ryzen 7 5700X3D + Radeon RX 7800 XT`, нативное `2560×1080`, LTO)
+- ***Bloodborne*:** **`86,4–87,9 FPS`** (`1% low` **`65,9 FPS`**, покрытие прямого пути **D1 `93,1 %`**, **`0`** компиляций шейдеров/пайплайнов в установившемся режиме; холодный → тёплый старт **`+86 с → +50 с`**).
+- ***inFAMOUS: Second Son* (сцена на мосту, `12,3k` draw/кадр):** чистый запуск и рендер со всеми слоями HUD и `0` VUID валидации (холодный → тёплый старт **`+73 с → +26 с`**; текущее узкое место в динамике — шторм перекомпиляций из-за `PA_CL_UCP_0` в `stage_state_hash`).
 
-### Универсальный Vulkan-слой для ПК-игр (`VkLayer_bine_shader_mods`, не-PS4 — *WIP*)
-- **Подмена и инъекция апскейлеров (`libbine_upscaler.so`, *в активной разработке*):** работает независимо от PS4-фронтенда в обычных ПК-играх на Vulkan / DXVK / VKD3D-Proton. Поддерживает моды шейдеров, переписывание DRS viewport/UV, отрицательную высоту viewport DXVK `(0, H, W, -H)`, `VK_EXT_graphics_pipeline_library` (вложенные и смешанные пайплайны), `VK_KHR_maintenance5` (inline `VkShaderModuleCreateInfo`), `vkCmdPushDescriptorSetWithTemplate*`, fail-safe вето кадра (`BINE_DRS_UNRESOLVED_VETO=1`) и скрытие `VK_EXT_descriptor_heap` при DRS.
-- **Подмена RT-денойзеров (`libbine_rt_denoiser.so`, *в активной разработке*):** использует тот же конвейер плагинов кадра и каталогизации шейдеров (`bine-shader-catalog` / `intercept_roles`) для перехвата и замены встроенных денойзеров трассировки лучей в ПК-играх.
-- **Проверка:** все регрессионные тесты слоя (`test_drs_viewport` включая режим `verdict`, `test_classify`, `test_layer_catalog`, `test_descriptor_advanced`, `test_upscaler_metaphor`, `test_frame_pipeline_sdk`) проходят под `VK_LAYER_KHRONOS_validation` с **`0` VUID**; стабилизация на реальных DXVK/VKD3D-играх продолжается.
+#### Steam Deck (`1280×800`, FSR 3)
+- ***Bloodborne*:** **`40,7 FPS`** (LTO) → **`42,8 FPS`** (пик **`43,0 FPS`**, LTO + PGO, **`91,7 мкс/draw`**, **`−37,4 %` CPU/draw**).
+- ***inFAMOUS: Second Son* (сцена на мосту, `12,3k` draw/кадр):** **`5,2 FPS`**, чистое изображение и полный HUD, **`0`** GPU faults и ресетов.
 
-### Прекомпиляция шейдеров на GPL (`VK_EXT_graphics_pipeline_library`, `BB_SHADER_PRECOMPILE_GPL=1` по умолчанию)
-- **Без `shader_recipes.bin`:** 4-частные библиотеки `GplManager` (`LinkFast ~5,5–9,3 мкс`), `V2FrontEndCache`, game-agnostic синтез `v2_stage_synth` и сканер `ShaderScanner` с кэшами `gpl_spirv_cache.bin` + `gpl_states.bin` (периодический неблокирующий flush каждые 5 с).
-- **Bloodborne на Steam Deck (чистый кэш без рецептов):** неблокирующий фоновый холодный скан (`BB_SHADER_PRECOMPILE_SYNC=0`, ~53–56 с на 9 847 программ); **тёплый прогрев за `1,28 с`** (2 642 записи, ускорение ~40× относительно холодного скана), **`0` компиляций шейдеров/пайплайнов в уровне**, `0` `GPU_RESET`.
-- **inFAMOUS Second Son (ПК):** `0` новых VUID под `VK_LAYER_KHRONOS_validation`, асинхронный старт без рецептов и корректный сброс `gpl_states.bin`.
+### 1.3. Прямое исполнение D1 / R2 / Zero-CP и `V2Ready`
+- **Быстрый путь Zero-CP / D1 (`BB_GAME_VK_DIRECT=1`):** упреждающая подготовка дескрипторов и плоских аргументов (`PREDISPATCH` lookahead и compact в `gpu/render/game_vk_prep_arena.cpp`), склейка проходов без закрытия render pass между предзаписанными вторичными командными буферами (`keep_open` через `Scheduler::CanAppendPreRecordedSecondaries`), обновление BDA-таблицы страниц Set 2 и GPU хэш-таблиц `T#`/`S#` в `V2Ready::PreparePass`, а также автоматический бесшовный откат на конвейер PM4 Stage A/B для неподдерживаемых пакетов.
+- **Сжатие и валидация `V2Ready`:** корпус из **20 221** шейдера (*Bloodborne* + *inFAMOUS*) компилируется в **100 % валидный SPIR-V** (`0` ошибок `spirv-val`) при `subgroup_size=64` (AMD) и `subgroup_size=32` (NVIDIA); на 309 пиксельных шейдерах *Bloodborne* число инструкций сокращено на **`−68 %`** (`801k → 255k`).
 
-### Кросс-компиляция под Windows (`x86_64-w64-mingw32`)
-- **Чистая сборка:** `bb-probe.exe` собирается чисто через `x86_64-w64-mingw32` (**`0` Linux-зависимостей**).
+### 1.4. 4-кэшевая GPL-прекомпиляция шейдеров (`BB_SHADER_PRECOMPILE_GPL=1`)
+- **Архитектура из 4 дисковых кэшей:** `ShaderScanner` (`gpu/platforms/ps4/render/shader_scanner.cpp`) и `GplManager` (`gpu/render/pipeline_gpl.cpp`) ведут четыре специализированных файла кэша без предсобранного `shader_recipes.bin`:
+  1. `gpl_spirv_cache.bin` — SPIR-V модули фонового сканера (`gpu/render/gpl_spirv_cache.cpp`);
+  2. `gpl_spirv_runtime.bin` — специализированные в рантайме варианты SPIR-V;
+  3. `gpl_states.bin` — зафиксированные кортежи состояний вершин/фрагментов/форматов GPL (`gpu/platforms/ps4/render/gpl_state_cache.cpp`);
+  4. `gpl_pipelines.bin` — бинарные блобы драйверного кэша пайплайнов (`gpu/render/gpl_pipeline_cache.cpp`).
+- **Двухуровневая линковка:** в кадре пайплайны собираются за микросекунды через `GplManager::LinkFast` (`0` статтеров в уровне), после чего фоновые потоки прозрачно заменяют горячие связки на полностью оптимизированные через `GplManager::LinkOptimized`.
+
+### 1.5. Универсальный ПК-слой Vulkan (`VkLayer_bine_shader_mods` / `VK_LAYER_BINE_implicit`)
+- **DRS поверх RADV `VK_EXT_descriptor_heap` (`DrsHeap` + `DrsSpirv::RewriteHeapTable`):** полноценное динамическое масштабирование разрешения в современных связках DXVK/VKD3D-Proton + RADV `VK_EXT_descriptor_heap` без скрытия расширения кучи — с FNV-1a хэшированием слов дескрипторов в двойную 64-слотовую **PRE/POST** BDA-таблицу `TableBuffer` (`layers/shader_mods/drs_heap.cpp`), алиасингом через синтетические `std140` UBO (`layers/shader_mods/drs_spirv.cpp`), отрицательным mip bias (`DrsHeap::MipBiasAddress`), патчингом проекционного джиттера в mapped-UBO (`DrsProjJitter::SubmitAndPatch`) и восстановлением состояния `DrsHeap::RestoreAppHeapState`.
+- **Поддержка реальных ПК-игр:** сквозная работа проверена на конвейере DX11 → DXVK → RADV `VK_EXT_descriptor_heap` (*Metaphor: ReFantazio*, `layers/shader_mods/tests/test_upscaler_metaphor.cpp`) с `libbine_upscaler.so` + `libbine_upscaler_fsr3.so` (FSR 3.1.4), нативным 1:1 рендером многослойного интерфейса (`drs_ui_layers_native`) и `0` VUID под `VK_LAYER_KHRONOS_validation`. Подробнее: [PC_VULKAN_LAYER.ru.md](PC_VULKAN_LAYER.ru.md) и [UPSCALER_INTEGRATION_PATHS.ru.md](UPSCALER_INTEGRATION_PATHS.ru.md).
+
+### 1.6. Mod SDK, инструменты и кросс-компиляция под Windows
+- **Система модов и оверлей:** TOML-манифесты, подмена текстур (`gpu/textures/texture_replace.cpp`), DSL-инъекции в шейдеры V2 (`gpu/shader/v2/inject.cpp`), Lua-скрипты, подпись пакетов Ed25519 (`gpu/shim/bbport_mod_sig.cpp`) и живой отладчик кадра (`F8` / `Insert`).
+- **Сборка под Windows:** чистая кросс-компиляция через `x86_64-w64-mingw32` (`0` Linux-специфичных зависимостей).
 
 ---
 
-## 2. Что НЕ получилось и текущие ограничения
+## 2. Текущие ограничения и приоритетные точки входа для контрибьюторов
 
-| Область | Статус / ограничение |
+| Область | Текущий статус / ограничение |
 |---|---|
-| **Выборочный `Wave32` на RDNA2 (Steam Deck)** | `BB_V2_STRUCTURED_EXEC` + `BB_V2_STRUCTURED_EXEC_LOOP` + `BB_V2_AUTO_WAVE32_SELECTIVE` дают 100 % валидный SPIR-V на 20 221 шейдере, но на RDNA2 Deck (Bloodborne, `1600 МГц`) `Wave32` всё ещё на **−1,36 %** медленнее (`36,80 → 36,30 FPS`). Оставлен `default 0` для RDNA2; полезен для NVIDIA (`subgroup_size=32`). |
-| **Optical Flow в Frame Generation** | FSR 3.1 Optical Flow забирал значительную часть бюджета FG (до **~44 %** бюджета FG в ранних замерах; `~0,39 мс/кадр` на ПК 720p→1080p). Отключён через `BB_FG_OPTICAL_FLOW=0` без визуальных потерь; для FG нужны векторы движения частиц/прозрачных и HUD-less вывод. |
-| **Compute и `DrawIndexIndirect` в D1** | Пока не переведены на прямой путь D1. Compute-диспатчи (~920/кадр на мосту inFAMOUS) и `DrawIndexIndirect` (`rec_indirect = 31k` за 120 кадров на мосту inFAMOUS) уходят в Stage B fallback. |
-| **`HOOK_DIRECT` (`BB_GAME_VK_DIRECT_HOOK_DIRECT`)** | Работает без ошибок в Bloodborne (`100 %` direct, `−51,4 п.п.` `TOTAL CPU`, `−0,45 Вт`), а на inFAMOUS `no_ab` восстановлен до `94,0 %`; оставлен **`default 0`** до проверки на большем числе игр. |
-| **Универсальный ПК-слой (апскейлеры и RT-денойзеры — *WIP*)** | Идёт активная стабилизация на реальных DXVK/VKD3D-играх. При неотслеженных дескрипторах (`sampled.empty()`) 2D-выборки не масштабируются, а `BINE_DRS_UNRESOLVED_VETO=1` чисто откатывает кадр в натив; полные MRT/R11G11B10 DRS-цепочки и профили подмены RT-денойзеров находятся в активной доработке. |
-| **Прекомпиляция шейдеров (GPL)** | Включена по умолчанию (`BB_SHADER_PRECOMPILE_GPL=1`) для драйверов с `VK_EXT_graphics_pipeline_library` (тёплый прогрев `1,28 с`, `0` компиляций в уровне). На самом первом холодном запуске фоновый скан занимает ~53–56 с на Steam Deck; путь на `VK_EXT_shader_object` для драйверов без GPL остаётся в роадмапе. |
+| **Шторм компиляций `PA_CL_UCP_0..5` в `stage_state_hash`** | `VertexStageHash` (`gpu/platforms/ps4/render/stage_state_hash.h`) сейчас включает уравнения пользовательских плоскостей отсечения (`PA_CL_UCP_0..5`) прямо в `stage_state_hash`. В *inFAMOUS: Second Son* покадровое обновление плоскостей порождает непрерывный поток новых вариантов VS SPIR-V. Вынос уравнений в динамический UBO/push-блок + `VK_EXT_extended_dynamic_state3` — главный резерв роста FPS в *inFAMOUS*. |
+| **Динамические дескрипторы `plan_dynamic`** | Read-only динамические буферы и константы работают в Ready через `BB_V2_READY_DYNAMIC_BDA` (`default 1`), но записываемые и нелинейные динамические обращения (`plan_dynamic` в `gpu/render/shader_v2.cpp`) пока отклоняются `V2Ready`. |
+| **`sampler:vgpr` в вершинных шейдерах** | Вершинные шейдеры, индексирующие дескриптор сэмплера `S#` из векторного регистра (`sampler:vgpr` в `gpu/platforms/ps4/shader/v2/plan/build.cpp`), не проходят в `V2Ready`; требуется понижение через `readfirstlane`-цикл по подгруппе или bindless-индексацию сэмплеров. |
+| **Compute и `DrawIndexIndirect` в D1** | Прямая запись compute-диспатчей (~920/кадр на мосту *inFAMOUS*) и `DrawIndexIndirect` (`rec_indirect`) во вторичные буферы D1 ещё не реализована — они уходят в PM4 Stage B fallback. |
+| **Выборочный `Wave32` на RDNA2 (Steam Deck)** | Генерирует 100 % валидный SPIR-V на 20 221 шейдере и используется для NVIDIA (`subgroup_size=32`), но на RDNA2 Steam Deck даёт `−1,36 %` к FPS; оставлен `default 0` на RDNA2. |
+| **Оптический поток в Frame Generation** | Шейдер `gpu/upscale/shaders/ffx/of_v5.comp` занимает заметную долю бюджета FG на портативных устройствах и по умолчанию отключён (`BB_FG_OPTICAL_FLOW=0`) без потери качества; внешние плагины оптического потока подключаются через `BINE_FRAME_CHANNEL_OPTICAL_FLOW_HINT`. |
 
 ---
 
 ## 3. Поддерживаемое оборудование и платформы
 
-- **Linux (ПК и Steam Deck / SteamOS):** основная платформа (`RADV` / Mesa Vulkan 1.3, SDL3, упаковка AppImage).
-- **GPU NVIDIA:** проверено через `BB_EMULATE_NV_LIMITS=turing` (`subgroup_size=32`, `VK_KHR_fragment_shader_barycentric`, без расширений `VK_AMD_*`); поддерживается DLSS-мост.
-- **Windows:** поддерживаемая цель сборки (`gpu/vulkan/win32/`, лаунчер и упаковка).
+- **Linux (настольные ПК и Steam Deck / SteamOS):** основная целевая платформа (Mesa `RADV` Vulkan 1.3+, `VK_EXT_graphics_pipeline_library`, `VK_EXT_descriptor_heap`, SDL3, упаковка AppImage).
+- **GPU NVIDIA:** верифицировано под профилем лимитов NVIDIA Turing (`BB_EMULATE_NV_LIMITS=turing` в `gpu/vulkan/nv_emulation.cpp`: `subgroup_size=32`, `VK_KHR_fragment_shader_barycentric`, без расширений `VK_AMD_*`) с поддержкой моста DLSS Super Resolution и Frame Generation (`gpu/dlss_bridge/`).
+- **Windows:** поддерживаемая цель сборки (`gpu/vulkan/platform.cpp`, `gpu/platform/win32/`, десктопный лаунчер и упаковка).
