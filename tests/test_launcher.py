@@ -370,6 +370,71 @@ class PolishTest(unittest.TestCase):
         (folder / "bine_module.json").write_text(json.dumps({"id": "x", "credits": "C"}))
         self.assertEqual(module_from_path(folder / "bine_module.json").authors, ("C",))
 
+    def test_save_keeps_existing_profile_and_creates_no_duplicate(self):
+        config = self.root / "xdg"
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(config)}):
+            layer_dir = config / "bine/games"
+            layer_dir.mkdir(parents=True)
+            original = layer_dir / "Metaphor_ReFantazio.conf"
+            original.write_text(
+                "# Metaphor\nsteam_id=2679460\nplugin=/x/libbine_upscaler.so\nui_bypass=1\n"
+                "ui_fragment_shaders=a,b\njitter_mode=projection\ndrs_native_fs=c\n"
+                "drs_display_noise=1\nintercept_roles=ui\nunknown_key=keep\n", encoding="utf-8")
+            game = Game("steam:2679460", "Metaphor: ReFantazio", self.root, steam_id="2679460")
+            path = pc_games.profile_path(game)
+            self.assertEqual(path, original)
+            pc_games.save_settings(game, path, PcSettings(True, "fsr31", .59, True, True, .2))
+            pc_games.drop_duplicate_links(game, path)
+            self.assertIsNone(pc_games.link_layer_profile(path))
+            text = original.read_text()
+            for line in ("# Metaphor", "steam_id=2679460", "plugin=/x/libbine_upscaler.so",
+                         "ui_bypass=1", "ui_fragment_shaders=a,b", "jitter_mode=projection",
+                         "drs_native_fs=c", "drs_display_noise=1", "intercept_roles=ui",
+                         "unknown_key=keep", "render_scale=0.59", "scale_mode=drs_viewport"):
+                self.assertIn(line + "\n", text)
+            self.assertEqual(text.count("steam_id="), 1)
+            self.assertEqual(sorted(p.name for p in layer_dir.iterdir()),
+                             ["Metaphor_ReFantazio.conf"])
+            self.assertFalse((storage.games_profiles_dir() / "steam_2679460.conf").exists())
+            # A stale generated symlink from older launchers is removed, the real profile stays.
+            bare = self.root / "bare/steam_2679460.conf"
+            bare.parent.mkdir()
+            bare.write_text("steam_id=2679460\n")
+            (layer_dir / "steam_2679460.conf").symlink_to(bare)
+            self.assertEqual(pc_games.profile_path(game), original)
+            pc_games.drop_duplicate_links(game, original)
+            self.assertFalse((layer_dir / "steam_2679460.conf").is_symlink())
+
+    def test_backend_never_windows_dll_path(self):
+        game = Game("steam:9", "G", self.root, steam_id="9")
+        dll = self.root / "amd_fidelityfx_upscaler_dx12.dll"
+        dll.write_bytes(b"MZ")
+        self.assertEqual(upscalers.load(dll, "fsr411"), "fsr411")
+        self.assertIn("fsr411", [item.id for item in upscalers.available()])
+        path = self.root / "p.conf"
+        settings = PcSettings(True, "fsr411", .59, True, True, 0)
+        pc_games.save_settings(game, path, settings)
+        values = pc_games._values(path)
+        self.assertEqual(values["upscaler_backend"], "fsr4")
+        self.assertNotEqual(values["overlay_upscaler"], "external")
+        self.assertNotIn(".dll", path.read_text())
+        self.assertEqual(pc_games.load_settings(path).backend, "fsr411")
+        for slot, name in (("xess", "xess"), ("dlss", "dlss")):
+            lone = self.root / f"{slot}.dll"
+            lone.write_bytes(b"MZ")
+            upscalers.load(lone, slot)
+            other = self.root / f"{slot}.conf"
+            pc_games.save_settings(game, other, PcSettings(True, slot, .59, True, True, 0))
+            self.assertEqual(pc_games._values(other)["upscaler_backend"], name)
+        plugin = self.root / "custom_plugin.so"
+        plugin.write_bytes(b"\x7fELF")
+        upscalers.load(plugin)
+        native = self.root / "native.conf"
+        pc_games.save_settings(game, native, PcSettings(True, "custom_plugin", .59, True, True, 0))
+        values = pc_games._values(native)
+        self.assertEqual(Path(values["upscaler_backend"]).name, "custom_plugin.so")
+        self.assertEqual(values["overlay_upscaler"], "external")
+
     def test_dll_slots_and_load(self):
         for name, slot in (("nvngx_dlss.dll", "dlss"), ("NVNGX_DLSS_3.7.dll", "dlss"),
                            ("libxess.dll", "xess"), ("xess_fg.dll", "xess"),
