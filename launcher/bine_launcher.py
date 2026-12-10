@@ -11,7 +11,7 @@ gi.require_version("GdkPixbuf", "2.0")
 
 from gi.repository import Adw, Gdk, Gtk
 
-from .storage import ROOT
+from .storage import ROOT, set_home, split_home
 from .views.main_window import MainWindow
 
 
@@ -31,5 +31,12 @@ class Application(Adw.Application):
         window.present()
 
 
+def main(argv=None):
+    argv, home = split_home(list(sys.argv if argv is None else argv))
+    if home:
+        set_home(home)
+    return Application().run(argv)
+
+
 if __name__ == "__main__":
-    sys.exit(Application().run(sys.argv))
+    sys.exit(main())

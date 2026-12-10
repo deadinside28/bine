@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Connect, discover and configure frontend modules."""
 
-from gi.repository import Adw, Gtk, Pango
+from pathlib import Path
+
+from gi.repository import Adw, Gio, Gtk, Pango
 
 from ..i18n import localized, tr
-from ..modules import discover_modules
+from ..modules import MANIFEST, discover_modules, is_archive
+from ..storage import modules_dir
 from .common import button, choose_path, content_box, icon_button, message, preferences_group, scroll
 
 
@@ -19,11 +22,12 @@ class ModulesPage:
         popover = Gtk.Popover()
         options = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4,
                           margin_start=6, margin_end=6, margin_top=6, margin_bottom=6)
-        for label, folder in (("Manifest, library or AppImage…", False), ("Module directory…", True)):
-            def select(folder=folder):
+        for label, folder, title in (("Module archive…", False, "Choose a module archive"),
+                                     ("Module directory…", True, "Choose a module directory"),
+                                     ("Manifest, library or AppImage…", False, "Choose a module")):
+            def select(folder=folder, title=title):
                 popover.popdown()
-                choose_path(window, "Choose a module directory" if folder else "Choose a module",
-                            self._connect, folder=folder)
+                choose_path(window, title, self._connect, folder=folder)
 
             options.append(button(label, select, "flat"))
         popover.set_child(options)
@@ -31,6 +35,12 @@ class ModulesPage:
         actions.append(menu)
         actions.append(button("Find modules", self._discover))
         self.body.append(actions)
+        where = preferences_group("Portable modules folder")
+        self.location = Adw.ActionRow(title=tr("Modules folder"), subtitle=str(modules_dir()),
+                                      subtitle_selectable=True)
+        self.location.add_suffix(button("Open folder", self._open_folder))
+        where.add(self.location)
+        self.body.append(where)
         self.rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
         self.body.append(self.rows)
         self.widget = scroll(Adw.Clamp(maximum_size=740, child=self.body))
@@ -76,9 +86,19 @@ class ModulesPage:
             row.add_suffix(button("Connect", lambda module=module: self._connect(module)))
             group.add(row)
 
+    def _open_folder(self):
+        try:
+            modules_dir().mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            message(self.window, "Operation failed", str(error))
+            return
+        Gtk.FileLauncher.new(Gio.File.new_for_path(str(modules_dir()))).launch(self.window, None, None, None)
+
     def _connect(self, source):
         try:
-            self.registry.connect(source)
+            # Archives and directories are unpacked into <portable_root>/modules/<id>/.
+            installed = is_archive(source) or Path(source).is_dir() and (Path(source) / MANIFEST).is_file()
+            self.registry.install(source) if installed else self.registry.connect(source)
         except (OSError, ValueError) as error:
             message(self.window, "Operation failed", str(error))
             return
