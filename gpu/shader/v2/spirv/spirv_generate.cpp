@@ -251,7 +251,8 @@ Builder::Builder(const Ir::Program& program, const Cfg::Program& cfg,
       bindless_all_{stage_interface.bindless.all_kinds},
       scene_jitter_enabled_{stage_interface.stage == Core::ShaderStage::Vertex &&
                             stage_interface.scene_jitter &&
-                            stage_interface.scene_jitter_address != 0 &&
+                            (stage_interface.dynamic_scene_jitter ||
+                             stage_interface.scene_jitter_address != 0) &&
                             !stage_interface.clip_disabled && options.upscale != nullptr &&
                             (options.upscale->vs_role == Core::VsRoleHint::Scene3D ||
                              options.upscale->vs_role == Core::VsRoleHint::Skybox)},

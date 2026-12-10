@@ -330,6 +330,7 @@ struct StageInterfaceDesc {
     u32 max_viewport_height = 0;
     u8 user_clip_plane_mask = 0;
     std::array<std::array<u32, 4>, 6> user_clip_planes{};
+    bool dynamic_user_clip_planes = false;
     u32 num_samples = 1;
 
     // Motion & jitter hooks
@@ -344,6 +345,7 @@ struct StageInterfaceDesc {
     u32 motion_flag_instance_table = 1u << 2;
     u32 motion_table_offset = 0;
     bool scene_jitter = false;
+    bool dynamic_scene_jitter = false;
     u64 scene_jitter_address = 0;
     bool ui_edge_stretch = false;
 

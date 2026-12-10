@@ -304,6 +304,12 @@ public:
     }
 
     /// Hook for custom push-constant / table row word reading.
+    [[nodiscard]] virtual bool TryReadSceneJitter(Spirv::Builder&, Sirit::Id&) {
+        return false;
+    }
+    [[nodiscard]] virtual bool TryReadClipPlaneWord(Spirv::Builder&, u32, Sirit::Id&) {
+        return false;
+    }
     [[nodiscard]] virtual bool TryReadMotionParam(Spirv::Builder& builder, Sirit::Id& out_id) {
         (void)builder;
         (void)out_id;

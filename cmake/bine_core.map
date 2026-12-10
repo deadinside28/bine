@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: Copyright 2026 bine contributors
+# SPDX-License-Identifier: LGPL-3.0-or-later
+{
+  global:
+    bine_gpu_vulkan_get_api;
+    bine_gpu_resources_get_api;
+    bine_gpu_upscale_get_api;
+    bine_gpu_render_get_api;
+    bine_shader_core_get_api;
+    bine_core_host_register_guest_memory;
+    bine_core_host_register_mod_host;
+    bine_core_host_register_game_hints;
+    bine_core_host_register_runtime_services;
+    bine_core_host_ensure_standalone_core_api;
+    # VMA C API operating on BineGpuVmaAllocator returned by bine_gpu_vulkan_get_api
+    vmaCreateBuffer;
+    vmaCreateImage;
+    vmaDestroyBuffer;
+    vmaDestroyImage;
+    vmaInvalidateAllocation;
+  local:
+    *;
+};

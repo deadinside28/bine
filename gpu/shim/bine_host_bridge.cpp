@@ -289,3 +289,24 @@ int RegisterFrontendUiHooks(const BineFrontendUiHooks* hooks) noexcept {
 }
 
 } // namespace BineHost
+
+BINE_API_EXPORT void bine_core_host_register_guest_memory(const BineGuestMemoryOps* ops) {
+    BineHost::RegisterGuestMemory(ops);
+}
+
+BINE_API_EXPORT void bine_core_host_register_mod_host(const BineModHostOps* ops) {
+    BineHost::RegisterModHost(ops);
+}
+
+BINE_API_EXPORT void bine_core_host_register_game_hints(const BineGameHints* hints) {
+    BineHost::RegisterGameHints(hints);
+}
+
+BINE_API_EXPORT void bine_core_host_register_runtime_services(const BineRuntimeServices* svc) {
+    BineHost::RegisterRuntimeServices(svc);
+}
+
+BINE_API_EXPORT const BineCoreApi* bine_core_host_ensure_standalone_core_api(
+    const BineShaderCoreApi* shader_core_api) {
+    return BineHost::EnsureStandaloneCoreApi(shader_core_api);
+}
