@@ -6,7 +6,7 @@ from gi.repository import Adw, Gtk, Pango
 from ..i18n import localized, tr
 from ..modules import ModuleGameSettings, ModuleRegistry, PROVIDERS
 from ..pc_games import PcLibrary
-from ..storage import ensure_layout, fallback_notice
+from ..storage import fallback_notice
 from .about_page import about_page
 from .common import choose_path, icon_button, message
 from .game_settings_page import ModuleSettingsPage, PcSettingsPage
@@ -20,10 +20,6 @@ class MainWindow(Adw.ApplicationWindow):
         super().__init__(application=app, title="bine", default_width=1080, default_height=710)
         self.set_size_request(350, 380)
         self.startup_error = None
-        try:
-            ensure_layout()
-        except OSError as error:
-            self.startup_error = str(error)
         try:
             self.registry = ModuleRegistry()
             registry_error = None
@@ -146,7 +142,8 @@ class MainWindow(Adw.ApplicationWindow):
                                lambda game: self._open_module(module, provider, game))
         elif section == "upscalers":
             title = tr("Upscalers")
-            widget = UpscalersPage(self).widget
+            self.upscalers_page = UpscalersPage(self)
+            widget = self.upscalers_page.widget
         elif section == "modules":
             title = tr("Modules")
             widget = (ModulesPage(self, self.registry, self._rebuild_sidebar).widget if self.registry

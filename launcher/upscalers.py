@@ -2,6 +2,7 @@
 """Upscaler registry: built-in FSR 3.1 plus backends loaded into <portable_root>/upscalers/."""
 
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 import re
 import shutil
 import tempfile
@@ -12,7 +13,7 @@ from .storage import ROOT, data_dir, upscalers_dir
 
 BUILTIN, EXTERNAL, CUSTOM = "builtin", "external", "custom"
 FSR4_LIBRARY = "libbine_upscaler_fsr4.so"
-PLUGIN_SUFFIXES = (".so", ".spv")
+PLUGIN_SUFFIXES = (".so", ".dll", ".spv")
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,63}")
 
 # (id, title, settings backend key). FSR 4.0 keeps the profile key "fsr4" of earlier profiles.
@@ -22,6 +23,32 @@ KNOWN = (
     ("xess", "XeSS"),
     ("dlss", "DLSS"),
 )
+
+
+# DLL file name patterns -> slot id (matched case-insensitively against the file name).
+DLL_SLOTS = (
+    ("dlss", ("nvngx_dlss*.dll",)),
+    ("xess", ("libxess*.dll", "xess*.dll")),
+    ("fsr4", ("amd_fidelityfx*", "ffx_fsr4*")),
+)
+
+# Short hint shown under each registry row (English source text; translated by tr()).
+HINTS = {
+    "fsr31": "Built into bine",
+    "fsr4": "Requires a DLL or shaders (.spv)",
+    "fsr411": "Requires a DLL or shaders (.spv)",
+    "xess": "Requires libxess.dll",
+    "dlss": "Requires nvngx_dlss.dll",
+}
+
+
+def detect_slot(name):
+    """Upscaler slot id for a vendor DLL file name, or None when it is not recognised."""
+    lowered = Path(name).name.casefold()
+    for slot, patterns in DLL_SLOTS:
+        if any(fnmatchcase(lowered, pattern) for pattern in patterns):
+            return slot
+    return None
 
 
 @dataclass(frozen=True)
@@ -38,7 +65,11 @@ class Upscaler:
 
     @property
     def status(self):
-        return "Built in" if self.kind == BUILTIN else "Connected" if self.connected else "Not loaded"
+        return "Built in" if self.kind == BUILTIN else "Installed" if self.connected else "Not added"
+
+    @property
+    def hint(self):
+        return HINTS.get(self.id, "Custom plugin")
 
 
 def _payload(folder):
@@ -52,15 +83,17 @@ def _payload(folder):
 def library_path(upscaler_id):
     """Absolute path of the backend library for an upscaler id, or None."""
     folder = upscalers_dir() / upscaler_id
-    libs = [path for path in _payload(folder) if path.suffix.casefold() == ".so"]
+    payload = _payload(folder)
+    libs = [path for path in payload if path.suffix.casefold() == ".so"]
     if upscaler_id == "fsr4":
         preferred = [path for path in libs if path.name == FSR4_LIBRARY]
         libs = preferred or libs
-        if not libs:
+        if not libs and not any(path.suffix.casefold() == ".dll" for path in payload):
             for directory in (data_dir() / "layers", ROOT / "out/layers"):
                 if (directory / FSR4_LIBRARY).is_file():
                     return directory / FSR4_LIBRARY
-    return libs[0] if libs else (folder if _payload(folder) else None)
+    libs = libs or [path for path in payload if path.suffix.casefold() == ".dll"]
+    return libs[0] if libs else (folder if payload else None)
 
 
 def registry():
@@ -97,7 +130,7 @@ def backend_id(value):
 
 
 def _safe_id(name):
-    stem = re.sub(r"(\.tar\.(gz|zst)|\.tgz|\.zip|\.so)$", "", name, flags=re.I)
+    stem = re.sub(r"(\.tar\.(gz|zst)|\.tgz|\.zip|\.so|\.dll)$", "", name, flags=re.I)
     stem = re.sub(r"[^A-Za-z0-9._+-]+", "_", stem).strip("._-") or "upscaler"
     return stem[:64]
 
@@ -110,11 +143,12 @@ def _check_tree(folder):
 
 
 def load(source, upscaler_id=None):
-    """Install an archive, folder or plugin .so into upscalers/<id>/; returns the id."""
+    """Install an archive, folder, vendor .dll or plugin .so into upscalers/<id>/; returns the id."""
     source = Path(source).expanduser()
     if not source.exists():
         raise FileNotFoundError(source)
-    chosen = upscaler_id or _safe_id(source.name)
+    chosen = upscaler_id or (source.is_file() and source.suffix.casefold() == ".dll"
+                             and detect_slot(source.name)) or _safe_id(source.name)
     if not _ID.fullmatch(chosen) or ".." in chosen:
         raise ValueError(f"Invalid upscaler id: {chosen}")
     root = upscalers_dir()
@@ -130,10 +164,10 @@ def load(source, upscaler_id=None):
         elif source.suffix.casefold() in PLUGIN_SUFFIXES:
             shutil.copy2(source, staging / source.name)
         else:
-            raise ValueError("Expected an upscaler archive (.zip, .tar.gz, .tar.zst), folder or .so plugin")
+            raise ValueError("Expected an upscaler archive (.zip, .tar.gz, .tar.zst), folder, .dll or .so plugin")
         _check_tree(staging)
         if not _payload(staging):
-            raise ValueError("No .so plugin or .spv shaders found in the upscaler")
+            raise ValueError("No .dll, .so plugin or .spv shaders found in the upscaler")
         # A lone top-level folder inside an archive is unwrapped.
         children = [child for child in staging.iterdir()]
         if len(children) == 1 and children[0].is_dir():

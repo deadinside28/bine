@@ -4,6 +4,7 @@
 from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gtk
 
 from ..i18n import tr
+from ..storage import create_folder, display_path, folder_exists
 
 
 def button(label, callback, style=None):
@@ -110,3 +111,52 @@ def launch_process(window, spec):
                                if child.get_if_signaled() else child.get_exit_status()))
 
     process.wait_async(None, exited)
+
+
+class FolderCard:
+    """Catalog card: folder icon, path and the "Create folder" / "Open folder" buttons.
+
+    The folder is never created silently; only the buttons (or a later save/install) create it.
+    """
+
+    def __init__(self, window, title, path_fn, changed=None):
+        self.window, self.path_fn, self.changed = window, path_fn, changed
+        self.group = preferences_group(title)
+        self.row = Adw.ActionRow(title=tr(title), subtitle_selectable=True)
+        self.row.add_prefix(Gtk.Image(icon_name="folder-symbolic"))
+        self.create = Gtk.Button(valign=Gtk.Align.CENTER)
+        self.create.connect("clicked", lambda _button: self.make())
+        self.open = button("Open folder", self.open_folder)
+        self.open.set_valign(Gtk.Align.CENTER)
+        self.row.add_suffix(self.create)
+        self.row.add_suffix(self.open)
+        self.group.add(self.row)
+        self.refresh()
+
+    def refresh(self):
+        path = self.path_fn()
+        exists = folder_exists(path)
+        self.row.set_subtitle(display_path(path))
+        self.create.set_label(tr("Created ✓") if exists else tr("Create folder"))
+        self.create.set_sensitive(not exists)
+        for css, on in (("flat", exists), ("suggested-action", not exists)):
+            (self.create.add_css_class if on else self.create.remove_css_class)(css)
+
+    def make(self):
+        """Create the folder, toast and update the button state; True on success."""
+        try:
+            create_folder(self.path_fn())
+        except OSError as error:
+            message(self.window, "Operation failed", str(error))
+            return False
+        message(self.window, "Folder created")
+        self.refresh()
+        if self.changed:
+            self.changed()
+        return True
+
+    def open_folder(self):
+        path = self.path_fn()
+        if not folder_exists(path) and not self.make():
+            return
+        Gtk.FileLauncher.new(Gio.File.new_for_path(str(path))).launch(self.window, None, None, None)

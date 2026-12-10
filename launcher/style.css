@@ -62,3 +62,23 @@
   background: alpha(@success_color, 0.2);
   color: @success_color;
 }
+
+.status-pill.builtin {
+  background: alpha(@accent_color, 0.2);
+  color: @accent_color;
+}
+
+.status-pill.installed {
+  background: alpha(@success_color, 0.2);
+  color: @success_color;
+}
+
+.status-pill.missing {
+  background: alpha(@warning_color, 0.18);
+  color: @warning_color;
+}
+
+button.compact-action {
+  min-height: 0;
+  padding: 3px 12px;
+}
