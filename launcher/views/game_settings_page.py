@@ -1,14 +1,13 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Game header and settings editors for the PC layer and frontend modules."""
 
-from pathlib import Path
-
 from gi.repository import Adw, Gtk, Pango
 
 from ..i18n import tr
 from ..module_provider import Launch, LaunchOptions
-from ..pc_games import (PRESETS, PcSettings, fsr4_backend, load_settings, pc_launch,
-                        profile_path, save_settings, steam_launch_options)
+from .. import upscalers
+from ..pc_games import (PRESETS, PcSettings, link_layer_profile, load_settings, pc_launch,
+                        profile_path, save_settings)
 from ..storage import layer_tools
 from .common import (button, content_box, copy_text, cover_widget, launch_process, message,
                      preferences_group, scroll)
@@ -17,7 +16,7 @@ from .common import (button, content_box, copy_text, cover_widget, launch_proces
 def game_body(game):
     body = content_box()
     header = Gtk.Box(spacing=18)
-    header.append(cover_widget(game, 102, 132))
+    header.append(cover_widget(game, 88, 132))
     info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, valign=Gtk.Align.CENTER)
     title = Gtk.Label(label=game.title, wrap=True, xalign=0)
     title.add_css_class("title-1")
@@ -59,7 +58,8 @@ class PcSettingsPage:
             group.set_description(tr("Install the Vulkan layer to use these settings."))
         body.append(group)
         self.enabled = _switch(group, "Enable bine", self.saved.enabled)
-        self.backends = [("off", tr("Off")), ("fsr31", "FSR 3.1"), ("fsr4", "FSR 4")]
+        # Synced with the upscaler registry: built-in plus really loaded backends.
+        self.backends = [("off", tr("Off")), *((item.id, item.title) for item in upscalers.available())]
         if self.saved.backend not in dict(self.backends):
             self.backends.append((self.saved.backend, f"{tr('Custom')} · {self.saved.backend}"))
         self.backend = _combo(group, "Upscaler", self.backends,
@@ -70,7 +70,9 @@ class PcSettingsPage:
             self.presets.append((self.saved.scale, f"{tr('Custom')} · {self.saved.scale:g}"))
         self.preset = _combo(group, "Quality preset", self.presets,
                              list(dict(self.presets)).index(self.saved.scale))
-        self.drs = _switch(group, "DRS viewport", self.saved.drs)
+        self.drs = _switch(group, "DRS (render resolution scaling)", self.saved.drs)
+        self.drs.set_subtitle(tr("Dynamically lowers the internal scene resolution to the selected upscaler preset"))
+        self._drs_touched, self._auto_drs = False, False
         self.overlay = _switch(group, "In-game overlay", self.saved.overlay)
         self.overlay.set_subtitle("Insert")
         self.sharpness = Adw.SpinRow.new_with_range(0, 1, .05)
@@ -79,18 +81,14 @@ class PcSettingsPage:
         self.sharpness.set_value(self.saved.sharpness)
         group.add(self.sharpness)
 
-        launch = preferences_group("Steam launch options" if game.steam_id else "Launch")
-        body.append(launch)
-        if game.steam_id:
-            self.preview = Adw.ActionRow()
-            self.preview.add_suffix(button("Copy", self._copy))
-            launch.add(self.preview)
         actions = Gtk.Box(spacing=8, halign=Gtk.Align.END)
         actions.append(button("Save", self._save, "suggested-action"))
         if not game.steam_id:
             actions.append(button("Play", self._play))
         body.append(actions)
-        self.backend.connect("notify::selected", lambda *_args: self._sync())
+        self.drs.connect("notify::active", self._drs_toggled)
+        self._last_backend = self.saved.backend
+        self.backend.connect("notify::selected", lambda *_args: self._backend_changed())
         self.enabled.connect("notify::active", lambda *_args: self._sync())
         self._sync()
 
@@ -98,6 +96,20 @@ class PcSettingsPage:
         return PcSettings(self.enabled.get_active(), self.backends[self.backend.get_selected()][0],
                           self.presets[self.preset.get_selected()][0], self.drs.get_active(),
                           self.overlay.get_active(), self.sharpness.get_value())
+
+    def _drs_toggled(self, *_args):
+        if not self._auto_drs:
+            self._drs_touched = True
+
+    def _backend_changed(self):
+        backend = self.backends[self.backend.get_selected()][0]
+        # Turning an upscaler on enables DRS unless the user already chose a value themselves.
+        if self._last_backend == "off" and backend != "off" and not self._drs_touched:
+            self._auto_drs = True
+            self.drs.set_active(True)
+            self._auto_drs = False
+        self._last_backend = backend
+        self._sync()
 
     def _sync(self):
         settings = self._settings()
@@ -107,25 +119,21 @@ class PcSettingsPage:
         self.drs.set_sensitive(scalable)
         self.overlay.set_sensitive(settings.enabled)
         self.sharpness.set_sensitive(scalable)
-        self.backend.set_subtitle(tr("FSR 4 requires an installed compatible backend.")
-                                  if settings.backend == "fsr4" and not Path(fsr4_backend()).is_file()
-                                  else "")
-        if self.game.steam_id:
-            self.preview.set_title(steam_launch_options(settings, self.path))
+        backend = settings.backend
+        missing = backend not in ("off", "fsr31") and upscalers.library_path(backend) is None
+        self.backend.set_subtitle(tr("This upscaler is not loaded. Add it in the Upscalers tab.")
+                                  if missing else "")
 
     def _save(self, announce=True):
         try:
             self.saved = save_settings(self.game, self.path, self._settings(), self.saved)
+            link_layer_profile(self.path)
         except (OSError, ValueError) as error:
             message(self.window, "Operation failed", str(error))
             return False
         if announce:
             message(self.window, "Saved")
         return True
-
-    def _copy(self):
-        if self._save(announce=False):
-            copy_text(self.window, steam_launch_options(self.saved, self.path))
 
     def _play(self):
         if self._save(announce=False):

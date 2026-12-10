@@ -1,0 +1,153 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Upscaler registry: built-in FSR 3.1 plus backends loaded into <portable_root>/upscalers/."""
+
+from dataclasses import dataclass
+import re
+import shutil
+import tempfile
+from pathlib import Path
+
+from .modules import _extract, is_archive
+from .storage import ROOT, data_dir, upscalers_dir
+
+BUILTIN, EXTERNAL, CUSTOM = "builtin", "external", "custom"
+FSR4_LIBRARY = "libbine_upscaler_fsr4.so"
+PLUGIN_SUFFIXES = (".so", ".spv")
+_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,63}")
+
+# (id, title, settings backend key). FSR 4.0 keeps the profile key "fsr4" of earlier profiles.
+KNOWN = (
+    ("fsr4", "FSR 4.0 (v07)"),
+    ("fsr411", "FSR 4.1.1"),
+    ("xess", "XeSS"),
+    ("dlss", "DLSS"),
+)
+
+
+@dataclass(frozen=True)
+class Upscaler:
+    id: str
+    title: str
+    kind: str
+    connected: bool
+    path: Path = None
+
+    @property
+    def removable(self):
+        return self.kind != BUILTIN and (upscalers_dir() / self.id).is_dir()
+
+    @property
+    def status(self):
+        return "Built in" if self.kind == BUILTIN else "Connected" if self.connected else "Not loaded"
+
+
+def _payload(folder):
+    """Files that make a folder a usable upscaler (plugin .so or .spv shaders)."""
+    if not folder.is_dir():
+        return []
+    return sorted(path for path in folder.rglob("*") if path.is_file()
+                  and path.suffix.casefold() in PLUGIN_SUFFIXES)
+
+
+def library_path(upscaler_id):
+    """Absolute path of the backend library for an upscaler id, or None."""
+    folder = upscalers_dir() / upscaler_id
+    libs = [path for path in _payload(folder) if path.suffix.casefold() == ".so"]
+    if upscaler_id == "fsr4":
+        preferred = [path for path in libs if path.name == FSR4_LIBRARY]
+        libs = preferred or libs
+        if not libs:
+            for directory in (data_dir() / "layers", ROOT / "out/layers"):
+                if (directory / FSR4_LIBRARY).is_file():
+                    return directory / FSR4_LIBRARY
+    return libs[0] if libs else (folder if _payload(folder) else None)
+
+
+def registry():
+    """Built-in + known external + user plugins, in display order."""
+    result = [Upscaler("fsr31", "FSR 3.1", BUILTIN, True)]
+    known = {key for key, _title in KNOWN}
+    for key, title in KNOWN:
+        path = library_path(key)
+        result.append(Upscaler(key, title, EXTERNAL, path is not None, path))
+    root = upscalers_dir()
+    if root.is_dir():
+        for folder in sorted(root.iterdir(), key=lambda item: item.name.casefold()):
+            if folder.is_dir() and folder.name not in known and not folder.name.startswith("."):
+                path = library_path(folder.name)
+                result.append(Upscaler(folder.name, folder.name, CUSTOM, path is not None, path))
+    return result
+
+
+def available():
+    """Upscalers selectable in a game profile: built-in plus really loaded ones."""
+    return [item for item in registry() if item.connected]
+
+
+def backend_id(value):
+    """Map a profile's upscaler_backend path back to a registry id (None when foreign)."""
+    try:
+        resolved = Path(value).expanduser().resolve()
+    except (OSError, RuntimeError):
+        return None
+    root = upscalers_dir().resolve()
+    if resolved.is_relative_to(root) and len(resolved.relative_to(root).parts) >= 1:
+        return resolved.relative_to(root).parts[0]
+    return None
+
+
+def _safe_id(name):
+    stem = re.sub(r"(\.tar\.(gz|zst)|\.tgz|\.zip|\.so)$", "", name, flags=re.I)
+    stem = re.sub(r"[^A-Za-z0-9._+-]+", "_", stem).strip("._-") or "upscaler"
+    return stem[:64]
+
+
+def _check_tree(folder):
+    root = folder.resolve()
+    for path in folder.rglob("*"):
+        if path.is_symlink() or not path.resolve().is_relative_to(root):
+            raise ValueError(f"Unsafe path in archive: {path.relative_to(folder)}")
+
+
+def load(source, upscaler_id=None):
+    """Install an archive, folder or plugin .so into upscalers/<id>/; returns the id."""
+    source = Path(source).expanduser()
+    if not source.exists():
+        raise FileNotFoundError(source)
+    chosen = upscaler_id or _safe_id(source.name)
+    if not _ID.fullmatch(chosen) or ".." in chosen:
+        raise ValueError(f"Invalid upscaler id: {chosen}")
+    root = upscalers_dir()
+    root.mkdir(parents=True, exist_ok=True)
+    target = root / chosen
+    with tempfile.TemporaryDirectory(dir=root, prefix=".incoming-") as scratch:
+        staging = Path(scratch) / "payload"
+        staging.mkdir()
+        if source.is_dir():
+            shutil.copytree(source, staging, symlinks=False, dirs_exist_ok=True)
+        elif is_archive(source):
+            _extract(source, staging)
+        elif source.suffix.casefold() in PLUGIN_SUFFIXES:
+            shutil.copy2(source, staging / source.name)
+        else:
+            raise ValueError("Expected an upscaler archive (.zip, .tar.gz, .tar.zst), folder or .so plugin")
+        _check_tree(staging)
+        if not _payload(staging):
+            raise ValueError("No .so plugin or .spv shaders found in the upscaler")
+        # A lone top-level folder inside an archive is unwrapped.
+        children = [child for child in staging.iterdir()]
+        if len(children) == 1 and children[0].is_dir():
+            staging = children[0]
+        if target.exists():
+            shutil.rmtree(target)
+        shutil.move(str(staging), str(target))
+    return chosen
+
+
+def remove(upscaler_id):
+    if not _ID.fullmatch(upscaler_id) or upscaler_id == "fsr31":
+        raise ValueError(f"Cannot remove: {upscaler_id}")
+    target = (upscalers_dir() / upscaler_id)
+    if target.resolve().parent != upscalers_dir().resolve() or not target.is_dir():
+        raise ValueError(f"Not an installed upscaler: {upscaler_id}")
+    shutil.rmtree(target)
