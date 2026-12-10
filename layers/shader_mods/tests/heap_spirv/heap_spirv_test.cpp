@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
+// SPDX-License-Identifier: MIT
 #include "drs_spirv.h"
 
 #include <vulkan/vulkan.h>
