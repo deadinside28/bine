@@ -3,7 +3,10 @@
 
 import os
 
-ABOUT_DESCRIPTION = "Modular translation layer and upscaling pipeline"
+ABOUT_DESCRIPTION = (
+    "Cross-platform meta-engine: modular shader translator, universal PC upscaling layer, "
+    "pluggable frontends & modding SDK"
+)
 LICENSE_ID = "LGPL-3.0-or-later"
 
 RU = {
@@ -124,7 +127,10 @@ RU = {
     "Active modules": "Активные модули",
     "No active modules": "Нет активных модулей",
     "Version {version}": "Версия {version}",
-    ABOUT_DESCRIPTION: "Модульная прослойка трансляции и конвейер апскейлинга",
+    ABOUT_DESCRIPTION: (
+        "Кроссплатформенный мета-движок: модульный транслятор шейдеров, универсальный слой "
+        "апскейлинга для ПК-игр, подключаемые фронтенды и SDK для модов"
+    ),
     "Open sidebar": "Открыть боковую панель",
     "Operation failed": "Не удалось выполнить действие",
     "Game process exited with status {status}": "Процесс игры завершился с кодом {status}",
