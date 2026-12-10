@@ -12,7 +12,7 @@ from .game import Game
 from . import upscalers
 from .storage import ROOT, config_dir, data_dir, games_profiles_dir, layer_tools, read_json, write_json
 
-PRESETS = {"quality": .67, "balanced": .59, "performance": .50, "ultra": .33}
+PRESETS = {"native": 1.0, "quality": .67, "balanced": .59, "performance": .50, "ultra": .33}
 FSR4_LIBRARY = "libbine_upscaler_fsr4.so"
 
 
@@ -145,6 +145,11 @@ class PcSettings:
     sharpness: float = 0
 
 
+def auto_drs(backend, scale, enabled=True):
+    """DRS is never user-visible: on for any upscaler preset below native, off otherwise."""
+    return bool(enabled and backend != "off" and scale < 1.0)
+
+
 def load_settings(path):
     path = Path(path)
     values = _values(path)
@@ -173,6 +178,7 @@ def save_settings(game, path, settings, previous=None):
     path = Path(path)
     new = not path.is_file()
     previous = load_settings(path) if previous is None else previous
+    settings = replace(settings, drs=auto_drs(settings.backend, settings.scale))
     fields = {
         "enabled": ("enabled", str(int(settings.enabled))),
         "overlay": ("overlay", str(int(settings.overlay))),
@@ -194,7 +200,8 @@ def save_settings(game, path, settings, previous=None):
             values["upscaler_backend"] = value
             values["overlay_upscaler"] = "off" if settings.backend == "off" else "external"
             values["upscaler_role"] = "off" if settings.backend == "off" else "synthesized"
-    if new or settings.drs != previous.drs or settings.backend != previous.backend:
+    if new or settings.drs != previous.drs or settings.backend != previous.backend \
+            or settings.scale != previous.scale:
         values["scale_mode"] = ("drs_viewport" if settings.drs and settings.backend != "off"
                                 else "native_split")
     if new:
@@ -219,7 +226,7 @@ def save_settings(game, path, settings, previous=None):
             lines.append(line)
     lines.extend(f"{key}={value}" for key, value in remaining.items())
     cli["atomic_write"](path, ("\n".join(lines) + "\n").encode("utf-8"), 0o600)
-    return replace(settings, drs=settings.drs and settings.backend != "off")
+    return settings
 
 
 def pc_launch(game, settings):

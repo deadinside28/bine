@@ -229,13 +229,18 @@ class LauncherTest(unittest.TestCase):
                 self.assertEqual(window.footer.get_row_at_index(0).key, ("upscalers", ""))
                 window.footer.emit("row-activated", window.footer.get_row_at_index(0))
                 self.assertEqual(window.root.get_title(), "Upscalers")
+                self.assertFalse((self.root / "portable/upscalers").exists())  # not created silently
+                page = window.upscalers_page
+                self.assertTrue(page.card.create.get_sensitive())
+                page.card.make()
                 self.assertTrue((self.root / "portable/upscalers").is_dir())
+                self.assertFalse(page.card.create.get_sensitive())
+                self.assertEqual(page.card.create.get_label(), "Created ✓")
                 window.footer.emit("row-activated", window.footer.get_row_at_index(1))
                 self.assertEqual(window.root.get_title(), "Modules")
                 self.assertEqual(window.footer.get_row_at_index(2).key, ("about", ""))
                 self.assertIsNone(window.footer.get_row_at_index(3))
-                self.assertTrue((self.root / "portable/modules").is_dir())
-                self.assertTrue((self.root / "portable/config").is_dir())
+                self.assertFalse((self.root / "portable/modules").exists())
                 module = window.registry.connect(self.manifest())
                 window._rebuild_sidebar()
                 row = window.libraries.get_row_at_index(1)
@@ -252,7 +257,7 @@ class LauncherTest(unittest.TestCase):
                 window.footer.emit("row-activated", window.footer.get_row_at_index(2))
                 self.assertEqual(window.root.get_title(), "About")
                 page = window.root_content
-                self.assertEqual(len(page.expanders), 3)
+                self.assertEqual(len(page.expanders), 1)
                 self.assertFalse(any(row.get_expanded() for row in page.expanders))
                 while GLib.MainContext.default().pending():
                     GLib.MainContext.default().iteration(False)
@@ -343,18 +348,77 @@ class PolishTest(unittest.TestCase):
         self.assertEqual(pc_games.load_settings(path).backend, "xess")
         self.assertIn("libxess.so", path.read_text())
 
-    def test_about_page_attribution_is_complete_and_structured(self):
+    def test_about_page_is_core_only(self):
         from launcher.views import about_page
-        tables = about_page.authors_tables()
-        self.assertTrue(all(tables.values()))
-        text = (storage.ROOT / "AUTHORS.md").read_text()
-        names = list(about_page.contributors())
-        listed = sum(1 for line in text.splitlines()
-                     if line.startswith("|") and not line.startswith("|---")
-                     and line.split("|")[1].strip() not in ("Handle", "Assistant"))
-        self.assertEqual(len(names), listed)
-        self.assertIn("deadinside28", names)
-        self.assertIn("Khronos Group", [c[0] for c in tables["libraries"]])
+        self.assertEqual(about_page.AUTHOR, "deadinside28")
+        names = [name for name, _detail in about_page.LIBRARIES]
+        for expected in ("Khronos / Vulkan", "AMD FidelityFX (MIT)", "Vulkan Memory Allocator", "fmt",
+                         "xxHash", "miniz", "tsl::robin_map", "GTK4 / libadwaita", "Mesa", "Valve", "NVIDIA"):
+            self.assertIn(expected, names)
+        source = (storage.ROOT / "launcher/views/about_page.py").read_text()
+        for text in ("bloodborne-native", "pera-bloodborne", "bbhost", "RPCS3", "yuzu", "Skyline",
+                     "shadPS4", "Upstream projects", "core authors"):
+            self.assertNotIn(text, source + " ".join(names))
+        self.assertTrue(about_page.assistants())
+
+    def test_module_authors_from_manifest(self):
+        folder = self.root / "m"
+        folder.mkdir()
+        (folder / "bine_module.json").write_text(json.dumps(
+            {"id": "bine-ps4", "name": "PS4", "authors": ["A", "B"]}))
+        self.assertEqual(module_from_path(folder / "bine_module.json").authors, ("A", "B"))
+        (folder / "bine_module.json").write_text(json.dumps({"id": "x", "credits": "C"}))
+        self.assertEqual(module_from_path(folder / "bine_module.json").authors, ("C",))
+
+    def test_dll_slots_and_load(self):
+        for name, slot in (("nvngx_dlss.dll", "dlss"), ("NVNGX_DLSS_3.7.dll", "dlss"),
+                           ("libxess.dll", "xess"), ("xess_fg.dll", "xess"),
+                           ("amd_fidelityfx_dx12.dll", "fsr4"), ("ffx_fsr4_x.dll", "fsr4"),
+                           ("other.dll", None)):
+            self.assertEqual(upscalers.detect_slot(name), slot, name)
+        dll = self.root / "nvngx_dlss.dll"
+        dll.write_bytes(b"MZ")
+        self.assertEqual(upscalers.load(dll), "dlss")
+        self.assertTrue((storage.upscalers_dir() / "dlss/nvngx_dlss.dll").is_file())
+        self.assertIn("dlss", [item.id for item in upscalers.available()])
+        items = {item.id: item for item in upscalers.registry()}
+        self.assertEqual(items["dlss"].status, "Installed")
+        self.assertEqual(items["xess"].status, "Not added")
+        self.assertEqual(items["dlss"].hint, "Requires nvngx_dlss.dll")
+        self.assertEqual(upscalers.backend_id(str(upscalers.library_path("dlss"))), "dlss")
+        slot = self.root / "weird.dll"
+        slot.write_bytes(b"MZ")
+        self.assertEqual(upscalers.load(slot, "xess"), "xess")  # explicit slot choice
+        self.assertEqual(upscalers.load(slot), "weird")
+
+    def test_presets_and_automatic_drs(self):
+        self.assertEqual(list(pc_games.PRESETS)[0], "native")
+        game = Game("steam:6", "G", self.root, steam_id="6")
+        expected = {"native": "native_split", "quality": "drs_viewport", "balanced": "drs_viewport",
+                    "performance": "drs_viewport", "ultra": "drs_viewport"}
+        for key, scale in pc_games.PRESETS.items():
+            path = self.root / f"{key}.conf"
+            # The caller's drs flag is ignored: the saved value follows backend + preset.
+            saved = pc_games.save_settings(game, path, PcSettings(True, "fsr31", scale, key == "native", True, 0))
+            self.assertIn(f"scale_mode={expected[key]}", path.read_text(), key)
+            self.assertEqual(saved.drs, key != "native")
+            self.assertEqual(pc_games.load_settings(path).drs, key != "native")
+        path = self.root / "off.conf"
+        pc_games.save_settings(game, path, PcSettings(True, "off", .5, True, True, 0))
+        self.assertIn("scale_mode=native_split", path.read_text())
+        # Switching an existing profile from Quality to Native turns DRS off.
+        path = self.root / "switch.conf"
+        pc_games.save_settings(game, path, PcSettings(True, "fsr31", .67, False, True, 0))
+        pc_games.save_settings(game, path, PcSettings(True, "fsr31", 1.0, True, True, 0))
+        self.assertFalse(pc_games.load_settings(path).drs)
+        self.assertEqual(pc_games.load_settings(path).scale, 1.0)
+
+    def test_settings_page_hides_drs_and_lists_native_first(self):
+        source = (storage.ROOT / "launcher/views/game_settings_page.py").read_text()
+        class_source = source.split("class ModuleSettingsPage")[0]
+        self.assertNotIn("DRS (render", class_source)
+        self.assertNotIn("self.drs", class_source)
+        self.assertLess(class_source.index("Native (Native AA)"), class_source.index('"Quality"'))
 
 
 class PortableLayoutTest(unittest.TestCase):
@@ -391,25 +455,38 @@ class PortableLayoutTest(unittest.TestCase):
         (folder / "lib/libmod.so").write_bytes(b"elf")
         return folder
 
-    def test_default_root_is_beside_the_binary(self):
-        self.assertEqual(storage.portable_root(), storage.ROOT)
-        self.assertEqual(storage.modules_dir(), storage.ROOT / "modules")
-        self.assertEqual(storage.config_dir(), storage.ROOT / "config")
+    def test_default_root_is_visible_home_bine(self):
+        self.assertEqual(storage.portable_root(), self.home / "bine")
+        self.assertEqual(storage.modules_dir(), self.home / "bine/modules")
+        self.assertEqual(storage.upscalers_dir(), self.home / "bine/upscalers")
+        self.assertEqual(storage.config_dir(), self.home / "bine/config")
         self.assertIsNone(storage.fallback_notice())
+        self.assertFalse(storage.portable_root().name.startswith("."))
+        self.assertFalse(storage.portable_root().is_relative_to(storage.ROOT))
+        self.assertFalse((self.home / "bine").exists())  # reading never creates it
+        self.assertEqual(storage.display_path(storage.upscalers_dir()), "~/bine/upscalers")
+
+    def test_create_folder_on_request_only(self):
+        target = storage.upscalers_dir()
+        self.assertFalse(storage.folder_exists(target))
+        self.assertTrue(storage.create_folder(target))
+        self.assertTrue(storage.folder_exists(target))
+        self.assertFalse(storage.create_folder(target))
+        self.assertNoHiddenData()
 
     def test_priority_cli_env_appimage(self):
         appimage = self.root / "apps/bine-x86_64.AppImage"
         appimage.parent.mkdir()
         os.environ["APPIMAGE"] = str(appimage)
         storage.reset()
-        self.assertEqual(storage.portable_root(), appimage.parent)
-        self.assertEqual(storage.modules_dir(), appimage.parent / "modules")
+        self.assertEqual(storage.portable_root(), appimage.parent / "bine-data")
+        self.assertEqual(storage.modules_dir(), appimage.parent / "bine-data/modules")
         os.environ["BINE_HOME"] = str(self.root / "env")
         storage.reset()
         self.assertEqual(storage.portable_root(), self.root / "env")
         os.environ["BINE_HOME"] = "  "
         storage.reset()
-        self.assertEqual(storage.portable_root(), appimage.parent)
+        self.assertEqual(storage.portable_root(), appimage.parent / "bine-data")
         os.environ["BINE_HOME"] = str(self.root / "env")
         storage.set_home(self.root / "cli")
         self.assertEqual(storage.portable_root(), self.root / "cli")
@@ -429,7 +506,7 @@ class PortableLayoutTest(unittest.TestCase):
             storage.reset()
             root = storage.portable_root()
             notice = storage.fallback_notice()
-        self.assertEqual(root, self.home / "bine-data")
+        self.assertEqual(root, self.home / "bine")
         self.assertEqual(notice, (str(appimage.parent), str(root)))
         self.assertFalse(root.name.startswith("."))
 

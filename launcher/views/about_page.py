@@ -7,47 +7,40 @@ from ..i18n import ABOUT_DESCRIPTION, LICENSE_ID, localized, tr
 from ..storage import ROOT
 from .common import content_box, preferences_group, scroll
 
-AUTHORS_SECTIONS = {
-    "project": "Project",
-    "assistants": "AI coding assistants",
-    "community": "Pull requests and community forks",
-    "upstream": "Upstream projects and core authors",
-    "libraries": "Bundled and linked third-party libraries",
-}
+AUTHOR = "deadinside28"
+
+# Libraries the bine core really uses (name, license/purpose). Module-specific credits belong to
+# the module card (`authors` in bine_module.json), never here.
+LIBRARIES = (
+    ("Khronos / Vulkan", "Vulkan-Headers, SPIRV-Headers — MIT / Apache-2.0"),
+    ("AMD FidelityFX (MIT)", "FSR shaders and headers — MIT"),
+    ("Vulkan Memory Allocator", "GPUOpen — MIT"),
+    ("fmt", "Formatting library — MIT"),
+    ("xxHash", "Fast hashing — BSD-2-Clause"),
+    ("miniz", "Zip / deflate — MIT"),
+    ("tsl::robin_map", "Fast hash tables — MIT"),
+    ("GTK4 / libadwaita", "Launcher UI — LGPL-2.1-or-later"),
+    ("Mesa", "GCN register / ACO opcode tables — MIT"),
+    ("Valve", "Mesa ACO contributions — MIT"),
+    ("NVIDIA", "DLSS SDK (optional, not distributed) — NVIDIA RTX SDK license"),
+)
 
 
 def version():
     return (ROOT / "VERSION").read_text(encoding="utf-8").strip()
 
 
-def authors_tables():
-    """AUTHORS.md tables by section: {section_key: [cells, ...]} (nothing is dropped)."""
-    titles = {value: key for key, value in AUTHORS_SECTIONS.items()}
-    tables, section = {key: [] for key in AUTHORS_SECTIONS}, None
+def assistants():
+    """AI assistant names from AUTHORS.md (a separate line, never mixed with the author)."""
+    names, section = [], False
     for line in (ROOT / "AUTHORS.md").read_text(encoding="utf-8").splitlines():
         if line.startswith("## "):
-            section = titles.get(line[3:].strip())
+            section = line[3:].strip() == "AI coding assistants"
         elif section and line.startswith("|"):
-            cells = [cell.strip() for cell in line.strip("|").split("|")]
-            if cells[0] in ("Handle", "Assistant") or cells[0].startswith("---"):
-                continue
-            tables[section].append(cells)
-    return tables
-
-
-def display_name(cells):
-    return cells[1] if len(cells) >= 4 else cells[0].partition(" (`")[0]
-
-
-def contributors():
-    """Every attributed name, in AUTHORS.md order (kept for tests and tooling)."""
-    for rows in authors_tables().values():
-        for cells in rows:
-            yield display_name(cells)
-
-
-def _names(rows):
-    return " · ".join(dict.fromkeys(display_name(cells) for cells in rows))
+            cell = line.strip("|").split("|")[0].strip()
+            if cell != "Assistant" and not cell.startswith("---"):
+                names.append(cell.partition(" (`")[0])
+    return names
 
 
 def _text(label, heading=None):
@@ -83,36 +76,38 @@ def _hero():
 def about_page(active_modules):
     body = content_box()
     body.append(_hero())
-    tables = authors_tables()
+
+    author = preferences_group("Author")
+    author.add(Adw.ActionRow(title=AUTHOR, subtitle=tr("Main author"), use_markup=False))
+    body.append(author)
+    body.append(Gtk.Label(label=f"{tr('AI development assistants')}: {' · '.join(assistants())}",
+                          wrap=True, xalign=0, css_classes=["dim-label", "caption"],
+                          wrap_mode=Pango.WrapMode.WORD_CHAR, selectable=True))
 
     modules = preferences_group("Active modules")
     if not active_modules:
         modules.set_description(tr("No active modules"))
     for module in active_modules:
-        modules.add(Adw.ActionRow(title=module.name, subtitle=localized(module.tab_title)))
+        row = Adw.ExpanderRow(title=module.name, expanded=False, use_markup=False)
+        row.set_subtitle(" · ".join(filter(None, (localized(module.tab_title), module.version))))
+        row.add_prefix(Gtk.Image(icon_name="application-x-addon-symbolic"))
+        if module.authors:
+            for name in module.authors:
+                row.add_row(Adw.ActionRow(title=name, use_markup=False))
+        else:
+            row.add_row(Adw.ActionRow(title=tr("No attribution in the module manifest"),
+                                      use_markup=False))
+        modules.add(row)
     body.append(modules)
 
     group = Adw.PreferencesGroup()
     body.append(group)
-
-    authors = _expander("Authors and development")
-    for cells in tables["project"]:
-        authors.add_row(Adw.ActionRow(title=display_name(cells), subtitle=tr("Main author"), use_markup=False))
-    authors.add_row(_text(_names(tables["assistants"]), "AI assistants"))
-    group.add(authors)
-
-    credits = _expander("Contributors and upstream projects")
-    credits.add_row(_text(_names(tables["community"]), "Community contributors"))
-    credits.add_row(_text(_names(tables["upstream"]), "Upstream projects and core authors"))
-    group.add(credits)
-
     libraries = _expander("Third-party libraries and licenses")
-    for cells in tables["libraries"]:
-        detail = " — ".join(cell for cell in cells[2:4] if cell)
-        row = Adw.ActionRow(title=display_name(cells), subtitle=detail, use_markup=False)
+    for name, detail in LIBRARIES:
+        row = Adw.ActionRow(title=name, subtitle=detail, use_markup=False)
         row.set_subtitle_lines(0)
         libraries.add_row(row)
     group.add(libraries)
     page = scroll(Adw.Clamp(maximum_size=740, child=body))
-    page.expanders = (authors, credits, libraries)
+    page.expanders = (libraries,)
     return page
