@@ -330,8 +330,10 @@ void PublishLocked() {
     g_sharpness_atomic.store(g.sharpness, std::memory_order_release);
     g_render_scale_atomic.store(g.render_scale_override, std::memory_order_release);
 
+    // A profile may select an upscaler explicitly while keeping the Insert menu hidden.
+    const bool manage_upscaler = g.enabled || (g.explicit_upscaler && ImplicitProfile::Active());
     const std::string* runtime_plugin = nullptr;
-    if (g.enabled && g.upscaler != UpscalerMode::kOff) {
+    if (manage_upscaler && g.upscaler != UpscalerMode::kOff) {
         if (g.explicit_upscaler) {
             // The user picked the menu's own upscaler: load it instead of a profile plugin.
             if (!g.plugin_builtin.empty()) {
@@ -350,12 +352,12 @@ void PublishLocked() {
     StoreRuntimeString(g_plugin_atomic, runtime_plugin);
     // "off" unloads the plugin the menu considers its upscaler. A profile that merely uses a
     // non-upscaler frame plugin (denoiser etc.) or scale_mode without a plugin keeps it.
-    g_suppress_plugin_atomic.store(g.enabled && g.upscaler == UpscalerMode::kOff &&
+    g_suppress_plugin_atomic.store(manage_upscaler && g.upscaler == UpscalerMode::kOff &&
                                        g.configured_upscaler && !g.plugin_profile.empty(),
                                    std::memory_order_release);
 
     const std::string* backend_override = nullptr;
-    if (g.enabled) {
+    if (manage_upscaler) {
         if (g.upscaler == UpscalerMode::kBuiltin) {
             backend_override = &g.empty_backend;
         } else if (g.upscaler == UpscalerMode::kExternal) {
