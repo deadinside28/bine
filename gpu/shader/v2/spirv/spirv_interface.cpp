@@ -947,8 +947,19 @@ bool Builder::EmitVertexEpilogue() {
                 Sirit::Id distance{};
                 for (u32 component = 0; component < 4; ++component) {
                     const Sirit::Id value = module_.OpCompositeExtract(f32, position, component);
-                    const Sirit::Id coefficient = ConstF32(std::bit_cast<float>(
-                        stage_interface_.user_clip_planes[plane][component]));
+                    Sirit::Id coefficient{};
+                    if (stage_interface_.dynamic_user_clip_planes) {
+                        Sirit::Id word{};
+                        if (custom_emitter_ == nullptr ||
+                            !custom_emitter_->TryReadClipPlaneWord(*this, plane * 4 + component,
+                                                                   word)) {
+                            return Fail("clip_plane_data", std::to_string(plane));
+                        }
+                        coefficient = module_.OpBitcast(f32, word);
+                    } else {
+                        coefficient = ConstF32(std::bit_cast<float>(
+                            stage_interface_.user_clip_planes[plane][component]));
+                    }
                     distance = component == 0
                                    ? module_.OpFMul(f32, value, coefficient)
                                    : module_.OpFma(f32, value, coefficient, distance);
@@ -1010,12 +1021,17 @@ bool Builder::EmitVertexSceneJitter() {
     const Sirit::Id f32 = T(Basic::F32);
     const Sirit::Id vec2 = Vec(f32, 2);
     const Sirit::Id vec4 = Vec(f32, 4);
-    const Sirit::Id f32x2_ptr = Ptr(spv::StorageClass::PhysicalStorageBuffer, vec2);
-    const Sirit::Id jitter_ptr = NoteType(
-        module_.OpConvertUToPtr(f32x2_ptr, ConstU64(stage_interface_.scene_jitter_address)),
-        f32x2_ptr);
-    const Sirit::Id jitter =
-        NoteType(module_.OpLoad(vec2, jitter_ptr, spv::MemoryAccessMask::Aligned, 8u), vec2);
+    Sirit::Id jitter{};
+    if (stage_interface_.dynamic_scene_jitter) {
+        if (custom_emitter_ == nullptr || !custom_emitter_->TryReadSceneJitter(*this, jitter)) {
+            return Fail("scene_jitter_data", "");
+        }
+    } else {
+        const Sirit::Id pointer_type = Ptr(spv::StorageClass::PhysicalStorageBuffer, vec2);
+        const Sirit::Id pointer = module_.OpConvertUToPtr(
+            pointer_type, ConstU64(stage_interface_.scene_jitter_address));
+        jitter = NoteType(module_.OpLoad(vec2, pointer, spv::MemoryAccessMask::Aligned, 8u), vec2);
+    }
     const Sirit::Id jx = module_.OpCompositeExtract(f32, jitter, 0u);
     const Sirit::Id jy = module_.OpCompositeExtract(f32, jitter, 1u);
     const Sirit::Id pos = module_.OpLoad(vec4, PositionOutput());
