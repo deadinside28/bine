@@ -2719,7 +2719,7 @@ const BineShaderCoreApi kShaderCoreApi{
 
 } // namespace
 
-extern "C" const BineShaderCoreApi* bine_shader_core_get_api(void) {
+BINE_API_EXPORT const BineShaderCoreApi* bine_shader_core_get_api(void) {
     return &kShaderCoreApi;
 }
 

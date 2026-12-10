@@ -50,7 +50,8 @@ int RunBineHostSelfTest(const char* host_bin, const char* frontend_path) {
 int main(int argc, char** argv) {
     const char* path = (argc > 1 && argv[1] && *argv[1]) ? argv[1] : BINE_PS4_MODULE_PATH;
     const char* host_bin = (argc > 2 && argv[2] && *argv[2]) ? argv[2] : std::getenv("BINE_HOST_BIN");
-    const BineCoreApi* core_api = BineHost::EnsureStandaloneCoreApi(bine_shader_core_get_api());
+    const BineCoreApi* core_api =
+        bine_core_host_ensure_standalone_core_api(bine_shader_core_get_api());
     Check(core_api != nullptr, "BineHost::CoreApi() must be populated");
     Check(core_api->struct_size >= sizeof(BineCoreApi), "BineCoreApi::struct_size valid");
     Check(core_api->shader_core_api != nullptr, "BineCoreApi::shader_core_api must be non-null");

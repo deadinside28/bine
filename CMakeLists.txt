@@ -25,6 +25,7 @@ if (NOT miniz_FOUND)
     include(FetchContent)
     FetchContent_Declare(miniz GIT_REPOSITORY https://github.com/richgel999/miniz.git GIT_TAG 3.1.2)
     FetchContent_MakeAvailable(miniz)
+    set_target_properties(miniz PROPERTIES POSITION_INDEPENDENT_CODE ON SYSTEM ON C_VISIBILITY_PRESET hidden)
     if (NOT TARGET miniz::miniz)
         add_library(miniz::miniz ALIAS miniz)
     endif()
@@ -277,6 +278,9 @@ add_library(bine_shader_core STATIC ${SHADER_CORE_SOURCES})
 add_library(bine::shader_core ALIAS bine_shader_core)
 set_target_properties(bine_shader_core PROPERTIES
     POSITION_INDEPENDENT_CODE ON
+    C_VISIBILITY_PRESET hidden
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
     EXPORT_NAME shader_core)
 target_include_directories(bine_shader_core PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/gpu>
@@ -364,13 +368,9 @@ set(BINE_GPU_RENDER_SOURCES
     gpu/render/vk_submit_sync.cpp)
 set_source_files_properties(${BINE_GPU_RENDER_SOURCES} PROPERTIES
     COMPILE_OPTIONS "$<$<NOT:$<BOOL:${WIN32}>>:-fvisibility=hidden;-fvisibility-inlines-hidden>")
-add_library(bine_core SHARED
+set(BINE_CORE_SUPPORT_SOURCES
     ${BINE_COMMON_SOURCES}
     ${BINE_CAPTURE_SOURCES}
-    ${BINE_VULKAN_SOURCES}
-    ${BINE_UPSCALE_SOURCES}
-    ${BINE_GPU_RESOURCES_SOURCES}
-    ${BINE_GPU_RENDER_SOURCES}
     gpu/memory/chunk_epoch.cpp
     gpu/render/bindless_index_pool.cpp
     gpu/render/pass_journal_state.cpp
@@ -381,11 +381,38 @@ add_library(bine_core SHARED
     gpu/shim/bbport_contributors.cpp
     gpu/shim/bbport_mod_sig.cpp
     gpu/shim/bbport_wait_trace.cpp)
+
+add_library(bine_core_internal STATIC EXCLUDE_FROM_ALL ${BINE_CORE_SUPPORT_SOURCES})
+set_target_properties(bine_core_internal PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    C_VISIBILITY_PRESET hidden
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON)
+target_include_directories(bine_core_internal PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu
+    ${CMAKE_CURRENT_SOURCE_DIR}/gpu/shim
+    ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_definitions(bine_core_internal PRIVATE NDEBUG VK_ENABLE_BETA_EXTENSIONS)
+target_compile_options(bine_core_internal PRIVATE -Wno-deprecated-declarations -Wno-missing-field-initializers)
+target_link_libraries(bine_core_internal PUBLIC
+    Vulkan::Headers fmt::fmt Threads::Threads
+    PRIVATE Boost::headers PkgConfig::XXHASH miniz::miniz tsl::robin_map ${CMAKE_DL_LIBS})
+
+add_library(bine_core SHARED
+    ${BINE_CORE_SUPPORT_SOURCES}
+    ${BINE_VULKAN_SOURCES}
+    ${BINE_UPSCALE_SOURCES}
+    ${BINE_GPU_RESOURCES_SOURCES}
+    ${BINE_GPU_RENDER_SOURCES})
 add_library(bine::core ALIAS bine_core)
 add_dependencies(bine_core bine_upscale_shaders)
 target_include_directories(bine_core PRIVATE "${BINE_SHADER_INCLUDE}")
 set_target_properties(bine_core PROPERTIES
     POSITION_INDEPENDENT_CODE ON
+    C_VISIBILITY_PRESET hidden
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
     OUTPUT_NAME "bine_core"
     EXPORT_NAME core)
 target_include_directories(bine_core PUBLIC
@@ -397,7 +424,13 @@ target_include_directories(bine_core PUBLIC
 target_compile_definitions(bine_core PRIVATE NDEBUG VK_ENABLE_BETA_EXTENSIONS)
 target_compile_options(bine_core PRIVATE -Wno-deprecated-declarations -Wno-missing-field-initializers)
 if (NOT WIN32)
-    target_link_options(bine_core PRIVATE -Wl,--no-undefined -Wl,--exclude-libs,ALL)
+    set_property(TARGET bine_core APPEND PROPERTY
+        LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/bine_core.map")
+    target_link_options(bine_core PRIVATE
+        -Wl,--no-undefined
+        -Wl,-Bsymbolic-functions
+        -Wl,-u,bine_shader_core_get_api
+        "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/cmake/bine_core.map")
 endif()
 target_link_libraries(bine_core
     PUBLIC bine_shader_core Vulkan::Headers fmt::fmt Threads::Threads
@@ -405,7 +438,7 @@ target_link_libraries(bine_core
             $<BUILD_INTERFACE:ffx-vulkan::portable> $<BUILD_INTERFACE:ffx-vulkan::fsr4-v07-vulkan>)
 
 # Neutral tools.
-add_executable(bine-host tools/bine_host.cpp)
+add_executable(bine-host tools/bine_host.cpp gpu/shim/bine_frontend_loader.cpp)
 target_compile_options(bine-host PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(bine-host PRIVATE gpu gpu/shim include)
 target_link_libraries(bine-host PRIVATE bine_core ${CMAKE_DL_LIBS})
@@ -413,7 +446,7 @@ target_link_libraries(bine-host PRIVATE bine_core ${CMAKE_DL_LIBS})
 add_executable(bine-replay tools/bine_replay.cpp)
 target_compile_options(bine-replay PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(bine-replay PRIVATE gpu gpu/shim include)
-target_link_libraries(bine-replay PRIVATE bine_core PkgConfig::XXHASH)
+target_link_libraries(bine-replay PRIVATE bine_core_internal bine_core PkgConfig::XXHASH)
 if (SPIRV_TOOLS_FOUND)
     target_link_libraries(bine-replay PRIVATE PkgConfig::SPIRV_TOOLS)
     target_compile_definitions(bine-replay PRIVATE BB_HAVE_SPIRV_TOOLS=1)
@@ -431,7 +464,7 @@ target_compile_options(shader-core-neutral-test PRIVATE -UNDEBUG -Wall -Wextra -
 target_include_directories(shader-core-neutral-test PRIVATE gpu)
 target_link_libraries(shader-core-neutral-test PRIVATE bine_shader_core sirit)
 
-add_executable(frontend-dlopen-test tests/test_frontend_dlopen.cpp)
+add_executable(frontend-dlopen-test tests/test_frontend_dlopen.cpp gpu/shim/bine_frontend_loader.cpp)
 target_compile_options(frontend-dlopen-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_compile_definitions(frontend-dlopen-test PRIVATE BINE_PS4_MODULE_PATH="libbine_ps4.so")
 target_include_directories(frontend-dlopen-test PRIVATE gpu gpu/shim include)
@@ -440,7 +473,7 @@ target_link_libraries(frontend-dlopen-test PRIVATE bine_core ${CMAKE_DL_LIBS})
 add_executable(chunk-epoch-test tests/test_chunk_epoch.cpp)
 target_compile_options(chunk-epoch-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(chunk-epoch-test PRIVATE gpu gpu/shim include)
-target_link_libraries(chunk-epoch-test PRIVATE bine_core)
+target_link_libraries(chunk-epoch-test PRIVATE bine_core_internal bine_core)
 
 add_executable(test_gpu_resources_abi
     tests/test_gpu_resources_abi.cpp
@@ -455,17 +488,17 @@ target_link_libraries(test_gpu_resources_abi PRIVATE bine_core Vulkan::Headers m
 add_executable(settings-test tests/test_settings.cpp)
 target_compile_options(settings-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(settings-test PRIVATE . gpu gpu/shim)
-target_link_libraries(settings-test PRIVATE bine_core)
+target_link_libraries(settings-test PRIVATE bine_core_internal bine_core)
 
 add_executable(contributors-test tests/test_contributors.cpp)
 target_compile_options(contributors-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(contributors-test PRIVATE . gpu gpu/shim)
-target_link_libraries(contributors-test PRIVATE bine_core)
+target_link_libraries(contributors-test PRIVATE bine_core_internal bine_core)
 
 add_executable(mod-sig-test tests/test_mod_sig.cpp)
 target_compile_options(mod-sig-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(mod-sig-test PRIVATE . gpu gpu/shim)
-target_link_libraries(mod-sig-test PRIVATE bine_core)
+target_link_libraries(mod-sig-test PRIVATE bine_core_internal bine_core)
 
 add_executable(ui-composition-test tests/test_ui_composition.cpp)
 target_compile_options(ui-composition-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
@@ -482,27 +515,27 @@ target_include_directories(layer-copyback-plan-test PRIVATE gpu gpu/shim)
 add_executable(bindless-index-pool-test tests/test_bindless_index_pool.cpp)
 target_compile_options(bindless-index-pool-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(bindless-index-pool-test PRIVATE gpu gpu/shim)
-target_link_libraries(bindless-index-pool-test PRIVATE bine_core tsl::robin_map)
+target_link_libraries(bindless-index-pool-test PRIVATE bine_core_internal bine_core tsl::robin_map)
 
 add_executable(pass-journal-test tests/test_pass_journal.cpp)
 target_compile_options(pass-journal-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(pass-journal-test PRIVATE gpu)
-target_link_libraries(pass-journal-test PRIVATE bine_core)
+target_link_libraries(pass-journal-test PRIVATE bine_core_internal bine_core)
 
 add_executable(image-content-test tests/test_image_content.cpp)
 target_compile_options(image-content-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(image-content-test PRIVATE gpu gpu/shim)
-target_link_libraries(image-content-test PRIVATE bine_core)
+target_link_libraries(image-content-test PRIVATE bine_core_internal bine_core)
 
 add_executable(upscaler-support-test tests/test_upscaler_support.cpp)
 target_compile_options(upscaler-support-test PRIVATE -UNDEBUG)
 target_include_directories(upscaler-support-test PRIVATE gpu gpu/shim)
-target_link_libraries(upscaler-support-test PRIVATE bine_core)
+target_link_libraries(upscaler-support-test PRIVATE bine_core_internal bine_core)
 
 add_executable(btrace-test tests/test_btrace.cpp)
 target_compile_options(btrace-test PRIVATE -UNDEBUG -Wall -Wextra -Werror)
 target_include_directories(btrace-test PRIVATE gpu gpu/shim include)
-target_link_libraries(btrace-test PRIVATE bine_core PkgConfig::XXHASH)
+target_link_libraries(btrace-test PRIVATE bine_core_internal bine_core PkgConfig::XXHASH)
 
 add_executable(test_gpu_vulkan_abi
     tests/test_gpu_vulkan_abi.cpp
