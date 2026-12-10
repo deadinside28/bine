@@ -91,28 +91,99 @@ def profiles_dir():
     return Path(override) if override else games_profiles_dir()
 
 
-def profile_path(game, folder=None):
-    folder = Path(folder) if folder is not None else profiles_dir()
+def _layer_folder():
+    try:
+        return Path(layer_tools()["profiles_dir"]())
+    except (OSError, KeyError):
+        return None
+
+
+def _stem(game):
     stem = f"steam_{game.steam_id}" if game.steam_id else f"exe_{game.path.name}"
     # Vulkan's implicit profile lookup rejects a filename with special characters.
     if not re.fullmatch(r"[A-Za-z0-9._+-]+", stem) or ".." in stem or len(stem) > 195:
         stem = game.id.replace(":", "_")
+    return stem
+
+
+def profile_path(game, folder=None, layer_folder=None):
+    """Existing profile of the game, searched in the portable folder and in the layer's own folder.
+
+    A hand-made profile (e.g. Metaphor_ReFantazio.conf) always wins over a bare generated
+    steam_<id>.conf, so saving never creates a competing second profile for the same game.
+    """
+    if folder is None:
+        folder, layer_folder = profiles_dir(), layer_folder or _layer_folder()
+    folder = Path(folder)
+    folders = [folder]
+    if layer_folder is not None and Path(layer_folder) != folder:
+        folders.append(Path(layer_folder))
+    stem = _stem(game)
     canonical = folder / f"{stem}.conf"
-    if canonical.is_file():
-        return canonical
-    if not game.steam_id:
-        legacy = folder / f"{game.path.stem}.conf"
-        if re.fullmatch(r"[A-Za-z0-9._+-]+", game.path.stem) and legacy.is_file():
-            return legacy
-    for path in sorted(folder.glob("*.conf")):
-        values = _values(path)
-        if game.steam_id:
-            if _matches(values, ("steam_id", "match_steam_id", "steam_app_id"), game.steam_id):
-                return path
-        elif any(_matches(values, ("exe", "match_exe"), name.casefold())
-                 for name in (game.path.name, game.path.stem)):
-            return path
-    return canonical
+    found = []
+    for directory in folders:
+        if not directory.is_dir():
+            continue
+        if not game.steam_id:
+            legacy = directory / f"{game.path.stem}.conf"
+            if re.fullmatch(r"[A-Za-z0-9._+-]+", game.path.stem) and legacy.is_file():
+                found.append(legacy)
+        for path in sorted(directory.glob("*.conf")):
+            if not path.is_file():
+                continue
+            values = _values(path)
+            if game.steam_id:
+                hit = _matches(values, ("steam_id", "match_steam_id", "steam_app_id"), game.steam_id)
+            else:
+                hit = any(_matches(values, ("exe", "match_exe"), name.casefold())
+                          for name in (game.path.name, game.path.stem))
+            if hit:
+                found.append(path)
+    real = [path for path in found if path.name != f"{stem}.conf"]
+    if real:
+        return real[0]
+    return found[0] if found else canonical
+
+
+def drop_duplicate_links(game, path, layer_folder=None):
+    """Remove a stale generated steam_<id>.conf symlink that would shadow a real profile."""
+    path = Path(path)
+    stem = _stem(game)
+    if path.name == f"{stem}.conf":
+        return
+    layer_folder = layer_folder or _layer_folder()
+    if layer_folder is None:
+        return
+    link = Path(layer_folder) / f"{stem}.conf"
+    try:
+        if link.is_symlink():
+            link.unlink()
+    except OSError:
+        pass
+
+
+# Slot id -> backend name understood by the layer when no native Linux .so plugin is available.
+BACKEND_NAMES = {"fsr31": "fsr3", "fsr3": "fsr3", "fsr4": "fsr4", "fsr40": "fsr4", "fsr411": "fsr4",
+                 "xess": "xess", "dlss": "dlss"}
+
+
+def backend_value(backend):
+    """upscaler_backend value: a path only for a native .so plugin, never a Windows .dll."""
+    lib = upscalers.library_path(backend)
+    if lib is not None and lib.is_file() and lib.suffix.casefold() == ".so":
+        return str(lib)
+    if backend in BACKEND_NAMES:
+        return BACKEND_NAMES[backend]
+    return None
+
+
+def overlay_mode(backend, value):
+    if backend == "off":
+        return "off"
+    if value == "fsr3" or value.endswith(".so"):
+        return "external"
+    # Named vendor slot without a loadable Linux backend: keep the layer's built-in path.
+    return "builtin"
 
 
 def fsr4_backend():
@@ -120,7 +191,7 @@ def fsr4_backend():
     if override:
         return str(Path(override).expanduser().resolve())
     path = upscalers.library_path("fsr4")
-    return str(path) if path else FSR4_LIBRARY
+    return str(path) if path and path.suffix.casefold() == ".so" else "fsr4"
 
 
 def _boolean(values, key, default):
@@ -163,6 +234,10 @@ def load_settings(path):
         configured = mode or values.get("upscaler_role") in ("synthesized", "layer", "on", "1")
         configured = configured or "upscaler" in values.get("plugin", "")
         backend = "fsr31" if backend or configured else "off"
+    elif (chosen := values.get("launcher_upscaler")) and BACKEND_NAMES.get(chosen) == backend:
+        backend = chosen
+    elif backend in BACKEND_NAMES:
+        backend = {"fsr40": "fsr4"}.get(backend, backend)
     elif backend_id := upscalers.backend_id(backend):
         backend = backend_id
     elif "fsr4" in Path(backend).name.lower():
@@ -194,12 +269,14 @@ def save_settings(game, path, settings, previous=None):
         value = {"off": "none", "fsr31": "fsr3"}.get(settings.backend)
         if value is None and settings.backend == "fsr4":
             value = fsr4_backend()
-        elif value is None and (lib := upscalers.library_path(settings.backend)):
-            value = str(lib)
+        elif value is None:
+            value = backend_value(settings.backend)
         if value is not None:
             values["upscaler_backend"] = value
-            values["overlay_upscaler"] = "off" if settings.backend == "off" else "external"
+            values["overlay_upscaler"] = overlay_mode(settings.backend, value)
             values["upscaler_role"] = "off" if settings.backend == "off" else "synthesized"
+            if settings.backend in BACKEND_NAMES:
+                values["launcher_upscaler"] = settings.backend
     if new or settings.drs != previous.drs or settings.backend != previous.backend \
             or settings.scale != previous.scale:
         values["scale_mode"] = ("drs_viewport" if settings.drs and settings.backend != "off"
@@ -229,13 +306,15 @@ def save_settings(game, path, settings, previous=None):
     return settings
 
 
-def pc_launch(game, settings):
+def pc_launch(game, settings, profile=None):
     if not game.path.is_file():
         raise FileNotFoundError(game.path)
     command = (str(game.path),)
     if game.path.suffix.casefold() == ".exe":
         command = ("wine", *command)
-    env = {"BINE_MODS_CONFIG_DIR": str(profiles_dir())}
+    # Point the layer at the folder that really holds this game's profile.
+    folder = Path(profile).parent if profile is not None and Path(profile).is_file() else profiles_dir()
+    env = {"BINE_MODS_CONFIG_DIR": str(folder)}
     if not settings.enabled:
         env["DISABLE_BINE_MODS"] = "1"
     return command, env
