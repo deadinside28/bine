@@ -664,6 +664,7 @@ Core::StageInterfaceDesc ToStageInterfaceDesc(const BineShaderStageInterface& in
     d.base_instance_entry_var = in.base_instance_entry_var;
     d.max_viewport_width = in.max_viewport_width;
     d.max_viewport_height = in.max_viewport_height;
+    d.dynamic_user_clip_planes = in.dynamic_user_clip_planes != 0;
     d.user_clip_plane_mask = in.user_clip_plane_mask;
     for (size_t i = 0; i < 6; ++i) {
         for (size_t c = 0; c < 4; ++c) {
@@ -682,6 +683,7 @@ Core::StageInterfaceDesc ToStageInterfaceDesc(const BineShaderStageInterface& in
     d.motion_flag_instance_table = in.motion_flag_instance_table;
     d.motion_table_offset = in.motion_table_offset;
     d.scene_jitter = in.scene_jitter != 0;
+    d.dynamic_scene_jitter = in.scene_jitter == 2;
     d.scene_jitter_address = in.scene_jitter_address;
     d.ui_edge_stretch = in.ui_edge_stretch != 0;
     d.program_hash = in.program_hash;
@@ -2442,6 +2444,26 @@ public:
                    ctx_,
                    reinterpret_cast<BineShaderSpvBuilderHandle>(const_cast<Spirv::Builder*>(&builder)),
                    &ci, &cm) != 0;
+    }
+    bool TryReadSceneJitter(Spirv::Builder& builder, Sirit::Id& out_id) override {
+        if (vt_->struct_size < offsetof(BineSpirvCustomEmitterVtable, try_read_scene_jitter) +
+                                   sizeof(vt_->try_read_scene_jitter) ||
+            vt_->try_read_scene_jitter == nullptr) {
+            return false;
+        }
+        uint32_t out = 0;
+        if (vt_->try_read_scene_jitter(ctx_, Handle(builder), &out) == 0) {
+            return false;
+        }
+        out_id = Sirit::Id{out};
+        return true;
+    }
+    bool TryReadClipPlaneWord(Spirv::Builder& builder, u32 word, Sirit::Id& out_id) override {
+        if (vt_->struct_size < offsetof(BineSpirvCustomEmitterVtable, try_read_clip_plane_word) +
+                                   sizeof(vt_->try_read_clip_plane_word)) {
+            return false;
+        }
+        return U32IdHook(vt_->try_read_clip_plane_word, builder, word, out_id);
     }
     bool TryReadMotionParam(Spirv::Builder& builder, Sirit::Id& out_id) override {
         if (vt_->try_read_motion_param == nullptr) {
