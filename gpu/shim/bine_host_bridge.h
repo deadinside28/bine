@@ -802,3 +802,10 @@ inline void FrameRateSetLimit(int32_t fps) noexcept {
 }
 
 } // namespace BineHost
+
+BINE_API_EXPORT void bine_core_host_register_guest_memory(const BineGuestMemoryOps* ops);
+BINE_API_EXPORT void bine_core_host_register_mod_host(const BineModHostOps* ops);
+BINE_API_EXPORT void bine_core_host_register_game_hints(const BineGameHints* hints);
+BINE_API_EXPORT void bine_core_host_register_runtime_services(const BineRuntimeServices* svc);
+BINE_API_EXPORT const BineCoreApi* bine_core_host_ensure_standalone_core_api(
+    const BineShaderCoreApi* shader_core_api);
