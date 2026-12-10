@@ -66,6 +66,7 @@ int main(int argc, char** argv) {
     const bool scale_only = mode == "scale_only";
     const bool scale_saved = mode == "scale_saved";
     const bool denoiser = mode == "denoiser";
+    const bool hidden_menu = mode == "hidden_menu" || mode == "hidden_menu_off";
     // A profile that only sets scale_mode (or a non-upscaler plugin) must not become owned by the
     // menu: the other invocations run with this profile in their own config directory. "scale_only"
     // saves its untouched settings into work/scale_saved/, and "scale_saved" is a fresh process on
@@ -73,11 +74,12 @@ int main(int argc, char** argv) {
     const std::string config = scale_only      ? work + "/scale_only"
                                : scale_saved   ? work + "/scale_saved"
                                : denoiser      ? work + "/denoiser"
+                               : hidden_menu   ? work + "/" + mode
                                                : work;
     const std::string profile = config + "/steam_424242.conf";
     const std::string saved = work + "/saved.conf";
 
-    if (scale_only || scale_saved || denoiser) {
+    if (config != work) {
         std::filesystem::create_directories(config);
     }
     if (scale_only) {
@@ -91,6 +93,16 @@ int main(int argc, char** argv) {
                 "overlay=1\n"
                 "plugin=" << work << "/libdenoiser.so\n"
                 "scale_mode=native_split\n";
+    } else if (hidden_menu) {
+        std::ofstream file{profile};
+        file << "enabled=1\n"
+                "overlay=0\n"
+                "upscaler_role=synthesized\n"
+                "upscaler_backend=fsr3\n"
+                "overlay_upscaler=" << (mode == "hidden_menu_off" ? "off" : "external") << '\n';
+        if (mode == "hidden_menu_off") {
+            file << "plugin=" << work << "/libbine_upscaler.so\n";
+        }
     } else if (!scale_saved) {
         std::ofstream file{profile};
         file << "# user profile\n"
@@ -120,6 +132,19 @@ int main(int argc, char** argv) {
     BineShaderMods::Overlay::ResetForTest();
     BineShaderMods::Overlay::Initialize();
 
+    if (hidden_menu) {
+        using namespace BineShaderMods::Overlay;
+        Check(!Enabled(), "overlay=0 hides the menu");
+        if (mode == "hidden_menu_off") {
+            Check(RuntimePluginPath() == nullptr && SuppressFramePlugin(),
+                  "explicit off suppresses the upscaler with the menu hidden");
+        } else {
+            const char* backend = HostBackendPath();
+            Check(RuntimePluginPath() != nullptr && backend != nullptr && std::strcmp(backend, "fsr3") == 0,
+                  "explicit FSR 3 publishes the plugin and backend with the menu hidden");
+        }
+        return failures == 0 ? 0 : 1;
+    }
     Check(BineShaderMods::Overlay::Enabled(), "overlay=1 enables the menu");
     if (scale_saved) {
         // Fresh process on the file written by "scale_only": the save must keep the profile's
