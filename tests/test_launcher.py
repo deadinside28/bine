@@ -8,13 +8,18 @@ import os
 from pathlib import Path
 import struct
 import sys
+import shutil
+import subprocess
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from launcher import storage
 from launcher.game import Game
 from launcher.i18n import localized, tr
 from launcher.module_provider import LaunchOptions
@@ -41,6 +46,12 @@ class LauncherTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
+        # Never let a test see or touch the real portable root.
+        home = patch.dict(os.environ, {"BINE_HOME": str(self.root / "portable")})
+        home.start()
+        self.addCleanup(home.stop)
+        storage.reset()
+        self.addCleanup(storage.reset)
 
     def write(self, name, data):
         path = self.root / name
@@ -123,10 +134,11 @@ class LauncherTest(unittest.TestCase):
         self.assertIn("plugin=/example/custom.so\n", result)
         self.assertIn("overlay_key=Home\n", result)
         self.assertEqual(result.count("enabled="), 1)
+        prefix = f"BINE_MODS_CONFIG_DIR={self.root / 'portable/config/games'}"
         self.assertEqual(steam_launch_options(settings, profile),
-                         "BINE_UPSCALER_DIAGNOSTICS=1 %command%")
+                         f"{prefix} BINE_UPSCALER_DIAGNOSTICS=1 %command%")
         self.assertEqual(steam_launch_options(replace(settings, enabled=False)),
-                         "DISABLE_BINE_MODS=1 %command%")
+                         f"{prefix} DISABLE_BINE_MODS=1 %command%")
         local_profile = profile_path(game, profile.parent)
         save_settings(game, local_profile, PcSettings())
         self.assertEqual(local_profile.name, "exe_Game.exe.conf")
@@ -134,16 +146,15 @@ class LauncherTest(unittest.TestCase):
         self.assertIn("overlay_key=Insert\n", local_profile.read_text())
 
     def test_discovery_and_generic_catalog(self):
-        manifest = self.write("data/bine/modules/example/bine_module.json", json.dumps({
+        manifest = self.write("portable/modules/example/bine_module.json", json.dumps({
             "id": "example", "name": "Example frontend", "games_dir": "library",
             "launcher_cmd": ["tool", "{game_path}", "{game_id}"],
         }))
-        self.write("data/bine/modules/example/library/games.json", json.dumps([
+        self.write("portable/modules/example/library/games.json", json.dumps([
             {"id": "demo", "title": "Demo", "path": "local game", "cover": "cover.jpg"},
         ]))
-        with patch.dict(os.environ, {"XDG_DATA_HOME": str(self.root / "data"),
-                                     "XDG_DATA_DIRS": str(self.root / "system")}):
-            self.write("data/bine/bine-ps4/launcher/bb-launcher.sh", "#!/bin/sh\n")
+        with patch.dict(os.environ, {"XDG_DATA_DIRS": str(self.root / "system")}):
+            self.write("portable/modules/bine-ps4/launcher/bb-launcher.sh", "#!/bin/sh\n")
             found = {module.id: module for module in discover_modules()}
         self.assertIn("bine-ps4", found)
         module = found["example"]
@@ -196,8 +207,7 @@ class LauncherTest(unittest.TestCase):
         from gi.repository import Gio, GLib
 
         self.write("games/Adventure/sce_sys/param.sfo", fixture_sfo())
-        env = {"XDG_CONFIG_HOME": str(self.root / "config"), "XDG_DATA_HOME": str(self.root / "data"),
-               "LC_ALL": "en_US.UTF-8"}
+        env = {"BINE_HOME": str(self.root / "portable"), "LC_ALL": "en_US.UTF-8"}
         with patch.dict(os.environ, env):
             PcLibrary().add(self.write("Game.bin", b"fixture"), "PC Fixture")
             with patch("launcher.pc_games.discover_steam_games", return_value=[]):
@@ -220,6 +230,10 @@ class LauncherTest(unittest.TestCase):
                 body = window.root_box
                 window.footer.emit("row-activated", window.footer.get_row_at_index(0))
                 self.assertEqual(window.root.get_title(), "Modules")
+                self.assertEqual(window.footer.get_row_at_index(1).key, ("about", ""))
+                self.assertIsNone(window.footer.get_row_at_index(2))
+                self.assertTrue((self.root / "portable/modules").is_dir())
+                self.assertTrue((self.root / "portable/config").is_dir())
                 module = window.registry.connect(self.manifest())
                 window._rebuild_sidebar()
                 row = window.libraries.get_row_at_index(1)
@@ -238,6 +252,175 @@ class LauncherTest(unittest.TestCase):
                 while GLib.MainContext.default().pending():
                     GLib.MainContext.default().iteration(False)
                 window.destroy()
+
+
+class PortableLayoutTest(unittest.TestCase):
+    """Portable root resolution and storage; HOME and XDG are redirected to a sandbox."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.home = self.root / "home"
+        self.home.mkdir()
+        env = {key: value for key, value in os.environ.items()
+               if key not in ("BINE_HOME", "APPIMAGE", "BINE_MODS_CONFIG_DIR")}
+        env.update(HOME=str(self.home), XDG_CONFIG_HOME=str(self.home / ".config"),
+                   XDG_DATA_HOME=str(self.home / ".local/share"), XDG_DATA_DIRS=str(self.root / "sys"))
+        patcher = patch.dict(os.environ, env, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        storage.set_home(None)
+        self.addCleanup(storage.set_home, None)
+
+    def assertNoHiddenData(self):
+        self.assertFalse((self.home / ".local/share/bine").exists())
+        self.assertFalse((self.home / ".config/bine").exists())
+
+    def module_dir(self, name="mod", module_id="bine-ps4", **extra):
+        folder = self.root / name
+        folder.mkdir(parents=True, exist_ok=True)
+        manifest = {"id": module_id, "name": "PS4", "tab_title": {"en": "PS4 Games", "ru": "Игры PS4"},
+                    "launcher_cmd": ["./run.sh", "{game_path}"], **extra}
+        (folder / "bine_module.json").write_text(json.dumps(manifest))
+        (folder / "run.sh").write_text("#!/bin/sh\n")
+        (folder / "lib").mkdir(exist_ok=True)
+        (folder / "lib/libmod.so").write_bytes(b"elf")
+        return folder
+
+    def test_default_root_is_beside_the_binary(self):
+        self.assertEqual(storage.portable_root(), storage.ROOT)
+        self.assertEqual(storage.modules_dir(), storage.ROOT / "modules")
+        self.assertEqual(storage.config_dir(), storage.ROOT / "config")
+        self.assertIsNone(storage.fallback_notice())
+
+    def test_priority_cli_env_appimage(self):
+        appimage = self.root / "apps/bine-x86_64.AppImage"
+        appimage.parent.mkdir()
+        os.environ["APPIMAGE"] = str(appimage)
+        storage.reset()
+        self.assertEqual(storage.portable_root(), appimage.parent)
+        self.assertEqual(storage.modules_dir(), appimage.parent / "modules")
+        os.environ["BINE_HOME"] = str(self.root / "env")
+        storage.reset()
+        self.assertEqual(storage.portable_root(), self.root / "env")
+        os.environ["BINE_HOME"] = "  "
+        storage.reset()
+        self.assertEqual(storage.portable_root(), appimage.parent)
+        os.environ["BINE_HOME"] = str(self.root / "env")
+        storage.set_home(self.root / "cli")
+        self.assertEqual(storage.portable_root(), self.root / "cli")
+        self.assertEqual(storage.config_dir(), self.root / "cli/config")
+
+    def test_cli_flag_parsing(self):
+        from launcher.storage import split_home
+        self.assertEqual(split_home(["x", "--home", "/a", "--foo"]), (["x", "--foo"], "/a"))
+        self.assertEqual(split_home(["x", "--home=/b"]), (["x"], "/b"))
+        self.assertEqual(split_home(["x"]), (["x"], None))
+
+    def test_read_only_appimage_dir_falls_back_visibly(self):
+        appimage = self.root / "ro/bine.AppImage"
+        appimage.parent.mkdir()
+        os.environ["APPIMAGE"] = str(appimage)
+        with patch("launcher.storage.os.access", return_value=False):
+            storage.reset()
+            root = storage.portable_root()
+            notice = storage.fallback_notice()
+        self.assertEqual(root, self.home / "bine-data")
+        self.assertEqual(notice, (str(appimage.parent), str(root)))
+        self.assertFalse(root.name.startswith("."))
+
+    def test_layout_is_created_and_nothing_hidden_is_written(self):
+        os.environ["BINE_HOME"] = str(self.root / "portable")
+        storage.reset()
+        storage.ensure_layout()
+        self.assertTrue((self.root / "portable/modules").is_dir())
+        self.assertTrue((self.root / "portable/config").is_dir())
+        registry = ModuleRegistry()
+        self.assertEqual(registry.path, self.root / "portable/config/modules.json")
+        registry.install(self.module_dir())
+        PcLibrary().add(self.root / "game.bin", "Game")
+        ModuleGameSettings().save(registry.modules["bine-ps4"], Game("g", "G", self.root),
+                                  LaunchOptions(arguments="--x"))
+        self.assertTrue((self.root / "portable/config/pc_games.json").is_file())
+        self.assertTrue((self.root / "portable/config/module_games.json").is_file())
+        self.assertEqual(profile_path(Game("steam:1", "S", self.root, steam_id="1")).parent,
+                         self.root / "portable/config/games")
+        self.assertNoHiddenData()
+
+    def test_install_directory_and_remove(self):
+        os.environ["BINE_HOME"] = str(self.root / "portable")
+        storage.reset()
+        registry = ModuleRegistry()
+        module = registry.install(self.module_dir())
+        target = self.root / "portable/modules/bine-ps4"
+        self.assertEqual(module.launcher_cmd[0], str(target / "run.sh"))
+        self.assertTrue((target / "lib/libmod.so").is_file())
+        self.assertEqual([m.id for m in registry.active], ["bine-ps4"])
+        # The registry stores relative paths, so the whole folder can be moved.
+        stored = json.loads((self.root / "portable/config/modules.json").read_text())
+        self.assertEqual(stored[0]["launcher_cmd"][0], "../modules/bine-ps4/run.sh")
+        moved = self.root / "moved"
+        (self.root / "portable").rename(moved)
+        os.environ["BINE_HOME"] = str(moved)
+        storage.reset()
+        self.assertEqual(ModuleRegistry().modules["bine-ps4"].launcher_cmd[0],
+                         str(moved / "modules/bine-ps4/run.sh"))
+        registry = ModuleRegistry()
+        registry.remove("bine-ps4")
+        self.assertFalse((moved / "modules/bine-ps4").exists())
+        self.assertEqual(ModuleRegistry().modules, {})
+        self.assertNoHiddenData()
+
+    def test_install_archives(self):
+        os.environ["BINE_HOME"] = str(self.root / "portable")
+        storage.reset()
+        source = self.module_dir("src")
+        zipped = self.root / "mod.zip"
+        with zipfile.ZipFile(zipped, "w") as bundle:
+            for path in source.rglob("*"):
+                bundle.write(path, Path("wrapped") / path.relative_to(source))
+        tarball = self.root / "mod.tar.gz"
+        with tarfile.open(tarball, "w:gz") as bundle:
+            bundle.add(source, arcname=".")
+        archives = [zipped, tarball]
+        if shutil.which("zstd") and shutil.which("tar"):
+            zst = self.root / "mod.tar.zst"
+            subprocess.run(["tar", "--zstd", "-cf", str(zst), "-C", str(source), "."], check=True)
+            archives.append(zst)
+        for archive in archives:
+            with self.subTest(archive=archive.name):
+                registry = ModuleRegistry()
+                self.assertEqual(registry.install(archive).id, "bine-ps4")
+                self.assertTrue((self.root / "portable/modules/bine-ps4/lib/libmod.so").is_file())
+                registry.remove("bine-ps4")
+        self.assertEqual(os.listdir(self.root / "portable/modules"), [])
+        self.assertNoHiddenData()
+
+    def test_install_rejects_bad_modules(self):
+        os.environ["BINE_HOME"] = str(self.root / "portable")
+        storage.reset()
+        registry = ModuleRegistry()
+        with self.assertRaisesRegex(ValueError, "ABI"):
+            registry.install(self.module_dir("future", abi_version=99))
+        (self.root / "empty").mkdir()
+        with self.assertRaisesRegex(ValueError, "bine_module.json"):
+            registry.install(self.root / "empty")
+        evil = self.root / "evil.zip"
+        with zipfile.ZipFile(evil, "w") as bundle:
+            bundle.writestr("../escape.txt", "x")
+        with self.assertRaisesRegex(ValueError, "Unsafe"):
+            registry.install(evil)
+        self.assertFalse((self.root / "portable/escape.txt").exists())
+        self.assertEqual(registry.modules, {})
+        ok = self.module_dir("current", abi_version=1, module_id="abi-ok")
+        self.assertEqual(registry.install(ok).id, "abi-ok")
+
+    def test_discovery_reads_portable_modules(self):
+        os.environ["BINE_HOME"] = str(self.root / "portable")
+        storage.reset()
+        shutil.copytree(self.module_dir(module_id="found-me"), self.root / "portable/modules/found-me")
+        self.assertIn("found-me", {module.id for module in discover_modules()})
 
 
 if __name__ == "__main__":

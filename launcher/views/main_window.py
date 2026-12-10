@@ -6,6 +6,7 @@ from gi.repository import Adw, Gtk, Pango
 from ..i18n import localized, tr
 from ..modules import ModuleGameSettings, ModuleRegistry, PROVIDERS
 from ..pc_games import PcLibrary
+from ..storage import ensure_layout, fallback_notice
 from .about_page import about_page
 from .common import choose_path, icon_button, message
 from .game_settings_page import ModuleSettingsPage, PcSettingsPage
@@ -17,6 +18,11 @@ class MainWindow(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="bine", default_width=1080, default_height=710)
         self.set_size_request(350, 380)
+        self.startup_error = None
+        try:
+            ensure_layout()
+        except OSError as error:
+            self.startup_error = str(error)
         try:
             self.registry = ModuleRegistry()
             registry_error = None
@@ -55,6 +61,12 @@ class MainWindow(Adw.ApplicationWindow):
         self._sync_header()
         self._rebuild_sidebar()
         self._show(("pc", ""))
+        if notice := fallback_notice():
+            self.toasts.add_toast(Adw.Toast(title=tr("Using {used} because {readonly} is read-only. Move bine to a writable folder or use --home / BINE_HOME.",
+                                                     used=notice[1], readonly=notice[0]),
+                                            timeout=0))
+        if self.startup_error:
+            message(self, "Operation failed", self.startup_error)
 
     def _sidebar(self):
         sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=["launcher-sidebar"])

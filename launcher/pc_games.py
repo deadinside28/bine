@@ -7,9 +7,10 @@ import math
 import os
 from pathlib import Path
 import re
+import shlex
 
 from .game import Game
-from .storage import ROOT, data_dir, layer_tools, read_json, write_json
+from .storage import ROOT, config_dir, data_dir, games_profiles_dir, layer_tools, read_json, write_json
 
 PRESETS = {"quality": .67, "balanced": .59, "performance": .50, "ultra": .33}
 FSR4_LIBRARY = "libbine_upscaler_fsr4.so"
@@ -41,7 +42,7 @@ def discover_steam_games(roots=None):
 
 class PcLibrary:
     def __init__(self, path=None):
-        self.path = Path(path) if path is not None else data_dir() / "pc_games.json"
+        self.path = Path(path) if path is not None else config_dir() / "pc_games.json"
 
     def manual_games(self):
         for entry in read_json(self.path, []):
@@ -78,8 +79,14 @@ def _matches(values, keys, target):
                           for item in values.get(key, "").split(",")] for key in keys)
 
 
+def profiles_dir():
+    """Portable profile folder; the layer is pointed at it via BINE_MODS_CONFIG_DIR."""
+    override = os.environ.get("BINE_MODS_CONFIG_DIR")
+    return Path(override) if override else games_profiles_dir()
+
+
 def profile_path(game, folder=None):
-    folder = Path(folder) if folder is not None else layer_tools()["profiles_dir"]()
+    folder = Path(folder) if folder is not None else profiles_dir()
     stem = f"steam_{game.steam_id}" if game.steam_id else f"exe_{game.path.name}"
     # Vulkan's implicit profile lookup rejects a filename with special characters.
     if not re.fullmatch(r"[A-Za-z0-9._+-]+", stem) or ".." in stem or len(stem) > 195:
@@ -207,11 +214,13 @@ def save_settings(game, path, settings, previous=None):
 
 
 def steam_launch_options(settings, path=None):
+    # The profile folder is portable, so the layer must be told where it is.
+    prefix = f"BINE_MODS_CONFIG_DIR={shlex.quote(str(profiles_dir()))}"
     if not settings.enabled:
-        return "DISABLE_BINE_MODS=1 %command%"
+        return f"{prefix} DISABLE_BINE_MODS=1 %command%"
     if path and _boolean(_values(path), "diagnostics", "0"):
-        return "BINE_UPSCALER_DIAGNOSTICS=1 %command%"
-    return "%command%"
+        return f"{prefix} BINE_UPSCALER_DIAGNOSTICS=1 %command%"
+    return f"{prefix} %command%"
 
 
 def pc_launch(game, settings):
@@ -220,5 +229,7 @@ def pc_launch(game, settings):
     command = (str(game.path),)
     if game.path.suffix.casefold() == ".exe":
         command = ("wine", *command)
-    env = {} if settings.enabled else {"DISABLE_BINE_MODS": "1"}
+    env = {"BINE_MODS_CONFIG_DIR": str(profiles_dir())}
+    if not settings.enabled:
+        env["DISABLE_BINE_MODS"] = "1"
     return command, env

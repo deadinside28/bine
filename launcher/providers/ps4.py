@@ -10,7 +10,7 @@ import struct
 
 from ..game import Game
 from ..module_provider import Module, ModuleProvider
-from ..storage import data_dir
+from ..storage import data_dir, modules_dir
 
 LIBRARY_NAME = "libbine_ps4.so"
 
@@ -127,8 +127,7 @@ class Ps4Provider(ModuleProvider):
                       source=str(path))
 
     def detect(self):
-        data = data_dir()
-        roots = (data / "modules/bine-ps4", data / "bine-ps4",
+        roots = (modules_dir() / "bine-ps4",
                  Path.home() / ".local/opt/bine-ps4", Path("/opt/bine-ps4"))
         executable = shutil.which("bine-ps4")
         candidates = [Path(executable)] if executable else []
