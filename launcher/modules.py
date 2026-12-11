@@ -103,7 +103,15 @@ def _extract(archive, destination):
             bundle.extractall(destination)
     elif name.endswith((".tar.gz", ".tgz")):
         with tarfile.open(archive) as bundle:
-            bundle.extractall(destination, filter="data")
+            root = destination.resolve()
+            for member in bundle.getmembers():
+                if Path(member.name).is_absolute() or ".." in Path(member.name).parts:
+                    raise ValueError(f"Unsafe path in archive: {member.name}")
+                if not (destination / member.name).resolve().is_relative_to(root):
+                    raise ValueError(f"Unsafe path in archive: {member.name}")
+            # Allow internal symlinks (e.g. /nix/store/... inside unpacked Nix module bundles)
+            # while member paths themselves are strictly validated above.
+            bundle.extractall(destination, filter="fully_trusted")
     elif name.endswith(".tar.zst"):
         # Stdlib tarfile has no zstd before Python 3.14; the system tar handles it.
         listing = subprocess.run(["tar", "--zstd", "-tf", str(archive)], capture_output=True, text=True)
