@@ -29,15 +29,13 @@ flowchart LR
 
     subgraph PLUGINS["C99-плагины кадра (include/bine/frame_plugin.h)"]
         UP["Плагин апскейлера\n(libbine_upscaler.so +\nlibbine_upscaler_fsr3.so / upscaler_backend_abi.h)"]
-        RT["Плагин RT-денойзера\n(libbine_rt_denoiser.so)"]
         FG["Плагин генерации кадров\n(BINE_FRAME_ROLE_FRAME_GEN)"]
     end
 
     HOST -->|"dispatch_upscaler"| UP
-    HOST -->|"dispatch_denoiser"| RT
     HOST -->|"dispatch_frame_gen"| FG
 
-    UP & RT & FG -->|"EXECUTED / FALLBACK_NATIVE"| DRV["Vulkan ICD / Драйвер GPU"]
+    UP & FG -->|"EXECUTED / FALLBACK_NATIVE"| DRV["Vulkan ICD / Драйвер GPU"]
 ```
 
 ### Возможности слоя
@@ -55,7 +53,7 @@ flowchart LR
 
 | Сценарий | Enum (`BineFrameInputTier`) | Что перехватывается у игры | Что делает слой и что синтезирует | Fail-safe вето / откат |
 |---|---|---|---|---|
-| **1. Штатный апскейлер** | `BINE_INPUT_TIER_NATIVE_UPSCALER` | Colour + Depth + Motion Vectors + Jitter + Reactive Mask (штатный проход FSR/DLSS/XeSS) | Перехватывает штатный проход апскейлера, извлекает точные хэндлы из дескрипторов/вложений (`EXACT`) и вызывает плагин в режиме `BINE_FRAME_PLUGIN_MODE=replace`. | При несовпадении форматов/размеров возвращает `BINE_FRAME_EVAL_FALLBACK_NATIVE`, и выполняется родной проход игры. |
+| **1. Штатный апскейлер** | `BINE_INPUT_TIER_NATIVE_UPSCALER` | Colour + Depth + Motion Vectors + Jitter + Reactive Mask (штатный проход FSR/DLSS/XeSS) | Планы по поддержке штатных апскейлеров описаны в [дорожной карте](../README.ru.md#дорожная-карта). | — |
 | **2. Только TAA** | `BINE_INPUT_TIER_TAA_REPLACE` | Colour + Depth + Motion Vectors + Jitter (штатный TAA без апскейлера) | Перехватывает проход TAA, передаёт точные каналы Colour/Depth/MV/Jitter и подменяет TAA апскейлером или плагином сглаживания (опционально вместе с `scale_mode=drs_viewport`). | Откат к родному TAA при отсутствии обязательных каналов или при `IN_RENDER_PASS`, запрещающем compute-диспатч. |
 | **3. Частичные данные** | `BINE_INPUT_TIER_PARTIAL_SYNTH` | Colour + Depth + UBO камеры, но нет Motion Vectors и/или Jitter | Синтезирует пиксельные камерные MV (`camera_mv.comp`), опциональные объектные MV (`DrsSpirv::RewritePreRastObjectMv`), реактивную маску (`reactive_mask.comp`) и субпиксельный Halton(2,3) вьюпортный/проекционный jitter (`DrsProjJitter::SubmitAndPatch`). | Если матрицы камеры не найдены и `MV_IS_3D` не удаётся разрешить — переход на пространственный путь или `FALLBACK_NATIVE`. |
 | **4. Чистый рендер (DRS)** | `BINE_INPUT_TIER_SYNTHESIZED_DRS` | Чистый 3D-рендер без апскейлера, TAA, MV и jitter | **`BINE_SCALE_MODE=drs_viewport`:** сохраняет полноразмерные `VkImage`, сжимает pre-UI `renderArea` / `VkViewport` / `VkRect2D` scissor до `(render_w, render_h)`, переписывает UV и `OpImageQuerySize*` (включая **PRE/POST** BDA-таблицы RADV `VK_EXT_descriptor_heap` через `DrsSpirv::RewriteHeapTable` и отрицательный mip bias `DrsHeap::MipBiasAddress`), запускает `libbine_upscaler.so` (`libbine_upscaler_fsr3.so` или `spatial_upscale.comp`) строго до `ui_2d` и рисует UI 1:1.<br>**`BINE_SCALE_MODE=swapchain_upscale`:** виртуальный swapchain `render_w × render_h` с апскейлом в `vkQueuePresentKHR`. | **Fail-safe вето (`BINE_DRS_UNRESOLVED_VETO=1`):** `DrsViewport::Verdict` отслеживает `MrtBoundary`, `IneligibleChainBreak`, `BlindConsumer`, `BoundaryFailed`, `MixedResolution` и `HeapUnsupported`. При неразрешимом условии DRS на устройстве отключается, ограничивая эффект максимум одним переходным кадром. |
@@ -99,7 +97,7 @@ flowchart LR
 | **RT Denoiser** | `BineRtDenoiserInputs`<br>`BineRtDenoiserDispatchDesc` | `noisy_signal`, `guide_albedo`, `guide_specular_albedo`, `guide_normal_roughness`, `depth`, `motion_vectors`, `hit_distance`, `signal_kind` (`BineRtSignalKind`: `DIFFUSE`, `SPECULAR`, `SHADOW`, `AO`, `GI`), `width`/`height`, `jitter_x`/`y`, `reset`, `flags`, `denoised_out`. |
 | **Frame Generation** | `BineFrameGenInputs`<br>`BineFrameGenDispatchDesc` | `curr_colour`, `prev_colour`, `depth`, `motion_vectors`, `hudless_colour`, `ui_overlay`, `optical_flow_hint`, `width`/`height`, `optical_flow_enabled`, `frame_index`, `dt_seconds`, `reset`, `flags`, `output_colour`, `interpolated_t`. |
 
-*(Примечание: хост `layers/shader_mods/frame_plugin_host.cpp`, `libbine_upscaler.so`, `libbine_upscaler_fsr3.so` и `libbine_rt_denoiser.so` работают через единый `0BSD` ABI `include/bine/frame_plugin.h` (`BineFramePluginGetVtable`) и `include/bine/upscaler_backend_abi.h` (`bine_upscaler_backend_get_v1`); для старых плагинов `bine_frame_plugin_get_v1` из `include/bine/frame_pipeline_sdk.h` сохранён deprecated compatibility fallback.)*
+*(Примечание: хост `layers/shader_mods/frame_plugin_host.cpp`, `libbine_upscaler.so`, `libbine_upscaler_fsr3.so` работают через единый `0BSD` ABI `include/bine/frame_plugin.h` (`BineFramePluginGetVtable`) и `include/bine/upscaler_backend_abi.h` (`bine_upscaler_backend_get_v1`); для старых плагинов `bine_frame_plugin_get_v1` из `include/bine/frame_pipeline_sdk.h` сохранён deprecated compatibility fallback.)*
 
 ---
 
@@ -107,9 +105,8 @@ flowchart LR
 
 | Подсистема / задача | Статус | Подробности |
 |---|---|---|
-| **Валидация и регрессионные тесты слоя** | **Реализовано; тесты проходят** | `0` VUID под `VK_LAYER_KHRONOS_validation`; проходят `test_drs_viewport`, `test_drs_heap`, `test_drs_proj_jitter`, `test_upscaler_fsr3`, `test_upscaler_metaphor`, `test_rt_denoiser`, `test_frame_pipeline_sdk`, `test_classify`, `test_layer_catalog`, `test_descriptor_advanced`. |
+| **Валидация и регрессионные тесты слоя** | **Реализовано; тесты проходят** | `0` VUID под `VK_LAYER_KHRONOS_validation`; проходят `test_drs_viewport`, `test_drs_heap`, `test_drs_proj_jitter`, `test_upscaler_fsr3`, `test_upscaler_metaphor`, `test_frame_pipeline_sdk`, `test_classify`, `test_layer_catalog`, `test_descriptor_advanced`. |
 | **DRS поверх RADV `VK_EXT_descriptor_heap`** | **Реализовано; тесты проходят** | Двойная 64-слотовая **PRE/POST** BDA-таблица `TableBuffer` (`DrsHeap::TableAddress`), FNV-1a поиск по синтетическим UBO в SPIR-V (`DrsSpirv::RewriteHeapTable`), отрицательный LOD bias (`DrsHeap::MipBiasAddress` / `DrsSpirv::RewriteFragMipBias`), проекционный джиттер (`DrsProjJitter::SubmitAndPatch`) и `DrsHeap::RestoreAppHeapState`. |
 | **Современные расширения Vulkan и защитное вето** | **Реализовано; тесты проходят** | `VK_EXT_graphics_pipeline_library` (GPL), `VK_KHR_maintenance5` (inline-модули шейдеров), `VK_EXT_mutable_descriptor_type`, `VK_EXT_descriptor_buffer`, `VK_KHR_descriptor_update_template`, скрытие `VK_EXT_shader_module_identifier` и вето `DrsViewport::Verdict`. |
 | **Единое `0BSD` C99 ABI (`frame_plugin.h` и `upscaler_backend_abi.h`)** | **Реализовано** | Проходит `gcc -std=c99 -Wall -Wextra -Werror -fsyntax-only` как с `<vulkan/vulkan.h>`, так и без него; поставляется портативный бэкенд FSR 3.1.4 (`libbine_upscaler_fsr3.so`) и мост для внешних FSR 4 / XeSS / кастомных `.so`. |
 | **DRS + апскейл на реальных DXVK-играх** | **Работает (*Metaphor: ReFantazio* верифицирован; расширение охвата игр)** | Сквозной конвейер DX11 → DXVK → RADV `VK_EXT_descriptor_heap` DRS + FSR 3.1.4 с нативным 1:1 рендером многослойного UI (`drs_ui_layers_native`) подтверждён; продолжается стабилизация на других DXVK/VKD3D-движках. |
-| **Плагины RT-денойзера и Frame Generation** | **В разработке** | Темпоральный + 3-проходный à-trous денойзер `libbine_rt_denoiser.so` проходит E2E-тесты, идёт профилирование современных RT-игр; контракт `BineFrameGenInputs` (`optical_flow_hint`) стабилизирован в `include/bine/frame_plugin.h`. |

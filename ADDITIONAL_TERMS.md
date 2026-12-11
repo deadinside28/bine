@@ -4,7 +4,8 @@ bine is free software: you can redistribute it and/or modify it under the terms 
 Lesser General Public License as published by the Free Software Foundation, either version 3 of
 the License, or (at your option) any later version (**LGPL-3.0-or-later**). LGPL version 3
 incorporates the terms of the GNU General Public License version 3 by reference; the full texts
-are in [COPYING.LESSER](COPYING.LESSER) (LGPLv3) and [COPYING](COPYING) (GPLv3).
+are in [LICENSE](LICENSE) (LGPLv3) and
+[LICENSES/GPL-3.0-or-later.txt](LICENSES/GPL-3.0-or-later.txt) (GPLv3).
 
 This file contains additional terms under section 7 of the GNU GPL version 3, and one
 additional permission. They apply to all material whose copyright is held by the bine

@@ -66,9 +66,11 @@ vkd3d-proton (D3D12) и собственный PS4-путь bine. Слой не 
 ```ini
 # ~/.config/bine/games/steam_123456.conf
 enabled=1
-plugin=/path/libbine_rt_denoiser.so
+plugin=/path/libbine_upscaler.so
 plugin_mode=replace
-intercept_roles=denoiser
+intercept_roles=upscaler
+upscaler_role=synthesized
+scale_mode=drs_viewport
 ```
 
 ## VKD3D-Proton: update templates и descriptor buffer
@@ -91,28 +93,6 @@ D3D12 через vkd3d-proton редко вызывает `vkUpdateDescriptorSet
   `UpsertDescriptorBinding`/`RemoveDescriptorBindingRange` ищут диапазон бинарным поиском, а
   контракт для массива >64 элементов сэмплирует ограниченное число непустых view, а не
   сканирует все 64k.
-
-## RT-денойзер
-
-`out/layers/libbine_rt_denoiser.so` — отдельный frame-плагин
-(`layers/shader_mods/plugins/rt_denoiser/`, MIT) поверх `include/bine/frame_pipeline_sdk.h`.
-Просит роль `denoiser` и каналы `COLOR_UNRESOLVED`/`NOISY_DIFFUSE`, `DEPTH`,
-`NORMALS_ROUGHNESS`, `DENOISED_OUTPUT`/`OUTPUT_COLOR`; `MOTION_VECTORS` опционален. Проход 1
-(`rt_denoise_temporal.comp`) репроецирует историю и моменты яркости, отсеивает дизокклюзии по
-глубине/нормалям и считает локальную дисперсию; проход 2 (`rt_denoise_atrous.comp`) — три
-итерации 5×5 à-trous (`step = 1, 2, 4`) с edge-stopping по глубине, нормалям, дисперсии и
-roughness. SPIR-V встроен в `.so`, внешних файлов плагин не требует. При `IN_RENDER_PASS`,
-неподдерживаемом формате обязательного канала или его отсутствии плагин возвращает
-`FALLBACK_NATIVE`, не записывая команд; `CAMERA_CUT` (или отсутствие motion vectors) сбрасывает
-историю. Плагин подключается профилем или `BINE_FRAME_PIPELINE_PLUGIN`.
-
-Ограничения плагина: одна история на устройство (не на проход); depth/normals должны быть
-single-sample с `TRANSFER_SRC` (история копируется `vkCmdCopyImage`, ABI не отдаёт usage);
-4 набора дескрипторов рассчитаны на один queue и ≤4 кадров в полёте; старый frame при смене
-разрешения живёт до `shutdown`; motion-векторы считаются UV-смещением (`motion * resolution`),
-а при `BINE_FRAME_FLAG_MV_IS_PIXEL_SPACE` — уже пиксельным смещением; знак везде
-`motion = current - previous`, история читается в `previous = current - motion * mv_scale`; `MV_IS_3D` и NDC-масштаб
-плагин не пересчитывает.
 
 Имена. Порядок: имя debug-utils (в цепочке `pNext` стадии или
 `vkSetDebugUtilsObjectNameEXT` на модуле) → файл из `OpSource` (DXVK пишет туда
@@ -688,7 +668,7 @@ upscaler-кадр записывается и отправляется дваж�
 `DescriptorBufferTracker` (BDA/map/XXH3/offsets), живой `VK_EXT_descriptor_buffer` и
 headless-прогон через слой с обновлением дескрипторов только через
 `vkUpdateDescriptorSetWithTemplate` (каналы `EXACT`, подмена 42/43).
-`test_rt_denoiser.sh` — четыре режима RT-плагина: implicit-профиль, env, fallback и direct;
+`test_rt_denoiser.sh` — стендовые проверки прототипа в четырёх режимах: implicit-профиль, env, fallback и direct;
 порог — stddev шума ниже более чем в 4 раза, ≥80% контраста границы, сброс истории по
 `CAMERA_CUT`, `FALLBACK_NATIVE` без команд при нехватке канала.
 

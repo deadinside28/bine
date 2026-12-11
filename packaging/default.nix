@@ -14,7 +14,8 @@ let
   root = ./..;
   # Only what the launcher needs at run time. No proprietary DLLs, no FSR 4.1.1 data.
   wanted = [
-    "VERSION" "LICENSE" "NOTICE" "AUTHORS.md" "ADDITIONAL_TERMS.md" "COPYING" "COPYING.LESSER"
+    "VERSION" "LICENSE" "NOTICE" "AUTHORS.md" "ADDITIONAL_TERMS.md"
+    "LICENSES" "LICENSES/GPL-3.0-or-later.txt"
     "layers" "layers/shader_mods" "layers/shader_mods/VkLayer_bine_implicit.json.in"
     "layers/shader_mods/VkLayer_bine_shader_mods.json.in"
     "layers/shader_mods/tools" "layers/shader_mods/tools/bine-mod-ctl"
@@ -60,6 +61,7 @@ let
     cp -r ${licenses}/. $out/share/licenses/
   '' else ''
     install -Dm644 LICENSE $out/share/licenses/bine/LICENSE
+    install -Dm644 LICENSES/GPL-3.0-or-later.txt $out/share/licenses/bine/LICENSES/GPL-3.0-or-later.txt
     install -Dm644 ADDITIONAL_TERMS.md $out/share/licenses/bine/ADDITIONAL_TERMS.md
     install -Dm644 NOTICE $out/share/licenses/bine/NOTICE
     install -Dm644 AUTHORS.md $out/share/licenses/bine/AUTHORS.md
@@ -81,7 +83,8 @@ pkgs.stdenv.mkDerivation {
     runHook preInstall
     d=$out/share/bine
     mkdir -p $d $out/bin
-    cp VERSION LICENSE NOTICE $d/
+    cp VERSION LICENSE NOTICE ADDITIONAL_TERMS.md AUTHORS.md $d/
+    cp -r LICENSES $d/
     ${licenseInstall}
     cp -r launcher layers $d/
     find $d -name __pycache__ -type d -prune -exec rm -rf {} +

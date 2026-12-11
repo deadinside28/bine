@@ -1,18 +1,17 @@
-# `bine` — Cross-Platform Vulkan Meta-Engine & Translation Layer Core
+# `bine` — Cross-Platform Meta-Engine & Translation Layer
 
 > **Russian version:** [README.ru.md](README.ru.md)
 
 ## 1. What is `bine`?
 
-`bine` is a cross-platform Vulkan **meta-engine and graphics translation layer core**: a modular Vulkan runtime, platform-neutral shader translation core, universal PC upscaler/denoiser layer, and modding platform. It operates across two complementary domains on a single architecture:
+`bine` is a cross-platform meta-engine and graphics translation layer. Vulkan is its first and current graphics backend.
 
-1. **Translation-Layer Frontends & Direct Native Execution** (starting with PlayStation 4 via the [`bine-ps4`](https://github.com/deadinside28/bine-ps4) translation layer over the `0BSD` C99 ABI in [`bine-sdk`](https://github.com/deadinside28/bine-sdk), extensible to additional console and graphics frontends) — **direct native x86-64 execution** paired with HLE OS/graphics translation onto Vulkan 1.3.
-2. **Universal Vulkan Layer for Regular PC Games (`VkLayer_bine_shader_mods` / `VK_LAYER_BINE_implicit`):** an independent MIT-licensed implicit/explicit Vulkan layer (`layers/shader_mods/`) bringing `bine`'s C99 frame-plugin architecture, **temporal upscaler replacement and DRS injection** (`libbine_upscaler.so` + `libbine_upscaler_fsr3.so` / FSR 4 / custom backends, including RADV `VK_EXT_descriptor_heap` DRS), **RT denoiser replacement** (`libbine_rt_denoiser.so`), SPIR-V shader mods, and live `Insert` overlay to ordinary Vulkan, DXVK (D3D8–11), and VKD3D-Proton (D3D12) PC titles without modifying game binaries.
+The project brings together a modular shader translator, a universal PC graphics layer, and a portable launcher with pluggable frontends. The first frontend, [`bine-ps4`](https://github.com/deadinside28/bine-ps4), executes x86-64 code directly and connects through the [`bine-sdk`](https://github.com/deadinside28/bine-sdk) C99 ABI.
 
 ### Engineering Documentation Index
 
 - **[PC Vulkan Layer Architecture (`docs/PC_VULKAN_LAYER.md`)](docs/PC_VULKAN_LAYER.md):** Dual-slot explicit/implicit interception, RADV `VK_EXT_descriptor_heap` BDA DRS (`DrsHeap` + `DrsSpirv::RewriteHeapTable`), *Metaphor: ReFantazio* DX11/DXVK case study, and PC game profile template.
-- **[Upscaler Integration Paths (`docs/UPSCALER_INTEGRATION_PATHS.md`)](docs/UPSCALER_INTEGRATION_PATHS.md):** Decision matrix and deep walkthroughs across all 4 integration tiers (Native Upscaler, TAA Interception on *inFAMOUS: Second Son*, Hybrid Motion/Jitter/MipBias Synthesis on *Bloodborne*, and Spatial/Post-AA Fallbacks).
+- **[Upscaler Integration Paths (`docs/UPSCALER_INTEGRATION_PATHS.md`)](docs/UPSCALER_INTEGRATION_PATHS.md):** Upscaling integration paths and their input data requirements.
 - **[Frame Pipeline & Unified C99 Plugin ABI (`docs/FRAME_PIPELINE_AND_PLUGIN_API.md`)](docs/FRAME_PIPELINE_AND_PLUGIN_API.md):** Contract specification for `include/bine/frame_plugin.h` and `include/bine/upscaler_backend_abi.h`.
 - **[Modular Shader Translator v2 (`docs/MODULAR_TRANSLATOR.md`)](docs/MODULAR_TRANSLATOR.md):** Completed physical core/frontend split over `include/bine/shader_frontend_abi.h`, `V2Ready`, and 4-cache GPL precompilation.
 - **[Status & Capabilities — December 2026 (`docs/STATUS_AND_CAPABILITIES.md`)](docs/STATUS_AND_CAPABILITIES.md):** Verified Desktop PC & Steam Deck benchmarks, D1/Zero-CP status, and current contributor bottlenecks.
@@ -21,9 +20,32 @@ Core subsystems provided by `bine`:
 
 - **Guest Memory Import & Coherence Model:** Virtual memory range tracking, chunked/paged host import into Vulkan, buffer/texture caches, fault scanning, and epoch coherence (`gpu/memory/`, `gpu/buffers/`, `gpu/textures/`, `gpu/resources/`).
 - **Render Synchronization, GPL & Bindless Primitives:** Secondary command buffer pooling (`vk_game_secondaries.cpp`), bindless descriptor arrays (`bindless.cpp`), 4-part `GplManager` (`LinkFast` + `LinkOptimized`), and persistent disk caches (`gpu/render/`).
-- **Universal PC Vulkan Layer (`layers/shader_mods/`):** Zero-launch-options implicit/explicit Vulkan layer with RADV `VK_EXT_descriptor_heap` DRS (`DrsHeap`), projection/viewport Halton jitter, `DrsViewport::Verdict` fail-safe veto, `libbine_upscaler.so`, and `libbine_rt_denoiser.so`.
+- **Universal PC graphics layer (`layers/shader_mods/`):** DRS (`drs_viewport`, `VK_EXT_descriptor_heap`), FSR 3.1 and FSR 4 injection, the in-game `Insert` overlay, and built-in game profile templates.
 - **Integrated Upscalers & Frame Generation (`gpu/upscale/`):** Portable Vulkan FSR 3.1 (`TemporalUpscaler`), FSR 4 / FSR 4.1.1 (`Fsr4Upscaler`, `Fsr411::Upscaler` FP8/INT8/INT8-Lite), DLSS bridge (`gpu/dlss_bridge/`), SMAA, VBAO, and Frame Generation.
 - **Modular Shader Translator (`v2`, `gpu/shader/`):** Platform-neutral CFG structurizer (`exec_lift`), `Uniform`/`Varying` SSA IR (`BineShaderRegisterModel`), mod injection DSL, and Vulkan SPIR-V 1.3 backend (`bine_shader_core`) with zero GCN/PS4 dependencies.
+
+---
+
+## Roadmap
+
+### Implemented / Working today
+
+- Modular shader translator `v2` and full graphics pipeline precompilation with `VK_EXT_graphics_pipeline_library`.
+- Universal PC graphics layer on Vulkan with DRS (`drs_viewport` and `VK_EXT_descriptor_heap`), FSR 3.1 / FSR 4 injection, an in-game `Insert` overlay, and built-in game profile templates.
+- The portable GTK4 launcher (`bine-x86_64.AppImage`) installs the layer on first run with zero game launch options. Its module loader uses the pure C99 `bine-sdk` ABI. The first frontend module is `bine-ps4`.
+
+### Near-term / In progress
+
+- Stabilize PC game profiles and expand coverage.
+- Polish `bine-ps4` and expand multi-game support.
+- Polish installation and launch workflows on Windows and SteamOS.
+
+### Planned / Looking for contributors
+
+- Upscaler replacement for games with built-in upscalers.
+- RT denoiser plugin.
+- Additional graphics backends, including Metal for macOS and iOS, and support for Android.
+- Additional platform frontends.
 
 ---
 
@@ -42,7 +64,7 @@ flowchart LR
     subgraph CORE["bine (0ded8b0, LGPL-3.0-or-later + MIT Layer)"]
         LIB["libbine_core.so (15 C exports via cmake/bine_core.map)\nVulkan · Resources · Upscale · Render · Shader Core · VMA (5)"]
         SH["bine_shader_core (gpu/shader/)\nCFG · SSA IR · Mod DSL · SPIR-V 1.3"]
-        LAY["VkLayer_bine_shader_mods (layers/shader_mods/, MIT)\nDRS Heap/Viewport · libbine_upscaler.so · libbine_rt_denoiser.so"]
+        LAY["VkLayer_bine_shader_mods (layers/shader_mods/, MIT)\nDRS Heap/Viewport · libbine_upscaler.so · FSR 3.1 / FSR 4"]
         HOST["bine-host · bine-replay · bb-gpu-capabilities"]
     end
 
@@ -71,11 +93,13 @@ flowchart LR
 
 ## 3. Licensing Model
 
+The full license texts are in [LICENSE](LICENSE) (LGPLv3) and [LICENSES/GPL-3.0-or-later.txt](LICENSES/GPL-3.0-or-later.txt) (GPLv3, incorporated by LGPLv3). See [ADDITIONAL_TERMS.md](ADDITIONAL_TERMS.md) for the additional terms.
+
 | Repository | License | Additional Terms & Governance |
 |---|---|---|
-| **`bine`** | `LGPL-3.0-or-later` (`layers/shader_mods/` `MIT`) | GPLv3 §7(b) attribution preservation (`AUTHORS.md` / contributor registry), GPLv3 §7(e) protection of the `bine` name (`ADDITIONAL_TERMS.md`), and an explicit **Mod Exception** permitting closed/proprietary or open mods using the documented Mod API (`bine-sdk`) to be distributed under any license. Contributions require **CLA + DCO**. |
+| **`bine`** | `LGPL-3.0-or-later` (`layers/shader_mods/` `MIT`) | GPLv3 §7(b) attribution preservation (`AUTHORS.md` / contributor registry), GPLv3 §7(e) protection of the `bine` name (`ADDITIONAL_TERMS.md`), and an explicit **Mod Exception** permitting closed/proprietary or open mods using the documented Mod API (`bine-sdk`) to be distributed under any license. |
 | **`bine-ps4`** | `GPL-3.0-or-later` | GNU General Public License v3.0 or later with section 7 attribution/name terms (`ADDITIONAL_TERMS.md`). Independent PS4/Orbis translation-layer frontend connecting exclusively through `bine-sdk` (`0BSD`). |
-| **`bine-sdk`** | `0BSD` | Permissive zero-clause BSD (14 C99 ABI headers, minimal frontend example, mod examples) so mod authors, frontend integrators, and third-party upscaler/denoiser plugins can include the headers without license friction. |
+| **`bine-sdk`** | `0BSD` | Permissive zero-clause BSD (14 C99 ABI headers, minimal frontend example, mod examples) so mod authors, frontend integrators, and third-party frame plugins can include the headers without license friction. |
 
 *(Optional GPL-licensed modules, when used by third parties, remain isolated behind the `0BSD` C99 ABI or in separate repositories and processes.)*
 
@@ -91,7 +115,7 @@ flowchart LR
 | `gpu/render/` | Bindless descriptor pools, `GplManager` (`LinkFast` / `LinkOptimized`), `gpl_spirv_cache.cpp`, `gpl_pipeline_cache.cpp`, secondary command buffers, and `gpu_render_c_abi.cpp` |
 | `gpu/upscale/`, `gpu/dlss_bridge/`, `gpu/third_party/fsr-vulkan/` | `TemporalUpscaler` (FSR 3.1 / TAA / FSR 1), `Fsr4Upscaler`, `Fsr411::Upscaler`, `FsrAmd`, `Dlss`, `FrameGeneration`, `CameraMotion`, `ObjectMotion`, `SceneTargets`, `Smaa`, `Vbao`, and `gpu_upscale_c_abi.cpp` |
 | `gpu/shader/core/`, `gpu/shader/v2/` | `bine_shader_core`: C99 shader bridge (`shader_c_abi.cpp`), CFG structurizer & `exec_lift`, `Uniform`/`Varying` SSA IR, mod injection DSL, and SPIR-V 1.3 emitter |
-| `layers/shader_mods/` | Universal PC Vulkan layer (`VkLayer_bine_shader_mods` / `VK_LAYER_BINE_implicit`), `DrsHeap`, `DrsViewport`, `DrsSpirv`, `libbine_upscaler.so`, `libbine_upscaler_fsr3.so`, `libbine_rt_denoiser.so`, and `layers/shader_mods/tools/bine-mod-ctl` |
+| `layers/shader_mods/` | Universal PC Vulkan layer (`VkLayer_bine_shader_mods` / `VK_LAYER_BINE_implicit`), `DrsHeap`, `DrsViewport`, `DrsSpirv`, `libbine_upscaler.so`, `libbine_upscaler_fsr3.so`, and `layers/shader_mods/tools/bine-mod-ctl` |
 | `gpu/shim/`, `gpu/capture/`, `gpu/common/`, `tools/` | Frontend loader (`bine_frontend_loader.cpp`), host bridge (`bine_host_bridge.cpp`), `.binecap` capture/replay, `tools/bine_host.cpp`, `tools/bine_replay.cpp`, and `tools/gpu_capabilities.c` |
 
 ---
@@ -103,7 +127,7 @@ Every interaction between `bine`, translation-layer frontends (`bine-ps4`), and 
 - **Vulkan, Resources, Render & Upscale C99 Vtables:** `gpu_vulkan_abi.h` (`bine_gpu_vulkan_get_api`), `gpu_resources_abi.h` (`bine_gpu_resources_get_api`), `gpu_render_abi.h` (`bine_gpu_render_get_api`), and `gpu_upscale_abi.h` (`bine_gpu_upscale_get_api`) expose opaque handles (`BineGpuInstanceHandle`, `BineTemporalUpscalerHandle`, `BineGplManagerHandle`, etc.) with zero C++ class layout coupling.
 - **Host Services & Guest Memory Bridges:** `BineGuestMemoryOps`, `BineModHostOps`, `BineGameHints`, and `BineRuntimeServicesOps` (`include/bine/frontend.h`, `gpu/shim/bine_host_bridge.cpp`) register guest VMA trap/read callbacks and runtime Knowledge Profiles without linker dependencies on frontend symbols.
 - **Shader Translator C99 Boundary:** Frontends decode guest ISA into `bine_shader_core` exclusively via `include/bine/shader_frontend_abi.h` (`BineShaderFrontendGetVtable` ↔ `bine_shader_core_get_api` and `BineSpirvCustomEmitterVtable`; see [docs/MODULAR_TRANSLATOR.md](docs/MODULAR_TRANSLATOR.md)).
-- **Frame & Upscaler Plugin C99 Boundary:** `include/bine/frame_plugin.h` (`BineFramePluginGetVtable`) and `include/bine/upscaler_backend_abi.h` (`bine_upscaler_backend_get_v1`) isolate external upscalers (FSR 3.1.4, FSR 4, XeSS) and RT denoisers from core LGPL binaries (see [docs/PC_VULKAN_LAYER.md](docs/PC_VULKAN_LAYER.md) and [docs/UPSCALER_INTEGRATION_PATHS.md](docs/UPSCALER_INTEGRATION_PATHS.md)).
+- **Frame & Upscaler Plugin C99 Boundary:** `include/bine/frame_plugin.h` (`BineFramePluginGetVtable`) and `include/bine/upscaler_backend_abi.h` (`bine_upscaler_backend_get_v1`) isolate external upscalers (FSR 3.1.4, FSR 4, XeSS) from core LGPL binaries (see [docs/PC_VULKAN_LAYER.md](docs/PC_VULKAN_LAYER.md) and [docs/UPSCALER_INTEGRATION_PATHS.md](docs/UPSCALER_INTEGRATION_PATHS.md)).
 
 ---
 
