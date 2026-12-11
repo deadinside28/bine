@@ -46,6 +46,7 @@ using std::memset;
 #include "shader/v2/plan/upscale_hints.h"
 #include "shader/v2/spirv/spirv_aux.h"
 #include "shader/v2/spirv/spirv_backend.h"
+#include "shader/v2/spirv/spirv_builder.h"
 
 #if BB_HAVE_SPIRV_TOOLS
 #include <spirv-tools/libspirv.hpp>
@@ -2191,6 +2192,169 @@ void TestPhase3SpirvQualityOptimizations() {
         }
     }
 }
+void TestVertexDynamicResourceCustomEmitterHooks() {
+    struct VertexDynamicEmitter final : Core::ISpirvCustomMemoryEmitter {
+        u32 word_loads = 0;
+        u32 sampler_loads = 0;
+        Sirit::Id sampler_var{};
+
+        bool CheckPreconditions(Spirv::Builder&) override {
+            return true;
+        }
+
+        bool TryLoadWord(Spirv::Builder& builder, const Ir::Inst&, const Ir::MemInfo&, u32 slot,
+                         Sirit::Id byte_address, Sirit::Id& out_id) override {
+            if (slot != Core::NoResourceSlot) {
+                return false;
+            }
+            ++word_loads;
+            out_id = byte_address;
+            (void)builder;
+            return true;
+        }
+
+        bool TryLoadSampler(Spirv::Builder& builder, const Ir::Inst&, const Ir::MemInfo&, u32 slot,
+                            Sirit::Id& out_id) override {
+            if (slot != Core::NoResourceSlot) {
+                return false;
+            }
+            ++sampler_loads;
+            auto& mod = builder.Module();
+            const Sirit::Id st = mod.TypeSampler();
+            if (sampler_var.value == 0) {
+                const Sirit::Id ptr = mod.TypePointer(spv::StorageClass::UniformConstant, st);
+                sampler_var = mod.AddGlobalVariable(ptr, spv::StorageClass::UniformConstant);
+                mod.Decorate(sampler_var, spv::Decoration::DescriptorSet, 0u);
+                mod.Decorate(sampler_var, spv::Decoration::Binding, 16020u);
+            }
+            out_id = mod.OpLoad(st, sampler_var);
+            return true;
+        }
+    };
+
+    const std::vector<Cfg::FlowInst> flow{MakeNormal(0), MakeEnd()};
+    Cfg::Program cfg;
+    Expect(Cfg::Build(flow, cfg, nullptr), "VS dynamic hooks CFG");
+    Cfg::Dominators dom;
+    Expect(Cfg::ComputeDominators(cfg, dom, nullptr), "VS dynamic hooks Dom");
+    Cfg::LoopInfo loops;
+    Expect(Cfg::FindLoops(cfg, dom, loops, nullptr), "VS dynamic hooks Loops");
+    Cfg::Tree tree;
+    Expect(Cfg::Structure(cfg, dom, loops, tree, nullptr), "VS dynamic hooks Structure");
+
+    Ir::Program ir{&kWave32Model};
+    ir.block_of_cfg.assign(cfg.blocks.size(), 0);
+    Ir::Block blk;
+    blk.cfg_block = 0;
+    blk.order = 0;
+
+    // Multi-word dynamic BufferLoad (NoResourceSlot) + ImageSample with NoResourceSlot sampler in VS.
+    const u32 c0 = ir.AddInst(blk, Ir::Op::Const, Ir::Type::B32, false, {}, 0u);
+
+    Ir::MemInfo bl0{};
+    bl0.kind = Ir::MemKind::BufferLoad;
+    bl0.space = Ir::MemSpace::Global;
+    bl0.group = 1u;
+    bl0.word = 0u;
+    bl0.size = 4u;
+    bl0.words = 2u;
+    bl0.flags = Ir::MemOffen;
+    bl0.address_arg = 0u;
+    bl0.address_words = 1u;
+    const u32 bl0_idx = u32(ir.mem.size());
+    ir.mem.push_back(bl0);
+    Ir::MemInfo bl1 = bl0;
+    bl1.word = 1u;
+    const u32 bl1_idx = u32(ir.mem.size());
+    ir.mem.push_back(bl1);
+    const u32 bl_r0 = ir.AddInst(blk, Ir::Op::BufferLoad, Ir::Type::B32, false, {c0}, bl0_idx);
+    const u32 bl_r1 = ir.AddInst(blk, Ir::Op::BufferLoad, Ir::Type::B32, false, {c0}, bl1_idx);
+
+    const u32 uv_x = ir.AddInst(blk, Ir::Op::Bitcast, Ir::Type::F32, false, {bl_r0});
+    const u32 uv_y = ir.AddInst(blk, Ir::Op::Bitcast, Ir::Type::F32, false, {bl_r1});
+    const u32 lod0 = ir.AddInst(blk, Ir::Op::Const, Ir::Type::F32, false, {}, 0u);
+
+    std::array<u32, 4> s_r{};
+    for (u32 w = 0; w < 4u; ++w) {
+        Ir::MemInfo smp{};
+        smp.kind = Ir::MemKind::ImageSample;
+        smp.space = Ir::MemSpace::Image;
+        smp.group = 2u;
+        smp.word = u8(w);
+        smp.dmask = 0xFu;
+        smp.words = 4u;
+        smp.image_mods = Ir::ImageModBit(Ir::ImageModLod);
+        smp.address_arg = 0u;
+        smp.address_words = 3u;
+        smp.sampler_arg = 3u;
+        const u32 smp_idx = u32(ir.mem.size());
+        ir.mem.push_back(smp);
+        s_r[w] = ir.AddInst(blk, Ir::Op::ImageSample, Ir::Type::B32, false,
+                            {uv_x, uv_y, lod0, c0, c0, c0, c0}, smp_idx);
+    }
+
+    Ir::MemInfo pos{};
+    pos.kind = Ir::MemKind::Export;
+    pos.space = Ir::MemSpace::Export;
+    pos.group = 3u;
+    pos.exp_target = 12u;
+    pos.exp_en = 0xFu;
+    pos.words = 4u;
+    pos.data_words = 4u;
+    pos.data_arg = 0u;
+    const u32 pos_idx = u32(ir.mem.size());
+    ir.mem.push_back(pos);
+    ir.AddVoid(blk, Ir::Op::Export, {s_r[0], s_r[1], s_r[2], s_r[3]}, pos_idx);
+    ir.blocks.push_back(std::move(blk));
+
+    Core::ResourceBindingDesc img_res{};
+    img_res.slot = 0u;
+    img_res.kind = Core::ResourceKind::Image;
+    img_res.usage_mask = Core::UsageSample;
+    img_res.binding = 512u;
+    img_res.descriptor_set = 0u;
+    img_res.dim = Core::ImageDim::Dim2D;
+    img_res.sample_class = Core::SampleClass::Float;
+
+    Core::StageInterfaceDesc vstage{};
+    vstage.stage = Core::ShaderStage::Vertex;
+    vstage.subgroup_size = 64u;
+    vstage.export_pos0_target = 12u;
+    vstage.export_first_param_target = 32u;
+
+    const std::vector<Core::ResourceBindingDesc> resources{img_res};
+    const std::vector<u32> node_slots{Core::NoResourceSlot, Core::NoResourceSlot,
+                                      0u, 0u, 0u, 0u, Core::NoResourceSlot};
+    const std::vector<u32> node_sampler_slots(7, Core::NoResourceSlot);
+
+    Spirv::SpirvBackend backend;
+    VertexDynamicEmitter emitter;
+    Core::BackendOptions opts{};
+    opts.subgroup_size = 64u;
+    opts.custom_memory_emitter = &emitter;
+
+    {
+        ScopedEnv access_words{"BB_V2_ACCESS_WORDS", "1"};
+        const auto res = backend.Emit(ir, cfg, dom, tree, resources, node_slots,
+                                      node_sampler_slots, vstage, opts);
+        Expect(res.ok, "VS dynamic buffer + dynamic sampler emits via custom emitter: " +
+                           res.reason + " " + res.detail);
+        Expect(emitter.word_loads == 2u,
+               "multi-dword dynamic VS BufferLoad delegates both words to TryLoadWord");
+        Expect(emitter.sampler_loads == 1u,
+               "NoResourceSlot VS ImageSample delegates sampler to TryLoadSampler");
+        ValidateSpirv(res.binary, "VS_DynamicSamplerAndLoad_CustomEmitter");
+    }
+
+    {
+        ScopedEnv off{"BB_V2_DYNAMIC_SAMPLER", "0"};
+        const auto res = backend.Emit(ir, cfg, dom, tree, resources, node_slots,
+                                      node_sampler_slots, vstage, opts);
+        Expect(!res.ok && res.reason == "dynamic_resource",
+               "BB_V2_DYNAMIC_SAMPLER=0 refuses NoResourceSlot sampler in core CheckSupported");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2202,6 +2366,7 @@ int main() {
     TestPhase1SpirvQualityOptimizations();
     TestPhase2SpirvQualityOptimizations();
     TestPhase3SpirvQualityOptimizations();
+    TestVertexDynamicResourceCustomEmitterHooks();
     if (failures != 0) {
         std::printf("shader-core-neutral-test: %d failure(s)\n", failures);
         return 1;
