@@ -5,7 +5,7 @@ from gi.repository import Adw, Gtk, Pango
 
 from ..i18n import tr
 from ..module_provider import Launch, LaunchOptions
-from .. import upscalers
+from .. import layer_install, upscalers
 from ..pc_games import (PRESETS, drop_duplicate_links, PcSettings, auto_drs, link_layer_profile, load_settings, pc_launch,
                         profile_path, save_settings)
 from ..storage import layer_tools
@@ -59,8 +59,9 @@ class PcSettingsPage:
         body.append(group)
         self.enabled = _switch(group, "Enable bine", self.saved.enabled)
         # Synced with the upscaler registry: built-in plus really loaded backends.
-        self.backends = [("off", tr("Off")), *((item.id, item.title) for item in upscalers.available())]
-        if self.saved.backend not in dict(self.backends):
+        choices, custom = upscalers.profile_choices(self.saved.backend)
+        self.backends = [("off", tr("Off")), *choices]
+        if custom:
             self.backends.append((self.saved.backend, f"{tr('Custom')} · {self.saved.backend}"))
         self.backend = _combo(group, "Upscaler", self.backends,
                               list(dict(self.backends)).index(self.saved.backend))
@@ -109,11 +110,16 @@ class PcSettingsPage:
         self.sharpness.set_sensitive(scalable)
         backend = settings.backend
         missing = backend not in ("off", "fsr31") and upscalers.library_path(backend) is None
-        self.backend.set_subtitle(tr("This upscaler is not loaded. Add it in the Upscalers tab.")
-                                  if missing else "")
+        note = ""
+        if missing and backend == "fsr411":
+            note = tr("FSR 4.1.1 needs your own DLL/assets. Add them in the Upscalers tab.")
+        elif missing:
+            note = tr("This upscaler is not loaded. Add it in the Upscalers tab.")
+        self.backend.set_subtitle(note)
 
     def _save(self, announce=True):
         try:
+            layer_install.ensure_layer_installed()
             self.saved = save_settings(self.game, self.path, self._settings(), self.saved)
             drop_duplicate_links(self.game, self.path)
             link_layer_profile(self.path)

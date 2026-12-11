@@ -3,6 +3,7 @@
 
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
+import os
 import re
 import shutil
 import tempfile
@@ -35,8 +36,8 @@ DLL_SLOTS = (
 # Short hint shown under each registry row (English source text; translated by tr()).
 HINTS = {
     "fsr31": "Built into bine",
-    "fsr4": "Requires a DLL or shaders (.spv)",
-    "fsr411": "Requires a DLL or shaders (.spv)",
+    "fsr4": "Built into bine (FSR 4.0); model shaders load at runtime",
+    "fsr411": "Needs your own FSR 4.1.1 DLL or shaders (not shipped)",
     "xess": "Requires libxess.dll",
     "dlss": "Requires nvngx_dlss.dll",
 }
@@ -80,6 +81,20 @@ def _payload(folder):
                   and path.suffix.casefold() in PLUGIN_SUFFIXES)
 
 
+def _layer_dirs():
+    """Where the built-in backend libraries live: installed layers, the AppImage bundle, a dev build."""
+    dirs = [data_dir() / "layers"]
+    bundled = os.environ.get("BINE_BUNDLED_LAYERS_DIR", "").strip()
+    if bundled:
+        dirs.append(Path(bundled).expanduser())
+    return [*dirs, ROOT / "out/layers"]
+
+
+def builtin_library(name):
+    """A backend .so shipped with the layer (e.g. libbine_upscaler_fsr3.so), or None."""
+    return next((d / name for d in _layer_dirs() if (d / name).is_file()), None)
+
+
 def library_path(upscaler_id):
     """Absolute path of the backend library for an upscaler id, or None."""
     folder = upscalers_dir() / upscaler_id
@@ -89,7 +104,7 @@ def library_path(upscaler_id):
         preferred = [path for path in libs if path.name == FSR4_LIBRARY]
         libs = preferred or libs
         if not libs and not any(path.suffix.casefold() == ".dll" for path in payload):
-            for directory in (data_dir() / "layers", ROOT / "out/layers"):
+            for directory in _layer_dirs():
                 if (directory / FSR4_LIBRARY).is_file():
                     return directory / FSR4_LIBRARY
     libs = libs or [path for path in payload if path.suffix.casefold() == ".dll"]
@@ -115,6 +130,23 @@ def registry():
 def available():
     """Upscalers selectable in a game profile: built-in plus really loaded ones."""
     return [item for item in registry() if item.connected]
+
+
+def available_ids():
+    return {item.id for item in available()}
+
+
+def profile_choices(backend):
+    """(id, title) dropdown entries for a profile backend: selectable ones, plus the standard
+    FSR 3.1 / FSR 4 entries for the profile's own backend even when its library is not found yet
+    (shown as a standard entry, never as "Custom"). Returns (choices, is_custom)."""
+    choices = [(item.id, item.title) for item in available()]
+    known = {"fsr31": "FSR 3.1", **dict(KNOWN)}
+    if backend == "off" or backend in dict(choices):
+        return choices, False
+    if backend in known:
+        return [*choices, (backend, known[backend])], False
+    return choices, True
 
 
 def backend_id(value):

@@ -4,8 +4,8 @@
 #include <cassert>
 
 #include <sirit/sirit.h>
-#include <fmt/format.h>
 
+#include <string>
 #include <utility>
 #include <tuple>
 #include <span>
@@ -132,7 +132,7 @@ private:
                                       TypeArray(tc.t_f32, Constant(tc.t_u32, 2U)));
         var_tess_outer = DeclareIoVar(spv::StorageClass::Output,
                                       TypeArray(tc.t_f32, Constant(tc.t_u32, 4U)));
-        for (const auto [var, builtin] :
+        for (const auto& [var, builtin] :
              {std::pair{var_tess_inner, spv::BuiltIn::TessLevelInner},
               std::pair{var_tess_outer, spv::BuiltIn::TessLevelOuter}}) {
             Decorate(var, spv::Decoration::Patch);
@@ -335,20 +335,20 @@ public:
         for (size_t idx = 0; idx < locs.size(); ++idx) {
             input_syms[idx] = AddGlobalVariable(ptr_in, spv::StorageClass::Input);
             Decorate(input_syms[idx], spv::Decoration::Location, locs[idx]);
-            Name(input_syms[idx], fmt::format("ccdist{}_in", idx));
+            Name(input_syms[idx], "ccdist" + std::to_string(idx) + "_in");
         }
         EmitClipHeader(fn, std::span<const Id>(input_syms.data(), locs.size()));
 
         std::map<u8, Id> loaded_vecs;
         for (size_t idx = 0; idx < locs.size(); ++idx) {
             const Id vec_id = OpLoad(t_vec4, input_syms[idx]);
-            Name(vec_id, fmt::format("ccdist{}", idx));
+            Name(vec_id, "ccdist" + std::to_string(idx));
             loaded_vecs.emplace(locs[idx], vec_id);
         }
 
         for (const auto& [loc, comp] : entries) {
             const Id comp_val = OpCompositeExtract(t_f32, loaded_vecs.at(loc), comp);
-            Name(comp_val, fmt::format("plane{}", static_cast<u32>(loc) * 4U + comp));
+            Name(comp_val, "plane" + std::to_string(static_cast<u32>(loc) * 4U + comp));
             const Id below_zero = OpFOrdLessThan(t_bool, comp_val, c_zero);
             const Id bb_kill = OpLabel();
             const Id bb_keep = OpLabel();

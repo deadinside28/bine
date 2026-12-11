@@ -867,6 +867,10 @@ void Builder::MaterializeEntry(u32 id) {
             SetValue(id, VertexInputValue(lane_idx), type);
             return;
         }
+        if (stage_ == Core::ShaderStage::Fragment) {
+            SetValue(id, FragmentInputValue(lane_idx), type);
+            return;
+        }
         SetValue(id, Undef(type), type);
         return;
     }
@@ -909,6 +913,40 @@ Sirit::Id Builder::VertexInputValue(u32 lane_idx) {
                                                     input, ConstU32(lane_idx & 3));
     const Sirit::Id component = module_.OpLoad(T(Basic::F32), pointer);
     return NoteType(module_.OpBitcast(T(Basic::U32), component), T(Basic::U32));
+}
+
+Sirit::Id Builder::FragmentInputValue(u32 lane_idx) {
+    if (!stage_interface_.inputs.empty() && program_.reg_model != nullptr) {
+        for (auto it = stage_interface_.inputs.rbegin(); it != stage_interface_.inputs.rend();
+             ++it) {
+            for (u32 comp = 0; comp < 4; ++comp) {
+                const u32 evar = it->component_entry_vars[comp];
+                u16 ev_lane = 0;
+                if (evar == Ir::NoVar || !program_.reg_model->IsLaneReg(u16(evar), ev_lane) ||
+                    ev_lane != lane_idx) {
+                    continue;
+                }
+                const InterpPrimary primary =
+                    (it->is_flat || it->interp_mode == Core::InterpMode::Flat)
+                        ? InterpPrimary::Flat
+                    : it->interp_mode == Core::InterpMode::NoPerspective
+                        ? InterpPrimary::NoPerspective
+                        : InterpPrimary::Smooth;
+                const InterpAux aux =
+                    it->interp_loc == Core::InterpLocation::Centroid ? InterpAux::Centroid
+                    : it->interp_loc == Core::InterpLocation::Sample ? InterpAux::Sample
+                                                                     : InterpAux::None;
+                const Sirit::Id var = InterpInputVar(it->location, primary, aux);
+                if (var.value == 0) {
+                    return Undef(T(Basic::U32));
+                }
+                const Sirit::Id vec = module_.OpLoad(Vec(T(Basic::F32), 4), var);
+                const Sirit::Id cval = module_.OpCompositeExtract(T(Basic::F32), vec, comp);
+                return NoteType(module_.OpBitcast(T(Basic::U32), cval), T(Basic::U32));
+            }
+        }
+    }
+    return Undef(T(Basic::U32));
 }
 
 } // namespace GcnV2::Spirv

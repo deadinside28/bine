@@ -51,6 +51,13 @@ class LauncherTest(unittest.TestCase):
         home = patch.dict(os.environ, {"BINE_HOME": str(self.root / "portable")})
         home.start()
         self.addCleanup(home.stop)
+        # Hermetic: a locally built out/layers or an exported bundle must not change the registry.
+        isolated = patch.object(upscalers, "ROOT", self.root / "no-repo")
+        isolated.start()
+        self.addCleanup(isolated.stop)
+        bundled = patch.dict(os.environ, {"BINE_BUNDLED_LAYERS_DIR": ""})
+        bundled.start()
+        self.addCleanup(bundled.stop)
         storage.reset()
         self.addCleanup(storage.reset)
 
@@ -272,6 +279,11 @@ class PolishTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         self.addCleanup(self.tmp.cleanup)
+        # Hermetic: a locally built out/layers must not change the upscaler registry.
+        for target in (patch.object(upscalers, "ROOT", self.root / "no-repo"),
+                       patch.dict(os.environ, {"BINE_BUNDLED_LAYERS_DIR": ""})):
+            target.start()
+            self.addCleanup(target.stop)
         self.addCleanup(storage.reset)
         storage.reset()
 

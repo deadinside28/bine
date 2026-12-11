@@ -9,9 +9,10 @@ from pathlib import Path
 import re
 
 from .game import Game
-from . import upscalers
+from . import layer_install, upscalers
 from .storage import ROOT, config_dir, data_dir, games_profiles_dir, layer_tools, read_json, write_json
 
+TEMPLATES_DIR = Path(__file__).resolve().parent / "game_profiles"
 PRESETS = {"native": 1.0, "quality": .67, "balanced": .59, "performance": .50, "ultra": .33}
 FSR4_LIBRARY = "libbine_upscaler_fsr4.so"
 
@@ -98,6 +99,21 @@ def _layer_folder():
         return None
 
 
+def builtin_template(game):
+    """Verified baseline profile shipped with bine for this game (matched by steam_id or exe), or None."""
+    if not TEMPLATES_DIR.is_dir():
+        return None
+    for path in sorted(TEMPLATES_DIR.glob("*.conf")):
+        values = _values(path)
+        if game.steam_id:
+            hit = _matches(values, ("steam_id", "match_steam_id", "steam_app_id"), game.steam_id)
+        else:
+            hit = _matches(values, ("exe", "match_exe"), game.path.name.casefold())
+        if hit:
+            return path
+    return None
+
+
 def _stem(game):
     stem = f"steam_{game.steam_id}" if game.steam_id else f"exe_{game.path.name}"
     # Vulkan's implicit profile lookup rejects a filename with special characters.
@@ -142,7 +158,10 @@ def profile_path(game, folder=None, layer_folder=None):
     real = [path for path in found if path.name != f"{stem}.conf"]
     if real:
         return real[0]
-    return found[0] if found else canonical
+    if found:
+        return found[0]
+    template = builtin_template(game)
+    return folder / template.name if template else canonical
 
 
 def drop_duplicate_links(game, path, layer_folder=None):
@@ -262,7 +281,9 @@ def save_settings(game, path, settings, previous=None):
     }
     values = {key: value for key, (field, value) in fields.items()
               if new or getattr(settings, field) != getattr(previous, field)}
-    existing = _values(path)
+    template = builtin_template(game) if new else None
+    source = template or path
+    existing = _values(source)
     if "overlay_key" not in existing:
         values["overlay_key"] = "Insert"
     if new or settings.backend != previous.backend:
@@ -281,7 +302,10 @@ def save_settings(game, path, settings, previous=None):
             or settings.scale != previous.scale:
         values["scale_mode"] = ("drs_viewport" if settings.drs and settings.backend != "off"
                                 else "native_split")
-    if new:
+    plugin = layer_install.installed_upscaler_plugin()
+    if plugin is not None and not (existing.get("plugin") and Path(existing["plugin"]).expanduser().exists()):
+        values["plugin"] = str(plugin)
+    if new and not template:
         values["name"] = " ".join(game.title.splitlines())
         if game.steam_id:
             values["steam_id"] = game.steam_id
@@ -294,7 +318,7 @@ def save_settings(game, path, settings, previous=None):
     cli = layer_tools()
     lines = []
     remaining = dict(values)
-    for line in cli["read_profile_lines"](path):
+    for line in cli["read_profile_lines"](source):
         key = cli["profile_key"](line)
         if key in values:
             if key in remaining:

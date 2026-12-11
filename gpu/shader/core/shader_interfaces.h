@@ -49,6 +49,10 @@ struct CanonicalStageHints {
     VsRoleHint vs_role = VsRoleHint::Unknown;
     PsMaterialHint ps_class = PsMaterialHint::Opaque;
     bool screen_sampling = false;
+    u8 mrt_color_mask = 0;
+    u8 mrt_normal_mask = 0;
+    u8 mrt_depth_vel_mask = 0;
+    bool requires_wave64 = false;
     std::array<u64, 2> surface_uv_mask{};
     std::array<u64, 2> sampler_surface_mask{};
 

@@ -29,6 +29,7 @@
 #include "shader/v2/ir/uses.h"
 #include "shader/v2/plan/motion_plan.h"
 #include "shader/v2/plan/upscale_hints.h"
+#include "shader/v2/plan/wave_plan.h"
 #include "shader/v2/spirv/spirv_aux.h"
 #include "shader/v2/spirv/spirv_backend.h"
 #include "shader/v2/spirv/spirv_builder.h"
@@ -1433,6 +1434,25 @@ void AnalyzeUpscaleAbi(const BineShaderIrOpaque* ir, const BineShaderResourceBin
     *out_hints = CoreAbi::FromUpscaleHints(hints);
 }
 
+int AnalyzeWave64Abi(const BineShaderIrOpaque* ir, uint8_t stage, uint32_t flags,
+                     uint32_t swizzle_nodes, uint32_t gds_uses, uint32_t shared_uses,
+                     uint32_t export_nodes) {
+    if (ir == nullptr || ir->ptr == nullptr) {
+        return 1;
+    }
+    Plan::WavePlanOptions opts{};
+    opts.allow_local_lane_masks = (flags & BINE_WAVE_PLAN_ALLOW_LOCAL_MASKS) != 0u;
+    opts.selective_fragment_floor = (flags & BINE_WAVE_PLAN_SELECTIVE_FRAG_FLOOR) != 0u;
+    opts.swizzle_nodes = swizzle_nodes;
+    opts.gds_uses = gds_uses;
+    opts.shared_uses = (flags & BINE_WAVE_PLAN_TESS_LDS_SAFE) != 0u ? 0u : shared_uses;
+    opts.export_nodes = export_nodes;
+    const auto core_stage = stage <= uint8_t(Core::ShaderStage::TessEval)
+                                ? static_cast<Core::ShaderStage>(stage)
+                                : Core::ShaderStage::Compute;
+    return Plan::RequiresWave64(*ir->ptr, core_stage, opts) ? 1 : 0;
+}
+
 // ---- Sirit::Module C99 Ops ----
 inline Sirit::Module* UnwrapMod(BineShaderSpvModuleHandle mod) noexcept {
     return reinterpret_cast<Sirit::Module*>(mod);
@@ -2737,6 +2757,7 @@ const BineShaderCoreApi kShaderCoreApi{
     &SpvEmitAbi,
     &SpvEmitAuxTessAbi,
     &SpvEmitDiscardAbi,
+    &AnalyzeWave64Abi,
 };
 
 } // namespace
@@ -3078,6 +3099,9 @@ Plan::UpscaleHints ToUpscaleHints(const BineShaderUpscaleHints& src) noexcept {
     dst.vs_role = static_cast<Plan::VsRole>(src.vs_role);
     dst.ps_class = static_cast<Plan::PsMaterialClass>(src.ps_class);
     dst.screen_sampling = src.screen_sampling;
+    dst.mrt_color_mask = src.mrt_color_mask;
+    dst.mrt_normal_mask = src.mrt_normal_mask;
+    dst.mrt_depth_vel_mask = src.mrt_depth_vel_mask;
     dst.surface_uv_mask = {src.surface_uv_mask[0], src.surface_uv_mask[1]};
     dst.sampler_surface_mask = {src.sampler_surface_mask[0], src.sampler_surface_mask[1]};
     return dst;
@@ -3088,6 +3112,9 @@ BineShaderUpscaleHints FromUpscaleHints(const Plan::UpscaleHints& src) noexcept 
     dst.vs_role = static_cast<uint8_t>(src.vs_role);
     dst.ps_class = static_cast<uint8_t>(src.ps_class);
     dst.screen_sampling = src.screen_sampling;
+    dst.mrt_color_mask = src.mrt_color_mask;
+    dst.mrt_normal_mask = src.mrt_normal_mask;
+    dst.mrt_depth_vel_mask = src.mrt_depth_vel_mask;
     dst.surface_uv_mask[0] = src.surface_uv_mask[0];
     dst.surface_uv_mask[1] = src.surface_uv_mask[1];
     dst.sampler_surface_mask[0] = src.sampler_surface_mask[0];
