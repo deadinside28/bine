@@ -43,7 +43,7 @@ Core subsystems provided by `bine`:
 ### Planned / Looking for contributors
 
 - Upscaler replacement for games with built-in upscalers.
-- RT denoiser plugin.
+- RT denoiser integration and validation in games. The layer has a standalone `libbine_rt_denoiser.so` prototype and a Vulkan test.
 - Additional graphics backends, including Metal for macOS and iOS, and support for Android.
 - Additional platform frontends.
 
@@ -61,7 +61,7 @@ flowchart LR
         H3["gpu_vulkan_abi.h · gpu_resources_abi.h\ngpu_upscale_abi.h · gpu_render_abi.h"]
     end
 
-    subgraph CORE["bine (0ded8b0, LGPL-3.0-or-later + MIT Layer)"]
+    subgraph CORE["bine (db88b7b, LGPL-3.0-or-later + MIT Layer)"]
         LIB["libbine_core.so (15 C exports via cmake/bine_core.map)\nVulkan · Resources · Upscale · Render · Shader Core · VMA (5)"]
         SH["bine_shader_core (gpu/shader/)\nCFG · SSA IR · Mod DSL · SPIR-V 1.3"]
         LAY["VkLayer_bine_shader_mods (layers/shader_mods/, MIT)\nDRS Heap/Viewport · libbine_upscaler.so · FSR 3.1 / FSR 4"]
@@ -83,11 +83,11 @@ flowchart LR
 ### Boundary & Symbol-Isolation Rules
 
 1. **`bine-sdk` (`ccb63cf`, `0BSD`):** Ships **14 pure C99 ABI headers** in `include/bine/` (`base.h`, `sdk.h`, `mod_api.h`, `dev_inspector.h`, `dev_module.h`, `frontend.h`, `frame_plugin.h`, `frame_pipeline_sdk.h`, `upscaler_backend_abi.h`, `shader_frontend_abi.h`, `gpu_vulkan_abi.h`, `gpu_resources_abi.h`, `gpu_upscale_abi.h`, `gpu_render_abi.h`). Zero dependencies on `bine` or `bine-ps4`.
-2. **`bine` (`0ded8b0`, `LGPL-3.0-or-later`; `layers/shader_mods/` `MIT`):** Builds standalone (`libbine_core.so`, `bine_shader_core`, `bine-host`, `bine-replay`, `bb-gpu-capabilities`, `VkLayer_bine_shader_mods`) without `bine-ps4`. Enforced by `cmake/bine_core.map`, `libbine_core.so` exports **only 15 C symbols** (zero mangled `_Z*` C++ symbols):
+2. **`bine` (`db88b7b`, `LGPL-3.0-or-later`; `layers/shader_mods/` `MIT`):** Builds standalone (`libbine_core.so`, `bine_shader_core`, `bine-host`, `bine-replay`, `bb-gpu-capabilities`, `VkLayer_bine_shader_mods`) without `bine-ps4`. Enforced by `cmake/bine_core.map`, `libbine_core.so` exports **only 15 C symbols** (zero mangled `_Z*` C++ symbols):
    - 5 subsystem API getters: `bine_gpu_vulkan_get_api`, `bine_gpu_resources_get_api`, `bine_gpu_upscale_get_api`, `bine_gpu_render_get_api`, `bine_shader_core_get_api`;
    - 5 host bridge hooks: `bine_core_host_register_guest_memory`, `bine_core_host_register_mod_host`, `bine_core_host_register_game_hints`, `bine_core_host_register_runtime_services`, `bine_core_host_ensure_standalone_core_api`;
    - 5 VMA C functions operating on `BineGpuVmaAllocator`: `vmaCreateBuffer`, `vmaCreateImage`, `vmaDestroyBuffer`, `vmaDestroyImage`, `vmaInvalidateAllocation`.
-3. **`bine-ps4` (`2b544cb`, `GPL-3.0-or-later`):** Translation-layer frontend for PlayStation 4 / Orbis. Includes **zero** `bine` C++ headers (`#include` is restricted strictly to `bine-sdk` C99 headers and `bine-ps4` internal directories). Enforced by `cmake/bine_ps4.map`, `libbine_ps4.so` exports **only 4 C symbols**: `BineFrontendGetModule`, `bine_dev_register_module`, `bine_dev_register_export`, and `bine_dev_log_stub`.
+3. **`bine-ps4` (`2b544cb`, `GPL-3.0-or-later`):** Translation-layer frontend for PlayStation 4 / Orbis. Includes **zero** `bine` C++ headers (`#include` is restricted strictly to `0BSD` `bine-sdk` C99 headers and `bine-ps4` internal directories). Enforced by `cmake/bine_ps4.map`, `libbine_ps4.so` exports **only 4 C symbols**: `BineFrontendGetModule`, `bine_dev_register_module`, `bine_dev_register_export`, and `bine_dev_log_stub`.
 
 ---
 
@@ -164,10 +164,10 @@ Many fixes, features, translations, and ideas from `bbport` pull requests and co
 | [@axpico](https://github.com/axpico) | Evicted-texture wait before full-VRAM failure |
 | [@iannitram](https://github.com/iannitram) | Keep FSR 3.1 out of protected memory |
 | [@wheat32](https://github.com/wheat32) | Larger graphics heaps for texture packs |
-| [@Aryxa](https://github.com/Aryxa), [@Obrikash](https://github.com/Obrikash), [@guitaripod](https://github.com/guitaripod) | DLSS `libcuda` / optional-extensions fixes, FSR 4 stats pipeline |
+| [@Aryxa](https://github.com/Aryxa), [@Obrikash](https://github.com/Obrikash), [@guitaripod](https://github.com/guitaripod) | DLSS `libcuda` / optional-extensions fixes, FSR 4 stats pipeline (`BB_FSR4_STATS`) |
 | [@SaeedShow](https://github.com/SaeedShow), [@Bainianzzz](https://github.com/Bainianzzz), [@ArenaMMORPG](https://github.com/ArenaMMORPG), [@lapothecary](https://github.com/lapothecary) | Native mouse look, Souls-like bindings, per-controller dead zones, mouse auto-rotation |
 | [@guutol](https://github.com/guutol) | Trophies runtime and `trophies.jsonl` |
-| [@SrDeTs](https://github.com/SrDeTs), [@IgorWarzocha](https://github.com/IgorWarzocha), [@Qiming-Liu](https://github.com/Qiming-Liu), [@AyrtonSanabio](https://github.com/AyrtonSanabio), [@Sarxzer](https://github.com/Sarxzer), [@hideoneric](https://github.com/hideoneric), [@JuanraCM](https://github.com/JuanraCM), [@itachi-re](https://github.com/itachi-re) | Launcher translations (PT-BR, ZH-CN, FR), language selector, log export, nix-shell fixes |
+| [@SrDeTs](https://github.com/SrDeTs), [@IgorWarzocha](https://github.com/IgorWarzocha), [@Qiming-Liu](https://github.com/Qiming-Liu), [@AyrtonSanabio](https://github.com/AyrtonSanabio), [@Sarxzer](https://github.com/Sarxzer), [@hideoneric](https://github.com/hideoneric), [@JuanraCM](https://github.com/JuanraCM), [@itachi-re](https://github.com/itachi-re) | Launcher translations (PT-BR, ZH-CN, FR), language selector, log export, `nix-shell` fixes |
 | [@Teefpyre](https://github.com/Teefpyre), [@nick24051998](https://github.com/nick24051998), [@PabloVSouza](https://github.com/PabloVSouza), [@godlyfast](https://github.com/godlyfast), [@GoncaloLobo0](https://github.com/GoncaloLobo0), [@CharlExMachina](https://github.com/CharlExMachina), `ethan`, `Carlos Eduardo Pérez Villanueva`, `Tobias Winkler` | Community fork core/render, graphics/UX, and high-FPS fixes |
 
 See [AUTHORS.md](AUTHORS.md) for the complete contributor and upstream attribution table (`shadPS4`, `FreeBSD`, `yuzu`, `RPCS3`, `sirit`, `VMA`, `AMD FidelityFX`, `Khronos`).

@@ -7,7 +7,7 @@ and `NOTICE`.
 ## 1. Public C ABI Boundary (`include/bine/*.h`)
 
 - **License**: `0BSD` (Zero-Clause BSD)
-- **Scope**: `include/bine/frontend.h`, `include/bine/shader_abi.h`, `include/bine/mod_api.h`, and
+- **Scope**: `include/bine/frontend.h`, `include/bine/shader_frontend_abi.h`, `include/bine/mod_api.h`, and
   companion headers mirrored identically across `bine-sdk`, `bine`, and frontend modules so
   independent frontends and mods compile and link without copyleft propagation across the C ABI.
 
@@ -28,6 +28,6 @@ and `NOTICE`.
 
 ## 3. Separation from Platform Modules
 
-`bine` contains zero Sony SDK material and zero GPL-only emulator code. Platform-specific frontend
+`bine` contains zero Sony SDK material. Platform-specific frontend
 plugins such as `bine-ps4` (`GPL-3.0-or-later`, see `bine-ps4/NOTICE` for `shadPS4` heritage) live
 in separate repositories and interact with `bine` strictly via the `0BSD` `bine-sdk` C ABI.

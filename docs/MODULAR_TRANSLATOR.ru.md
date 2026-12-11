@@ -8,7 +8,7 @@
 По состоянию на **декабрь 2026 года** физическое разделение платформенно-нейтрального ядра компилятора шейдеров в `bine` (`LGPL-3.0-or-later`) и фронтенда PlayStation 4 / GCN в `bine-ps4` (`GPL-3.0-or-later`) **полностью завершено**:
 
 - **`gpu/shader/` в `bine` (`bine_shader_core`):** платформенно-нейтральный структуризатор CFG, `Uniform`/`Varying` SSA IR, оптимизирующие проходы, DSL инъекций модов и бэкенд Vulkan SPIR-V 1.3 (86 файлов C/C++ на диске / 81 файл цели `SHADER_CORE_SOURCES`, **ноль `#include` заголовков GCN или PS4**).
-- **`gpu/gcn/` (20 файлов) + `gpu/platforms/ps4/shader/v2/` (88 файлов C/C++) в `bine-ps4`:** табличный декодер GCN ISA (`gpu/platforms/ps4/shader/v2/decode/`), понижение GCN→IR (`gpu/platforms/ps4/shader/v2/ir/`, `gpu/platforms/ps4/shader/v2/mem/`), трассировщик ресурсов SRT / `V#` / `T#` / `S#` (`gpu/platforms/ps4/shader/v2/plan/`) и PS4-специфичный генератор обращений к памяти SPIR-V (`gpu/platforms/ps4/shader/v2/spirv/ps4_spirv_emitter.cpp`, `gpu/platforms/ps4/shader/v2/spirv/spirv_ready.cpp`).
+- **`gpu/gcn/` (20 файлов) + `gpu/platforms/ps4/shader/v2/` (88 файлов C/C++) в `bine-ps4`:** табличный декодер GCN ISA (`gpu/platforms/ps4/shader/v2/decode/`), преобразование GCN в IR (`gpu/platforms/ps4/shader/v2/ir/`, `gpu/platforms/ps4/shader/v2/mem/`), трассировщик ресурсов SRT / `V#` / `T#` / `S#` (`gpu/platforms/ps4/shader/v2/plan/`) и PS4-специфичный генератор обращений к памяти SPIR-V (`gpu/platforms/ps4/shader/v2/spirv/ps4_spirv_emitter.cpp`, `gpu/platforms/ps4/shader/v2/spirv/spirv_ready.cpp`).
 - **Строгий `0BSD` C99-мост (`include/bine/shader_frontend_abi.h`):** всё взаимодействие проходит через плоские версионированные таблицы указателей на функции — `BineShaderFrontendGetVtable` (`BineShaderFrontendVtable`) на стороне фронтенда, `bine_shader_core_get_api` (`BineShaderCoreApi`, `gpu/shader/core/shader_c_abi.cpp`) на стороне ядра и `BineSpirvCustomEmitterVtable` для платформенных дескрипторных и Ready-операций.
 
 ```mermaid
@@ -16,7 +16,7 @@ flowchart LR
     subgraph PS4["Фронтенд bine-ps4 (GPL-3.0-or-later)"]
         GCN["gpu/gcn/ (20 файлов)\nТаблицы ISA, форматы, Sharp-ы и регистры"]
         DEC["gpu/platforms/ps4/shader/v2/decode/\nТабличный декодер GCN и\nGcnRegisterModel"]
-        LOW["v2/ir/ и v2/mem/\nПонижение Scalar/Vector/Export,\nAtomicOp и ImageQueryOp"]
+        LOW["v2/ir/ и v2/mem/\nТрансляция Scalar/Vector/Export в IR,\nAtomicOp и ImageQueryOp"]
         PLN["v2/plan/\nТрассировка SRT / V# / T# / S#,\nReadyRootSpans и Wave32"]
         EM["v2/spirv/ps4_spirv_emitter.cpp\nspirv_ready*.cpp · spirv_paged.cpp\nspirv_vertex_pull.cpp · spirv_tess.cpp"]
     end
@@ -60,6 +60,8 @@ flowchart LR
 
 ---
 
+Пути к реализации `V2Ready` и сканеру гостевых шейдеров далее относятся к `bine-ps4`. Общие кэши GPL и компоновщик пайплайнов находятся в `bine`.
+
 ## 2. Исполнительная архитектура `V2Ready` (Bindless + BDA)
 
 Классическое выделение `VkDescriptorSet` на каждый draw и обход деревьев SRT на CPU становятся главным узким местом в консольных играх с десятками тысяч вызовов отрисовки за кадр. Архитектура `V2Ready` (`gpu/render/v2_ready.h`, `gpu/render/v2_ready.cpp`, `gpu/platforms/ps4/shader/abi_v2/ready.h`) компилирует шейдеры под **единый общий `VkPipelineLayout`**, позволяя переиспользовать пайплайны без перепривязки дескрипторных наборов:
@@ -98,12 +100,12 @@ flowchart LR
 1. **Вынос `PA_CL_UCP_0..5` из `stage_state_hash` (главный резерв ускорения *inFAMOUS: Second Son*):**
    - **Где в коде:** `VertexStageHash` в `gpu/platforms/ps4/render/stage_state_hash.h` и генерация плоскостей отсечения в `gpu/platforms/ps4/shader/v2/spirv/ps4_spirv_emitter.cpp`.
    - **Суть проблемы:** сейчас `VertexStageHash` хэширует все 6 уравнений пользовательских плоскостей отсечения (`info.user_clip_planes[0..5]` из регистров `PA_CL_UCP_0_X..PA_CL_UCP_5_W`) прямо в `stage_state_hash`. Когда движок плавно двигает плоскость отражения или отсечения в каждом кадре, все затронутые вершинные шейдеры непрерывно перекомпилируются.
-   - **Решение:** передавать 6 векторов `vec4` уравнений плоскостей через динамический BDA uniform-буфер или push-блок, а маску активных `gl_ClipDistance[i]` специализировать только по битовой маске включения либо через `VK_EXT_extended_dynamic_state3`, чтобы `stage_state_hash` не зависел от float-коэффициентов плоскости.
+   - **Решение:** передавать 6 векторов `vec4` уравнений плоскостей через динамический BDA uniform-буфер или push-блок, а маску активных `gl_ClipDistance[i]` специализировать по битовой маске включения, чтобы `stage_state_hash` не зависел от float-коэффициентов плоскости.
 2. **Расширение покрытия `plan_dynamic` в `V2Ready`:**
    - **Где в коде:** `gpu/platforms/ps4/shader/v2/plan/trace.cpp`, `gpu/platforms/ps4/shader/v2/plan/build.cpp` и `gpu/render/shader_v2.cpp`.
    - **Суть проблемы:** динамические read-only буферы уже поддерживаются в `V2Ready` под флагом `BB_V2_READY_DYNAMIC_BDA` (`default 1`), однако шейдеры с записываемыми динамическими `V#`, нелинейной адресной арифметикой (`DynamicReason::NonLinear`) или многоступенчатыми цепочками указателей (`DynamicReason::Chain`) всё ещё отклоняются с причиной `"plan_dynamic"`.
    - **Решение:** интегрировать запись через динамические BDA-адреса с уведомлением трекера когерентности страниц и расширить свёртку аффинных цепочек в `TraceDwords` (`trace.cpp`).
-3. **Понижение дивергентной индексации `sampler:vgpr` в вершинных шейдерах:**
+3. **Трансляция дивергентной индексации `sampler:vgpr` в вершинных шейдерах:**
    - **Где в коде:** `gpu/platforms/ps4/shader/v2/plan/build.cpp` (`ResourceKind::Sampler` + `DynamicReason::Vgpr`, в статистике `gpu/platforms/ps4/shader/v2/plan/stats.cpp` — `sampler:vgpr`) и `gpu/platforms/ps4/shader/v2/spirv/spirv_ready_index.cpp`.
    - **Суть проблемы:** вершинные шейдеры, выбирающие дескриптор сэмплера `S#` по индексу из векторного регистра VGPR, сейчас не допускаются в `V2Ready`.
    - **Решение:** генерировать подгрупповой waterfall-цикл (`OpGroupNonUniformBroadcastFirst` / `readfirstlane`) с разрешением `S#` через хэш-таблицу Set 2 в глобальный bindless-массив сэмплеров Set 1 (`shaderSampledImageArrayNonUniformIndexing`).
