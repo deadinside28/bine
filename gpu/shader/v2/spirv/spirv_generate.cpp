@@ -366,7 +366,8 @@ bool Builder::MemorySupported(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         }
         if ((mem.kind == Ir::MemKind::ImageSample || mem.kind == Ir::MemKind::ImageGather) &&
             (inst.imm >= node_sampler_slots_.size() ||
-             node_sampler_slots_[inst.imm] == Core::NoResourceSlot)) {
+             node_sampler_slots_[inst.imm] == Core::NoResourceSlot) &&
+            (custom_emitter_ == nullptr || V2EnvOff("BB_V2_DYNAMIC_SAMPLER"))) {
             return Fail("dynamic_resource", "sampler:missing");
         }
         const u32 forbidden =
@@ -538,8 +539,9 @@ bool Builder::MemorySupported(const Ir::Inst& inst, const Ir::MemInfo& mem) {
             if (stage_ != Core::ShaderStage::Fragment) {
                 return Fail("image_stage", "GET_LOD outside a fragment program");
             }
-            if (inst.imm >= node_sampler_slots_.size() ||
-                node_sampler_slots_[inst.imm] == Core::NoResourceSlot) {
+            if ((inst.imm >= node_sampler_slots_.size() ||
+                 node_sampler_slots_[inst.imm] == Core::NoResourceSlot) &&
+                (custom_emitter_ == nullptr || V2EnvOff("BB_V2_DYNAMIC_SAMPLER"))) {
                 return Fail("dynamic_resource", "sampler:missing");
             }
             const u32 coordinates =
@@ -843,13 +845,11 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
     }
     const bool vertex_motion =
         stage_ == Core::ShaderStage::Vertex && stage_interface_.motion_vectors;
-    bool paged_compute = false;
-    if (stage_ == Core::ShaderStage::Compute) {
-        for (const auto& resource : resources_) {
-            if (resource.is_paged) {
-                paged_compute = true;
-                break;
-            }
+    bool paged_resource = false;
+    for (const auto& resource : resources_) {
+        if (resource.is_paged) {
+            paged_resource = true;
+            break;
         }
     }
     if (custom_emitter_ != nullptr && !custom_emitter_->CheckPreconditions(*this)) {
@@ -860,7 +860,7 @@ bool Builder::Run(std::vector<u32>& out, Error* error) {
         return false;
     }
     const bool physical =
-        vertex_motion || scene_jitter_enabled_ || table_ || paged_compute ||
+        vertex_motion || scene_jitter_enabled_ || table_ || paged_resource ||
         (custom_emitter_ != nullptr && custom_emitter_->RequiresPhysicalStorageBuffer());
     module_.SetMemoryModel(physical ? spv::AddressingModel::PhysicalStorageBuffer64
                                     : spv::AddressingModel::Logical,
