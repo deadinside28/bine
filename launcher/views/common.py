@@ -93,8 +93,65 @@ def copy_text(window, text):
     message(window, "Copied")
 
 
+_APPIMAGE_ENV_STRIP = (
+    "APPIMAGE", "APPDIR", "OWD", "ARGV0",
+    "PYTHONPATH", "PYTHONHOME", "LD_LIBRARY_PATH",
+    "GI_TYPELIB_PATH", "GTK_PATH", "GIO_EXTRA_MODULES",
+    "GSETTINGS_SCHEMA_DIR", "GDK_PIXBUF_MODULE_FILE",
+    "BINE_BUNDLED_LAYERS_DIR",
+)
+
+
+def _launch_via_systemd_dbus(spec):
+    """Spawn a module/game outside our AppImage user-namespace via the user's systemd D-Bus.
+
+    Nested nix-appimage / AppRun frontends cannot call unshare() or host fusermount3 from inside
+    bine.AppImage's mount namespace. Starting a transient user service runs them cleanly in the
+    host user session with the requested environment overrides.
+    """
+    import os
+    import shutil
+    import uuid
+
+    exe = spec.argv[0]
+    if "/" not in exe:
+        exe = shutil.which(exe) or exe
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    unit = f"bine-game-{uuid.uuid4().hex[:8]}.service"
+    props = [
+        ("Type", GLib.Variant("s", "exec")),
+        ("ExecStart", GLib.Variant("a(sasb)", [(exe, list(spec.argv), False)])),
+    ]
+    if spec.cwd:
+        props.append(("WorkingDirectory", GLib.Variant("s", str(spec.cwd))))
+    if spec.env:
+        props.append(("Environment", GLib.Variant("as", [f"{k}={v}" for k, v in spec.env.items()])))
+    bus.call_sync(
+        "org.freedesktop.systemd1",
+        "/org/freedesktop/systemd1",
+        "org.freedesktop.systemd1.Manager",
+        "StartTransientUnit",
+        GLib.Variant("(ssa(sv)a(sa(sv)))", (unit, "replace", props, [])),
+        None,
+        Gio.DBusCallFlags.NONE,
+        5000,
+        None,
+    )
+    return True
+
+
 def launch_process(window, spec):
+    import os
+
+    if os.environ.get("APPIMAGE") or os.environ.get("BINE_BUNDLED_LAYERS_DIR"):
+        try:
+            if _launch_via_systemd_dbus(spec):
+                return
+        except Exception:
+            pass
     launcher = Gio.SubprocessLauncher()
+    for var in _APPIMAGE_ENV_STRIP:
+        launcher.unsetenv(var)
     if spec.cwd:
         launcher.set_cwd(str(spec.cwd))
     for key, value in spec.env.items():
