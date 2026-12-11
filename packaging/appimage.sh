@@ -51,9 +51,8 @@ if compgen -G "$stage/*fsr4_411*" >/dev/null || compgen -G "$stage/*.dll" >/dev/
     exit 1
 fi
 licenses=$work/licenses
-mkdir -p "$licenses/bine"
-for f in LICENSE COPYING COPYING.LESSER NOTICE ADDITIONAL_TERMS.md AUTHORS.md; do
-    [[ -f $f ]] && install -m644 "$f" "$licenses/bine/$f"
+for f in LICENSE LICENSES/GPL-3.0-or-later.txt NOTICE ADDITIONAL_TERMS.md AUTHORS.md; do
+    install -Dm644 "$f" "$licenses/bine/$f"
 done
 root=$PWD
 expr="import $root/packaging { layers = $stage; licenses = $licenses; }"
