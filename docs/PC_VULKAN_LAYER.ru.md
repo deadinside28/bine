@@ -74,7 +74,7 @@ flowchart TB
   - Корректно обрабатывается отрицательная высота вьюпорта DXVK `(0, H, W, -H)` из `VK_KHR_maintenance1`: сжатие DRS сохраняет знак высоты и передаёт флаг `y_flipped` в синтез векторов движения, проекционный джиттер и реактивные маски.
 - **Расширения дескрипторов и пайплайнов VKD3D-Proton (D3D12):**
   - **Шаблоны обновления дескрипторов:** перехват `vkCreateDescriptorUpdateTemplate` / `vkCreateDescriptorUpdateTemplateKHR`, `vkUpdateDescriptorSetWithTemplate` / `vkUpdateDescriptorSetWithTemplateKHR` и `vkCmdPushDescriptorSetWithTemplate*` с разбором памяти по `pData + entry.offset + k * entry.stride`.
-  - **`VK_EXT_descriptor_buffer` (`DescriptorBufferTracker`):** реализован в `layers/shader_mods/descriptor_buffer_tracker.h` и `layers/shader_mods/descriptor_buffer_tracker.cpp`. Перехватывает `vkGetDescriptorEXT` (хэшируя opaque-байты дескриптора драйвера через XXH3-64 и связывая их с `VkImageView` / `VkDescriptorAddressInfoEXT`), `vkGetBufferDeviceAddress*`, `vkMapMemory`, `vkCmdBindDescriptorBuffersEXT` и `vkCmdSetDescriptorBufferOffsetsEXT`, восстанавливая ресурсы по смещению `base + set_offset + binding_offset`.
+  - **`VK_EXT_descriptor_buffer` (`DescriptorBufferTracker`):** реализован в `layers/shader_mods/descriptor_buffer_tracker.h` и `layers/shader_mods/descriptor_buffer_tracker.cpp`. Перехватывает `vkGetDescriptorEXT` (хэшируя байтовое представление дескриптора драйвера через XXH3-64 и связывая их с `VkImageView` / `VkDescriptorAddressInfoEXT`), `vkGetBufferDeviceAddress*`, `vkMapMemory`, `vkCmdBindDescriptorBuffersEXT` и `vkCmdSetDescriptorBufferOffsetsEXT`, восстанавливая ресурсы по смещению `base + set_offset + binding_offset`.
   - **`VK_EXT_descriptor_indexing` и `VK_EXT_mutable_descriptor_type`:** хранит крупные bindless-массивы в отсортированных интервалах (`layers/shader_mods/descriptor_bindings.h`) с бинарным поиском (`UpsertDescriptorBinding` / `RemoveDescriptorBindingRange`) и отслеживает смену активного типа в mutable-дескрипторах.
   - **`VK_EXT_graphics_pipeline_library` (GPL) и `VK_KHR_maintenance5`:** объединяет метаданные стадий между 4 подбиблиотеками GPL (включая вложенную линковку библиотек) и извлекает встроенные `VkShaderModuleCreateInfo` прямо из цепочки `VkPipelineShaderStageCreateInfo::pNext`.
   - **Скрытие `VK_EXT_shader_module_identifier` (`layers/shader_mods/hidden_extensions.cpp`):** при наличии `VK_EXT_shader_module_identifier` DXVK и VKD3D-Proton перестают передавать SPIR-V при прогретом кэше, подставляя 32-байтный хэш драйвера. `Hidden::Is` вырезает это расширение из `vkEnumerateDeviceExtensionProperties`, а `Hidden::ClearFeatures` обнуляет `shaderModuleIdentifier` в `VkPhysicalDeviceShaderModuleIdentifierFeaturesEXT`, гарантируя постоянную доступность SPIR-V для анализа и DRS-патчинга.
@@ -164,13 +164,15 @@ HOST_VISIBLE | HOST_COHERENT BDA-буфер устройства (drs_heap.h)
   - **Три режима субпиксельного джиттера Halton(2,3):**
     1. `jitter_mode=viewport`: сдвигает `VkViewport` `(x, y)` на `±0.5` рендер-пикселя на 3D-проходах с буфером глубины.
     2. Pre-raster push-джиттер (`kLayerJitterPushOffset = 248`): `DrsSpirv::RewritePreRastPositionJitter` добавляет `jitter_ndc.xy * Position.w` перед `OpReturn` / `OpEmitVertex` (`DrsHeap::SetLayerJitterPush`).
-    3. `jitter_mode=projection`: `DrsProjJitter::SubmitAndPatch` (`layers/shader_mods/drs_proj_jitter.cpp`) патчит матрицы перспективы (`P`, `VP`, `world*VP` — одновременно текущие и прошлокадровые копии, чтобы джиттер взаимно сокращался в собственных MV игры) прямо в mapped-срезах UBO на этапе `vkQueueSubmit`.
-  - **Пул внутренних таргетов и нативный UI 1:1:** перед первым `ui_2d`-проходом `layers/shader_mods/drs_target_pool.cpp` копирует субрегион `(0, 0, render_w, render_h)` цвета и глубины в пул `render_w × render_h` образов (`InternalImage`, 4 слота в полёте), запускает апскейлер через `FramePipeline::Intercept` в полный буфер `display_w × display_h`, выключает DRS до конца кадра и рисует весь интерфейс (включая внеэкранные слои `drs_ui_layers_native` / `BINE_DRS_UI_LAYERS_NATIVE`) в нативном разрешении 1:1.
+    3. `jitter_mode=projection`: `DrsProjJitter::SubmitAndPatch` (`layers/shader_mods/drs_proj_jitter.cpp`) патчит матрицы перспективы (`P`, `VP`, `world*VP` — одновременно текущие и прошлокадровые копии, чтобы джиттер взаимно сокращался в собственных MV игры) прямо в отображённых в память областях UBO на этапе `vkQueueSubmit`.
+  - **Пул внутренних таргетов и нативный UI 1:1:** перед первым `ui_2d`-проходом `layers/shader_mods/drs_target_pool.cpp` копирует субрегион `(0, 0, render_w, render_h)` цвета и глубины в пул образов размером `render_w × render_h` (`InternalImage`, 4 слота в полёте), запускает апскейлер через `FramePipeline::Intercept` в полный буфер `display_w × display_h`, выключает DRS до конца кадра и рисует весь интерфейс (включая внеэкранные слои `drs_ui_layers_native` / `BINE_DRS_UI_LAYERS_NATIVE`) в нативном разрешении 1:1.
   - **Защитное вето кадра (`DrsViewport::Verdict`, `BINE_DRS_UNRESOLVED_VETO=1`):** `layers/shader_mods/drs_frame_verdict.cpp` отслеживает причины `Reason::{MrtBoundary, IneligibleChainBreak, BlindConsumer, BoundaryFailed, MixedResolution, HeapUnsupported}`. При несовместимой конфигурации графа проходов DRS-сжатие на устройстве немедленно блокируется, исключая длительную порчу 3D-изображения.
 - **`scale_mode=swapchain_upscale`** (`layers/shader_mods/swapchain_upscale.cpp`):
   - Создаёт реальный swapchain в `display_w × display_h`, отдаёт игре виртуальные `VkImage` размера `render_w × render_h` из `vkGetSwapchainImagesKHR` и масштабирует итоговый кадр (вместе с UI) при вызове `vkQueuePresentKHR`.
 
 ### 3.2. Практический разбор: *Metaphor: ReFantazio* (DX11 → DXVK → RADV `VK_EXT_descriptor_heap`)
+
+Этот пример относится к [Пути 4](UPSCALER_INTEGRATION_PATHS.ru.md#5-путь-4-полный-синтез-темпоральных-данных-из-3d-рендера), в котором слой сам формирует входные данные для темпорального апскейлера.
 
 *Metaphor: ReFantazio* работает на собственном гибридном D3D11-движке без DLSS, FSR, XeSS и TAA, транслируемом через DXVK поверх RADV `VK_EXT_descriptor_heap`. Инъекция полноценного темпорального апскейлера (FSR 3.1.4) реализована исключительно **универсальными C++-эвристиками** (без зашитых имён игры или хэшей шейдеров):
 
@@ -195,14 +197,14 @@ FramePipeline::Intercept / InterceptDeferred (layers/shader_mods/frame_intercept
         │           ├─> camera_mv.comp и reactive_mask.comp (синтез недостающих каналов)
         │           ├─> bine_upscaler_backend_get_v1() [include/bine/upscaler_backend_abi.h]
         │           │     ├─> libbine_upscaler_fsr3.so (fsr3_backend.cpp, FidelityFX FSR 3.1.4)
-        │           │     └─> Внешний FSR 4 / XeSS / Custom .so (upscaler_backend + fsr4_assets_dir)
+        │           │     └─> Внешний FSR 4 / XeSS / собственный .so (upscaler_backend + fsr4_assets_dir)
         │           └─> Встроенный резерв: temporal_upscale.comp (YCoCg) или spatial_upscale.comp
         └─> Возвращает EXECUTED или FALLBACK_NATIVE
 ```
 
 - **Вызовы Vulkan строго ниже слоя:** структуры `BineFrameHostInfo` (`include/bine/frame_plugin.h`) и `bine_upscaler_host_v1_t` (`include/bine/upscaler_backend_abi.h`) передают указатели `get_instance_proc_addr` и `get_device_proc_addr`, уже разрешённые *ниже* `VkLayer_bine_shader_mods`. Плагины не линкуются с `libvulkan.so` и никогда повторно не входят в хуки слоя.
 - **Штатный бэкенд FSR 3.1.4 (`libbine_upscaler_fsr3.so`):** реализован в `layers/shader_mods/plugins/upscaler/fsr3_backend.cpp` поверх `gpu/third_party/fsr-vulkan` (`FfxVkPortableUpscaleContext`) с отложенным освобождением контекстов на 4 кадра в полёте (`kFramesInFlight = 4`).
-- **Внешние `.so`-бэкенды (FSR 4, XeSS, собственные):** подключаются через `upscaler_backend=/path/to/backend.so` (`BINE_UPSCALER_BACKEND`) и `fsr4_assets_dir=/path/to/assets` (`BINE_FSR4_ASSETS_DIR`). Все проверки (`struct_size`, `abi_version`, форматы, размеры, состояние render pass) выполняются до записи первого барьера; при `BINE_UPSCALER_RESULT_FALLBACK` управление переходит встроенному апскейлеру, а при несовместимости входных буферов возвращается `BINE_FRAME_EVAL_FALLBACK_NATIVE` без единой записанной команды.
+- **Внешние `.so`-бэкенды (FSR 4, XeSS, собственные):** подключаются через `upscaler_backend=/path/to/backend.so` (`BINE_UPSCALER_BACKEND`) и `fsr4_assets_dir=/path/to/assets` (`BINE_FSR4_ASSETS_DIR`). Все проверки (`struct_size`, `abi_version`, форматы, размеры, состояние render pass) выполняются до записи первого барьера; при `BINE_UPSCALER_RESULT_FALLBACK` управление переходит к встроенному апскейлеру, а при несовместимости входных буферов возвращается `BINE_FRAME_EVAL_FALLBACK_NATIVE` без единой записанной команды.
 
 ---
 

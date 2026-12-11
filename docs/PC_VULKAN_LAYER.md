@@ -172,6 +172,8 @@ For PC games without a native internal resolution slider or temporal upscaler, t
 
 ### 3.2. Case Study: *Metaphor: ReFantazio* (DX11 → DXVK → RADV `VK_EXT_descriptor_heap`)
 
+This is an example of [Path 4](UPSCALER_INTEGRATION_PATHS.md#5-path-4-full-temporal-synthesis-from-3d-rendering), where the layer synthesizes the temporal upscaler inputs.
+
 *Metaphor: ReFantazio* runs on a custom Direct3D 11 deferred/forward hybrid engine without DLSS, FSR, XeSS, or TAA, translated by DXVK onto RADV `VK_EXT_descriptor_heap`. Supporting full temporal upscaling (e.g. FSR 3.1.4) required solving five architectural challenges through **100% game-agnostic C++ heuristics** (zero hardcoded game titles or shader hashes):
 
 1. **Internal / Letterboxed Scene Extents (`DrsViewport::IsFullSceneTargetExtent`):** Depending on window/fullscreen settings, the engine renders 3D passes into either full display targets, `16:9` pillarboxed/letterboxed targets sharing one dimension with a `21:9`/`16:10` swapchain, or internal scene-sized targets (`>= 640×360`, `>= 0.5×` display, non-square, matching display aspect within `1/16` tolerance and carrying depth/HDR). `IsFullSceneTargetExtent` (`layers/shader_mods/drs_scene_target.h`) locks onto the 3D scene extent while excluding square shadow atlases and low-res probes.

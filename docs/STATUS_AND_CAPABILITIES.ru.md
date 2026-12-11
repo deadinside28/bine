@@ -10,7 +10,7 @@
 
 ### 1.1. Завершённая C99 ABI-изоляция 3 репозиториев (декабрь 2026)
 - **`bine-sdk` (`ccb63cf`, `0BSD`):** 14 чистых C99 ABI-заголовков в `include/bine/` (`base.h`, `sdk.h`, `mod_api.h`, `dev_inspector.h`, `dev_module.h`, `frontend.h`, `frame_plugin.h`, `frame_pipeline_sdk.h`, `upscaler_backend_abi.h`, `shader_frontend_abi.h`, `gpu_vulkan_abi.h`, `gpu_resources_abi.h`, `gpu_upscale_abi.h`, `gpu_render_abi.h`).
-- **`bine` (`0ded8b0`, `LGPL-3.0-or-later`; `layers/shader_mods/` — `MIT`):** автономное GPU-ядро, ядро транслятора шейдеров (`bine_shader_core`) и универсальный ПК-слой Vulkan. Через `cmake/bine_core.map` библиотека `libbine_core.so` экспортирует **ровно 15 C-символов** (`bine_gpu_{vulkan,resources,upscale,render}_get_api`, `bine_shader_core_get_api`, `bine_core_host_register_{guest_memory,mod_host,game_hints,runtime_services}`, `bine_core_host_ensure_standalone_core_api` и 5 C-функций VMA `vmaCreateBuffer`, `vmaCreateImage`, `vmaDestroyBuffer`, `vmaDestroyImage`, `vmaInvalidateAllocation`) и **ноль манглированных `_Z*` C++-символов**.
+- **`bine` (`db88b7b`, `LGPL-3.0-or-later`; `layers/shader_mods/` — `MIT`):** автономное GPU-ядро, ядро транслятора шейдеров (`bine_shader_core`) и универсальный ПК-слой Vulkan. Через `cmake/bine_core.map` библиотека `libbine_core.so` экспортирует **ровно 15 C-символов** (`bine_gpu_{vulkan,resources,upscale,render}_get_api`, `bine_shader_core_get_api`, `bine_core_host_register_{guest_memory,mod_host,game_hints,runtime_services}`, `bine_core_host_ensure_standalone_core_api` и 5 C-функций VMA `vmaCreateBuffer`, `vmaCreateImage`, `vmaDestroyBuffer`, `vmaDestroyImage`, `vmaInvalidateAllocation`) и **ноль манглированных `_Z*` C++-символов**.
 - **`bine-ps4` (`2b544cb`, `GPL-3.0-or-later`):** фронтенд прослойки трансляции PS4 с прямым нативным запуском x86-64 кода. Через `cmake/bine_ps4.map` библиотека `libbine_ps4.so` экспортирует **ровно 4 C-символа** (`BineFrontendGetModule`, `bine_dev_register_module`, `bine_dev_register_export`, `bine_dev_log_stub`) и собирается с **нулём `#include` C++-заголовков `bine`**.
 
 ### 1.2. Верифицированные замеры производительности (декабрь 2026, сборка поверх C99 ABI)
@@ -24,7 +24,10 @@
 - ***inFAMOUS: Second Son* (сцена на мосту, `12,3k` draw/кадр):** **`5,2 FPS`**, чистое изображение и полный HUD, **`0`** GPU faults и ресетов.
 
 ### 1.3. Прямое исполнение D1 / R2 / Zero-CP и `V2Ready`
-- **Быстрый путь Zero-CP / D1 (`BB_GAME_VK_DIRECT=1`):** упреждающая подготовка дескрипторов и плоских аргументов (`PREDISPATCH` lookahead и compact в `gpu/render/game_vk_prep_arena.cpp`), склейка проходов без закрытия render pass между предзаписанными вторичными командными буферами (`keep_open` через `Scheduler::CanAppendPreRecordedSecondaries`), обновление BDA-таблицы страниц Set 2 и GPU хэш-таблиц `T#`/`S#` в `V2Ready::PreparePass`, а также автоматический бесшовный откат на конвейер PM4 Stage A/B для неподдерживаемых пакетов.
+
+Пункты о D1 и `V2Ready` относятся к фронтенду `bine-ps4`.
+
+- **Быстрый путь Zero-CP / D1 (`BB_GAME_VK_DIRECT=1`):** упреждающая подготовка дескрипторов и плоских аргументов (`PREDISPATCH` lookahead и compact во фронтенде `bine-ps4`), склейка проходов без закрытия render pass между предзаписанными вторичными командными буферами (`keep_open` через `Scheduler::CanAppendPreRecordedSecondaries`), обновление BDA-таблицы страниц Set 2 и GPU хэш-таблиц `T#`/`S#` в `V2Ready::PreparePass`, а также автоматический бесшовный откат на конвейер PM4 Stage A/B для неподдерживаемых пакетов.
 - **Сжатие и валидация `V2Ready`:** корпус из **20 221** шейдера (*Bloodborne* + *inFAMOUS*) компилируется в **100 % валидный SPIR-V** (`0` ошибок `spirv-val`) при `subgroup_size=64` (AMD) и `subgroup_size=32` (NVIDIA); на 309 пиксельных шейдерах *Bloodborne* число инструкций сокращено на **`−68 %`** (`801k → 255k`).
 
 ### 1.4. 4-кэшевая GPL-прекомпиляция шейдеров (`BB_SHADER_PRECOMPILE_GPL=1`)
@@ -49,7 +52,7 @@
 
 | Область | Текущий статус / ограничение |
 |---|---|
-| **Шторм компиляций `PA_CL_UCP_0..5` в `stage_state_hash`** | `VertexStageHash` (`gpu/platforms/ps4/render/stage_state_hash.h`) сейчас включает уравнения пользовательских плоскостей отсечения (`PA_CL_UCP_0..5`) прямо в `stage_state_hash`. В *inFAMOUS: Second Son* покадровое обновление плоскостей порождает непрерывный поток новых вариантов VS SPIR-V. Вынос уравнений в динамический UBO/push-блок + `VK_EXT_extended_dynamic_state3` — главный резерв роста FPS в *inFAMOUS*. |
+| **Шторм компиляций `PA_CL_UCP_0..5` в `stage_state_hash`** | `VertexStageHash` (`gpu/platforms/ps4/render/stage_state_hash.h`) сейчас включает уравнения пользовательских плоскостей отсечения (`PA_CL_UCP_0..5`) прямо в `stage_state_hash`. В *inFAMOUS: Second Son* покадровое обновление плоскостей порождает непрерывный поток новых вариантов VS SPIR-V. Вынос уравнений в динамический UBO или блок push-констант — главный резерв роста FPS в *inFAMOUS*. |
 | **Динамические дескрипторы `plan_dynamic`** | Read-only динамические буферы и константы работают в Ready через `BB_V2_READY_DYNAMIC_BDA` (`default 1`), но записываемые и нелинейные динамические обращения (`plan_dynamic` в `gpu/render/shader_v2.cpp`) пока отклоняются `V2Ready`. |
 | **`sampler:vgpr` в вершинных шейдерах** | Вершинные шейдеры, индексирующие дескриптор сэмплера `S#` из векторного регистра (`sampler:vgpr` в `gpu/platforms/ps4/shader/v2/plan/build.cpp`), не проходят в `V2Ready`; требуется понижение через `readfirstlane`-цикл по подгруппе или bindless-индексацию сэмплеров. |
 | **Compute и `DrawIndexIndirect` в D1** | Прямая запись compute-диспатчей (~920/кадр на мосту *inFAMOUS*) и `DrawIndexIndirect` (`rec_indirect`) во вторичные буферы D1 ещё не реализована — они уходят в PM4 Stage B fallback. |
@@ -62,4 +65,4 @@
 
 - **Linux (настольные ПК и Steam Deck / SteamOS):** основная целевая платформа (Mesa `RADV` Vulkan 1.3+, `VK_EXT_graphics_pipeline_library`, `VK_EXT_descriptor_heap`, SDL3, упаковка AppImage).
 - **GPU NVIDIA:** верифицировано под профилем лимитов NVIDIA Turing (`BB_EMULATE_NV_LIMITS=turing` в `gpu/vulkan/nv_emulation.cpp`: `subgroup_size=32`, `VK_KHR_fragment_shader_barycentric`, без расширений `VK_AMD_*`) с поддержкой моста DLSS Super Resolution и Frame Generation (`gpu/dlss_bridge/`).
-- **Windows:** поддерживаемая цель сборки (`gpu/vulkan/platform.cpp`, `gpu/platform/win32/`, десктопный лаунчер и упаковка).
+- **Windows:** поддерживаемая цель сборки (`gpu/vulkan/platform.cpp`, десктопный лаунчер и упаковка).
