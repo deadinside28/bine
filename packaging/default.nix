@@ -75,6 +75,7 @@ pkgs.stdenv.mkDerivation {
   buildInputs = [ gtk4 libadwaita pkgs.adwaita-icon-theme pkgs.librsvg ];
   dontBuild = true;
   dontConfigure = true;
+  dontPatchELF = true; # preserve prebuilt Vulkan layer RUNPATH (e.g. libxxhash.so.0)
   dontWrapGApps = true; # wrapped once below, together with the launcher's own variables
   installPhase = ''
     runHook preInstall
