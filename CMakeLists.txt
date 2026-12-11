@@ -610,12 +610,12 @@ if (BINE_INSTALL)
     # share/licenses/bine first, so an installed prefix is self-contained.
     install(FILES
         "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
-        "${CMAKE_CURRENT_SOURCE_DIR}/COPYING"
-        "${CMAKE_CURRENT_SOURCE_DIR}/COPYING.LESSER"
         "${CMAKE_CURRENT_SOURCE_DIR}/NOTICE"
         "${CMAKE_CURRENT_SOURCE_DIR}/ADDITIONAL_TERMS.md"
         "${CMAKE_CURRENT_SOURCE_DIR}/AUTHORS.md"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/bine")
+    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/LICENSES/GPL-3.0-or-later.txt"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/bine/LICENSES")
 
     set(_bine_core_config_in "${CMAKE_CURRENT_SOURCE_DIR}/BineCoreConfig.cmake.in")
     if (NOT EXISTS "${_bine_core_config_in}")

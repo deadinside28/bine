@@ -5,11 +5,13 @@
 
 `VkLayer_bine_shader_mods` (`layers/shader_mods/`, лицензия MIT) — автономный Vulkan-слой перехвата, динамического масштабирования разрешения (DRS), шейдерных модов и C99-плагинов кадра из состава `bine` для обычных ПК-игр. Слой работает напрямую поверх нативного Vulkan, а также прослоек трансляции DXVK (D3D8–D3D11) и VKD3D-Proton (D3D12), полностью независим от консольных фронтендов и не требует модификации исполняемых файлов игры.
 
+Vulkan — первый и текущий графический бэкенд кроссплатформенного мета-движка `bine`.
+
 ---
 
 ## 1. Архитектура перехвата (`layers/shader_mods/bine_shader_mods.cpp`)
 
-Слой встраивается в стандартную цепочку загрузчика Khronos Vulkan между приложением (или прослойкой трансляции D3D→Vulkan) и драйвером GPU (ICD). На лету анализируя SPIR-V модули, состояние графических и вычислительных конвейеров, render pass / dynamic rendering и привязки дескрипторов, слой классифицирует проходы кадра и внедряет C99-плагины (`libbine_upscaler.so`, `libbine_rt_denoiser.so`) либо подменяет SPIR-V.
+Слой встраивается в стандартную цепочку загрузчика Khronos Vulkan между приложением (или прослойкой трансляции D3D→Vulkan) и драйвером GPU (ICD). На лету анализируя SPIR-V модули, состояние графических и вычислительных конвейеров, render pass / dynamic rendering и привязки дескрипторов, слой классифицирует проходы кадра и внедряет C99-плагины (`libbine_upscaler.so`) либо подменяет SPIR-V.
 
 ```mermaid
 flowchart TB
@@ -26,7 +28,7 @@ flowchart TB
         HOST["Хост FramePipeline\n(frame_contract.cpp, frame_intercept.cpp,\nframe_plugin_host.cpp)"]
     end
 
-    PLUG["C99-плагины кадра (include/bine/frame_plugin.h)\nlibbine_upscaler.so -> libbine_upscaler_fsr3.so / FSR 4 / Custom\nlibbine_rt_denoiser.so"]
+    PLUG["C99-плагины кадра (include/bine/frame_plugin.h)\nlibbine_upscaler.so -> libbine_upscaler_fsr3.so / FSR 4 / Custom"]
     ICD["Нижележащий слой / Драйвер Vulkan ICD (RADV, NVIDIA, ANV)"]
 
     APP --> LOADER --> PROF
@@ -189,15 +191,13 @@ HOST_VISIBLE | HOST_COHERENT BDA-буфер устройства (drs_heap.h)
 FramePipeline::Intercept / InterceptDeferred (layers/shader_mods/frame_intercept.cpp)
   └─> FramePipeline::Evaluate (layers/shader_mods/frame_plugin_host.cpp)
         ├─> BineFramePluginGetVtable() [include/bine/frame_plugin.h]
-        │     ├─> libbine_upscaler.so (layers/shader_mods/plugins/upscaler/upscaler_plugin.cpp)
-        │     │     ├─> camera_mv.comp и reactive_mask.comp (синтез недостающих каналов)
-        │     │     ├─> bine_upscaler_backend_get_v1() [include/bine/upscaler_backend_abi.h]
-        │     │     │     ├─> libbine_upscaler_fsr3.so (fsr3_backend.cpp, FidelityFX FSR 3.1.4)
-        │     │     │     └─> Внешний FSR 4 / XeSS / Custom .so (upscaler_backend + fsr4_assets_dir)
-        │     │     └─> Встроенный резерв: temporal_upscale.comp (YCoCg) или spatial_upscale.comp
-        │     └─> libbine_rt_denoiser.so (layers/shader_mods/plugins/rt_denoiser/rt_denoiser_plugin.cpp)
-        │           └─> rt_denoise_temporal.comp + 3 итерации 5x5 rt_denoise_atrous.comp
-        └─> Возвращает EXECUTED (подавляет родной проход в режиме replace) или FALLBACK_NATIVE
+        │     └─> libbine_upscaler.so (layers/shader_mods/plugins/upscaler/upscaler_plugin.cpp)
+        │           ├─> camera_mv.comp и reactive_mask.comp (синтез недостающих каналов)
+        │           ├─> bine_upscaler_backend_get_v1() [include/bine/upscaler_backend_abi.h]
+        │           │     ├─> libbine_upscaler_fsr3.so (fsr3_backend.cpp, FidelityFX FSR 3.1.4)
+        │           │     └─> Внешний FSR 4 / XeSS / Custom .so (upscaler_backend + fsr4_assets_dir)
+        │           └─> Встроенный резерв: temporal_upscale.comp (YCoCg) или spatial_upscale.comp
+        └─> Возвращает EXECUTED или FALLBACK_NATIVE
 ```
 
 - **Вызовы Vulkan строго ниже слоя:** структуры `BineFrameHostInfo` (`include/bine/frame_plugin.h`) и `bine_upscaler_host_v1_t` (`include/bine/upscaler_backend_abi.h`) передают указатели `get_instance_proc_addr` и `get_device_proc_addr`, уже разрешённые *ниже* `VkLayer_bine_shader_mods`. Плагины не линкуются с `libvulkan.so` и никогда повторно не входят в хуки слоя.
@@ -237,7 +237,7 @@ FramePipeline::Intercept / InterceptDeferred (layers/shader_mods/frame_intercept
    ```
    Запустите игру из Steam обычной кнопкой Play (без параметров запуска), зайдите в геймплей и изучите `/tmp/game_catalog.jsonl` (при необходимости разобрав дампы `.spv` офлайн-утилитой `bine-shader-catalog` из `layers/shader_mods/catalog_main.cpp`).
 3. **Выберите путь интеграции по ролям `frame_pass` / `frame_dispatch`** (подробнее в [UPSCALER_INTEGRATION_PATHS.ru.md](UPSCALER_INTEGRATION_PATHS.ru.md)):
-   - В кадре уже есть `compute_upscaler` / `upscaler` → Путь 1 (`intercept_roles=upscaler`).
+   - Игра со штатным апскейлером → планы по замене описаны в [дорожной карте](../README.ru.md#дорожная-карта).
    - Есть только проход `taa` в разрешении сцены → Путь 2 (`intercept_roles=taa,upscaler`, при необходимости с `scale_mode=drs_viewport`).
    - Нет ни апскейлера, ни TAA → Пути 3/4 (`upscaler_role=synthesized`, `scale_mode=drs_viewport`, `render_scale=0.67`, `jitter_mode=viewport` или `projection`).
 4. **Диагностика и живая подстройка:** при необходимости добавьте `diagnostics=60` (`BINE_UPSCALER_DIAGNOSTICS=60`) для логирования причин `not_target` и вердиктов `DrsViewport::Verdict`, либо нажмите `Insert` прямо в игре для настройки `render_scale` и `sharpness` через живой оверлей (`layers/shader_mods/overlay_ui.cpp`).
@@ -251,13 +251,13 @@ FramePipeline::Intercept / InterceptDeferred (layers/shader_mods/frame_intercept
 # Главный переключатель неявной активации (0 или 1)
 enabled=1
 
-# Основной C99-плагин кадра (`libbine_upscaler.so` или `libbine_rt_denoiser.so`)
+# Основной C99-плагин кадра (`libbine_upscaler.so`)
 plugin=/usr/local/lib/bine/layers/libbine_upscaler.so
 
-# Режим работы плагина: replace (подавлять родной проход при EXECUTED) | observe | off
+# Включить плагин для синтезированного апскейлинга
 plugin_mode=replace
 
-# Перехватываемые роли через запятую: upscaler, taa, denoiser, frame_gen
+# Перехватываемые роли через запятую: upscaler, taa, frame_gen
 intercept_roles=upscaler
 
 # Включение синтезированного pre-UI апскейла для игр без штатного апскейлера

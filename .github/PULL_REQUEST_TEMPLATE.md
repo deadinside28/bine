@@ -26,7 +26,7 @@
 
 ## Checklist
 
-- [ ] The commits are focused, and each has a `Signed-off-by` DCO line.
+- [ ] The commits are focused.
 - [ ] New source files carry the SPDX header; reused code keeps its original notice.
 - [ ] New behavior is behind a `BB_*` switch (off by default unless an A/B justifies it).
 - [ ] An environment variable is documented in the owning repository

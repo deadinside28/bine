@@ -16,7 +16,7 @@ flowchart TD
     Q2{"Has Native TAA Pass?\n(Colour + Depth + MV + Jitter\nat 1:1 scene extent)"}
     Q3{"Has Depth + Recoverable Camera Matrices?\n(Scene Depth + Camera UBO / V2 MotionPlan)"}
 
-    P1["Path 1: Native Upscaler Replacement\nBINE_INPUT_TIER_NATIVE_UPSCALER\nExact channels, suppress native dispatch,\nzero render-graph intrusion"]
+    P1["Path 1: Native Upscaler (planned)"]
     P2["Path 2: TAA Pass Interception\nBINE_INPUT_TIER_TAA_REPLACE\nDisable native TAA, convert MVs/LDR,\nupscale + redirect post-TAA UI (InfTaaFsr)"]
     P3["Path 3: Partial Data / Hybrid Synthesis\nBINE_INPUT_TIER_PARTIAL_SYNTH\nSceneTargets / DRS + CameraMotion + ObjectMotion\n+ V2JitterShader / DrsProjJitter + Smart MipBias"]
     P4["Path 4: Zero Temporal Metadata Fallback\nBINE_INPUT_TIER_SYNTHESIZED_DRS (Spatial)\nFSR 1 (EASU+RCAS) / spatial_upscale.comp /\nSwapchainUpscale + CAS + SMAA + VBAO"]
@@ -36,9 +36,9 @@ flowchart TD
 |---|---|---|---|---|
 | **ABI Tier (`include/bine/frame_plugin.h`)** | `BINE_INPUT_TIER_NATIVE_UPSCALER` | `BINE_INPUT_TIER_TAA_REPLACE` | `BINE_INPUT_TIER_PARTIAL_SYNTH` (and temporal `SYNTHESIZED_DRS`) | `BINE_INPUT_TIER_SYNTHESIZED_DRS` (spatial mode) |
 | **Game Provides** | Color, Depth, MVs, Jitter, Exposure, Reactive Mask | Color, Depth, MVs, Jitter (at 1:1 render extent) | Color + Depth + Camera UBO (missing MVs and/or Jitter) | Color only (or Depth without recoverable camera matrices) |
-| **Runtime Synthesizes** | Nothing (`EXACT` bindings) | Optional Halton jitter override, LDR↔HDR linear bridge, UI target redirection | Camera MVs (`camera_motion.comp` / `camera_mv.comp`), Object MVs, Halton(2,3) jitter, reactive mask, smart mip bias | Subregion DRS or virtual swapchain + spatial edge/ringing-free kernel |
-| **Reference Title / Module** | Native FSR/DLSS/XeSS PC titles (`frame_contract.cpp`) | *inFAMOUS: Second Son* (`gpu/upscale/inf_taa_fsr.cpp`) & PC `"taa"` passes | *Bloodborne* (`gpu/upscale/`) & *Metaphor: ReFantazio* (`layers/shader_mods/`) | Legacy fixed-pipeline / 2D-3D hybrid titles (`RecordEasu`, `spatial_upscale.comp`, `swapchain_upscale.cpp`) |
-| **Safety Fallback** | `BINE_FRAME_EVAL_FALLBACK_NATIVE` runs original upscaler | Falls back to native TAA draw | `FALLBACK_NATIVE` or `DrsViewport::Verdict` veto | `DrsViewport::Verdict` veto (`BINE_DRS_UNRESOLVED_VETO=1`) or native 1:1 |
+| **Runtime Synthesizes** | — | Optional Halton jitter override, LDR↔HDR linear bridge, UI target redirection | Camera MVs (`camera_motion.comp` / `camera_mv.comp`), Object MVs, Halton(2,3) jitter, reactive mask, smart mip bias | Subregion DRS or virtual swapchain + spatial edge/ringing-free kernel |
+| **Reference Title / Module** | — | *inFAMOUS: Second Son* (`gpu/upscale/inf_taa_fsr.cpp`) & PC `"taa"` passes | *Bloodborne* (`gpu/upscale/`) & *Metaphor: ReFantazio* (`layers/shader_mods/`) | Legacy fixed-pipeline / 2D-3D hybrid titles (`RecordEasu`, `spatial_upscale.comp`, `swapchain_upscale.cpp`) |
+| **Safety Fallback** | — | Falls back to native TAA draw | `FALLBACK_NATIVE` or `DrsViewport::Verdict` veto | `DrsViewport::Verdict` veto (`BINE_DRS_UNRESOLVED_VETO=1`) or native 1:1 |
 
 ### 1.2. Built-In Backends vs. External `0BSD` C99 Plugins
 
@@ -53,7 +53,7 @@ Built-in Core Backends (gpu/upscale/, exposed via include/bine/gpu_upscale_abi.h
   └─ BineCore::Upscale::Dlss   (gpu/upscale/vk_dlss.h)              — Runtime-loaded DLSS Super Resolution & FG bridge (gpu/dlss_bridge/)
 
 External C99 Plugins (PC Layer & External Hosts, zero LGPL core modifications)
-  ├─ include/bine/frame_plugin.h         -> BineFramePluginGetVtable()   (libbine_upscaler.so, libbine_rt_denoiser.so, custom plugins)
+  ├─ include/bine/frame_plugin.h         -> BineFramePluginGetVtable()   (libbine_upscaler.so, custom plugins)
   └─ include/bine/upscaler_backend_abi.h -> bine_upscaler_backend_get_v1() (libbine_upscaler_fsr3.so, FSR 4, XeSS, custom .so/.dll)
 ```
 
@@ -63,18 +63,7 @@ External C99 Plugins (PC Layer & External Hosts, zero LGPL core modifications)
 
 ## 2. Path 1: Native Temporal Upscaler Already Present (`BINE_INPUT_TIER_NATIVE_UPSCALER`)
 
-When a PC game already ships with an integrated temporal upscaler (FSR 2/3, DLSS via translation wrappers, XeSS, or an in-house compute TAAU), the engine itself renders 3D geometry at `render_w × render_h`, applies projection jitter, writes accurate engine motion vectors (including skinned meshes, particles, and animated UV offsets), and renders HUD/UI after the upscale pass at `display_w × display_h`.
-
-1. **Vendor-Agnostic Structural Pass Detection (`layers/shader_mods/shader_roles.cpp`, `layers/shader_mods/shader_frames.cpp`):**
-   - `shader_roles.cpp` classifies `compute_upscaler` (2D compute workgroup excluding SPD mip pyramids, sampling `>= 3` 2D images or executing gather/clamp kernels into a 2D storage target) and `upscaler` (full-screen non-blended fragment pass with `>= 3` `OpImageGather` calls and neighborhood clamps).
-   - `shader_frames.cpp` promotes the pass when its output extent grows relative to the active 3D scene (`extent >= 1.12 * scene`) prior to the first `ui_2d` pass. Detection relies strictly on SPIR-V topology and frame extents—never on vendor shader hashes.
-2. **`EXACT` Channel Extraction (`layers/shader_mods/frame_contract.cpp`):**
-   - Resolves bound `VkImageView` handles across classic `VkDescriptorSet`, `vkUpdateDescriptorSetWithTemplate*`, `DescriptorBufferTracker` (`VK_EXT_descriptor_buffer`), sorted `VK_EXT_descriptor_indexing` arrays, and `DrsHeap` (`VK_EXT_descriptor_heap`).
-   - Populates `color_unresolved`, `depth`, `motion_vectors`, `jitter`, `exposure`, `reactive_mask`, `transparency_compose_mask`, and `output_color` with `EXACT` channel quality.
-3. **Native Pass Suppression & Zero-Render-Intrusion Replacement (`FramePipeline::Intercept`):**
-   - In `plugin_mode=replace`, `FramePipeline::Intercept` (`layers/shader_mods/frame_intercept.cpp`) calls `FramePipeline::Evaluate` (`layers/shader_mods/frame_plugin_host.cpp`), invoking `BineFramePluginVtable::dispatch_upscaler`.
-   - No DRS viewport compression or SPIR-V rewriting is needed because the engine's split-resolution render graph is already intact.
-   - All validation checks execute before the first pipeline barrier: if any required channel, format, or extent is incompatible, the plugin returns `BINE_FRAME_EVAL_FALLBACK_NATIVE` with zero recorded commands and the game's native upscaler dispatch runs uninterrupted.
+Native upscaler replacement is on the [roadmap](../README.md#roadmap).
 
 ---
 

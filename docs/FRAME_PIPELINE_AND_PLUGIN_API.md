@@ -29,15 +29,13 @@ flowchart LR
 
     subgraph PLUGINS["C99 Frame Plugins (include/bine/frame_plugin.h)"]
         UP["Upscaler Plugin\n(libbine_upscaler.so +\nlibbine_upscaler_fsr3.so / upscaler_backend_abi.h)"]
-        RT["RT Denoiser Plugin\n(libbine_rt_denoiser.so)"]
         FG["Frame Gen Plugin\n(BINE_FRAME_ROLE_FRAME_GEN)"]
     end
 
     HOST -->|"dispatch_upscaler"| UP
-    HOST -->|"dispatch_denoiser"| RT
     HOST -->|"dispatch_frame_gen"| FG
 
-    UP & RT & FG -->|"EXECUTED / FALLBACK_NATIVE"| DRV["Vulkan ICD / GPU Driver"]
+    UP & FG -->|"EXECUTED / FALLBACK_NATIVE"| DRV["Vulkan ICD / GPU Driver"]
 ```
 
 ### Layer Capabilities
@@ -55,7 +53,7 @@ Games expose different amounts of temporal and geometric metadata to a Vulkan la
 
 | Tier | Enum (`BineFrameInputTier`) | What the Game Provides | Layer Action & Synthesis | Fail-Safe / Fallback |
 |---|---|---|---|---|
-| **1. Native Upscaler** | `BINE_INPUT_TIER_NATIVE_UPSCALER` | Colour + Depth + Motion Vectors + Jitter + Reactive Mask (native FSR/DLSS/XeSS pass) | Intercepts the native upscaler pass, extracts exact descriptor/attachment handles (`EXACT` quality), and dispatches the plugin in `replace` mode (`BINE_FRAME_PLUGIN_MODE=replace`). | Returns `BINE_FRAME_EVAL_FALLBACK_NATIVE` on format/extent mismatch; game's native pass runs untouched. |
+| **1. Native Upscaler** | `BINE_INPUT_TIER_NATIVE_UPSCALER` | Colour + Depth + Motion Vectors + Jitter + Reactive Mask (native FSR/DLSS/XeSS pass) | See the [roadmap](../README.md#roadmap) for plans to support games with built-in upscalers. | — |
 | **2. TAA Replace** | `BINE_INPUT_TIER_TAA_REPLACE` | Colour + Depth + Motion Vectors + Jitter (native TAA pass, no dedicated upscaler) | Intercepts the TAA pass, binds the exact colour/depth/MV/jitter channels, and runs the upscaler/TAA replacement plugin (optionally combined with `scale_mode=drs_viewport`). | Falls back to the game's native TAA pass if required channels are missing or `IN_RENDER_PASS` forbids compute dispatch. |
 | **3. Partial Synthesis** | `BINE_INPUT_TIER_PARTIAL_SYNTH` | Colour + Depth + Camera UBO, missing Motion Vectors and/or Jitter | Synthesizes pixel-space camera MVs (`camera_mv.comp`), optional object MVs (`DrsSpirv::RewritePreRastObjectMv`), reactive masks (`reactive_mask.comp`), and Halton(2,3) viewport/projection jitter (`DrsProjJitter::SubmitAndPatch`). | If camera matrices cannot be recovered and `MV_IS_3D` cannot be resolved, falls back to spatial or native pass (`FALLBACK_NATIVE`). |
 | **4. Synthesized DRS** | `BINE_INPUT_TIER_SYNTHESIZED_DRS` | Pure 3D render with no native upscaler, TAA, MV, or jitter | **`BINE_SCALE_MODE=drs_viewport`:** keeps full-size `VkImage` allocations, compresses pre-UI `renderArea` / `VkViewport` / `VkRect2D` scissor to `(render_w, render_h)`, rewrites SPIR-V UVs & `OpImageQuerySize*` (including RADV `VK_EXT_descriptor_heap` PRE/POST BDA tables via `DrsSpirv::RewriteHeapTable` and negative LOD bias via `DrsHeap::MipBiasAddress`), runs `libbine_upscaler.so` (`libbine_upscaler_fsr3.so` or `spatial_upscale.comp`) before `ui_2d`, and renders UI at 1:1.<br>**`BINE_SCALE_MODE=swapchain_upscale`:** virtual `render_w × render_h` swapchain upscaled at `vkQueuePresentKHR`. | **Fail-safe frame verdict (`BINE_DRS_UNRESOLVED_VETO=1`):** `DrsViewport::Verdict` tracks `MrtBoundary`, `IneligibleChainBreak`, `BlindConsumer`, `BoundaryFailed`, `MixedResolution`, and `HeapUnsupported`. On an unresolved condition, DRS compression is vetoed on the device so at most one transition frame is affected. |
@@ -99,7 +97,7 @@ Games expose different amounts of temporal and geometric metadata to a Vulkan la
 | **RT Denoiser** | `BineRtDenoiserInputs`<br>`BineRtDenoiserDispatchDesc` | `noisy_signal`, `guide_albedo`, `guide_specular_albedo`, `guide_normal_roughness`, `depth`, `motion_vectors`, `hit_distance`, `signal_kind` (`BineRtSignalKind`: `DIFFUSE`, `SPECULAR`, `SHADOW`, `AO`, `GI`), `width`/`height`, `jitter_x`/`y`, `reset`, `flags`, `denoised_out`. |
 | **Frame Generation** | `BineFrameGenInputs`<br>`BineFrameGenDispatchDesc` | `curr_colour`, `prev_colour`, `depth`, `motion_vectors`, `hudless_colour`, `ui_overlay`, `optical_flow_hint`, `width`/`height`, `optical_flow_enabled`, `frame_index`, `dt_seconds`, `reset`, `flags`, `output_colour`, `interpolated_t`. |
 
-*(Note: `layers/shader_mods/frame_plugin_host.cpp`, `libbine_upscaler.so`, `libbine_upscaler_fsr3.so`, and `libbine_rt_denoiser.so` dispatch over the unified `0BSD` `include/bine/frame_plugin.h` ABI (`BineFramePluginGetVtable`) and `include/bine/upscaler_backend_abi.h` (`bine_upscaler_backend_get_v1`), while preserving a deprecated compatibility fallback for legacy `bine_frame_plugin_get_v1` plugins from `include/bine/frame_pipeline_sdk.h`.)*
+*(Note: `layers/shader_mods/frame_plugin_host.cpp`, `libbine_upscaler.so`, and `libbine_upscaler_fsr3.so` dispatch over the unified `0BSD` `include/bine/frame_plugin.h` ABI (`BineFramePluginGetVtable`) and `include/bine/upscaler_backend_abi.h` (`bine_upscaler_backend_get_v1`), while preserving a deprecated compatibility fallback for legacy `bine_frame_plugin_get_v1` plugins from `include/bine/frame_pipeline_sdk.h`.)*
 
 ---
 
@@ -107,9 +105,8 @@ Games expose different amounts of temporal and geometric metadata to a Vulkan la
 
 | Component / Feature | Status | Details |
 |---|---|---|
-| **Validation & Core Regression Suites** | **Implemented; tests pass** | `0` VUIDs under `VK_LAYER_KHRONOS_validation`; `test_drs_viewport`, `test_drs_heap`, `test_drs_proj_jitter`, `test_upscaler_fsr3`, `test_upscaler_metaphor`, `test_rt_denoiser`, `test_frame_pipeline_sdk`, `test_classify`, `test_layer_catalog`, and `test_descriptor_advanced` pass. |
+| **Validation & Core Regression Suites** | **Implemented; tests pass** | `0` VUIDs under `VK_LAYER_KHRONOS_validation`; `test_drs_viewport`, `test_drs_heap`, `test_drs_proj_jitter`, `test_upscaler_fsr3`, `test_upscaler_metaphor`, `test_frame_pipeline_sdk`, `test_classify`, `test_layer_catalog`, and `test_descriptor_advanced` pass. |
 | **RADV `VK_EXT_descriptor_heap` DRS** | **Implemented; tests pass** | Dual 64-entry **PRE/POST** BDA `TableBuffer`s (`DrsHeap::TableAddress`), FNV-1a synthetic-UBO SPIR-V lookup (`DrsSpirv::RewriteHeapTable`), negative fragment LOD bias (`DrsHeap::MipBiasAddress` / `DrsSpirv::RewriteFragMipBias`), mapped-UBO projection jitter (`DrsProjJitter::SubmitAndPatch`), and `DrsHeap::RestoreAppHeapState`. |
 | **Vulkan Extensions & Fail-Safe Veto** | **Implemented; tests pass** | `VK_EXT_graphics_pipeline_library` (GPL), `VK_KHR_maintenance5` inline shader modules, `VK_EXT_mutable_descriptor_type`, `VK_EXT_descriptor_buffer`, `VK_KHR_descriptor_update_template`, `VK_EXT_shader_module_identifier` stripping, and `DrsViewport::Verdict` fail-safe veto. |
 | **Unified `0BSD` C99 ABI (`frame_plugin.h` & `upscaler_backend_abi.h`)** | **Implemented** | Compiles cleanly with `gcc -std=c99 -Wall -Wextra -Werror -fsyntax-only` with or without `<vulkan/vulkan.h>`; ships portable FSR 3.1.4 backend (`libbine_upscaler_fsr3.so`) and external FSR 4 / XeSS / custom backend loading. |
 | **DRS + Upscaling on Real DXVK Titles** | **Active (*Metaphor: ReFantazio* verified; expanding title coverage)** | End-to-end DX11 → DXVK → RADV `VK_EXT_descriptor_heap` DRS + FSR 3.1.4 upscaling with 1:1 native offscreen/onscreen UI (`drs_ui_layers_native`) verified; broader multi-engine DXVK/VKD3D stabilization continues. |
-| **Live RT Denoiser & Frame Generation Plugins** | **In development** | `libbine_rt_denoiser.so` temporal + 3-pass à-trous denoiser passes E2E regression tests while live RT title profiles continue; `BineFrameGenInputs` (`optical_flow_hint`) contract is stable in `include/bine/frame_plugin.h`. |
