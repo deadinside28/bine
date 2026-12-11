@@ -12,6 +12,7 @@
 #define BINE_FRAME_PLUGIN_INCLUDE_VULKAN
 #include "bine/frame_plugin.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -198,10 +199,15 @@ bool TestLiveCapture(const char* plugin_path, const char* runtime_dir, const cha
     qci.queueFamilyIndex = qf;
     qci.queueCount = 1;
     qci.pQueuePriorities = &prio;
+    VkPhysicalDeviceFeatures supported{};
+    vkGetPhysicalDeviceFeatures(phys, &supported);
+    VkPhysicalDeviceFeatures features{};
+    features.shaderStorageImageWriteWithoutFormat = supported.shaderStorageImageWriteWithoutFormat;
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
+    dci.pEnabledFeatures = &features;
     VkDevice device = VK_NULL_HANDLE;
     if (vkCreateDevice(phys, &dci, nullptr, &device) != VK_SUCCESS) return false;
     VkQueue queue = VK_NULL_HANDLE;
@@ -312,10 +318,10 @@ bool TestLiveCapture(const char* plugin_path, const char* runtime_dir, const cha
     cbai_ring.commandBufferCount = 6;
     vkAllocateCommandBuffers(device, &cbai_ring, cmds.data());
 
-    // Record all 6 frames BEFORE submitting any of them (simulates dxvk-cs running ahead of
-    // dxvk-submit, which triggered the P1.1 capture ring race). Each frame clears `col` to a
-    // unique value (f + 1) * 0.25f so any frame mixup or duplicate is caught immediately.
-    for (uint32_t f = 0; f < 6; ++f) {
+    // Record the four captured frames before submitting any of them to exercise record-ahead.
+    // The upscaler plugin reuses its four descriptor slots. Drain before recording frame five.
+    constexpr uint32_t capture_frames = 4;
+    auto record = [&](uint32_t f) {
         VkCommandBufferBeginInfo cbi{};
         cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -383,15 +389,23 @@ bool TestLiveCapture(const char* plugin_path, const char* runtime_dir, const cha
             slot(out, VK_FORMAT_R16G16B16A16_SFLOAT, dw, dh, lb, BINE_FRAME_IMAGE_WRITE);
 
         if (vtable->dispatch_upscaler(user_ctx, &desc) != BINE_FRAME_EVAL_EXECUTED) return false;
-        vkEndCommandBuffer(cmds[f]);
-    }
-    for (uint32_t f = 0; f < 6; ++f) {
-        VkSubmitInfo si{};
-        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        si.commandBufferCount = 1;
-        si.pCommandBuffers = &cmds[f];
-        vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
-        on_present(user_ctx);
+        return vkEndCommandBuffer(cmds[f]) == VK_SUCCESS;
+    };
+
+    for (uint32_t first = 0; first < cmds.size(); first += capture_frames) {
+        const uint32_t end = std::min(first + capture_frames, static_cast<uint32_t>(cmds.size()));
+        for (uint32_t f = first; f < end; ++f) {
+            if (!record(f)) return false;
+        }
+        for (uint32_t f = first; f < end; ++f) {
+            VkSubmitInfo si{};
+            si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &cmds[f];
+            if (vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS) return false;
+            on_present(user_ctx);
+        }
+        if (vkQueueWaitIdle(queue) != VK_SUCCESS) return false;
     }
 
     vtable->shutdown(user_ctx);

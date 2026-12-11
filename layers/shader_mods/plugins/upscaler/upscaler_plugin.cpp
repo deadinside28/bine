@@ -26,12 +26,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <mutex>
 #include <string>
 #include <unordered_set>
 #include <vector>
 
 #include <dlfcn.h>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 #include <vulkan/vulkan.h>
 
 #include "bine/frame_plugin.h"
@@ -62,6 +66,7 @@ struct FrameResources {
     Image motion;
     Image reactive;
     bool first_use = true;
+    bool aux_initialized = false;
     bool backend_history_valid = false;
     uint32_t render_width = 0;
     uint32_t render_height = 0;
@@ -93,10 +98,24 @@ enum class BackendFailure {
 struct Backend {
     void* library = nullptr;
     const bine_upscaler_backend_v1_t* api = nullptr;
+    const char* (*last_error_fn)(void*) = nullptr;
     void* context = nullptr;
     bool tried = false;
     bool usable = false;
+    bool fell_back_from_fsr4 = false;
+    std::string dispatch_fallback_reason;
+    uint32_t fb_render_w = 0;
+    uint32_t fb_render_h = 0;
+    uint32_t fb_out_w = 0;
+    uint32_t fb_out_h = 0;
+    VkFormat fb_color_fmt = VK_FORMAT_UNDEFINED;
+    VkFormat fb_depth_fmt = VK_FORMAT_UNDEFINED;
+    VkFormat fb_out_fmt = VK_FORMAT_UNDEFINED;
     BackendFailure failure = BackendFailure::kNone;
+    std::string fsr4_fallback_reason;
+    std::string init_error;
+    std::string override_spec;
+    bool has_override_spec = false;
     std::string path;
     std::string assets;
 };
@@ -129,7 +148,9 @@ struct State {
     bool failed = false;
     bool external_ran = false;
     bool backend_region_warned = false;
-    char active_path[96]{};
+    uint32_t device_caps = 0;
+    bool has_device_caps = false;
+    char active_path[128]{};
     // Fallback reasons repeat every frame; log each distinct one once.
     std::unordered_set<std::string> logged_fallbacks;
     Backend backend;
@@ -175,11 +196,6 @@ struct State {
     }
     std::unique_ptr<BineUpscalerCapture::CaptureState> capture;
 };
-
-State& GetState() {
-    static State state;
-    return state;
-}
 
 void Log(const State& state, const char* message) {
     if (state.host != nullptr && state.host->log_fn != nullptr) {
@@ -688,7 +704,9 @@ bool EqualsNoCase(const char* left, const char* right) {
 
 const char* HostBackendPath(const State& state) {
     const char* spec = nullptr;
-    if (state.host != nullptr &&
+    if (state.backend.has_override_spec) {
+        spec = state.backend.override_spec.c_str();
+    } else if (state.host != nullptr &&
         state.host->struct_size >= offsetof(BineFrameHostInfo, upscaler_backend) +
                                       sizeof(state.host->upscaler_backend) &&
         state.host->upscaler_backend != nullptr) {
@@ -706,22 +724,56 @@ const char* HostBackendPath(const State& state) {
     return spec;
 }
 
+int32_t QueryCaps(BineFramePluginCaps* caps);
+
+std::string ResolveSiblingLibrary(const char* so_name) {
+    Dl_info info{};
+    if (dladdr(reinterpret_cast<const void*>(&QueryCaps), &info) != 0 &&
+        info.dli_fname != nullptr) {
+        std::string dir(info.dli_fname);
+        const size_t slash = dir.find_last_of('/');
+        if (slash != std::string::npos) {
+            return dir.substr(0, slash + 1) + so_name;
+        }
+    }
+    return so_name;
+}
+
+bool SpecRefersToFsr4(const char* spec) {
+    if (spec == nullptr) {
+        return false;
+    }
+    if (EqualsNoCase(spec, "fsr4")) {
+        return true;
+    }
+    for (const char* p = spec; *p != '\0'; ++p) {
+        if ((p[0] == 'f' || p[0] == 'F') && (p[1] == 's' || p[1] == 'S') &&
+            (p[2] == 'r' || p[2] == 'R') && p[3] == '4') {
+            return true;
+        }
+    }
+    return false;
+}
+
 std::string ResolveBackendLibraryPath(const char* spec) {
     if (spec == nullptr || spec[0] == '\0') {
         return {};
     }
     if (EqualsNoCase(spec, "fsr3")) {
-        Dl_info info{};
-        if (dladdr(reinterpret_cast<const void*>(&GetState), &info) != 0 &&
-            info.dli_fname != nullptr) {
-            std::string dir(info.dli_fname);
-            const size_t slash = dir.find_last_of('/');
-            if (slash != std::string::npos) {
-                return dir.substr(0, slash + 1) + "libbine_upscaler_fsr3.so";
-            }
-        }
-        return "libbine_upscaler_fsr3.so";
+        return ResolveSiblingLibrary("libbine_upscaler_fsr3.so");
     }
+    if (EqualsNoCase(spec, "fsr4")) {
+        return ResolveSiblingLibrary("libbine_upscaler_fsr4.so");
+    }
+#if !defined(_WIN32)
+    if (std::strchr(spec, '/') == nullptr && std::strchr(spec, '\\') == nullptr &&
+        access(spec, R_OK) != 0) {
+        const std::string sibling = ResolveSiblingLibrary(spec);
+        if (access(sibling.c_str(), R_OK) == 0) {
+            return sibling;
+        }
+    }
+#endif
     return spec;
 }
 
@@ -736,41 +788,57 @@ const char* HostAssetsDir(const State& state) {
     return environment != nullptr && environment[0] != '\0' ? environment : nullptr;
 }
 
-bool EnsureBackend(State* state) {
+bool TryLoadBackendSpec(State* state, const char* path_spec) {
     Backend& backend = state->backend;
-    if (backend.tried) {
-        return backend.usable;
-    }
-    backend.tried = true;
-    const char* path_spec = HostBackendPath(*state);
-    if (path_spec == nullptr) {
-        backend.failure = BackendFailure::kDisabled;
-        return false;
-    }
     backend.path = ResolveBackendLibraryPath(path_spec);
+    backend.last_error_fn = nullptr;
+    backend.init_error.clear();
     const char* assets = HostAssetsDir(*state);
     backend.assets = assets != nullptr ? assets : "";
     backend.library = dlopen(backend.path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (backend.library == nullptr) {
         backend.failure = BackendFailure::kLoadFailed;
-        Logf(*state, "bine_upscaler: backend dlopen failed (spatial fallback): %s", dlerror());
+        backend.init_error = SpecRefersToFsr4(path_spec) ? "libbine_upscaler_fsr4.so missing"
+                                                         : "backend dlopen failed";
+        Logf(*state, "bine_upscaler: backend dlopen failed: %s", dlerror());
         return false;
     }
     const auto get = reinterpret_cast<bine_upscaler_backend_get_v1_fn_t>(
         reinterpret_cast<void (*)()>(dlsym(backend.library, BINE_UPSCALER_BACKEND_ENTRY_POINT)));
     if (get == nullptr) {
         backend.failure = BackendFailure::kLoadFailed;
-        Logf(*state, "bine_upscaler: backend has no %s (spatial fallback)",
+        backend.init_error = "missing entry point";
+        Logf(*state, "bine_upscaler: backend missing entry point: %s",
              BINE_UPSCALER_BACKEND_ENTRY_POINT);
+        dlclose(backend.library);
+        backend.library = nullptr;
         return false;
     }
     backend.api = get();
     if (!bine_upscaler_backend_usable(backend.api)) {
         backend.failure = BackendFailure::kLoadFailed;
-        Logf(*state, "bine_upscaler: backend is not usable (ABI/status), spatial fallback runs%s",
-             "");
+        backend.init_error = "incompatible backend ABI";
+        Logf(*state, "bine_upscaler: backend '%s' is not usable (ABI/status)", path_spec);
+        dlclose(backend.library);
+        backend.library = nullptr;
+        backend.api = nullptr;
         return false;
     }
+    if (state->has_device_caps) {
+        const auto note_caps = reinterpret_cast<void (*)(VkDevice, uint32_t)>(
+            reinterpret_cast<void (*)()>(
+                dlsym(backend.library, "bine_upscaler_backend_note_device_caps_v1")));
+        if (note_caps != nullptr) {
+            note_caps(state->host->device, state->device_caps);
+        }
+    }
+    backend.last_error_fn = reinterpret_cast<const char* (*)(void*)>(
+        reinterpret_cast<void (*)()>(
+            dlsym(backend.library, "bine_upscaler_backend_last_error_v1")));
+    const auto last_init_err_fn = reinterpret_cast<const char* (*)()>(
+        reinterpret_cast<void (*)()>(
+            dlsym(backend.library, "bine_upscaler_backend_last_init_error_v1")));
+
     bine_upscaler_host_v1_t host{};
     host.struct_size = static_cast<uint32_t>(sizeof(host));
     host.abi_version = BINE_UPSCALER_BACKEND_ABI_VERSION;
@@ -786,7 +854,17 @@ bool EnsureBackend(State* state) {
     const VkResult result = backend.api->init(&host, backend.assets.c_str(), &backend.context);
     if (result != VK_SUCCESS) {
         backend.failure = BackendFailure::kInitFailed;
-        Logf(*state, "bine_upscaler: backend init failed, spatial fallback runs%s", "");
+        const char* detail = last_init_err_fn != nullptr ? last_init_err_fn() : nullptr;
+        backend.init_error = (detail != nullptr && detail[0] != '\0') ? detail : "init failed";
+        char msg[320];
+        std::snprintf(msg, sizeof(msg), "bine_upscaler: backend '%s' init failed (%s)",
+                      path_spec != nullptr ? path_spec : "", backend.init_error.c_str());
+        Log(*state, msg);
+        dlclose(backend.library);
+        backend.library = nullptr;
+        backend.api = nullptr;
+        backend.last_error_fn = nullptr;
+        backend.context = nullptr;
         return false;
     }
     backend.usable = true;
@@ -794,6 +872,34 @@ bool EnsureBackend(State* state) {
     Logf(*state, "bine_upscaler: external backend loaded: %s",
          backend.api->name != nullptr ? backend.api->name : "unnamed");
     return true;
+}
+
+bool EnsureBackend(State* state) {
+    Backend& backend = state->backend;
+    if (backend.tried) {
+        return backend.usable;
+    }
+    backend.tried = true;
+    const char* path_spec = HostBackendPath(*state);
+    if (path_spec == nullptr) {
+        backend.failure = BackendFailure::kDisabled;
+        return false;
+    }
+    if (TryLoadBackendSpec(state, path_spec)) {
+        return true;
+    }
+    if (SpecRefersToFsr4(path_spec)) {
+        backend.fell_back_from_fsr4 = true;
+        backend.fsr4_fallback_reason =
+            backend.init_error.empty() ? "unavailable" : backend.init_error;
+        Logf(*state, "bine_upscaler: FSR 4 unavailable (%s), falling back to FSR 3.1",
+             backend.fsr4_fallback_reason.c_str());
+        if (TryLoadBackendSpec(state, "fsr3")) {
+            return true;
+        }
+    }
+    Log(*state, "bine_upscaler: spatial fallback runs");
+    return false;
 }
 
 void ShutdownBackend(State* state) {
@@ -804,7 +910,11 @@ void ShutdownBackend(State* state) {
     if (backend.library != nullptr) {
         dlclose(backend.library);
     }
+    const bool keep_override = backend.has_override_spec;
+    const std::string override_val = backend.override_spec;
     backend = Backend{};
+    backend.has_override_spec = keep_override;
+    backend.override_spec = override_val;
 }
 
 // --- command recording -------------------------------------------------------
@@ -1060,18 +1170,26 @@ int32_t Init(const BineFrameHostInfo* host, void** user_ctx) {
         host->get_instance_proc_addr == nullptr || host->get_device_proc_addr == nullptr) {
         return static_cast<int32_t>(VK_ERROR_INITIALIZATION_FAILED);
     }
-    State& state = GetState();
+    auto* state_ptr = new (std::nothrow) State{};
+    if (state_ptr == nullptr) {
+        return static_cast<int32_t>(VK_ERROR_OUT_OF_HOST_MEMORY);
+    }
+    State& state = *state_ptr;
     state.host_copy = BineFrameHostInfo{};
     const size_t copy_size =
         host->struct_size < sizeof(state.host_copy) ? host->struct_size : sizeof(state.host_copy);
     std::memcpy(&state.host_copy, host, copy_size);
     state.host = &state.host_copy;
-    *user_ctx = &state;
+    *user_ctx = state_ptr;
     return static_cast<int32_t>(VK_SUCCESS);
 }
 
-void Shutdown(void* /*user_ctx*/) {
-    State& state = GetState();
+void Shutdown(void* user_ctx) {
+    if (user_ctx == nullptr) {
+        return;
+    }
+    auto* state_ptr = static_cast<State*>(user_ctx);
+    State& state = *state_ptr;
     if (state.device != VK_NULL_HANDLE) {
         const BineUpscalerCapture::VulkanFns cap_fns = MakeCaptureFns(state);
         if (state.capture) {
@@ -1129,11 +1247,14 @@ void Shutdown(void* /*user_ctx*/) {
             state.destroy_sampler(state.device, state.sampler_nearest, nullptr);
         }
     }
-    state = State{};
+    delete state_ptr;
 }
 
 BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchDesc* desc) {
-    State& state = *static_cast<State*>(user_ctx != nullptr ? user_ctx : &GetState());
+    if (user_ctx == nullptr) {
+        return BINE_FRAME_EVAL_ERROR;
+    }
+    State& state = *static_cast<State*>(user_ctx);
     // Test hook: return FALLBACK_NATIVE before any recording so the layer's vkCmdBlitImage safety
     // path can be exercised in isolation (no compute commands may reach the command buffer).
     if (const char* forced = std::getenv("BINE_UPSCALER_TEST_FORCE_FALLBACK");
@@ -1170,8 +1291,7 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
         depth->height != render_height) {
         return Fallback(state, "inconsistent render extents");
     }
-    if ((output->width <= render_width && output->height <= render_height) ||
-        output->width < render_width || output->height < render_height) {
+    if (output->width < render_width || output->height < render_height) {
         return Fallback(state, "output is not display-sized");
     }
     uint32_t output_x = 0;
@@ -1239,6 +1359,7 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
                                 output_width != output->width ||
                                 output_height != output->height;
     bool backend = false;
+    std::string spatial_reason_buf;
     const char* spatial_reason = nullptr;
     if (spatial_only) {
         spatial_reason = "no camera";
@@ -1250,22 +1371,44 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
         }
         spatial_reason = "partial region";
     } else if (!EnsureBackend(&state)) {
-        switch (state.backend.failure) {
-        case BackendFailure::kDisabled:
-            spatial_reason = "upscaler_backend=none";
-            break;
-        case BackendFailure::kLoadFailed:
-            spatial_reason = "backend load failed";
-            break;
-        case BackendFailure::kInitFailed:
-            spatial_reason = "backend init failed";
-            break;
-        default:
-            spatial_reason = "no backend";
-            break;
+        if (!state.backend.fsr4_fallback_reason.empty()) {
+            spatial_reason_buf = "FSR4 fallback: " + state.backend.fsr4_fallback_reason;
+            spatial_reason = spatial_reason_buf.c_str();
+        } else {
+            switch (state.backend.failure) {
+            case BackendFailure::kDisabled:
+                spatial_reason = "upscaler_backend=none";
+                break;
+            case BackendFailure::kLoadFailed:
+                spatial_reason = "backend load failed";
+                break;
+            case BackendFailure::kInitFailed:
+                if (!state.backend.init_error.empty()) {
+                    spatial_reason_buf = "backend init: " + state.backend.init_error;
+                    spatial_reason = spatial_reason_buf.c_str();
+                } else {
+                    spatial_reason = "backend init failed";
+                }
+                break;
+            default:
+                spatial_reason = "no backend";
+                break;
+            }
         }
+    } else if (!state.backend.dispatch_fallback_reason.empty() &&
+               state.backend.fb_render_w == render_width &&
+               state.backend.fb_render_h == render_height &&
+               state.backend.fb_out_w == output->width &&
+               state.backend.fb_out_h == output->height &&
+               state.backend.fb_color_fmt == color_format &&
+               state.backend.fb_depth_fmt == depth_format &&
+               state.backend.fb_out_fmt == output_format) {
+        spatial_reason = state.backend.dispatch_fallback_reason.c_str();
     } else {
         backend = true;
+    }
+    if (!has_resolution_split && (!backend || !state.backend.usable)) {
+        return Fallback(state, "output is not display-sized");
     }
     if (!backend && variant < 0) {
         return Fallback(state, "unsupported output format");
@@ -1344,7 +1487,7 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
             return Fallback(state, "reactive descriptor update failed");
         }
     }
-    const bool reset = spatial_only || !frame.backend_history_valid ||
+    const bool reset = spatial_only || !frame.backend_history_valid || inputs.reset != 0u ||
                        (inputs.flags & BINE_FRAME_DISPATCH_CAMERA_CUT) != 0u;
     const auto restore_game_layouts = [&]() {
         std::vector<VkImageMemoryBarrier> restore;
@@ -1452,11 +1595,14 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
             trans_before == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_SHADER_READ_BIT,
             VK_ACCESS_SHADER_READ_BIT);
     }
-    for (Image* internal : {&frame.motion, &frame.reactive}) {
-        add(internal->image, VK_IMAGE_ASPECT_COLOR_BIT,
-            frame.first_use ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL,
-            VK_IMAGE_LAYOUT_GENERAL, frame.first_use ? 0 : VK_ACCESS_SHADER_WRITE_BIT,
-            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    if (run_aux_passes) {
+        for (Image* internal : {&frame.motion, &frame.reactive}) {
+            add(internal->image, VK_IMAGE_ASPECT_COLOR_BIT,
+                !frame.aux_initialized ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL,
+                VK_IMAGE_LAYOUT_GENERAL, !frame.aux_initialized ? 0 : VK_ACCESS_SHADER_WRITE_BIT,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        }
+        frame.aux_initialized = true;
     }
     Barrier(&state, cmd, barriers, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -1536,13 +1682,24 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
     if (inputs.sharpness > 0.0f) {
         rcas_strength = std::clamp(inputs.sharpness, 0.0f, 1.0f);
     }
-    if (const char* rcas_env = std::getenv("BINE_UPSCALER_RCAS");
-        rcas_env != nullptr && rcas_env[0] != '\0') {
-        char* end = nullptr;
-        const float parsed = std::strtof(rcas_env, &end);
-        if (end != rcas_env) {
-            rcas_strength = std::clamp(parsed, 0.0f, 1.0f);
+    static const struct RcasEnvCache {
+        bool has = false;
+        float val = 0.0f;
+    } rcas_cached = [] {
+        RcasEnvCache out;
+        if (const char* rcas_env = std::getenv("BINE_UPSCALER_RCAS");
+            rcas_env != nullptr && rcas_env[0] != '\0') {
+            char* end = nullptr;
+            const float parsed = std::strtof(rcas_env, &end);
+            if (end != rcas_env) {
+                out.has = true;
+                out.val = std::clamp(parsed, 0.0f, 1.0f);
+            }
         }
+        return out;
+    }();
+    if (rcas_cached.has) {
+        rcas_strength = rcas_cached.val;
     }
 
     if (backend && state.backend.usable) {
@@ -1620,7 +1777,8 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
                 ? desc->pre_exposure
                 : 1.0f;
         dispatch.sharpness = rcas_strength;
-        dispatch.backend_flags = has_exposure ? 0u : BINE_UPSCALER_BACKEND_FLAG_AUTO_EXPOSURE;
+        dispatch.backend_flags =
+            has_exposure ? 0u : static_cast<uint32_t>(BINE_UPSCALER_BACKEND_FLAG_AUTO_EXPOSURE);
         if (rcas_strength > 0.0f) {
             dispatch.backend_flags |= BINE_UPSCALER_BACKEND_FLAG_ENABLE_SHARPENING;
         }
@@ -1692,12 +1850,26 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
         dispatch.camera_fov_v_rad = cam_fov_v;
         if (state.backend.api->dispatch(state.backend.context, &dispatch) ==
             BINE_UPSCALER_RESULT_EXECUTED) {
+            state.backend.dispatch_fallback_reason.clear();
             state.external_ran = true;
             frame.backend_history_valid = true;
             frame.first_use = false;
             const char* bname = state.backend.api->name;
-            if (bname != nullptr && std::strncmp(bname, "fsr3", 4) == 0) {
-                std::snprintf(state.active_path, sizeof(state.active_path), "FSR 3.1");
+            if (bname != nullptr && std::strncmp(bname, "fsr4", 4) == 0) {
+                std::snprintf(state.active_path, sizeof(state.active_path), "FSR 4");
+            } else if (bname != nullptr && std::strncmp(bname, "fsr3", 4) == 0) {
+                if (state.backend.fell_back_from_fsr4) {
+                    if (!state.backend.fsr4_fallback_reason.empty()) {
+                        std::snprintf(state.active_path, sizeof(state.active_path),
+                                      "FSR 3.1 (FSR4 fallback: %s)",
+                                      state.backend.fsr4_fallback_reason.c_str());
+                    } else {
+                        std::snprintf(state.active_path, sizeof(state.active_path),
+                                      "FSR 3.1 (FSR4 fallback)");
+                    }
+                } else {
+                    std::snprintf(state.active_path, sizeof(state.active_path), "FSR 3.1");
+                }
             } else {
                 std::snprintf(state.active_path, sizeof(state.active_path), "%s",
                               bname != nullptr && bname[0] != '\0' ? bname : "external backend");
@@ -1710,8 +1882,44 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
             return BINE_FRAME_EVAL_EXECUTED;
         }
         frame.backend_history_valid = false;
-        spatial_reason = "backend fallback";
-        Log(state, "bine_upscaler: backend fell back, built-in spatial upscaler runs");
+        const char* bname = state.backend.api->name;
+        const bool is_fsr4 = bname != nullptr && std::strncmp(bname, "fsr4", 4) == 0;
+        const char* b_err = state.backend.last_error_fn != nullptr
+                                ? state.backend.last_error_fn(state.backend.context)
+                                : nullptr;
+        if (!has_resolution_split) {
+            restore_game_layouts();
+            if (is_fsr4 && b_err != nullptr && b_err[0] != '\0') {
+                spatial_reason_buf = std::string("FSR4 declined native AA: ") + b_err;
+                return Fallback(state, spatial_reason_buf.c_str());
+            }
+            return Fallback(state, "backend declined native AA");
+        }
+        if (is_fsr4) {
+            spatial_reason_buf =
+                std::string("FSR4 fallback: ") +
+                ((b_err != nullptr && b_err[0] != '\0') ? b_err : "dispatch failed");
+        } else if (state.backend.fell_back_from_fsr4 &&
+                   !state.backend.fsr4_fallback_reason.empty()) {
+            spatial_reason_buf = "FSR4 fallback: " + state.backend.fsr4_fallback_reason;
+        } else if (b_err != nullptr && b_err[0] != '\0') {
+            spatial_reason_buf = std::string("backend fallback: ") + b_err;
+        } else {
+            spatial_reason_buf = "backend fallback";
+        }
+        spatial_reason = spatial_reason_buf.c_str();
+        if (state.logged_fallbacks.insert(spatial_reason_buf).second) {
+            Logf(state, "bine_upscaler: %s, built-in spatial upscaler runs",
+                 spatial_reason_buf.c_str());
+        }
+        state.backend.dispatch_fallback_reason = spatial_reason_buf;
+        state.backend.fb_render_w = render_width;
+        state.backend.fb_render_h = render_height;
+        state.backend.fb_out_w = output->width;
+        state.backend.fb_out_h = output->height;
+        state.backend.fb_color_fmt = color_format;
+        state.backend.fb_depth_fmt = depth_format;
+        state.backend.fb_out_fmt = output_format;
     }
 
     if (variant < 0) {
@@ -1760,6 +1968,23 @@ BineFrameEvalStatus DispatchUpscaler(void* user_ctx, const BineUpscalerDispatchD
     return BINE_FRAME_EVAL_EXECUTED;
 }
 
+int32_t QueryRequiredVkExtensions(BineFramePluginVkExtensions* out_extensions) {
+    if (out_extensions == nullptr ||
+        out_extensions->struct_size < sizeof(BineFramePluginVkExtensions) ||
+        out_extensions->abi_version != BINE_FRAME_PLUGIN_ABI_VERSION) {
+        return static_cast<int32_t>(VK_ERROR_INITIALIZATION_FAILED);
+    }
+    static const char* const kDeviceExts[] = {
+        "VK_KHR_compute_shader_derivatives",
+    };
+    out_extensions->instance_extension_count = 0;
+    out_extensions->device_extension_count = 1;
+    if (out_extensions->device_extensions != nullptr) {
+        out_extensions->device_extensions[0] = kDeviceExts[0];
+    }
+    return static_cast<int32_t>(VK_SUCCESS);
+}
+
 const BineFramePluginVtable& Vtable() {
     static const BineFramePluginVtable vtable = [] {
         BineFramePluginVtable v{};
@@ -1771,6 +1996,7 @@ const BineFramePluginVtable& Vtable() {
         v.shutdown = Shutdown;
         v.query_caps = QueryCaps;
         v.dispatch_upscaler = DispatchUpscaler;
+        v.query_required_vk_extensions = QueryRequiredVkExtensions;
         return v;
     }();
     return vtable;
@@ -1783,12 +2009,42 @@ extern "C" BINE_FRAME_PLUGIN_EXPORT const BineFramePluginVtable* BineFramePlugin
 }
 
 extern "C" BINE_FRAME_PLUGIN_EXPORT const char* BineUpscalerActivePath(void* user_ctx) {
-    const State& state = *static_cast<const State*>(user_ctx != nullptr ? user_ctx : &GetState());
+    if (user_ctx == nullptr) {
+        return nullptr;
+    }
+    const State& state = *static_cast<const State*>(user_ctx);
     return state.active_path[0] != '\0' ? state.active_path : nullptr;
 }
 
+extern "C" BINE_FRAME_PLUGIN_EXPORT void BineUpscalerSetBackend(void* user_ctx,
+                                                                 const char* backend_spec) {
+    if (user_ctx == nullptr) {
+        return;
+    }
+    State& state = *static_cast<State*>(user_ctx);
+    if (state.device_wait_idle != nullptr && state.device != VK_NULL_HANDLE) {
+        state.device_wait_idle(state.device);
+    }
+    ShutdownBackend(&state);
+    if (backend_spec != nullptr) {
+        state.backend.has_override_spec = true;
+        state.backend.override_spec = backend_spec;
+    } else {
+        state.backend.has_override_spec = false;
+        state.backend.override_spec.clear();
+    }
+    if (state.frame) {
+        state.frame->backend_history_valid = false;
+        state.frame->first_use = true;
+    }
+    state.active_path[0] = '\0';
+}
+
 extern "C" BINE_FRAME_PLUGIN_EXPORT void BineUpscalerOnPresent(void* user_ctx) {
-    State& state = *static_cast<State*>(user_ctx != nullptr ? user_ctx : &GetState());
+    if (user_ctx == nullptr) {
+        return;
+    }
+    State& state = *static_cast<State*>(user_ctx);
     if (state.device != VK_NULL_HANDLE && state.capture) {
         state.capture->FlushPending(MakeCaptureFns(state));
     }
@@ -1797,7 +2053,29 @@ extern "C" BINE_FRAME_PLUGIN_EXPORT void BineUpscalerOnPresent(void* user_ctx) {
 extern "C" BINE_FRAME_PLUGIN_EXPORT void BineUpscalerSetCaptureMeta(
     void* user_ctx, float vs_jitter_ndc_x, float vs_jitter_ndc_y, float vs_jitter_px_x,
     float vs_jitter_px_y, const char* jitter_mode, const char* camera_source, uint32_t y_flipped) {
-    State& state = *static_cast<State*>(user_ctx != nullptr ? user_ctx : &GetState());
+    if (user_ctx == nullptr) {
+        return;
+    }
+    State& state = *static_cast<State*>(user_ctx);
     state.EnsureCapture()->SetMeta(vs_jitter_ndc_x, vs_jitter_ndc_y, vs_jitter_px_x,
                                    vs_jitter_px_y, jitter_mode, camera_source, y_flipped);
+}
+
+extern "C" BINE_FRAME_PLUGIN_EXPORT void BineUpscalerNoteDeviceCaps(void* user_ctx,
+                                                                    uint32_t caps) {
+    if (user_ctx == nullptr) {
+        return;
+    }
+    State& state = *static_cast<State*>(user_ctx);
+    state.device_caps = caps;
+    state.has_device_caps = true;
+    if (state.backend.library != nullptr && state.host != nullptr &&
+        state.host->device != VK_NULL_HANDLE) {
+        const auto note_caps = reinterpret_cast<void (*)(VkDevice, uint32_t)>(
+            reinterpret_cast<void (*)()>(
+                dlsym(state.backend.library, "bine_upscaler_backend_note_device_caps_v1")));
+        if (note_caps != nullptr) {
+            note_caps(state.host->device, caps);
+        }
+    }
 }

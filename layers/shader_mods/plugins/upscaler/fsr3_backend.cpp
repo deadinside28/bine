@@ -14,6 +14,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <new>
+#include <sys/stat.h>
+#include <unordered_map>
 #include <vector>
 
 #include <vulkan/vulkan.h>
@@ -43,14 +47,63 @@ struct State {
     FfxVkPortableDeviceCapabilities caps{};
     FfxVkPortableUpscaleCreateInfo create_info{};
     FfxVkPortableUpscaleContext* context = nullptr;
+    bool create_failed = false;
+    uint32_t failed_flags = 0;
+    FfxVkPortableExtent2D failed_max_render{};
+    FfxVkPortableExtent2D failed_max_output{};
     std::vector<RetiredContext> retired;
     uint64_t dispatch_count = 0;
     bool logged_init_timing = false;
 };
 
-State& GetState() {
-    static State state;
-    return state;
+enum DeviceUpscalerCapBits : uint32_t {
+    kDevCapKnown = 1u << 0,
+    kDevCapShaderFloat16 = 1u << 3,
+    kDevCapSubgroupSizeControl = 1u << 9,
+    kDevCapComputeFullSubgroups = 1u << 10,
+};
+
+std::mutex g_instances_mutex;
+std::mutex g_device_caps_mutex;
+std::vector<State*> g_instances;
+std::unordered_map<void*, uint32_t> g_device_caps;
+
+uint32_t LookupDeviceCaps(VkDevice device) {
+    if (device == VK_NULL_HANDLE) return 0u;
+    std::scoped_lock guard{g_device_caps_mutex};
+    const auto it = g_device_caps.find(reinterpret_cast<void*>(device));
+    return it != g_device_caps.end() ? it->second : 0u;
+}
+thread_local State* g_tls_active_state = nullptr;
+thread_local VkImage g_tls_combined_depth = VK_NULL_HANDLE;
+
+struct ScopedActiveState {
+    State* prev;
+    VkImage prev_combined_depth;
+    explicit ScopedActiveState(State* s, VkImage combined_depth = VK_NULL_HANDLE) noexcept
+        : prev(g_tls_active_state), prev_combined_depth(g_tls_combined_depth) {
+        g_tls_active_state = s;
+        g_tls_combined_depth = combined_depth;
+    }
+    ~ScopedActiveState() {
+        g_tls_active_state = prev;
+        g_tls_combined_depth = prev_combined_depth;
+    }
+};
+
+const State* ActiveStateForDevice(VkDevice dev = VK_NULL_HANDLE,
+                                  VkPhysicalDevice phys = VK_NULL_HANDLE) noexcept {
+    if (g_tls_active_state != nullptr) {
+        return g_tls_active_state;
+    }
+    std::scoped_lock guard{g_instances_mutex};
+    for (const State* s : g_instances) {
+        if (s != nullptr && ((dev != VK_NULL_HANDLE && s->host.device == dev) ||
+                             (phys != VK_NULL_HANDLE && s->host.physical_device == phys))) {
+            return s;
+        }
+    }
+    return g_instances.empty() ? nullptr : g_instances.back();
 }
 
 void Log(const State& state, const char* message) {
@@ -61,26 +114,27 @@ void Log(const State& state, const char* message) {
 
 template <typename T>
 T GetInstanceProc(const char* name) {
-    const State& s = GetState();
-    if (s.host.get_instance_proc_addr == nullptr) {
+    const State* s = ActiveStateForDevice();
+    if (s == nullptr || s->host.get_instance_proc_addr == nullptr) {
         return nullptr;
     }
-    return reinterpret_cast<T>(s.host.get_instance_proc_addr(s.host.instance, name));
+    return reinterpret_cast<T>(s->host.get_instance_proc_addr(s->host.instance, name));
 }
 
 template <typename T>
 T GetDeviceProc(const char* name) {
-    const State& s = GetState();
-    if (s.host.get_device_proc_addr == nullptr) {
+    const State* s = ActiveStateForDevice();
+    if (s == nullptr || s->host.get_device_proc_addr == nullptr) {
         return nullptr;
     }
-    return reinterpret_cast<T>(s.host.get_device_proc_addr(s.host.device, name));
+    return reinterpret_cast<T>(s->host.get_device_proc_addr(s->host.device, name));
 }
 
 bool IsDepthFormat(VkFormat format) {
     switch (format) {
     case VK_FORMAT_D16_UNORM:
     case VK_FORMAT_D32_SFLOAT:
+    case VK_FORMAT_D16_UNORM_S8_UINT:
     case VK_FORMAT_D24_UNORM_S8_UINT:
     case VK_FORMAT_D32_SFLOAT_S8_UINT:
         return true;
@@ -89,11 +143,16 @@ bool IsDepthFormat(VkFormat format) {
     }
 }
 
-VkImageAspectFlags AspectOf(VkFormat format) {
-    if (format == VK_FORMAT_D24_UNORM_S8_UINT || format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
-        return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+bool IsCombinedDepthStencil(VkFormat format) {
+    return format == VK_FORMAT_D16_UNORM_S8_UINT || format == VK_FORMAT_D24_UNORM_S8_UINT ||
+           format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GetSdkDeviceProcAddr(VkDevice device, const char* name) {
+    if (std::strcmp(name, "vkCmdPipelineBarrier") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(vkCmdPipelineBarrier);
     }
-    return IsDepthFormat(format) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+    return vkGetDeviceProcAddr(device, name);
 }
 
 FfxVkPortableImage MakePortableImage(const bine_upscaler_image_t& img, VkImageUsageFlags usage,
@@ -142,39 +201,69 @@ VkResult Init(const bine_upscaler_host_v1_t* host, const char* /*assets_dir*/, v
         host->get_instance_proc_addr == nullptr || host->get_device_proc_addr == nullptr) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    State& state = GetState();
-    state = State{};
+    auto* state_ptr = new (std::nothrow) State{};
+    if (state_ptr == nullptr) {
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    State& state = *state_ptr;
     state.host = *host;
     state.initialized = true;
+    ScopedActiveState active_guard{state_ptr};
 
     state.caps.structSize = sizeof(state.caps);
-    if (ffxVkPortableQueryDeviceCapabilities(host->physical_device, &state.caps) !=
-            FFX_VK_PORTABLE_OK ||
-        !state.caps.fsr3ComputePrerequisites) {
-        Log(state, "bine_upscaler_fsr3: device lacks FSR 3.1 compute prerequisites, falling back");
-        state.supported = false;
+    const bool caps_ok =
+        ffxVkPortableQueryDeviceCapabilities(host->physical_device, &state.caps) ==
+            FFX_VK_PORTABLE_OK &&
+        state.caps.fsr3ComputePrerequisites;
+    const bool wave32_or_64 =
+        state.caps.subgroupSize == 32u || state.caps.subgroupSize == 64u ||
+        (state.caps.subgroupSizeControl && state.caps.minSubgroupSize <= 64u &&
+         state.caps.maxSubgroupSize >= 32u);
+    if (!caps_ok || !wave32_or_64) {
+        Log(state, "bine_upscaler_fsr3: device lacks FSR 3.1 compute/Wave32-64 prerequisites, falling back");
+        delete state_ptr;
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     state.supported = true;
-    *user_ctx = &state;
+    {
+        std::scoped_lock guard{g_instances_mutex};
+        g_instances.push_back(state_ptr);
+    }
+    *user_ctx = state_ptr;
     return VK_SUCCESS;
 }
 
 void Shutdown(void* user_ctx) {
-    State& state = *static_cast<State*>(user_ctx != nullptr ? user_ctx : &GetState());
-    if (state.context != nullptr) {
-        ffxVkPortableUpscaleContextDestroy(state.context);
-        state.context = nullptr;
+    if (user_ctx == nullptr) {
+        return;
     }
-    for (auto& entry : state.retired) {
-        ffxVkPortableUpscaleContextDestroy(entry.context);
+    auto* state_ptr = static_cast<State*>(user_ctx);
+    State& state = *state_ptr;
+    {
+        ScopedActiveState active_guard{state_ptr};
+        if (state.context != nullptr) {
+            ffxVkPortableUpscaleContextDestroy(state.context);
+            state.context = nullptr;
+        }
+        for (auto& entry : state.retired) {
+            ffxVkPortableUpscaleContextDestroy(entry.context);
+        }
+        state.retired.clear();
     }
-    state.retired.clear();
-    state = State{};
+    {
+        std::scoped_lock guard{g_instances_mutex};
+        g_instances.erase(std::remove(g_instances.begin(), g_instances.end(), state_ptr),
+                          g_instances.end());
+    }
+    delete state_ptr;
 }
 
 bine_upscaler_result_t Dispatch(void* user_ctx, const bine_upscaler_dispatch_t* dispatch) {
-    State& state = *static_cast<State*>(user_ctx != nullptr ? user_ctx : &GetState());
+    if (user_ctx == nullptr) {
+        return BINE_UPSCALER_RESULT_ERROR;
+    }
+    auto* state_ptr = static_cast<State*>(user_ctx);
+    State& state = *state_ptr;
     if (!state.initialized || !state.supported || dispatch == nullptr ||
         dispatch->abi_version != BINE_UPSCALER_BACKEND_ABI_VERSION ||
         dispatch->struct_size <
@@ -188,6 +277,9 @@ bine_upscaler_result_t Dispatch(void* user_ctx, const bine_upscaler_dispatch_t* 
         dispatch->display_width == 0 || dispatch->display_height == 0) {
         return BINE_UPSCALER_RESULT_FALLBACK;
     }
+    ScopedActiveState active_guard{
+        state_ptr, IsCombinedDepthStencil(dispatch->depth.format) ? dispatch->depth.image
+                                                                  : VK_NULL_HANDLE};
 
     CollectRetired(&state);
 
@@ -247,9 +339,29 @@ bine_upscaler_result_t Dispatch(void* user_ctx, const bine_upscaler_dispatch_t* 
     if ((backend_flags & BINE_UPSCALER_BACKEND_FLAG_AUTO_EXPOSURE) != 0u) {
         ffx_flags |= FFX_VK_PORTABLE_CONTEXT_AUTO_EXPOSURE;
     }
-    if (std::getenv("BINE_FSR3_DEBUG_CHECKING") != nullptr &&
-        std::getenv("BINE_FSR3_DEBUG_CHECKING")[0] == '1') {
+    static const bool debug_checking = [] {
+        const char* v = std::getenv("BINE_FSR3_DEBUG_CHECKING");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (debug_checking) {
         ffx_flags |= FFX_VK_PORTABLE_CONTEXT_DEBUG_CHECKING;
+    }
+
+    const FfxVkPortableExtent2D want_max_render{
+        std::max(dispatch->render_width, state.create_info.maxRenderSize.width),
+        std::max(dispatch->render_height, state.create_info.maxRenderSize.height),
+    };
+    const FfxVkPortableExtent2D want_max_output{
+        std::max(dispatch->display_width, state.create_info.maxOutputSize.width),
+        std::max(dispatch->display_height, state.create_info.maxOutputSize.height),
+    };
+    if (state.context == nullptr && state.create_failed &&
+        state.failed_flags == ffx_flags &&
+        want_max_render.width <= state.failed_max_render.width &&
+        want_max_render.height <= state.failed_max_render.height &&
+        want_max_output.width <= state.failed_max_output.width &&
+        want_max_output.height <= state.failed_max_output.height) {
+        return BINE_UPSCALER_RESULT_FALLBACK;
     }
 
     const bool need_new_ctx =
@@ -266,10 +378,29 @@ bine_upscaler_result_t Dispatch(void* user_ctx, const bine_upscaler_dispatch_t* 
         dev_info.instance = state.host.instance;
         dev_info.physicalDevice = state.host.physical_device;
         dev_info.device = state.host.device;
-        dev_info.getDeviceProcAddr = state.host.get_device_proc_addr;
+        dev_info.getDeviceProcAddr = GetSdkDeviceProcAddr;
         dev_info.queue = state.host.queue;
         dev_info.queueFamilyIndex = state.host.queue_family_index;
         dev_info.shaderStorageImageWriteWithoutFormatEnabled = VK_TRUE;
+        const uint32_t dcaps = LookupDeviceCaps(state.host.device);
+        const bool need_subgrp_ctrl =
+            state.caps.subgroupSize != 32u && state.caps.subgroupSize != 64u;
+        if ((dcaps & kDevCapKnown) != 0u) {
+            dev_info.shaderFloat16Enabled =
+                (state.caps.shaderFloat16 && (dcaps & kDevCapShaderFloat16) != 0u) ? VK_TRUE
+                                                                                   : VK_FALSE;
+            dev_info.subgroupSizeControlEnabled =
+                (state.caps.subgroupSizeControl && (dcaps & kDevCapSubgroupSizeControl) != 0u)
+                    ? VK_TRUE
+                    : VK_FALSE;
+            dev_info.computeFullSubgroupsEnabled =
+                (state.caps.computeFullSubgroups && (dcaps & kDevCapComputeFullSubgroups) != 0u)
+                    ? VK_TRUE
+                    : VK_FALSE;
+        } else if (need_subgrp_ctrl) {
+            dev_info.subgroupSizeControlEnabled = state.caps.subgroupSizeControl;
+            dev_info.computeFullSubgroupsEnabled = state.caps.computeFullSubgroups;
+        }
 
         FfxVkPortableUpscaleCreateInfo ci{};
         ci.structSize = sizeof(ci);
@@ -287,6 +418,10 @@ bine_upscaler_result_t Dispatch(void* user_ctx, const bine_upscaler_dispatch_t* 
         const FfxVkPortableResult res =
             ffxVkPortableUpscaleContextCreate(&dev_info, &ci, &next_ctx);
         if (res != FFX_VK_PORTABLE_OK || next_ctx == nullptr) {
+            state.create_failed = true;
+            state.failed_flags = ffx_flags;
+            state.failed_max_render = ci.maxRenderSize;
+            state.failed_max_output = ci.maxOutputSize;
             char msg[160];
             std::snprintf(msg, sizeof(msg),
                           "bine_upscaler_fsr3: context create failed (%d), falling back",
@@ -294,6 +429,7 @@ bine_upscaler_result_t Dispatch(void* user_ctx, const bine_upscaler_dispatch_t* 
             Log(state, msg);
             return BINE_UPSCALER_RESULT_FALLBACK;
         }
+        state.create_failed = false;
         if (state.context != nullptr) {
             state.retired.push_back(RetiredContext{state.context, state.dispatch_count});
         }
@@ -353,7 +489,7 @@ bine_upscaler_result_t Dispatch(void* user_ctx, const bine_upscaler_dispatch_t* 
 
     const float rw = static_cast<float>(dispatch->render_width);
     const float rh = static_cast<float>(dispatch->render_height);
-    const float j_sign = EnvSign("BINE_FSR3_JITTER_SIGN", 1.0f);
+    static const float j_sign = EnvSign("BINE_FSR3_JITTER_SIGN", 1.0f);
     float jx = dispatch->jitter_px[0];
     float jy = dispatch->jitter_px[1];
     if ((dispatch->flags & BINE_UPSCALER_FLAG_JITTER_IN_NDC) != 0u) {
@@ -371,6 +507,8 @@ bine_upscaler_result_t Dispatch(void* user_ctx, const bine_upscaler_dispatch_t* 
             if (rt != nullptr) {
                 char path[512];
                 std::snprintf(path, sizeof(path), "%s/bine/fsr_jitter_scale", rt);
+                struct stat jst {};
+                if (::stat(path, &jst) == 0)
                 if (FILE* f = std::fopen(path, "r"); f != nullptr) {
                     if (std::fscanf(f, "%f %f", &sx, &sy) < 2) {
                         sy = sx;
@@ -386,7 +524,7 @@ bine_upscaler_result_t Dispatch(void* user_ctx, const bine_upscaler_dispatch_t* 
     }
     info.jitterOffset = {j_sign * jx, j_sign * jy};
 
-    const float mv_sign = EnvSign("BINE_FSR3_MV_SIGN", -1.0f);
+    static const float mv_sign = EnvSign("BINE_FSR3_MV_SIGN", -1.0f);
     if ((dispatch->flags & BINE_UPSCALER_FLAG_MV_IS_PIXEL_SPACE) != 0u) {
         info.motionVectorScale = {mv_sign * dispatch->mv_scale[0],
                                   mv_sign * dispatch->mv_scale[1]};
@@ -455,6 +593,16 @@ BINE_BACKEND_EXPORT const bine_upscaler_backend_v1_t* bine_upscaler_backend_get_
     return &kBackend;
 }
 
+BINE_BACKEND_EXPORT void bine_upscaler_backend_note_device_caps_v1(VkDevice device, uint32_t caps) {
+    if (device == VK_NULL_HANDLE) return;
+    std::scoped_lock guard{g_device_caps_mutex};
+    if (caps == 0u) {
+        g_device_caps.erase(reinterpret_cast<void*>(device));
+    } else {
+        g_device_caps[reinterpret_cast<void*>(device)] = caps;
+    }
+}
+
 // Hidden Vulkan entry-point shims for ffx_vk_portable.c / ffx_vk_fsr3_portable.cpp / ffx_vk.cpp.
 // Routing through host->get_instance_proc_addr / host->get_device_proc_addr avoids linking
 // libvulkan.so.1 and prevents re-entering the bine Vulkan layer.
@@ -486,9 +634,9 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures(
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(
     VkDevice device, const char* pName) {
-    const State& s = GetState();
-    if (s.host.get_device_proc_addr != nullptr) {
-        return s.host.get_device_proc_addr(device, pName);
+    const State* s = ActiveStateForDevice(device);
+    if (s != nullptr && s->host.get_device_proc_addr != nullptr) {
+        return s->host.get_device_proc_addr(device, pName);
     }
     return nullptr;
 }
@@ -601,6 +749,27 @@ VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(
     uint32_t bufferMemoryBarrierCount, const VkBufferMemoryBarrier* pBufferMemoryBarriers,
     uint32_t imageMemoryBarrierCount, const VkImageMemoryBarrier* pImageMemoryBarriers) {
     if (auto fn = GetDeviceProc<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")) {
+        // The FSR 3 SDK samples depth only, but its layout transitions also cover stencil
+        // on combined images even when the host device uses legacy depth/stencil layouts.
+        if (g_tls_combined_depth != VK_NULL_HANDLE && imageMemoryBarrierCount > 0) {
+            const auto needs_stencil = [](const VkImageMemoryBarrier& barrier) {
+                return barrier.image == g_tls_combined_depth &&
+                       barrier.subresourceRange.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT;
+            };
+            const auto* end = pImageMemoryBarriers + imageMemoryBarrierCount;
+            if (std::any_of(pImageMemoryBarriers, end, needs_stencil)) {
+                std::vector<VkImageMemoryBarrier> barriers(pImageMemoryBarriers, end);
+                for (auto& barrier : barriers) {
+                    if (needs_stencil(barrier)) {
+                        barrier.subresourceRange.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+                    }
+                }
+                fn(commandBuffer, srcStageMask, dstStageMask, dependencyFlags, memoryBarrierCount,
+                   pMemoryBarriers, bufferMemoryBarrierCount, pBufferMemoryBarriers,
+                   imageMemoryBarrierCount, barriers.data());
+                return;
+            }
+        }
         fn(commandBuffer, srcStageMask, dstStageMask, dependencyFlags, memoryBarrierCount,
            pMemoryBarriers, bufferMemoryBarrierCount, pBufferMemoryBarriers,
            imageMemoryBarrierCount, pImageMemoryBarriers);

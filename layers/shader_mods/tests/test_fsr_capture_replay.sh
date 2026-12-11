@@ -19,22 +19,26 @@ cache_dir="$work/cache"
 mkdir -p "$rt_dir" "$cache_dir"
 
 nix-shell -p gcc vulkan-headers vulkan-loader vulkan-validation-layers python3 --run "
+    set -euo pipefail
+    vvl_dir=\$(printf '%s\n' \$buildInputs | grep vulkan-validation-layers | head -1)
+    export VK_LAYER_PATH=\"\$vvl_dir/share/vulkan/explicit_layer.d\"
+    export VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
     g++ -std=c++20 -O2 -Wall -Wextra -I'$here/../../../include' \
         '$here/test_fsr_capture_replay.cpp' -lvulkan -ldl -o '$bin' &&
     '$bin' write-synth '$synth' &&
     '$layer_dir/bine-fsr-replay' --capture '$synth' --mode shift --jitter-source contract \
-        | tee '$work/shift.log' &&
+        2>&1 | tee '$work/shift.log' &&
     '$layer_dir/bine-fsr-replay' --capture '$synth' --mode replay --plugin '$layer_dir/libbine_upscaler.so' \
         --out-dir '$work/png_good' --jitter-sign-x 1 --jitter-sign-y -1 --write-pngs last \
-        | tee '$work/good.log' &&
+        2>&1 | tee '$work/good.log' &&
     '$layer_dir/bine-fsr-replay' --capture '$synth' --mode replay --plugin '$layer_dir/libbine_upscaler.so' \
         --out-dir '$work/png_bad' --jitter-sign-x -1 --jitter-sign-y 1 --write-pngs none \
-        | tee '$work/bad.log' &&
-    VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation '$bin' live-capture \
+        2>&1 | tee '$work/bad.log' &&
+    '$bin' live-capture \
         '$layer_dir/libbine_upscaler.so' '$rt_dir' '$cache_dir' 2>&1 | tee '$work/live.log' &&
     '$layer_dir/bine-fsr-replay' --capture '$cache_dir/bine/captures' --mode replay \
         --plugin '$layer_dir/libbine_upscaler.so' --out-dir '$work/png_live' --write-pngs last \
-        | tee '$work/live_replay.log' &&
+        2>&1 | tee '$work/live_replay.log' &&
     python3 - '$work/good.log' '$work/bad.log' '$cache_dir/bine/captures' <<'PY'
 import json, re, struct, sys
 def parse(path):
@@ -84,8 +88,8 @@ for f in color.raw depth.raw motion.raw output.raw meta.json; do
         exit 1
     }
 done
-if grep -qE 'Validation Error:|VUID-' "$work/live.log"; then
-    echo "FAIL: VUID in live capture" >&2
+if grep -nE 'Validation Error:|VUID-' "$work/"*.log; then
+    echo "FAIL: VUID in capture or replay" >&2
     exit 1
 fi
 echo "test_fsr_capture_replay: 0 VUID OK"

@@ -368,6 +368,7 @@ int main(int argc, char** argv) {
         return plugin->init(&host, out_ctx) == static_cast<int32_t>(VK_SUCCESS);
     };
 
+    const bool only_jitter_reg = std::getenv("BINE_TEST_ONLY_JITTER_REG") != nullptr;
     // 1. Static analytic pattern: jitter-off vs jitter-on (+1 and -1 sign conventions).
     auto run_static_fsr3 = [&](bool use_jitter, const char* jitter_sign_env, double* out_mse,
                                double* out_psnr) -> bool {
@@ -535,6 +536,7 @@ int main(int argc, char** argv) {
         return true;
     };
 
+    if (!only_jitter_reg) {
     double mse_nojit = 0, psnr_nojit = 0;
     double mse_pos = 0, psnr_pos = 0;
     double mse_neg = 0, psnr_neg = 0;
@@ -886,6 +888,7 @@ int main(int argc, char** argv) {
         if (!run_perf(ctx, 960, 540, 1920, 1080, "1080p_resize")) return 1;
         plugin->shutdown(ctx);
     }
+    }
 
     // 4. Fallback test: missing backend library falls back to built-in spatial.
     {
@@ -937,6 +940,494 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::printf("fsr3 fallback on missing backend: OK\n");
+    }
+
+    // 5. Explicit Native AA (1:1) gating & preset switches (0.50 -> 0.33 -> 1.00 -> 0.50).
+    // === METAPHOR_NATIVE_AA_AND_JITTER_REGISTRATION_TESTS ===
+    const char* temporal_backend_spec = std::getenv("BINE_TEST_TEMPORAL_BACKEND");
+    if (temporal_backend_spec == nullptr || temporal_backend_spec[0] == '\0') {
+        temporal_backend_spec = "fsr3";
+    }
+    auto fsr31_phases = [](uint32_t rw, uint32_t dw) -> uint32_t {
+        if (rw == 0 || dw == 0) return 8u;
+        const float ratio = static_cast<float>(dw) / static_cast<float>(rw);
+        return std::max(8u, static_cast<uint32_t>(8.0f * ratio * ratio));
+    };
+    if (fsr31_phases(1920, 1920) != 8u || fsr31_phases(960, 1920) != 32u ||
+        fsr31_phases(634, 1920) != 73u) {
+        std::fprintf(stderr, "FAIL: FSR 3.1 Halton phase formula mismatch\n");
+        return 1;
+    }
+
+    // 5a. Missing/unusable backend at 1:1 and spatial-only at 1:1 MUST decline cleanly, and
+    //     output < render MUST always decline cleanly.
+    {
+        void* missing_ctx = nullptr;
+        if (!init_plugin("/nonexistent/libbine_missing.so", &missing_ctx)) return 1;
+        Image c1 = CreateImage(device, physical, VK_FORMAT_R16G16B16A16_SFLOAT, 128, 128, VK_IMAGE_USAGE_SAMPLED_BIT);
+        Image d1 = CreateImage(device, physical, VK_FORMAT_R32_SFLOAT, 128, 128, VK_IMAGE_USAGE_SAMPLED_BIT);
+        Image o1 = CreateImage(device, physical, VK_FORMAT_R16G16B16A16_SFLOAT, 128, 128, VK_IMAGE_USAGE_STORAGE_BIT);
+        Image o_small = CreateImage(device, physical, VK_FORMAT_R16G16B16A16_SFLOAT, 64, 64, VK_IMAGE_USAGE_STORAGE_BIT);
+
+        vkResetCommandBuffer(cmd, 0);
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                    VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+        vkBeginCommandBuffer(cmd, &bi);
+        TransitionImage(cmd, c1.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+        TransitionImage(cmd, d1.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+        TransitionImage(cmd, o1.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+        TransitionImage(cmd, o_small.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+
+        BineUpscalerDispatchDesc desc{};
+        desc.struct_size = sizeof(desc);
+        desc.abi_version = BINE_FRAME_PLUGIN_ABI_VERSION;
+        desc.command_buffer = cmd;
+        desc.tier = BINE_INPUT_TIER_PARTIAL_SYNTH;
+        desc.inputs.struct_size = sizeof(desc.inputs);
+        desc.inputs.abi_version = BINE_FRAME_PLUGIN_ABI_VERSION;
+        desc.inputs.colour = MakeFrameImage(c1, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, BINE_FRAME_IMAGE_READ);
+        desc.inputs.depth = MakeFrameImage(d1, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, BINE_FRAME_IMAGE_READ | BINE_FRAME_IMAGE_DEPTH);
+        desc.inputs.render_width = 128;
+        desc.inputs.render_height = 128;
+        desc.inputs.display_width = 128;
+        desc.inputs.display_height = 128;
+        desc.inputs.camera_quality = BINE_CHANNEL_QUALITY_EXACT;
+        desc.inputs.reset = 1u;
+        desc.output_colour = MakeFrameImage(o1, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, BINE_FRAME_IMAGE_WRITE);
+
+        // Missing temporal backend at 1:1 must NOT run spatial blur fallback.
+        const BineFrameEvalStatus st_missing_1to1 = plugin->dispatch_upscaler(missing_ctx, &desc);
+        vkEndCommandBuffer(cmd);
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0, nullptr};
+        vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
+        vkQueueWaitIdle(queue);
+        plugin->shutdown(missing_ctx);
+        if (st_missing_1to1 != BINE_FRAME_EVAL_FALLBACK_NATIVE) {
+            std::fprintf(stderr, "FAIL: 1:1 with missing backend did not fall back (%d)\n",
+                         static_cast<int>(st_missing_1to1));
+            return 1;
+        }
+
+        // Spatial-only (no camera, no 2D motion) and output < render on usable backend must reject.
+        void* temp_ctx = nullptr;
+        if (!init_plugin(temporal_backend_spec, &temp_ctx)) return 1;
+        vkResetCommandBuffer(cmd, 0);
+        vkBeginCommandBuffer(cmd, &bi);
+        desc.inputs.camera_quality = BINE_CHANNEL_QUALITY_MISSING;
+        const BineFrameEvalStatus st_spatial_1to1 = plugin->dispatch_upscaler(temp_ctx, &desc);
+
+        desc.inputs.camera_quality = BINE_CHANNEL_QUALITY_EXACT;
+        desc.inputs.display_width = 64;
+        desc.inputs.display_height = 64;
+        desc.output_colour = MakeFrameImage(o_small, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, BINE_FRAME_IMAGE_WRITE);
+        const BineFrameEvalStatus st_downscale = plugin->dispatch_upscaler(temp_ctx, &desc);
+        vkEndCommandBuffer(cmd);
+        vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
+        vkQueueWaitIdle(queue);
+        plugin->shutdown(temp_ctx);
+
+        DestroyImage(device, &c1);
+        DestroyImage(device, &d1);
+        DestroyImage(device, &o1);
+        DestroyImage(device, &o_small);
+        if (st_spatial_1to1 != BINE_FRAME_EVAL_FALLBACK_NATIVE ||
+            st_downscale != BINE_FRAME_EVAL_FALLBACK_NATIVE) {
+            std::fprintf(stderr, "FAIL: expected fallback on spatial 1:1 (%d) and downscale (%d)\n",
+                         static_cast<int>(st_spatial_1to1), static_cast<int>(st_downscale));
+            return 1;
+        }
+        std::printf("fsr3 1:1 rejection gates (missing_backend, spatial_only, output<render): OK\n");
+    }
+
+    // 5b. Preset switch sequence 0.50 -> 0.33 -> 1.00 (Native AA 1920x1080->1920x1080) -> 0.50
+    //     with history reset on each transition.
+    {
+        void* ctx = nullptr;
+        if (!init_plugin(temporal_backend_spec, &ctx)) return 1;
+        struct PresetStep {
+            uint32_t rw;
+            uint32_t rh;
+            uint32_t frames;
+            const char* name;
+        };
+        const PresetStep steps[] = {
+            {960, 540, 3, "0.50_perf"},
+            {634, 356, 3, "0.33_ultra_perf"},
+            {1920, 1080, 8, "1.00_native_aa"},
+            {960, 540, 3, "0.50_perf_back"},
+        };
+        const uint32_t dw = 1920, dh = 1080;
+        Image output = CreateImage(device, physical, VK_FORMAT_R16G16B16A16_SFLOAT, dw, dh,
+                                   VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        uint64_t fidx = 0;
+        for (const PresetStep& step : steps) {
+            Image color = CreateImage(device, physical, VK_FORMAT_R16G16B16A16_SFLOAT, step.rw,
+                                      step.rh, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+            Image depth = CreateImage(device, physical, VK_FORMAT_R32_SFLOAT, step.rw, step.rh,
+                                      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+            Image motion = CreateImage(device, physical, VK_FORMAT_R16G16_SFLOAT, step.rw, step.rh,
+                                       VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+            const uint32_t phases = fsr31_phases(step.rw, dw);
+            float prev_jx = 0.0f, prev_jy = 0.0f;
+            for (uint32_t i = 0; i < step.frames; ++i, ++fidx) {
+                float jx = 0.0f, jy = 0.0f;
+                HaltonJitter(i, phases, &jx, &jy);
+                if (i == 0) {
+                    prev_jx = jx;
+                    prev_jy = jy;
+                }
+                vkResetCommandBuffer(cmd, 0);
+                VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                            VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+                vkBeginCommandBuffer(cmd, &bi);
+                if (i == 0) {
+                    TransitionImage(cmd, color.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                    TransitionImage(cmd, depth.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                    TransitionImage(cmd, motion.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                    const VkClearColorValue cc{{0.35f, 0.45f, 0.55f, 1.0f}};
+                    const VkClearColorValue zm{{0.0f, 0.0f, 0.0f, 0.0f}};
+                    const VkClearColorValue dc{{0.5f, 0.0f, 0.0f, 0.0f}};
+                    const VkImageSubresourceRange rg{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                    vkCmdClearColorImage(cmd, color.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cc, 1, &rg);
+                    vkCmdClearColorImage(cmd, depth.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &dc, 1, &rg);
+                    vkCmdClearColorImage(cmd, motion.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zm, 1, &rg);
+                    TransitionImage(cmd, color.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+                    TransitionImage(cmd, depth.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+                    TransitionImage(cmd, motion.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+                    if (fidx == 0) {
+                        TransitionImage(cmd, output.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+                    }
+                }
+                BineUpscalerDispatchDesc desc{};
+                desc.struct_size = sizeof(desc);
+                desc.abi_version = BINE_FRAME_PLUGIN_ABI_VERSION;
+                desc.command_buffer = cmd;
+                desc.tier = BINE_INPUT_TIER_PARTIAL_SYNTH;
+                desc.frame_index = fidx;
+                desc.dt_seconds = 1.0f / 60.0f;
+                desc.pre_exposure = 1.0f;
+                desc.inputs.struct_size = sizeof(desc.inputs);
+                desc.inputs.abi_version = BINE_FRAME_PLUGIN_ABI_VERSION;
+                desc.inputs.colour = MakeFrameImage(color, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, BINE_FRAME_IMAGE_READ);
+                desc.inputs.depth = MakeFrameImage(depth, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, BINE_FRAME_IMAGE_READ | BINE_FRAME_IMAGE_DEPTH);
+                desc.inputs.motion_vectors = MakeFrameImage(motion, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, BINE_FRAME_IMAGE_READ);
+                desc.inputs.jitter_x = jx;
+                desc.inputs.jitter_y = jy;
+                desc.inputs.prev_jitter_x = prev_jx;
+                desc.inputs.prev_jitter_y = prev_jy;
+                desc.inputs.mv_scale_x = 1.0f;
+                desc.inputs.mv_scale_y = 1.0f;
+                desc.inputs.render_width = step.rw;
+                desc.inputs.render_height = step.rh;
+                desc.inputs.display_width = dw;
+                desc.inputs.display_height = dh;
+                desc.inputs.reset = (i == 0) ? 1u : 0u;
+                desc.inputs.flags = BINE_FRAME_DISPATCH_HDR | BINE_FRAME_DISPATCH_MV_PIXEL_SPACE |
+                                    ((i == 0) ? static_cast<uint32_t>(BINE_FRAME_DISPATCH_CAMERA_CUT) : 0u);
+                desc.inputs.jitter_quality = BINE_CHANNEL_QUALITY_ESTIMATED;
+                desc.inputs.camera_quality = BINE_CHANNEL_QUALITY_EXACT;
+                desc.output_colour = MakeFrameImage(output, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, BINE_FRAME_IMAGE_WRITE);
+                desc.output_region_width = dw;
+                desc.output_region_height = dh;
+                if (plugin->dispatch_upscaler(ctx, &desc) != BINE_FRAME_EVAL_EXECUTED) {
+                    std::fprintf(stderr, "FAIL: preset step %s (%ux%u->%ux%u) failed on frame %u\n",
+                                 step.name, step.rw, step.rh, dw, dh, i);
+                    return 1;
+                }
+                vkEndCommandBuffer(cmd);
+                VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0, nullptr};
+                vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
+                vkQueueWaitIdle(queue);
+                prev_jx = jx;
+                prev_jy = jy;
+            }
+            DestroyImage(device, &color);
+            DestroyImage(device, &depth);
+            DestroyImage(device, &motion);
+        }
+        DestroyImage(device, &output);
+        plugin->shutdown(ctx);
+        std::printf("fsr3 preset switches (0.50->0.33->1.00->0.50) + Native AA 1920x1080->1920x1080: OK\n");
+    }
+
+    // 6. Temporal Jitter Registration Test:
+    //    Static vertical/horizontal edge shifted by +j in input pixels moves by exact Δj between
+    //    Halton phases on FSR input, and shows zero Halton-correlated periodic shift on FSR output
+    //    after warmup (both 0.50 upscale and 1.00 Native AA).
+    auto run_jitter_registration = [&](uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh,
+                                       const char* label) -> bool {
+        ::unsetenv("BINE_FSR3_JITTER_SIGN");
+        void* ctx = nullptr;
+        if (!init_plugin(temporal_backend_spec, &ctx)) return false;
+        const uint32_t phases = fsr31_phases(rw, dw);
+        const uint32_t frames = 24;
+        const float sx_ratio = static_cast<float>(dw) / static_cast<float>(rw);
+        const float sy_ratio = static_cast<float>(dh) / static_cast<float>(rh);
+
+        Image color = CreateImage(device, physical, VK_FORMAT_R16G16B16A16_SFLOAT, rw, rh,
+                                  VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        Image depth = CreateImage(device, physical, VK_FORMAT_R32_SFLOAT, rw, rh,
+                                  VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        Image motion = CreateImage(device, physical, VK_FORMAT_R16G16_SFLOAT, rw, rh,
+                                   VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        Image reactive = CreateImage(device, physical, VK_FORMAT_R8_UNORM, rw, rh,
+                                     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        Image output = CreateImage(device, physical, VK_FORMAT_R16G16B16A16_SFLOAT, dw, dh,
+                                   VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+
+        Buffer color_stg = CreateStagingBuffer(device, physical, static_cast<VkDeviceSize>(rw) * rh * 8);
+        Buffer depth_stg = CreateStagingBuffer(device, physical, static_cast<VkDeviceSize>(rw) * rh * 4);
+        Buffer motion_stg = CreateStagingBuffer(device, physical, static_cast<VkDeviceSize>(rw) * rh * 4);
+        Buffer react_stg = CreateStagingBuffer(device, physical, static_cast<VkDeviceSize>(rw) * rh);
+        Buffer out_stg = CreateStagingBuffer(device, physical, static_cast<VkDeviceSize>(dw) * dh * 8);
+
+        std::fill_n(static_cast<float*>(depth_stg.mapped), rw * rh, 0.5f);
+        std::memset(motion_stg.mapped, 0, rw * rh * 4);
+        std::memset(react_stg.mapped, 0, rw * rh);
+
+        const float edge_x_disp = static_cast<float>(dw) * 0.5f;
+        const float edge_y_disp = static_cast<float>(dh) * 0.5f;
+        const float lo_val = 0.1f, hi_val = 0.9f;
+        auto ramp = [&](float coord, float edge, float width) -> float {
+            const float t = std::clamp((coord - (edge - 0.5f * width)) / width, 0.0f, 1.0f);
+            return lo_val + (hi_val - lo_val) * t;
+        };
+
+        std::vector<float> jx_hist(frames), jy_hist(frames);
+        std::vector<float> in_edge_x(frames), in_edge_y(frames);
+        std::vector<float> out_edge_x(frames), out_edge_y(frames);
+
+        float prev_jx = 0.0f, prev_jy = 0.0f;
+        for (uint32_t f = 0; f < frames; ++f) {
+            float jx = 0.0f, jy = 0.0f;
+            HaltonJitter(f, phases, &jx, &jy);
+            if (f == 0) {
+                prev_jx = jx;
+                prev_jy = jy;
+            }
+            jx_hist[f] = jx;
+            jy_hist[f] = jy;
+
+            // R channel: vertical step edge at x = dw*0.5 shifted by +jx input pixels.
+            // G channel: horizontal step edge at y = dh*0.5 shifted by +jy input pixels.
+            auto* dst = static_cast<uint16_t*>(color_stg.mapped);
+            for (uint32_t y = 0; y < rh; ++y) {
+                for (uint32_t x = 0; x < rw; ++x) {
+                    const float sx = (static_cast<float>(x) + 0.5f - jx) * sx_ratio;
+                    const float sy = (static_cast<float>(y) + 0.5f - jy) * sy_ratio;
+                    const float vx = ramp(sx, edge_x_disp, sx_ratio);
+                    const float vy = ramp(sy, edge_y_disp, sy_ratio);
+                    const size_t idx = (static_cast<size_t>(y) * rw + x) * 4;
+                    dst[idx + 0] = FloatToHalf(vx);
+                    dst[idx + 1] = FloatToHalf(vy);
+                    dst[idx + 2] = FloatToHalf(0.5f * (vx + vy));
+                    dst[idx + 3] = FloatToHalf(1.0f);
+                }
+            }
+
+            // Measure subpixel edge position on FSR input (in input pixels):
+            // Integrating (hi_val - R(x)) / (hi_val - lo_val) over [x0, x1) yields (edge_in - x0).
+            {
+                const uint32_t x0 = rw / 4, x1 = (rw * 3) / 4;
+                const uint32_t y_mid = rh / 2;
+                double sum_x = 0.0;
+                for (uint32_t x = x0; x < x1; ++x) {
+                    const float r = HalfToFloat(dst[(static_cast<size_t>(y_mid) * rw + x) * 4 + 0]);
+                    sum_x += (hi_val - r) / (hi_val - lo_val);
+                }
+                in_edge_x[f] = static_cast<float>(x0 + sum_x);
+
+                const uint32_t y0 = rh / 4, y1 = (rh * 3) / 4;
+                const uint32_t x_mid = rw / 2;
+                double sum_y = 0.0;
+                for (uint32_t y = y0; y < y1; ++y) {
+                    const float g = HalfToFloat(dst[(static_cast<size_t>(y) * rw + x_mid) * 4 + 1]);
+                    sum_y += (hi_val - g) / (hi_val - lo_val);
+                }
+                in_edge_y[f] = static_cast<float>(y0 + sum_y);
+            }
+
+            vkResetCommandBuffer(cmd, 0);
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                        VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+            vkBeginCommandBuffer(cmd, &bi);
+            TransitionImage(cmd, color.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            TransitionImage(cmd, depth.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            TransitionImage(cmd, motion.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            TransitionImage(cmd, reactive.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            if (f == 0) {
+                TransitionImage(cmd, output.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+            }
+
+            VkBufferImageCopy copy{};
+            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            copy.imageExtent = {rw, rh, 1};
+            vkCmdCopyBufferToImage(cmd, color_stg.buffer, color.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+            vkCmdCopyBufferToImage(cmd, depth_stg.buffer, depth.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+            vkCmdCopyBufferToImage(cmd, motion_stg.buffer, motion.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+            vkCmdCopyBufferToImage(cmd, react_stg.buffer, reactive.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+
+            TransitionImage(cmd, color.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+            TransitionImage(cmd, depth.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+            TransitionImage(cmd, motion.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+            TransitionImage(cmd, reactive.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+
+            BineUpscalerDispatchDesc desc{};
+            desc.struct_size = sizeof(desc);
+            desc.abi_version = BINE_FRAME_PLUGIN_ABI_VERSION;
+            desc.command_buffer = cmd;
+            desc.tier = BINE_INPUT_TIER_PARTIAL_SYNTH;
+            desc.frame_index = f;
+            desc.dt_seconds = 1.0f / 60.0f;
+            desc.pre_exposure = 1.0f;
+            desc.inputs.struct_size = sizeof(desc.inputs);
+            desc.inputs.abi_version = BINE_FRAME_PLUGIN_ABI_VERSION;
+            desc.inputs.colour = MakeFrameImage(color, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, BINE_FRAME_IMAGE_READ);
+            desc.inputs.depth = MakeFrameImage(depth, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, BINE_FRAME_IMAGE_READ | BINE_FRAME_IMAGE_DEPTH);
+            desc.inputs.motion_vectors = MakeFrameImage(motion, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, BINE_FRAME_IMAGE_READ);
+            desc.inputs.reactive_mask = MakeFrameImage(reactive, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, BINE_FRAME_IMAGE_READ);
+            desc.inputs.jitter_x = jx;
+            desc.inputs.jitter_y = jy;
+            desc.inputs.prev_jitter_x = prev_jx;
+            desc.inputs.prev_jitter_y = prev_jy;
+            desc.inputs.mv_scale_x = 1.0f;
+            desc.inputs.mv_scale_y = 1.0f;
+            desc.inputs.render_width = rw;
+            desc.inputs.render_height = rh;
+            desc.inputs.display_width = dw;
+            desc.inputs.display_height = dh;
+            desc.inputs.sharpness = 0.0f;
+            desc.inputs.reset = (f == 0) ? 1u : 0u;
+            desc.inputs.flags = BINE_FRAME_DISPATCH_HDR | BINE_FRAME_DISPATCH_MV_PIXEL_SPACE;
+            desc.inputs.jitter_quality = BINE_CHANNEL_QUALITY_ESTIMATED;
+            desc.inputs.camera_quality = BINE_CHANNEL_QUALITY_EXACT;
+            desc.output_colour = MakeFrameImage(output, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, BINE_FRAME_IMAGE_WRITE);
+            desc.output_region_width = dw;
+            desc.output_region_height = dh;
+
+            if (plugin->dispatch_upscaler(ctx, &desc) != BINE_FRAME_EVAL_EXECUTED) {
+                return false;
+            }
+
+            TransitionImage(cmd, output.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            VkBufferImageCopy out_copy{};
+            out_copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            out_copy.imageExtent = {dw, dh, 1};
+            vkCmdCopyImageToBuffer(cmd, output.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, out_stg.buffer, 1, &out_copy);
+            TransitionImage(cmd, output.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+
+            vkEndCommandBuffer(cmd);
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0, nullptr};
+            vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
+            vkQueueWaitIdle(queue);
+
+            // Measure subpixel edge position on FSR output (in display pixels):
+            const auto* out_px = static_cast<const uint16_t*>(out_stg.mapped);
+            const uint32_t ox0 = dw / 4, ox1 = (dw * 3) / 4;
+            double osum_x = 0.0;
+            for (uint32_t y = dh / 2 - 4; y < dh / 2 + 4; ++y) {
+                for (uint32_t x = ox0; x < ox1; ++x) {
+                    const float r = std::clamp(HalfToFloat(out_px[(static_cast<size_t>(y) * dw + x) * 4 + 0]), lo_val, hi_val);
+                    osum_x += (hi_val - r) / (hi_val - lo_val);
+                }
+            }
+            out_edge_x[f] = static_cast<float>(ox0 + osum_x / 8.0);
+
+            const uint32_t oy0 = dh / 4, oy1 = (dh * 3) / 4;
+            double osum_y = 0.0;
+            for (uint32_t x = dw / 2 - 4; x < dw / 2 + 4; ++x) {
+                for (uint32_t y = oy0; y < oy1; ++y) {
+                    const float g = std::clamp(HalfToFloat(out_px[(static_cast<size_t>(y) * dw + x) * 4 + 1]), lo_val, hi_val);
+                    osum_y += (hi_val - g) / (hi_val - lo_val);
+                }
+            }
+            out_edge_y[f] = static_cast<float>(oy0 + osum_y / 8.0);
+
+            prev_jx = jx;
+            prev_jy = jy;
+        }
+
+        // (a) Input verification: Δedge_in between consecutive phases must equal +Δj.
+        float max_in_dx_err = 0.0f, max_in_dy_err = 0.0f;
+        for (uint32_t f = 1; f < frames; ++f) {
+            const float d_in_x = in_edge_x[f] - in_edge_x[f - 1];
+            const float d_jx = jx_hist[f] - jx_hist[f - 1];
+            const float d_in_y = in_edge_y[f] - in_edge_y[f - 1];
+            const float d_jy = jy_hist[f] - jy_hist[f - 1];
+            max_in_dx_err = std::max(max_in_dx_err, std::fabs(d_in_x - d_jx));
+            max_in_dy_err = std::max(max_in_dy_err, std::fabs(d_in_y - d_jy));
+        }
+
+        // (b) Output verification after warmup (frames 8..23): zero periodic oscillation
+        //     correlated with Halton sequence (jx_hist * sx_ratio, jy_hist * sy_ratio).
+        const uint32_t w0 = 8;
+        const uint32_t wn = frames - w0;
+        double mean_ox = 0.0, mean_oy = 0.0, mean_jx = 0.0, mean_jy = 0.0;
+        for (uint32_t f = w0; f < frames; ++f) {
+            mean_ox += out_edge_x[f];
+            mean_oy += out_edge_y[f];
+            mean_jx += jx_hist[f] * sx_ratio;
+            mean_jy += jy_hist[f] * sy_ratio;
+        }
+        mean_ox /= wn;
+        mean_oy /= wn;
+        mean_jx /= wn;
+        mean_jy /= wn;
+
+        double cov_x = 0.0, var_jx = 0.0, var_ox = 0.0;
+        double cov_y = 0.0, var_jy = 0.0, var_oy = 0.0;
+        for (uint32_t f = w0; f < frames; ++f) {
+            const double dox = out_edge_x[f] - mean_ox;
+            const double djx = jx_hist[f] * sx_ratio - mean_jx;
+            const double doy = out_edge_y[f] - mean_oy;
+            const double djy = jy_hist[f] * sy_ratio - mean_jy;
+            cov_x += dox * djx;
+            var_jx += djx * djx;
+            var_ox += dox * dox;
+            cov_y += doy * djy;
+            var_jy += djy * djy;
+            var_oy += doy * doy;
+        }
+        const double halton_gain_x = var_jx > 1e-9 ? std::fabs(cov_x / var_jx) : 0.0;
+        const double halton_gain_y = var_jy > 1e-9 ? std::fabs(cov_y / var_jy) : 0.0;
+        const double rms_ox = std::sqrt(var_ox / wn);
+        const double rms_oy = std::sqrt(var_oy / wn);
+
+        DestroyBuffer(device, &color_stg);
+        DestroyBuffer(device, &depth_stg);
+        DestroyBuffer(device, &motion_stg);
+        DestroyBuffer(device, &react_stg);
+        DestroyBuffer(device, &out_stg);
+        DestroyImage(device, &color);
+        DestroyImage(device, &depth);
+        DestroyImage(device, &motion);
+        DestroyImage(device, &reactive);
+        DestroyImage(device, &output);
+        plugin->shutdown(ctx);
+
+        std::printf("fsr3 jitter_reg %s (%ux%u->%ux%u, phases=%u): max_in_err=(%.4f,%.4f)px "
+                    "out_rms=(%.4f,%.4f)px halton_gain=(%.4f,%.4f)\n",
+                    label, rw, rh, dw, dh, phases, max_in_dx_err, max_in_dy_err,
+                    rms_ox, rms_oy, halton_gain_x, halton_gain_y);
+        if (max_in_dx_err > 0.03f || max_in_dy_err > 0.03f) {
+            std::fprintf(stderr, "FAIL: input edge did not shift by +Δj (%f, %f)\n",
+                         max_in_dx_err, max_in_dy_err);
+            return false;
+        }
+        if (halton_gain_x > 0.18 || halton_gain_y > 0.18 || rms_ox > 0.12 || rms_oy > 0.12) {
+            std::fprintf(stderr,
+                         "FAIL: periodic Halton oscillation remained on FSR output "
+                         "(gain=%.4f,%.4f rms=%.4f,%.4f)\n",
+                         halton_gain_x, halton_gain_y, rms_ox, rms_oy);
+            return false;
+        }
+        return true;
+    };
+
+    if (!run_jitter_registration(160, 90, 320, 180, "0.50_upscale") ||
+        !run_jitter_registration(160, 90, 160, 90, "1.00_native_aa")) {
+        return 1;
     }
 
     vkDestroyCommandPool(device, pool, nullptr);

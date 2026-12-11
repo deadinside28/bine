@@ -75,12 +75,31 @@ run_tools_32() { # command
     fi
 }
 include="-I'$here/../../include'"
-common="'$here/spirv_info.cpp' '$here/shader_roles.cpp' '$here/shader_json.cpp'"
+core_inc="-I'$here/../../gpu' -I'$here/../../gpu/third_party/sirit/include' -I'$here/../../gpu/third_party/sirit/externals/SPIRV-Headers/include' -DBINE_LAYER_WITH_SHADER_CORE=1"
+shader_core_analyzer="'$here/../../gpu/shader/frontends/spirv/spirv_frontend.cpp'"
+shader_core_analyzer+=" '$here/../../gpu/shader/v2/plan/motion_plan.cpp'"
+shader_core_analyzer+=" '$here/../../gpu/shader/v2/plan/upscale_hints.cpp'"
+shader_core_analyzer+=" '$here/../../gpu/shader/v2/plan/wave_plan.cpp'"
+shader_core_analyzer+=" '$here/../../gpu/shader/v2/cfg/build.cpp'"
+shader_core_analyzer+=" '$here/../../gpu/shader/v2/cfg/dominators.cpp'"
+shader_core_analyzer+=" '$here/../../gpu/shader/v2/cfg/loops.cpp'"
+shader_core_analyzer+=" '$here/../../gpu/shader/v2/cfg/natural_loops.cpp'"
+shader_core_analyzer+=" '$here/../../gpu/shader/v2/cfg/scc.cpp'"
+shader_core_analyzer+=" '$here/../../gpu/shader/v2/cfg/state_machine.cpp'"
+shader_core_analyzer+=" '$here/../../gpu/shader/v2/cfg/structure.cpp'"
+shader_core_analyzer+=" '$here/../../gpu/shader/v2/cfg/structure_tree.cpp'"
+shader_core_analyzer+=" '$here/../../gpu/shader/v2/ir/op.cpp'"
+shader_core_analyzer+=" '$here/../../gpu/shader/v2/ir/order.cpp'"
+shader_core_analyzer+=" '$here/../../gpu/shader/v2/ir/program.cpp'"
+shader_core_analyzer+=" '$here/../../gpu/shader/v2/ir/type.cpp'"
+shader_core_analyzer+=" '$here/../../gpu/shader/v2/ir/uses.cpp'"
+shader_core_analyzer+=" '$here/../../gpu/shader/v2/ir/var.cpp'"
+common="'$here/spirv_info.cpp' '$here/shader_roles.cpp' '$here/shader_json.cpp' '$here/translator_semantics.cpp' $shader_core_analyzer"
 pipeline="'$here/frame_contract.cpp' '$here/frame_plugin_host.cpp' '$here/frame_intercept.cpp'"
 sources="$common $pipeline '$here/bine_shader_mods.cpp' '$here/shader_catalog.cpp' '$here/shader_frames.cpp' '$here/descriptor_buffer_tracker.cpp' '$here/synthesized_upscale.cpp' '$here/drs_spirv.cpp' '$here/drs_frame_verdict.cpp' '$here/drs_mixed_trace.cpp' '$here/drs_profile.cpp' '$here/drs_cbv_census.cpp' '$here/drs_proj_jitter.cpp' '$here/drs_heap.cpp' '$here/drs_target_pool.cpp' '$here/drs_pipeline_cache.cpp' '$here/drs_pass_common.cpp' '$here/drs_viewport.cpp' '$here/swapchain_upscale.cpp' '$here/hot_reload.cpp' '$here/shader_names.cpp' '$here/hidden_extensions.cpp' '$here/implicit_profile.cpp' '$here/overlay_model.cpp' '$here/overlay_input.cpp' '$here/overlay_ui.cpp' '$here/overlay_render.cpp' '$here/log.cpp'"
 tool_sources="$common '$here/catalog_main.cpp'"
 overlay_spv="$out/overlay"
-flags="-std=c++20 -O2 -fPIC -shared -fvisibility=hidden -mtls-dialect=gnu2 -Wall -Wextra $include -I'$overlay_spv'"
+flags="-std=c++20 -O2 -fPIC -shared -fvisibility=hidden -mtls-dialect=gnu2 -Wall -Wextra $include $core_inc -I'$overlay_spv'"
 if [[ ${BINE_LAYER_PORTABLE:-0} = 1 ]]; then
     # SteamOS/pressure-vessel: link the C++ runtime into the layer so the host's container does not
     # have to provide the exact libstdc++ of the build machine. Explicitly not the default.
@@ -122,7 +141,7 @@ run_tools "gcc glslang python3 vulkan-headers" "
         ReactiveUnpackComp '$overlay_spv/reactive_unpack_comp.spv'"
 run_tools "gcc xxhash vulkan-headers vulkan-utility-libraries vulkan-loader" \
     "g++ $flags $sources -lxxhash -lVulkanSafeStruct -ldl -o '$out/libbine_shader_mods.so' && \
-     g++ -std=c++20 -O2 -Wall -Wextra $include $tool_sources -lxxhash -o '$out/bine-shader-catalog' && \
+     g++ -std=c++20 -O2 -Wall -Wextra $include $core_inc $tool_sources -lxxhash -o '$out/bine-shader-catalog' && \
      g++ -std=c++20 -O2 -Wall -Wextra $include '$here/tools/fsr_replay.cpp' -lvulkan -ldl -o '$out/bine-fsr-replay'"
 sed "s|@LIBRARY@|$out/libbine_shader_mods.so|; s|@ARCH@|64|" "$here/VkLayer_bine_shader_mods.json.in" \
     > "$out/VkLayer_bine_shader_mods.json"
@@ -194,6 +213,18 @@ run_tools "gcc vulkan-headers" "
     g++ $fsr_cxxflags $fsr_inc -c '$fsr_root/src/ffx_vk_fsr3_portable.cpp' -o '$fsr_obj/ffx_vk_fsr3_portable.o' &&
     g++ $flags $include -I'$fsr_root/include' -ffunction-sections -fdata-sections '$scaler_dir/fsr3_backend.cpp' '$fsr_obj'/*.o -Wl,--gc-sections -Wl,--no-undefined -o '$out/libbine_upscaler_fsr3.so'"
 echo "built $out/libbine_upscaler_fsr3.so"
+# FSR 4 (v07 INT8/DOT4) external upscaler backend (MIT, 64-bit). No shaders/weights embedded;
+# models are loaded at runtime from BINE_FSR4_ASSETS_DIR or ~/.local/share/bine/fsr4_shaders.
+fsr4_obj="$out/fsr4_obj"
+fsr4_cflags="-O2 -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections -Wall -Wextra -Wno-missing-field-initializers -Wno-unused-parameter -I'$fsr_root/include'"
+run_tools "gcc vulkan-headers" "
+    mkdir -p '$fsr4_obj' &&
+    gcc -std=c11 $fsr4_cflags -c '$fsr_root/src/ffx_vk_fsr4_v07_schedule.c' -o '$fsr4_obj/ffx_vk_fsr4_v07_schedule.o' &&
+    gcc -std=c11 $fsr4_cflags -c '$fsr_root/src/ffx_vk_fsr4_v07_assets.c' -o '$fsr4_obj/ffx_vk_fsr4_v07_assets.o' &&
+    gcc -std=c11 $fsr4_cflags -c '$fsr_root/src/ffx_vk_fsr4_v07.c' -o '$fsr4_obj/ffx_vk_fsr4_v07.o' &&
+    gcc -std=c11 $fsr4_cflags -c '$fsr_root/src/ffx_vk_fsr4_v07_provider.c' -o '$fsr4_obj/ffx_vk_fsr4_v07_provider.o' &&
+    g++ $flags $include -I'$fsr_root/include' -ffunction-sections -fdata-sections '$scaler_dir/fsr4_backend.cpp' '$fsr4_obj'/*.o -lm -ldl -Wl,--gc-sections -Wl,--no-undefined -o '$out/libbine_upscaler_fsr4.so'"
+echo "built $out/libbine_upscaler_fsr4.so"
 if [[ ${BINE_LAYER_32:-1} = 1 ]]; then
     run_tools_32 \
         "if [[ ${BINE_FRAME_SDK_CHECK:-1} = 1 ]]; then

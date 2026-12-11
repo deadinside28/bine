@@ -151,6 +151,7 @@ int main(int argc, char** argv) {
     bool vary_obj = false;
     bool transposed_pinvp = false;
     bool split_cb_cam = false;
+    bool y_flip_transitions = false;
     bool scene_only = false;
     bool fs_depth_test = false;
     bool fs_depth_att_matrix = false;
@@ -173,6 +174,8 @@ int main(int argc, char** argv) {
             transposed_pinvp = true;
         } else if (std::strcmp(argv[i], "--split-cb-cam") == 0) {
             split_cb_cam = true;
+        } else if (std::strcmp(argv[i], "--y-flip-transitions") == 0) {
+            y_flip_transitions = true;
         } else if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
             frame_count = static_cast<uint32_t>(std::atoi(argv[++i]));
         }
@@ -918,6 +921,256 @@ int main(int argc, char** argv) {
             }
         }
     }
+    if (y_flip_transitions) {
+        // METAPHOR_Y_FLIP_TRANSITIONS_TEST: verify non-sticky viewport height sign transitions
+        // (<0 -> >0 and >0 -> <0) on the same command buffer for both vkCmdSetViewport and
+        // vkCmdSetViewportWithCount (0 VUID).
+        auto pfn_set_vp_count = reinterpret_cast<PFN_vkCmdSetViewportWithCount>(
+            vkGetDeviceProcAddr(dev, "vkCmdSetViewportWithCount"));
+        if (pfn_set_vp_count == nullptr) {
+            pfn_set_vp_count = reinterpret_cast<PFN_vkCmdSetViewportWithCount>(
+                vkGetDeviceProcAddr(dev, "vkCmdSetViewportWithCountEXT"));
+        }
+        if (pfn_set_vp_count == nullptr) {
+            std::fprintf(stderr, "ERROR: vkCmdSetViewportWithCount unavailable\n");
+            return 1;
+        }
+
+        // VVL-clean pipeline with VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT (viewportCount = 0).
+        VkPipeline scene_pipe_vp_count = VK_NULL_HANDLE;
+        {
+            VkPipelineShaderStageCreateInfo st_cnt[2]{};
+            st_cnt[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            st_cnt[0].pNext = &map_info;
+            st_cnt[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+            st_cnt[0].module = scene_vs;
+            st_cnt[0].pName = "main";
+            st_cnt[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            st_cnt[1].pNext = &map_info;
+            st_cnt[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+            st_cnt[1].module = scene_fs;
+            st_cnt[1].pName = "main";
+
+            VkPipelineViewportStateCreateInfo vp_cnt_state{
+                VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+            vp_cnt_state.viewportCount = 0;
+            vp_cnt_state.scissorCount = 1;
+
+            VkPipelineDepthStencilStateCreateInfo ds_cnt = ds_state;
+            ds_cnt.depthTestEnable = VK_TRUE;
+            ds_cnt.depthWriteEnable = VK_TRUE;
+            ds_cnt.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+
+            VkDynamicState dyn_cnt_states[2] = {VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT,
+                                                VK_DYNAMIC_STATE_SCISSOR};
+            VkPipelineDynamicStateCreateInfo dyn_cnt{
+                VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+            dyn_cnt.dynamicStateCount = 2;
+            dyn_cnt.pDynamicStates = dyn_cnt_states;
+
+            VkFormat col_fmt_cnt = VK_FORMAT_R16G16B16A16_SFLOAT;
+            VkPipelineRenderingCreateInfo prci_cnt{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+            prci_cnt.colorAttachmentCount = 1;
+            prci_cnt.pColorAttachmentFormats = &col_fmt_cnt;
+            prci_cnt.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
+
+            VkPipelineCreateFlags2CreateInfo flags2_cnt{
+                VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO};
+            flags2_cnt.pNext = &prci_cnt;
+            flags2_cnt.flags = VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT;
+
+            VkGraphicsPipelineCreateInfo gpci_cnt = gpci;
+            gpci_cnt.pNext = &flags2_cnt;
+            gpci_cnt.pStages = st_cnt;
+            gpci_cnt.pViewportState = &vp_cnt_state;
+            gpci_cnt.pDepthStencilState = &ds_cnt;
+            gpci_cnt.pDynamicState = &dyn_cnt;
+            VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci_cnt, nullptr,
+                                               &scene_pipe_vp_count));
+        }
+
+        auto h2f = [](uint16_t h) -> float {
+            const uint32_t s = (static_cast<uint32_t>(h & 0x8000u)) << 16;
+            const uint32_t e = (h >> 10) & 0x1Fu;
+            const uint32_t m = h & 0x3FFu;
+            uint32_t f = (e == 0) ? (m == 0 ? s : (s | ((127 - 14) << 23) | (m << 13)))
+                                  : (e == 31 ? (s | 0x7F800000u | (m << 13))
+                                             : (s | ((e + 127 - 15) << 23) | (m << 13)));
+            float out = 0.0f;
+            std::memcpy(&out, &f, 4);
+            return out;
+        };
+
+        auto run_vp_case = [&](bool use_with_count, bool do_transition, bool end_neg_h,
+                               float* out_ndc_y) -> int {
+            uint32_t img_idx = 0;
+            VK_CHECK(vkAcquireNextImageKHR(dev, swapchain, UINT64_MAX, img_avail, VK_NULL_HANDLE,
+                                           &img_idx));
+            VK_CHECK(vkResetCommandBuffer(cmd, 0));
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            VK_CHECK(vkBeginCommandBuffer(cmd, &bi));
+
+            VkBindHeapInfoEXT bind_heap{VK_STRUCTURE_TYPE_BIND_HEAP_INFO_EXT};
+            bind_heap.heapRange = {heap_bda, heap_size};
+            bind_heap.reservedRangeOffset = 0;
+            bind_heap.reservedRangeSize = res_base_off;
+            pfn_bind_res_heap(cmd, &bind_heap);
+
+            auto tr = [&](VkImage img, VkImageLayout old_l, VkImageLayout new_l,
+                          VkImageAspectFlags aspect) {
+                VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+                b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                b.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT;
+                b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                b.dstAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT;
+                b.oldLayout = old_l;
+                b.newLayout = new_l;
+                b.image = img;
+                b.subresourceRange = {aspect, 0, 1, 0, 1};
+                VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                di.imageMemoryBarrierCount = 1;
+                di.pImageMemoryBarriers = &b;
+                vkCmdPipelineBarrier2(cmd, &di);
+            };
+            tr(scene_col, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+               VK_IMAGE_ASPECT_COLOR_BIT);
+            tr(scene_dep, VK_IMAGE_LAYOUT_UNDEFINED,
+               VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_DEPTH_BIT);
+
+            const uint32_t cam_push =
+                static_cast<uint32_t>(res_base_off + cam_desc_idx * desc_stride);
+            VkPushDataInfoEXT cam_pdi{VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT};
+            cam_pdi.offset = 4;
+            cam_pdi.data = {&cam_push, sizeof(cam_push)};
+            pfn_push_data(cmd, &cam_pdi);
+            const uint32_t obj_push = static_cast<uint32_t>(res_base_off);
+            VkPushDataInfoEXT obj_pdi{VK_STRUCTURE_TYPE_PUSH_DATA_INFO_EXT};
+            obj_pdi.offset = 0;
+            obj_pdi.data = {&obj_push, sizeof(obj_push)};
+            pfn_push_data(cmd, &obj_pdi);
+
+            VkRenderingAttachmentInfo col_att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            col_att.imageView = scene_col_view;
+            col_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            col_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            col_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            VkRenderingAttachmentInfo dep_att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            dep_att.imageView = scene_dep_view;
+            dep_att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            dep_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            dep_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+            ri.renderArea = {{0, 0}, {W, H}};
+            ri.layerCount = 1;
+            ri.colorAttachmentCount = 1;
+            ri.pColorAttachments = &col_att;
+            ri.pDepthAttachment = &dep_att;
+
+            const VkViewport vp_pos{0.0f, 0.0f, static_cast<float>(W), static_cast<float>(H),
+                                    0.0f, 1.0f};
+            const VkViewport vp_neg{0.0f, static_cast<float>(H), static_cast<float>(W),
+                                    -static_cast<float>(H), 0.0f, 1.0f};
+            const VkRect2D sc{{0, 0}, {W, H}};
+
+            vkCmdBeginRendering(cmd, &ri);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              use_with_count ? scene_pipe_vp_count : scene_pipe);
+            vkCmdSetScissor(cmd, 0, 1, &sc);
+            auto set_vp = [&](const VkViewport& v) {
+                if (use_with_count) {
+                    pfn_set_vp_count(cmd, 1, &v);
+                } else {
+                    vkCmdSetViewport(cmd, 0, 1, &v);
+                }
+            };
+            if (do_transition) {
+                set_vp(end_neg_h ? vp_pos : vp_neg);
+                vkCmdDraw(cmd, 3, 1, 0, 0);
+            }
+            set_vp(end_neg_h ? vp_neg : vp_pos);
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+            vkCmdEndRendering(cmd);
+
+            tr(scene_col, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+            VkBufferImageCopy reg{};
+            reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            reg.imageExtent = {W / 2, H / 2, 1};
+            vkCmdCopyImageToBuffer(cmd, scene_col, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb_buf, 1,
+                                   &reg);
+
+            tr(sw_imgs[img_idx], VK_IMAGE_LAYOUT_UNDEFINED,
+               VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+            col_att.imageView = sw_views[img_idx];
+            ri.pDepthAttachment = nullptr;
+            vkCmdBeginRendering(cmd, &ri);
+            vkCmdEndRendering(cmd);
+            tr(sw_imgs[img_idx], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+               VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_ASPECT_COLOR_BIT);
+
+            VK_CHECK(vkEndCommandBuffer(cmd));
+            const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            si.waitSemaphoreCount = 1;
+            si.pWaitSemaphores = &img_avail;
+            si.pWaitDstStageMask = &wait_stage;
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &cmd;
+            si.signalSemaphoreCount = 1;
+            si.pSignalSemaphores = &render_done[img_idx];
+            VK_CHECK(vkQueueSubmit(queue, 1, &si, fence));
+            VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+            pi.waitSemaphoreCount = 1;
+            pi.pWaitSemaphores = &render_done[img_idx];
+            pi.swapchainCount = 1;
+            pi.pSwapchains = &swapchain;
+            pi.pImageIndices = &img_idx;
+            VK_CHECK(vkQueuePresentKHR(queue, &pi));
+            VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
+            VK_CHECK(vkResetFences(dev, 1, &fence));
+
+            const uint32_t rw = W / 2;
+            const uint16_t* px =
+                reinterpret_cast<const uint16_t*>(rb_ptr) + (180u * rw + 320u) * 4u;
+            *out_ndc_y = h2f(px[1]);
+            return 0;
+        };
+
+        float ref_pos_y = 0.0f, ref_neg_y = 0.0f;
+        float vp_neg_to_pos_y = 0.0f, vp_pos_to_neg_y = 0.0f;
+        float cnt_neg_to_pos_y = 0.0f, cnt_pos_to_neg_y = 0.0f;
+        if (run_vp_case(false, false, false, &ref_pos_y) != 0 ||
+            run_vp_case(false, false, true, &ref_neg_y) != 0 ||
+            run_vp_case(false, true, false, &vp_neg_to_pos_y) != 0 ||
+            run_vp_case(false, true, true, &vp_pos_to_neg_y) != 0 ||
+            run_vp_case(true, true, false, &cnt_neg_to_pos_y) != 0 ||
+            run_vp_case(true, true, true, &cnt_pos_to_neg_y) != 0) {
+            vkDestroyPipeline(dev, scene_pipe_vp_count, nullptr);
+            return 1;
+        }
+        vkDestroyPipeline(dev, scene_pipe_vp_count, nullptr);
+
+        // Unjittered NDC.y at (320, 180) on 640x360 is +1/360 = +0.002778 (pos) and -0.002778 (neg).
+        if (std::fabs(ref_pos_y - (1.0f / 360.0f)) < 5e-4f) {
+            std::fprintf(stderr, "ERROR: ref_pos_y=%.6f was not shifted by Y jitter\n", ref_pos_y);
+            return 1;
+        }
+        if (std::fabs(vp_neg_to_pos_y - ref_pos_y) > 2e-5f ||
+            std::fabs(vp_pos_to_neg_y - ref_neg_y) > 2e-5f ||
+            std::fabs(cnt_neg_to_pos_y - ref_pos_y) > 2e-5f ||
+            std::fabs(cnt_pos_to_neg_y - ref_neg_y) > 2e-5f) {
+            std::fprintf(stderr,
+                         "ERROR: sticky Y-flip on viewport height sign transition! "
+                         "ref_pos=%.6f ref_neg=%.6f vp=(%.6f,%.6f) cnt=(%.6f,%.6f)\n",
+                         ref_pos_y, ref_neg_y, vp_neg_to_pos_y, vp_pos_to_neg_y,
+                         cnt_neg_to_pos_y, cnt_pos_to_neg_y);
+            return 1;
+        }
+        std::printf("y_flip_transitions OK: ref_pos=%.6f ref_neg=%.6f vp=(%.6f,%.6f) cnt=(%.6f,%.6f)\n",
+                    ref_pos_y, ref_neg_y, vp_neg_to_pos_y, vp_pos_to_neg_y, cnt_neg_to_pos_y,
+                    cnt_pos_to_neg_y);
+    }
+
     const auto t_end = std::chrono::steady_clock::now();
     const double total_ms =
         std::chrono::duration<double, std::milli>(t_end - t_start).count();

@@ -83,7 +83,7 @@ struct CensusSession {
     std::vector<std::array<float, 16>> prev_census_matrices;
 };
 
-std::atomic<bool> g_active{false};
+// Published in detail::detail::g_active.
 std::atomic<uint64_t> g_target_frame{0};
 std::atomic<uint64_t> g_last_poll_ns{0};
 
@@ -316,7 +316,7 @@ std::string FormatFlags(uint32_t flags) {
 } // namespace
 
 void PollTrigger(VkDevice device, uint64_t target_frame) {
-    if (device == VK_NULL_HANDLE || g_active.load(std::memory_order_relaxed)) {
+    if (device == VK_NULL_HANDLE || detail::g_active.load(std::memory_order_relaxed)) {
         return;
     }
     const uint64_t now = DrsProfile::NowNs();
@@ -345,13 +345,16 @@ void PollTrigger(VkDevice device, uint64_t target_frame) {
     s.slices.clear();
     s.slice_map.clear();
     g_target_frame.store(target_frame, std::memory_order_release);
-    g_active.store(true, std::memory_order_release);
+    detail::g_active.store(true, std::memory_order_release);
     Log("bine-shader-mods: cbv_census: armed for frame %llu\n",
         static_cast<unsigned long long>(target_frame));
 }
 
-bool IsCapturing(VkDevice device, uint64_t frame) {
-    if (!g_active.load(std::memory_order_acquire) ||
+namespace detail {
+std::atomic<bool> g_active{false};
+
+bool IsCapturingSlow(VkDevice device, uint64_t frame) {
+    if (device == VK_NULL_HANDLE || !g_active.load(std::memory_order_acquire) ||
         g_target_frame.load(std::memory_order_relaxed) != frame) {
         return false;
     }
@@ -359,6 +362,7 @@ bool IsCapturing(VkDevice device, uint64_t frame) {
     std::scoped_lock guard{s.mutex};
     return s.active && s.device == device && s.target_frame == frame;
 }
+} // namespace detail
 
 void AddUniqueUboRef(PassCapture* pass, uint32_t* total_refs, const UboRefCapture& ref) {
     if (pass == nullptr || total_refs == nullptr || *total_refs >= kMaxCensusUboRefs) {
@@ -376,7 +380,7 @@ void AddUniqueUboRef(PassCapture* pass, uint32_t* total_refs, const UboRefCaptur
 }
 
 void SubmitCommandBuffer(VkDevice device, uint64_t frame, const std::vector<PassCapture>& passes) {
-    if (passes.empty() || !g_active.load(std::memory_order_acquire)) {
+    if (passes.empty() || !detail::g_active.load(std::memory_order_acquire)) {
         return;
     }
     CensusSession& s = Session();
@@ -486,7 +490,7 @@ void SubmitCommandBuffer(VkDevice device, uint64_t frame, const std::vector<Pass
 
 void FinishFrameAndDump(VkDevice device, uint64_t presented_frame, uint32_t display_w,
                         uint32_t display_h, uint32_t render_w, uint32_t render_h) {
-    if (!g_active.load(std::memory_order_acquire) ||
+    if (!detail::g_active.load(std::memory_order_acquire) ||
         g_target_frame.load(std::memory_order_relaxed) != presented_frame) {
         return;
     }
@@ -509,7 +513,7 @@ void FinishFrameAndDump(VkDevice device, uint64_t presented_frame, uint32_t disp
         s.device = VK_NULL_HANDLE;
         s.target_frame = 0;
         s.slice_map.clear();
-        g_active.store(false, std::memory_order_release);
+        detail::g_active.store(false, std::memory_order_release);
         g_target_frame.store(0, std::memory_order_release);
     }
 
@@ -837,7 +841,7 @@ void ForgetDevice(VkDevice device) {
         s.passes.clear();
         s.slices.clear();
         s.slice_map.clear();
-        g_active.store(false, std::memory_order_release);
+        detail::g_active.store(false, std::memory_order_release);
         g_target_frame.store(0, std::memory_order_release);
     }
 }

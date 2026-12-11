@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "drs_reactive_policy.h"
 #include "drs_viewport.h"
 
 #include "drs_cbv_census.h"
@@ -21,6 +22,7 @@
 #include "shader_catalog.h"
 #include "shader_roles.h"
 #include "synthesized_upscale.h"
+#include "translator_semantics.h"
 
 #include <array>
 #include <atomic>
@@ -28,10 +30,11 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
-#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
+#include <type_traits>
 #include <vector>
 
 #include <vulkan/utility/vk_safe_struct.hpp>
@@ -131,6 +134,9 @@ struct MotionCandidate {
     uint32_t draws = 0;
     bool has_depth = false;
     bool is_mrt = false;
+    bool mrt_is_velocity = false;
+    bool mrt_is_normal = false;
+    bool mrt_is_color = false;
 };
 
 // A frame counts as a real 3D scene only with at least this many depth-writing draws on its scene
@@ -236,24 +242,82 @@ struct PendingHeapUboCandidate {
     uint64_t heap_byte_offset = 0;
 };
 
-struct CopyableAtomicU8 {
-    std::atomic<uint8_t> v{0};
-    CopyableAtomicU8() noexcept = default;
-    explicit CopyableAtomicU8(uint8_t init) noexcept : v(init) {}
-    CopyableAtomicU8(const CopyableAtomicU8& o) noexcept
-        : v(o.v.load(std::memory_order_relaxed)) {}
-    CopyableAtomicU8& operator=(const CopyableAtomicU8& o) noexcept {
-        v.store(o.v.load(std::memory_order_relaxed), std::memory_order_relaxed);
-        return *this;
-    }
-    uint8_t load(std::memory_order m = std::memory_order_acquire) const noexcept {
-        return v.load(m);
-    }
-    void store(uint8_t val, std::memory_order m = std::memory_order_release) noexcept {
-        v.store(val, m);
+enum HeapVariantFlags : uint8_t {
+    kHeapVarScaledViewport = 1u << 0,
+    kHeapVarNativeAaTemporal = 1u << 1,
+    kHeapVarPostUpscale = 1u << 2,
+    kHeapVarWithObjectMv = 1u << 3,
+    kHeapVarWithMipBias = 1u << 4,
+    kHeapVarWithReactive = 1u << 5,
+};
+
+struct HeapVariantKey {
+    uint8_t flags = 0;
+    /// Non-zero only when `kHeapVarScaledViewport` is set on a pipeline with a baked static
+    /// viewport/scissor, so live preset switches (`0.50 -> 0.33 -> 0.50`) never reuse a stale
+    /// baked extent.
+    uint32_t baked_render_w = 0;
+    uint32_t baked_render_h = 0;
+
+    bool operator==(const HeapVariantKey& o) const noexcept {
+        return flags == o.flags && baked_render_w == o.baked_render_w &&
+               baked_render_h == o.baked_render_h;
     }
 };
 
+struct HeapVariantEntry {
+    HeapVariantKey key{};
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    bool attempted = false;
+    bool has_vs_jitter = false;
+    bool has_object_mv = false;
+    bool has_reactive = false;
+};
+
+struct HeapVariantRequest {
+    bool scaled_viewport = false;
+    bool native_aa_temporal = false;
+    bool post_upscale = false;
+    bool with_object_mv = false;
+    bool with_mip_bias = false;
+    bool with_reactive = false;
+    bool fallback_to_skinning_reactive = false;
+    float pass_scale_x = 0.0f;
+    float pass_scale_y = 0.0f;
+    uint32_t target_render_w = 0;
+    uint32_t target_render_h = 0;
+    uint32_t target_display_w = 0;
+    uint32_t target_display_h = 0;
+};
+
+/// Immutable per-scene parameter snapshot locked before the first 3D draw of a scene.
+struct SceneSnapshot {
+    bool valid = false;
+    uint64_t scene_id = 0;
+    uint64_t frame = 0;
+    float scale = 1.0f;
+    float raw_scale_x = 1.0f;
+    float raw_scale_y = 1.0f;
+    VkExtent2D render_extent{};
+    VkExtent2D scene_extent{};
+    VkExtent2D base_render_extent{};
+    VkExtent2D base_display_extent{};
+    uint64_t jitter_index = 0;
+    uint32_t jitter_phases = 8;
+    float cur_jitter[2] = {0.0f, 0.0f};
+    float prev_jitter[2] = {0.0f, 0.0f};
+    bool temporal_scene = false;
+    bool is_native_aa = false;
+    bool is_scaled = false;
+    bool explicit_render = false;
+    bool force_history_reset = false;
+};
+
+/// Three-stage honest jitter tracking for the current scene:
+///   1. `variants_requested`: a 3D scene draw requested a temporal jitter variant;
+///   2. `position_rewrite_installed`: the bound variant has `RewritePreRastPositionJitter` installed;
+///   3. `bound_and_pushed_draws` / `applied_in_scene`: the rewritten variant was bound AND a
+///      non-zero jitter push was actually sent for at least one 3D draw.
 struct GraphicsPipelineRecord {
     VkDevice device = VK_NULL_HANDLE;
     VkPipeline original = VK_NULL_HANDLE;
@@ -271,13 +335,66 @@ struct GraphicsPipelineRecord {
     std::vector<PushAddressUboBinding> push_address_ubos;
     std::unordered_map<DrsBindingMask, VkPipeline, DrsBindingMaskHash> scaled_variants;
     std::unordered_map<DrsBindingMask, VkPipeline, DrsBindingMaskHash> unscaled_variants;
-    AtomicPipelineSlot heap_scaled;
-    AtomicPipelineSlot heap_scaled_obj_mv;
-    AtomicPipelineSlot heap_scaled_mip;
-    AtomicPipelineSlot heap_scaled_reactive;
-    AtomicPipelineSlot heap_unscaled;
-    AtomicPipelineSlot heap_post;
+    std::vector<HeapVariantEntry> heap_variants;
+    AtomicPipelineSlot native_aa_jitter;
+    std::vector<VkPipeline> vs_jitter_variants;
+    std::vector<VkPipeline> obj_mv_variants;
+    std::vector<VkPipeline> reactive_variants;
     bool is_descriptor_heap = false;
+
+    const HeapVariantEntry* FindHeapVariant(const HeapVariantKey& key) const noexcept {
+        for (const HeapVariantEntry& e : heap_variants) {
+            if (e.key == key) {
+                return &e;
+            }
+        }
+        return nullptr;
+    }
+
+    HeapVariantEntry* FindHeapVariantMutable(const HeapVariantKey& key) noexcept {
+        for (HeapVariantEntry& e : heap_variants) {
+            if (e.key == key) {
+                return &e;
+            }
+        }
+        return nullptr;
+    }
+
+    bool HasVsJitterVariant(VkPipeline pipe) const noexcept {
+        if (pipe == VK_NULL_HANDLE) {
+            return false;
+        }
+        for (VkPipeline v : vs_jitter_variants) {
+            if (v == pipe) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool HasObjMvVariant(VkPipeline pipe) const noexcept {
+        if (pipe == VK_NULL_HANDLE) {
+            return false;
+        }
+        for (VkPipeline v : obj_mv_variants) {
+            if (v == pipe) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool HasReactiveVariant(VkPipeline pipe) const noexcept {
+        if (pipe == VK_NULL_HANDLE) {
+            return false;
+        }
+        for (VkPipeline v : reactive_variants) {
+            if (v == pipe) {
+                return true;
+            }
+        }
+        return false;
+    }
     std::vector<VkShaderModule> drs_modules;
     std::vector<VkPipeline> libraries;
     std::vector<VkPipeline> owned_libraries;
@@ -308,14 +425,25 @@ struct GraphicsPipelineRecord {
     bool depth_compare_known = false;
     VkCompareOp depth_compare = VK_COMPARE_OP_ALWAYS;
     bool skip_vs_jitter = false;
+    bool vs_has_matrix = false;
+    bool fullscreen_vertex = false;
+    bool role_skip_vs_jitter = false;
     bool blend0_on = false;
+    std::optional<VkPipelineColorBlendAttachmentState> blend0;
     /// Diagnostics: primary shader role is ui_2d (>= 0.70), regardless of the depth attachment.
     bool role_ui2d = false;
+    uint32_t pre_rast_stage_index = UINT32_MAX;
+    bool has_pre_rast_stage = false;
+    bool has_depth_attachment_info = false;
+    bool semantic_skip_vs_jitter = false;
+    bool semantic_ui2d = false;
+    bool semantic_skybox = false;
+    bool semantic_alpha_test_or_proc = false;
+    TranslatorSemantics::ModuleSemantics vs_semantics;
+    TranslatorSemantics::ModuleSemantics fs_semantics;
     uint64_t catalog_id = 0;
     uint64_t vs_hash = 0;
     uint64_t fs_hash = 0;
-    // 0 = unprobed, 1 = probed_none / no push UBOs, 2 = learned valid ObjectMvLayout
-    mutable CopyableAtomicU8 obj_mv_state{0};
 };
 
 struct ComputePipelineRecord {
@@ -329,10 +457,8 @@ struct ComputePipelineRecord {
     float scale_x = 1.0f;
     float scale_y = 1.0f;
     std::unordered_map<DrsBindingMask, VkPipeline, DrsBindingMaskHash> variants;
-    VkPipeline heap_variant = VK_NULL_HANDLE;
-    VkPipeline heap_post_variant = VK_NULL_HANDLE;
-    bool heap_variant_attempted = false;
-    bool heap_post_attempted = false;
+    AtomicPipelineSlot heap_variant;
+    AtomicPipelineSlot heap_post_variant;
     bool is_descriptor_heap = false;
     std::vector<VkShaderModule> drs_modules;
     uint32_t local_size[3] = {0, 0, 0};
@@ -366,25 +492,71 @@ struct PassEntryInputs {
     bool color_load_preserve = false;
     bool color_load_clear = false;
     bool depth_load_clear = false;
+    bool depth_destructive_load = false;
     bool color_is_sdr = false;
     bool color_is_hdr = false;
     bool rp_is_ui = false;
     bool rp_is_shadow_only = false;
     bool update_image_layouts = false;
+    bool allow_native_fs = false;
+
+    void ClearKeepCapacity() {
+        color_targets.clear();
+        depth_target = {};
+        bound_uniforms.clear();
+        render_pass = VK_NULL_HANDLE;
+        framebuffer = VK_NULL_HANDLE;
+        has_depth = false;
+        pre_has_depth = false;
+        swapchain_hit = false;
+        color_load_preserve = false;
+        color_load_clear = false;
+        depth_load_clear = false;
+        depth_destructive_load = false;
+        color_is_sdr = false;
+        color_is_hdr = false;
+        rp_is_ui = false;
+        rp_is_shadow_only = false;
+        update_image_layouts = false;
+        allow_native_fs = false;
+    }
 };
 
-struct CommandState {
+struct CommandState : InlineDrawState {
+    bool bound_pipe_obj_mv_probed = false;
+    bool bound_pipe_needs_kinematic = false;
+    bool bound_pipe_probed_in_cb = false;
+    bool bound_pipe_static_vp0 = false;
+    bool bound_pipe_static_vp0_neg_h = false;
+    uint64_t bound_pipe_obj_mv_epoch = 0;
+    uint64_t last_probed_push_seq = UINT64_MAX;
+    VkPipeline last_probed_pipe = VK_NULL_HANDLE;
+    VkPipeline attempted_pass_uniforms_pipe = VK_NULL_HANDLE;
+    size_t synced_proj_jitter_refs = 0;
+    bool ds_upscaled_in_frame_cached = false;
+    bool ds_frame_is_native_aa_cached = false;
+    bool ds_has_cleared_no_draw_cached = false;
+    uint32_t cached_base_render_w = 0;
+    uint32_t cached_base_render_h = 0;
+    uint32_t cached_base_display_w = 0;
+    uint32_t cached_base_display_h = 0;
+    float cached_scale_x = 1.0f;
+    float cached_scale_y = 1.0f;
+    PassEntryInputs scratch_pass_inputs;
     VkDevice device = VK_NULL_HANDLE;
     uint64_t recorded_frame = 0;
     uint64_t recorded_jitter_frame = 0;
     bool in_pass = false;
     bool in_drs_pass = false;
+    bool in_temporal_pass = false;
+    bool pass_is_native_aa = false;
     bool pass_is_3d_scene = false;
     bool captured_pass_uniforms = false;
     bool bound_pipe_has_push_ubos = false;
     bool had_pass_or_dispatch = false;
     bool upscaled_in_cmd = false;
     bool had_drs_scene = false;
+    bool had_temporal_scene = false;
     bool had_hdr = false;
     /// This command buffer recorded a pass that renders into a swapchain image: submitting it is
     /// end-of-frame evidence for the early multi-frame-in-flight reset (see BeginRendering).
@@ -426,17 +598,27 @@ struct CommandState {
     Frames::FrameImage prev_last_drs_color;
     Frames::FrameImage last_drs_any_color;
     Frames::FrameImage last_drs_depth;
+    Frames::FrameImage last_drs_normals;
+    std::vector<Frames::FrameImage> current_pass_color_targets;
+    uint32_t current_pass_mrt_vel_mask = 0;
+    uint32_t current_pass_mrt_norm_mask = 0;
+    uint32_t current_pass_mrt_col_mask = 0;
+    bool has_translator_camera = false;
+    uint32_t translator_camera_set = 0;
+    uint32_t translator_camera_binding = 0;
+    uint32_t translator_camera_offset = 0;
     Frames::FrameImage current_pass_depth;
     bool current_pass_depth_eligible = false;
-    uint32_t current_pass_depth_writes = 0;
-    uint32_t current_pass_scene_color_writes = 0;
     uint32_t scene_color_writes = 0;
     std::vector<DepthCandidate> drs_depth_candidates;
-    bool saw_transparent_drs_draws = false;
     bool obj_mv_cleared_in_frame = false;
     bool obj_mv_wrote_in_frame = false;
     bool obj_mv_cleared_in_cb = false;
     bool obj_mv_wrote_in_cb = false;
+    bool reactive_cleared_in_frame = false;
+    bool reactive_cleared_in_cb = false;
+    bool reactive_wrote_in_cb = false;
+    std::unordered_set<VkImage> learned_offscreen_ui_in_cb;
     std::unordered_set<uint64_t> obj_mv_probed_pipes;
     std::vector<MotionCandidate> current_pass_motion_candidates;
     std::vector<MotionCandidate> motion_candidates;
@@ -449,6 +631,7 @@ struct CommandState {
     VkPipeline active_hw_graphics = VK_NULL_HANDLE;
     bool graphics_bound_outside_pass = false;
     VkPipeline bound_compute = VK_NULL_HANDLE;
+    VkPipeline active_hw_compute = VK_NULL_HANDLE;
     bool compute_variant_bound = false;
     std::vector<VkViewport> app_viewports;
     std::vector<bool> app_viewport_set;
@@ -460,6 +643,8 @@ struct CommandState {
     bool scissor_with_count_ext = false;
     bool vp_sc_dirty = true;
     bool ds_had_drs_scene_cached = false;
+    bool ds_had_temporal_scene_cached = false;
+    bool active_hw_has_vs_jitter = false;
     bool bound_pipe_skip_non_drs = false;
     bool bound_pipe_has_sampled_images = true;
     bool bound_pipe_is_ui = false;
@@ -471,9 +656,11 @@ struct CommandState {
     bool has_samplable_drs_images = false;
     bool jitter_suppressed = false;
     bool viewport_y_flipped = false;
+    bool viewport_y_known = false;
+    bool last_vp_used_with_count = false;
     bool app_viewport_neg_height = false;
-    uint32_t current_pass_draws = 0;
-    bool current_pass_has_draws = false;
+    SceneSnapshot scene_snapshot;
+    bool native_fs_pending = false;
     bool current_pass_is_mrt = false;
     bool current_pass_color_load_clear = false;
     std::vector<Frames::FrameUniform> current_pass_uniforms;
@@ -482,6 +669,30 @@ struct CommandState {
     std::vector<DrsCbvCensus::PassCapture> census_passes;
     uint32_t census_ubo_refs = 0;
     std::vector<PushAddressUboBinding> bound_pipe_push_ubos;
+    const std::vector<PushAddressUboBinding>* bound_pipe_push_ubos_ptr = nullptr;
+    uint64_t bound_pipe_epoch = 0;
+    uint64_t synced_destroy_seq = 0;
+    bool cached_heap_mode = false;
+    bool cached_jitter_push_active = false;
+    float cached_jitter_ndc[2] = {0.0f, 0.0f};
+    uint32_t pass_pipe_cache_gen = 1;
+    uint32_t pass_pipe_cache_cursor = 0;
+    struct PassPipeFastEntry {
+        uint32_t gen = 0;
+        uint64_t pipe_epoch = 0;
+        VkPipeline app_pipe = VK_NULL_HANDLE;
+        VkPipeline hw_pipe = VK_NULL_HANDLE;
+        const GraphicsPipelineRecord* rec_ptr = nullptr;
+        bool has_vs_jitter = false;
+        bool has_obj_mv = false;
+        bool has_reactive = false;
+        bool has_dyn_vp = false;
+        bool has_dyn_sc = false;
+        bool has_static_vp0 = false;
+        bool static_vp0_neg_h = false;
+    };
+    PassPipeFastEntry pass_pipe_cache[4]{};
+    const PassPipeFastEntry* current_pipe_fast = nullptr;
     std::vector<DrsProjJitter::DrawUboRef> proj_jitter_refs;
     DrsProjJitter::CameraProbeHint proj_jitter_camera;
     std::unordered_set<DrsProjJitter::SliceKey, DrsProjJitter::SliceKeyHash>
@@ -505,7 +716,20 @@ struct CommandState {
     VkRect2D app_render_area{};
     uint32_t saved_layer_count = 1;
     uint32_t saved_view_mask = 0;
+    static constexpr uint32_t kInlineSavedColorCap = 8;
+    uint32_t saved_color_attachments_count = 0;
+    std::array<VkRenderingAttachmentInfo, kInlineSavedColorCap> saved_color_attachments_inline{};
     std::vector<VkRenderingAttachmentInfo> saved_color_attachments;
+
+    const VkRenderingAttachmentInfo* SavedColorAttachmentsPtr() const noexcept {
+        return !saved_color_attachments.empty() ? saved_color_attachments.data()
+                                                : saved_color_attachments_inline.data();
+    }
+    uint32_t SavedColorAttachmentsSize() const noexcept {
+        return !saved_color_attachments.empty()
+                   ? static_cast<uint32_t>(saved_color_attachments.size())
+                   : saved_color_attachments_count;
+    }
     bool saved_has_depth_attachment = false;
     VkRenderingAttachmentInfo saved_depth_attachment{};
     bool saved_has_stencil_attachment = false;
@@ -543,224 +767,70 @@ struct CommandState {
         size_t last_fs_idx = SIZE_MAX;
     } pass_diag;
 
-    // Perf Round 3: cached per-CB / per-pass hot scalars & small inline dedup buffers.
-    static constexpr size_t kInlinePushUboCap = 8;
+    // Perf Round 3 & Round 4: recording state, per-pass cached scales/jitter, and inline dedup.
     static constexpr size_t kInlineProbeDedupeCap = 16;
-    bool in_recording = false;
-    bool cached_heap_mode = false;
-    bool cached_vetoed = false;
-    bool cached_force_off = false;
-    bool cached_ui_split_off = false;
-    bool cached_trace_enabled = false;
-    bool cached_census_capturing = false;
-    bool cached_vp_jitter_mode = false;
-    bool cached_proj_jitter_mode = false;
-    bool cached_proj_cpu_jitter_mode = false;
-    bool cached_obj_mv_enabled = false;
-    bool cached_mip_bias_enabled = false;
-    bool cached_reactive_enabled = false;
+    uint64_t began_present_epoch = 0;
+    uint64_t began_frame_state_epoch = 0;
+    uint64_t began_device_frame = 0;
+    uint64_t synced_heap_rebuild_seq = 0;
+    uint64_t bound_scene_info_sid = 0;
+    uint64_t cached_bind_ctx_key = 0;
+    uint32_t cached_bind_ctx_gen = 0;
+    uint32_t cam_key_probe_refs = 0;
+    uint32_t unmerged_drs_dispatches = 0;
+    VkPipeline cached_comp_app_pipe = VK_NULL_HANDLE;
+    uint64_t cached_comp_pipe_epoch = 0;
+    uint32_t cached_comp_local_x = 0;
+    uint32_t cached_comp_local_y = 0;
+    VkPipeline cached_comp_heap_var = VK_NULL_HANDLE;
+    VkPipeline cached_comp_heap_post_var = VK_NULL_HANDLE;
+    bool cached_comp_known = false;
+    bool cached_comp_is_heap = false;
+    bool cached_comp_has_sampled = false;
+    bool cached_comp_var_attempted = false;
+    bool cached_comp_post_attempted = false;
     bool cached_have_heap_camera = false;
-    bool cached_upscaled_in_frame = false;
+    bool cached_vp_jitter_mode = false;
+    bool cached_pass_modes_ready = false;
+    bool cached_obj_mv_on = false;
+    bool cached_kin_hist_on = false;
+    bool cached_cpu_jitter_on = false;
+    bool cached_vs_jitter_cfg = false;
+    bool cached_jitter_cbv_off = false;
+    bool cached_ui_split_off = false;
     bool cached_pass_scales_ready = false;
     bool cached_pass_jitter_ready = false;
     float cached_pass_sx = 1.0f;
     float cached_pass_sy = 1.0f;
     float cached_pass_jx = 0.0f;
     float cached_pass_jy = 0.0f;
-    struct PipeLookupEntry {
-        VkPipeline pipeline = VK_NULL_HANDLE;
-        const GraphicsPipelineRecord* rec = nullptr;
-        uint64_t epoch = 0;
-    };
-    static constexpr size_t kPipeLookupSlots = 512;
-    std::vector<PipeLookupEntry> pipe_lookup_cache;
-    PassEntryInputs scratch_pass_inputs;
-    std::vector<DrsProjJitter::DrawUboRef> scratch_pass_proj_refs;
     bool bound_pipe_has_dyn_vp_sc = false;
-    bool bound_pipe_obj_mv_probed = false;
-    bool bound_pipe_use_inline_push_ubos = false;
-    uint8_t bound_pipe_inline_push_ubo_count = 0;
-    std::array<PushAddressUboBinding, kInlinePushUboCap> bound_pipe_inline_push_ubos{};
+    static constexpr uint8_t kMaxObjMvProbeDrawsPerPipeInCb = 8;
     uint8_t inline_obj_mv_probed_count = 0;
     std::array<uint64_t, kInlineProbeDedupeCap> inline_obj_mv_probed_pipes{};
+    uint8_t inline_obj_mv_draw_slots = 0;
+    std::array<uint64_t, kInlineProbeDedupeCap> inline_obj_mv_draw_pipes{};
+    std::array<uint8_t, kInlineProbeDedupeCap> inline_obj_mv_draw_counts{};
     uint8_t inline_seen_heap_count = 0;
     std::array<DrsProjJitter::SliceKey, kInlineProbeDedupeCap> inline_seen_heap_offsets{};
     uint8_t inline_seen_push_count = 0;
     std::array<uint64_t, kInlineProbeDedupeCap> inline_seen_push_addrs{};
 
-    void ResetForBegin() {
-        device = VK_NULL_HANDLE;
-        recorded_frame = 0;
-        recorded_jitter_frame = 0;
-        in_pass = false;
-        in_drs_pass = false;
-        pass_is_3d_scene = false;
-        captured_pass_uniforms = false;
-        bound_pipe_has_push_ubos = false;
-        had_pass_or_dispatch = false;
-        upscaled_in_cmd = false;
-        had_drs_scene = false;
-        had_hdr = false;
-        saw_swapchain_pass = false;
-        last_scene_pass_mrt = false;
-        drs_passes = 0;
-        mixed_res = false;
-        mixed_kind = 0;
-        fullres_known = false;
-        fullres_check_pipeline = VK_NULL_HANDLE;
-        fullres_check_generation = UINT32_MAX;
-        trace_samples_in_pass = 0;
-        passive_checks_in_pass = 0;
-        debug_skip = false;
-        pending_persistent_image = VK_NULL_HANDLE;
-        began_after_swapchain = false;
-        pass_scene_sized = true;
-        descriptor_generation = 0;
-        mask_cache_valid = false;
-        mask_cache_pipeline = VK_NULL_HANDLE;
-        mask_cache_generation = 0;
-        mask_cache.keys.clear();
-        drs_scaled_images.clear();
-        last_drs_color = Frames::FrameImage{};
-        prev_last_drs_color = Frames::FrameImage{};
-        last_drs_any_color = Frames::FrameImage{};
-        last_drs_depth = Frames::FrameImage{};
-        current_pass_depth = Frames::FrameImage{};
-        current_pass_depth_eligible = false;
-        current_pass_depth_writes = 0;
-        current_pass_scene_color_writes = 0;
-        scene_color_writes = 0;
-        drs_depth_candidates.clear();
-        saw_transparent_drs_draws = false;
-        obj_mv_cleared_in_frame = false;
-        obj_mv_wrote_in_frame = false;
-        obj_mv_cleared_in_cb = false;
-        obj_mv_wrote_in_cb = false;
-        obj_mv_probed_pipes.clear();
-        current_pass_motion_candidates.clear();
-        motion_candidates.clear();
-        last_scene_uniforms.clear();
-        scene_display_w = 0;
-        scene_display_h = 0;
-        current_render_pass = VK_NULL_HANDLE;
-        current_framebuffer = VK_NULL_HANDLE;
-        bound_graphics = VK_NULL_HANDLE;
-        active_hw_graphics = VK_NULL_HANDLE;
-        graphics_bound_outside_pass = false;
-        bound_compute = VK_NULL_HANDLE;
-        compute_variant_bound = false;
-        app_viewports.clear();
-        app_viewport_set.clear();
-        app_viewports_with_count.clear();
-        viewport_with_count_ext = false;
-        app_scissors.clear();
-        app_scissor_set.clear();
-        app_scissors_with_count.clear();
-        scissor_with_count_ext = false;
-        vp_sc_dirty = true;
-        ds_had_drs_scene_cached = false;
-        bound_pipe_skip_non_drs = false;
-        bound_pipe_has_sampled_images = true;
-        bound_pipe_is_ui = false;
-        bound_pipe_depth_test_off = false;
-        bound_pipe_depth_write_off = false;
-        bound_pipe_blend0_on = false;
-        viewport_jitter_applied = false;
-        bound_pipe_fs_hash = 0;
-        has_samplable_drs_images = false;
-        jitter_suppressed = false;
-        viewport_y_flipped = false;
-        app_viewport_neg_height = false;
-        current_pass_draws = 0;
-        current_pass_has_draws = false;
-        current_pass_is_mrt = false;
-        current_pass_color_load_clear = false;
-        current_pass_uniforms.clear();
-        current_pass_pending_heap_ubos.clear();
-        pending_heap_ubos.clear();
-        census_passes.clear();
-        census_ubo_refs = 0;
-        bound_pipe_push_ubos.clear();
-        proj_jitter_refs.clear();
-        proj_jitter_camera = DrsProjJitter::CameraProbeHint{};
-        proj_jitter_seen_heap_offsets.clear();
-        proj_jitter_seen_push_addrs.clear();
-        pending_heap_ubos_draws = 0;
-        pending_heap_ubos_mrt = false;
-        best_scene_uniforms_draws = 0;
-        best_scene_uniforms_mrt = false;
-        current_pass_attachments.clear();
-        current_pass_color0 = Frames::FrameImage{};
-        in_dynamic_rendering = false;
-        rendering_is_khr = false;
-        has_saved_rendering_info = false;
-        saved_rendering_flags = 0;
-        saved_render_area = VkRect2D{};
-        entered_render_area = VkRect2D{};
-        app_render_area = VkRect2D{};
-        saved_layer_count = 1;
-        saved_view_mask = 0;
-        saved_color_attachments.clear();
-        saved_has_depth_attachment = false;
-        saved_depth_attachment = VkRenderingAttachmentInfo{};
-        saved_has_stencil_attachment = false;
-        saved_stencil_attachment = VkRenderingAttachmentInfo{};
-        pass_display_w = 0;
-        pass_display_h = 0;
-        pass_render_w = 0;
-        pass_render_h = 0;
-        pass_diag.draws = 0;
-        pass_diag.depth_test_off = 0;
-        pass_diag.depth_write_off = 0;
-        pass_diag.blend0_on = 0;
-        pass_diag.ui_draws = 0;
-        pass_diag.role_ui2d_draws = 0;
-        pass_diag.pipe_role_ui2d = false;
-        pass_diag.first_ui_draw_idx = UINT32_MAX;
-        pass_diag.first_ui_vs_hash = 0;
-        pass_diag.first_ui_fs_hash = 0;
-        pass_diag.first_ui_cat_id = 0;
-        pass_diag.pipe_depth_test_off = false;
-        pass_diag.pipe_depth_write_off = false;
-        pass_diag.pipe_blend0_on = false;
-        pass_diag.pipe_is_ui = false;
-        pass_diag.pipe_vs_hash = 0;
-        pass_diag.pipe_fs_hash = 0;
-        pass_diag.pipe_cat_id = 0;
-        pass_diag.last_counted_pipeline = VK_NULL_HANDLE;
-        pass_diag.seen_pipelines.clear();
-        pass_diag.fs_counts.clear();
-        pass_diag.last_fs_idx = SIZE_MAX;
-
-        in_recording = false;
-        cached_heap_mode = false;
-        cached_vetoed = false;
-        cached_force_off = false;
-        cached_ui_split_off = false;
-        cached_trace_enabled = false;
-        cached_census_capturing = false;
-        cached_vp_jitter_mode = false;
-        cached_proj_jitter_mode = false;
-        cached_proj_cpu_jitter_mode = false;
-        cached_obj_mv_enabled = false;
-        cached_mip_bias_enabled = false;
-        cached_reactive_enabled = false;
-        cached_have_heap_camera = false;
-        cached_upscaled_in_frame = false;
-        cached_pass_scales_ready = false;
-        cached_pass_jitter_ready = false;
-        cached_pass_sx = 1.0f;
-        cached_pass_sy = 1.0f;
-        cached_pass_jx = 0.0f;
-        cached_pass_jy = 0.0f;
-        bound_pipe_has_dyn_vp_sc = false;
-        bound_pipe_obj_mv_probed = false;
-        bound_pipe_use_inline_push_ubos = false;
-        bound_pipe_inline_push_ubo_count = 0;
-        inline_obj_mv_probed_count = 0;
-        inline_seen_heap_count = 0;
-        inline_seen_push_count = 0;
-    }
+    // Perf Round 5: lock-free EndRendering pass stats buffered on CommandState and flushed
+    // lazily when state.mutex is already held (or at EndCommandBuffer / Submit / Pre-UI upscale).
+    struct UnflushedClearOp {
+        VkImage image = VK_NULL_HANDLE;
+        bool is_clear_no_draw = false;
+    };
+    bool has_unflushed_pass_stats = false;
+    bool unflushed_saw_transparent = false;
+    bool unflushed_had_jitter_info = false;
+    uint32_t unflushed_scene_color_writes = 0;
+    SceneJitterTelemetry unflushed_pass_jitter{};
+    std::vector<DepthCandidate> unflushed_depth_cands;
+    VkImage unflushed_depth_write_color0 = VK_NULL_HANDLE;
+    uint8_t unflushed_clear_ops_count = 0;
+    std::array<UnflushedClearOp, 16> unflushed_clear_ops{};
 };
 
 struct DrsModuleCacheKey {
@@ -861,6 +931,8 @@ struct DeviceFrameState {
     std::deque<PendingFrameVerdict> early_prev_queue;
     bool saw_swapchain_pass_in_frame = false;
     bool had_drs_scene_in_frame = false;
+    bool had_temporal_scene_in_frame = false;
+    bool native_aa_heap_cleared_in_frame = false;
     bool had_hdr_in_frame = false;
     bool prev_frame_spatial_only = false;
     uint32_t prev_frame_cam_quality = BINE_CHANNEL_MISSING;
@@ -904,10 +976,18 @@ struct DeviceFrameState {
     uint32_t pre_ui_log_render_h = 0;
     uint32_t pre_ui_log_display_w = 0;
     uint32_t pre_ui_log_display_h = 0;
+    bool post_diag_pending_sample = false;
+    Frames::FrameImage post_diag_color_src{};
+    static inline std::atomic<bool> post_diag_any_pending{false};
     Frames::FrameImage last_drs_color;
     Frames::FrameImage prev_last_drs_color;
     Frames::FrameImage last_drs_any_color;
     Frames::FrameImage last_drs_depth;
+    Frames::FrameImage last_drs_normals;
+    bool has_translator_camera = false;
+    uint32_t translator_camera_set = 0;
+    uint32_t translator_camera_binding = 0;
+    uint32_t translator_camera_offset = 0;
     std::vector<DepthCandidate> drs_depth_candidates;
     std::vector<DepthCandidate> recorded_drs_depth_candidates;
     uint32_t recorded_scene_color_writes = 0;
@@ -932,15 +1012,29 @@ struct DeviceFrameState {
         bool cleared_after_writes = false;
     };
     std::unordered_map<VkImage, DepthClearStats> depth_clear_stats;
+    std::unordered_set<VkImage> force_eager_depth_snap_images;
     std::vector<DrsProjJitter::DrawUboRef> recorded_proj_jitter_refs;
     std::string depth_census_logged;
     uint64_t depth_census_last_frame = 0;
     bool depth_census_has_logged = false;
+    VkImage depth_census_fast_selected = VK_NULL_HANDLE;
+    uint32_t depth_census_fast_writes = 0;
+    size_t depth_census_fast_count = 0;
+    const char* depth_census_fast_reason = nullptr;
+    VkImage motion_census_fast_selected = VK_NULL_HANDLE;
+    size_t motion_census_fast_count = 0;
+    const char* motion_census_fast_reason = nullptr;
+    size_t synced_heap_table_img_count = 0;
+    uint32_t synced_heap_table_rw = 0;
+    uint32_t synced_heap_table_rh = 0;
     bool saw_transparent_drs_draws = false;
     bool obj_mv_cleared_in_frame = false;
     bool obj_mv_wrote_in_frame = false;
     bool obj_mv_cleared_in_cb = false;
     bool obj_mv_wrote_in_cb = false;
+    bool reactive_cleared_in_frame = false;
+    bool reactive_cleared_in_cb = false;
+    bool reactive_wrote_in_frame = false;
     std::unordered_set<uint64_t> obj_mv_probed_pipes;
     std::vector<MotionCandidate> current_pass_motion_candidates;
     std::vector<MotionCandidate> motion_candidates;
@@ -953,6 +1047,20 @@ struct DeviceFrameState {
     uint32_t best_heap_scene_uniforms_draws = 0;
     bool best_heap_scene_uniforms_mrt = false;
     bool viewport_y_flipped_in_frame = false;
+    bool viewport_y_known_in_frame = false;
+    SceneSnapshot active_scene_snapshot;
+    SceneJitterTelemetry scene_jitter;
+    /// Persistent across `ResetDeviceFrameStateLocked` (cleared only on device reset): tracks
+    /// scene IDs, preset/extent transitions for FSR history reset, and previous scene's actual
+    /// applied jitter.
+    uint64_t next_scene_id = 0;
+    bool has_completed_scene = false;
+    VkExtent2D prev_completed_render_extent{};
+    VkExtent2D prev_completed_scene_extent{};
+    bool prev_completed_native_aa = false;
+    bool pending_history_reset = false;
+    bool prev_scene_jitter_was_applied = false;
+    float prev_scene_applied_jitter[2] = {0.0f, 0.0f};
     DrsProjJitter::FramePatchState proj_jitter_state;
     DrsProjJitter::SharedCameraSnapshot shared_heap_camera;
     std::string motion_census_logged;
@@ -965,6 +1073,10 @@ struct DeviceFrameState {
     mutable uint64_t heap_sync_img_sum = 0;
     mutable float heap_sync_sx = -1.0f;
     mutable float heap_sync_sy = -1.0f;
+    uint64_t written_scene_info_id = 0;
+    uint32_t written_scene_info_w = 0;
+    uint32_t written_scene_info_h = 0;
+    bool written_scene_info_yflip = false;
 };
 
 constexpr size_t kDrsCmdShardCount = 64;
@@ -981,6 +1093,19 @@ struct GlobalState {
     std::atomic<uint64_t> cmd_epoch{1};
     std::atomic<uint64_t> rec_cmd_epoch{1};
     std::atomic<uint64_t> pipe_epoch{1};
+    std::atomic<uint64_t> destroy_seq{0};
+    std::atomic<uint64_t> present_epoch{1};
+    std::atomic<uint64_t> frame_state_epoch{1};
+    struct DestroyedImageEntry {
+        uint64_t seq = 0;
+        VkImage image = VK_NULL_HANDLE;
+    };
+    struct DestroyedViewEntry {
+        uint64_t seq = 0;
+        VkImageView view = VK_NULL_HANDLE;
+    };
+    std::deque<DestroyedImageEntry> destroyed_images;
+    std::deque<DestroyedViewEntry> destroyed_views;
     std::unordered_map<VkDevice, DeviceInternalPool> devices;
     std::unordered_map<VkDevice, DeviceFrameState> device_frames;
     std::unordered_map<VkImage, ImageExtent> images;
@@ -992,17 +1117,72 @@ struct GlobalState {
     std::unordered_map<VkPipeline, GraphicsPipelineRecord> graphics_pipelines;
     std::unordered_map<VkPipeline, ComputePipelineRecord> compute_pipelines;
     std::unordered_map<VkCommandPool, std::unordered_set<VkCommandBuffer>> command_pool_buffers;
-    std::unordered_map<VkImage, VkImageLayout> image_layouts;
+    static constexpr size_t kLayoutShards = 32;
+    struct alignas(64) DrsLayoutShard {
+        mutable std::mutex mutex;
+        std::unordered_map<VkImage, VkImageLayout> map;
+    };
+    DrsLayoutShard layout_shards[kLayoutShards];
+
+    template <typename H>
+    static uint64_t HandleBits(H h) noexcept {
+        if constexpr (std::is_pointer_v<H>) {
+            return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(h));
+        } else {
+            return static_cast<uint64_t>(h);
+        }
+    }
+    static size_t LayoutShardIdx(VkImage img) noexcept {
+        const uint64_t v = HandleBits(img);
+        return static_cast<size_t>((v >> 4) ^ (v >> 13)) & (kLayoutShards - 1);
+    }
+    void SetImageLayout(VkImage img, VkImageLayout layout) {
+        if (img == VK_NULL_HANDLE || layout == VK_IMAGE_LAYOUT_UNDEFINED) return;
+        DrsLayoutShard& sh = layout_shards[LayoutShardIdx(img)];
+        std::scoped_lock lk{sh.mutex};
+        auto [it, inserted] = sh.map.try_emplace(img, layout);
+        if (!inserted && it->second != layout) {
+            it->second = layout;
+        }
+    }
+    VkImageLayout GetImageLayout(VkImage img, VkImageLayout fallback = VK_IMAGE_LAYOUT_UNDEFINED) const {
+        if (img == VK_NULL_HANDLE) return fallback;
+        const DrsLayoutShard& sh = layout_shards[LayoutShardIdx(img)];
+        std::scoped_lock lk{sh.mutex};
+        const auto it = sh.map.find(img);
+        return it != sh.map.end() ? it->second : fallback;
+    }
+    void EraseImageLayout(VkImage img) {
+        if (img == VK_NULL_HANDLE) return;
+        DrsLayoutShard& sh = layout_shards[LayoutShardIdx(img)];
+        std::scoped_lock lk{sh.mutex};
+        sh.map.erase(img);
+    }
+    void ClearImageLayouts() {
+        for (size_t i = 0; i < kLayoutShards; ++i) {
+            std::scoped_lock lk{layout_shards[i].mutex};
+            layout_shards[i].map.clear();
+        }
+    }
 
     uint32_t largest_color_w = 0;
     uint32_t largest_color_h = 0;
     mutable uint32_t last_swapchain_w = 0;
     mutable uint32_t last_swapchain_h = 0;
+    std::mutex pipe_cache_mutex;
+    std::vector<std::shared_ptr<void>> pipe_caches;
 };
 
 CommandState* FastRecordingCommandState(GlobalState& state, VkCommandBuffer cmd);
 CommandState* LockCommandState(GlobalState& state, VkCommandBuffer cmd,
                                std::unique_lock<std::mutex>* guard, bool create_if_missing);
+CommandState* RecordingCommandStateFast(GlobalState& state, VkCommandBuffer cmd,
+                                        bool create_if_missing = false);
+void ResetCommandStateKeepCapacity(CommandState& cs);
+void RefreshCommandPassFastState(const DeviceFrameState* ds, CommandState& cs);
+void RecomputeDrawFastState(CommandState& cs, uint64_t known_omv_epoch = 0) noexcept;
+void ReconcileCommandDestroyedHandlesLocked(const GlobalState& state, CommandState& cs);
+
 
 
 // Shared state accessors (defined in drs_viewport.cpp).
@@ -1064,17 +1244,32 @@ VkPipeline GetOrCreateMaskedGraphicsVariant(VkPipeline original, const DrsBindin
                                             bool scaled_viewport, float pass_scale_x = 0.0f,
                                             float pass_scale_y = 0.0f);
 VkPipeline GetOrCreateMaskedComputeVariant(VkPipeline original, const DrsBindingMask& mask);
+VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, const HeapVariantRequest& req,
+                                          HeapVariantEntry* out_entry = nullptr);
 VkPipeline GetOrCreateHeapGraphicsVariant(VkPipeline original, bool scaled_viewport,
                                           bool post_upscale, float pass_scale_x = 0.0f,
                                           float pass_scale_y = 0.0f,
                                           bool with_object_mv = false,
                                           bool with_mip_bias = false,
                                           bool with_reactive = false);
+VkPipeline GetOrCreateNativeAaGraphicsVariant(VkPipeline original,
+                                              bool* out_has_vs_jitter = nullptr);
+/// Profile key `drs_native_aa` / env `BINE_DRS_NATIVE_AA` (default `1`): enables explicit FSR 3.1
+/// Native AA (`temporal_scene = true, is_scaled = false`) when `render_scale == 1.0`.
+bool NativeAaEnabled();
+/// Profile key `drs_honest_jitter` / env `BINE_DRS_HONEST_JITTER` (default `1`): reports only the
+/// actual 3D jitter applied to rendered draws (`0,0` when suppressed or unapplied) to the contract.
+bool HonestJitterEnabled();
+/// Profile key `drs_scene_snapshot` / env `BINE_DRS_SCENE_SNAPSHOT` (default `1`): locks an
+/// immutable `SceneSnapshot` before the first 3D draw of each scene.
+bool SceneSnapshotEnabled();
+bool IsNativeAaModeActive();
 bool DrsMipBiasEnabled();
 float DrsMipBiasExtra();
 /// Profile key `fsr_reactive` / `BINE_FSR_REACTIVE`: `generated` (default) writes the reactive
 /// mask from the blend contribution of transparent scene draws, `off` keeps it disabled.
 bool ReactiveMaskEnabled();
+bool ReactiveSplitEnabled();
 inline bool ObjectMvEnabled() {
     static const bool enabled = [] {
         const char* env = std::getenv("BINE_FSR_OBJECT_MV");
@@ -1138,15 +1333,44 @@ bool CopySceneDepthSnapshot(VkCommandBuffer cmd, VkDevice device,
                             uint32_t copy_w, uint32_t copy_h, uint32_t writes);
 void MaybeSnapshotPassDepthEnd(VkCommandBuffer cmd, VkDevice pass_dev, uint64_t pass_rec_frame,
                                const Frames::FrameImage& pass_depth, uint32_t pass_depth_writes);
+struct SplitDepthTarget {
+    Frames::FrameImage image;
+    VkImageSubresourceRange subresource{0, 0, 1, 0, 1};
+};
+template <typename T>
+inline unsigned long long HandleBits(T h) {
+    if constexpr (std::is_pointer_v<T>) {
+        return static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(h));
+    } else {
+        return static_cast<unsigned long long>(h);
+    }
+}
 void TryRunSynthesizedUpscalerBeforeUi(VkCommandBuffer cmd, bool upscale_depth = false,
-                                       const Frames::FrameImage* split_color = nullptr);
+                                       const Frames::FrameImage* split_color = nullptr,
+                                       const SplitDepthTarget* split_depth = nullptr,
+                                       bool* out_depth_blitted = nullptr);
+void FlushUnmergedPassStatsLocked(CommandState& cs, DeviceFrameState& ds);
 void EvaluateAndEnterPass(VkCommandBuffer cmd, VkRect2D* render_area,
-                          const PassEntryInputs& inputs);
-void RefreshCommandPassFastState(const DeviceFrameState* ds, CommandState& cs);
+                          const PassEntryInputs& inputs,
+                          CommandState* known_cs = nullptr,
+                          const DeviceData* known_dev = nullptr);
 void EndPassCommonLocked(VkCommandBuffer cmd, CommandState& cs);
-void SyncHeapTableLocked(const GlobalState& state, VkDevice device, const DeviceFrameState& ds,
-                         float pass_sx = 0.0f, float pass_sy = 0.0f);
-uint32_t DiagnosticsInterval();
+struct DrsScaleGeometry {
+    VkExtent2D display{};
+    VkExtent2D render{};
+    float raw_x = 1.0f;
+    float raw_y = 1.0f;
+};
+void SyncHeapTableLocked(const GlobalState& state, VkDevice device, DeviceFrameState& ds,
+                         DrsScaleGeometry base = {});
+namespace detail {
+extern std::atomic<int32_t> g_diagnostics_interval;
+uint32_t DiagnosticsIntervalSlow();
+} // namespace detail
+inline uint32_t DiagnosticsInterval() {
+    const int32_t v = detail::g_diagnostics_interval.load(std::memory_order_relaxed);
+    return v >= 0 ? static_cast<uint32_t>(v) : detail::DiagnosticsIntervalSlow();
+}
 
 /// How full-resolution and DRS-scaled content met in one frame. Each makes the pre-UI upscale show
 /// a wrong picture (typically the top-left 1/scale of the scene zoomed to full screen), so such a
@@ -1218,7 +1442,7 @@ enum TraceFlags : uint32_t {
     kTfMaySampleLastDrs = 1u << 20,
     kTfUiNative = 1u << 21,
 };
-bool TraceEnabled();
+inline bool TraceEnabled() { return DiagnosticsInterval() > 0; }
 void TraceEvent(uint16_t kind, VkCommandBuffer cmd, uint64_t rec_frame, uint64_t cur_frame,
                 uint32_t w, uint32_t h, VkFormat fmt, uint32_t flags, uint32_t arg,
                 VkImage image = VK_NULL_HANDLE);

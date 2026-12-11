@@ -464,17 +464,635 @@ ImageData Bilinear(const ImageData& low, uint32_t width, uint32_t height) {
     return result;
 }
 
+// === METAPHOR_NATIVE_AA_1080P_MODE ===
+int RunNativeAa1080p(const char* scene_vert_path, const char* scene_frag_path,
+                     const char* ui_vert_path, const char* ui_frag_path,
+                     const char* composite_frag_path) {
+    constexpr uint32_t kSceneW = 1920;
+    constexpr uint32_t kSceneH = 1080;
+    constexpr uint32_t kOutW = 2560;
+    constexpr uint32_t kOutH = 1080;
+    constexpr uint32_t kPillarX = (kOutW - kSceneW) / 2; // 320
+
+    const VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "bine-upscaler", 1,
+                                nullptr, 0, VK_API_VERSION_1_3};
+    const char* const default_layers[] = {"VK_LAYER_BINE_shader_mods"};
+    const char* env_layer = std::getenv("BINE_TEST_LAYER");
+    const std::string chosen_layer =
+        env_layer != nullptr ? std::string{env_layer} : std::string{default_layers[0]};
+    const bool use_default_layer = chosen_layer == default_layers[0];
+    const VkInstanceCreateInfo inst_ci{
+        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .pApplicationInfo = &app,
+        .enabledLayerCount = use_default_layer ? 1u : 0u,
+        .ppEnabledLayerNames = use_default_layer ? default_layers : nullptr,
+    };
+    VkInstance instance = VK_NULL_HANDLE;
+    VkResult res = vkCreateInstance(&inst_ci, nullptr, &instance);
+    if (res != VK_SUCCESS) {
+        return Fail("vkCreateInstance(native_aa)", res);
+    }
+
+    uint32_t gpu_count = 0;
+    vkEnumeratePhysicalDevices(instance, &gpu_count, nullptr);
+    if (gpu_count == 0) {
+        vkDestroyInstance(instance, nullptr);
+        return Fail("vkEnumeratePhysicalDevices(native_aa)", VK_ERROR_INITIALIZATION_FAILED);
+    }
+    std::vector<VkPhysicalDevice> gpus(gpu_count);
+    vkEnumeratePhysicalDevices(instance, &gpu_count, gpus.data());
+    VkPhysicalDevice physical = gpus.front();
+    for (VkPhysicalDevice gpu : gpus) {
+        VkPhysicalDeviceProperties props{};
+        vkGetPhysicalDeviceProperties(gpu, &props);
+        if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) {
+            physical = gpu;
+            break;
+        }
+    }
+
+    uint32_t qf_count = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(physical, &qf_count, nullptr);
+    std::vector<VkQueueFamilyProperties> qf_props(qf_count);
+    vkGetPhysicalDeviceQueueFamilyProperties(physical, &qf_count, qf_props.data());
+    uint32_t family = UINT32_MAX;
+    for (uint32_t idx = 0; idx < qf_count; ++idx) {
+        if ((qf_props[idx].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) ==
+            (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) {
+            family = idx;
+            break;
+        }
+    }
+    if (family == UINT32_MAX) {
+        vkDestroyInstance(instance, nullptr);
+        return Fail("no graphics+compute queue(native_aa)", VK_ERROR_INITIALIZATION_FAILED);
+    }
+
+    VkPhysicalDeviceDynamicRenderingFeatures dyn_feat{};
+    dyn_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
+    dyn_feat.dynamicRendering = VK_TRUE;
+
+    const float q_prio = 1.0f;
+    VkDeviceQueueCreateInfo queue_ci{};
+    queue_ci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    queue_ci.queueFamilyIndex = family;
+    queue_ci.queueCount = 1;
+    queue_ci.pQueuePriorities = &q_prio;
+
+    VkPhysicalDeviceFeatures supported_feats{};
+    vkGetPhysicalDeviceFeatures(physical, &supported_feats);
+    VkPhysicalDeviceFeatures enabled_feats{};
+    enabled_feats.shaderStorageImageExtendedFormats =
+        supported_feats.shaderStorageImageExtendedFormats;
+    enabled_feats.shaderStorageImageWriteWithoutFormat =
+        supported_feats.shaderStorageImageWriteWithoutFormat;
+
+    VkDeviceCreateInfo device_ci{};
+    device_ci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    device_ci.pNext = &dyn_feat;
+    device_ci.queueCreateInfoCount = 1;
+    device_ci.pQueueCreateInfos = &queue_ci;
+    device_ci.pEnabledFeatures = &enabled_feats;
+
+    VkDevice device = VK_NULL_HANDLE;
+    res = vkCreateDevice(physical, &device_ci, nullptr, &device);
+    if (res != VK_SUCCESS) {
+        vkDestroyInstance(instance, nullptr);
+        return Fail("vkCreateDevice(native_aa)", res);
+    }
+    VkQueue queue = VK_NULL_HANDLE;
+    vkGetDeviceQueue(device, family, 0, &queue);
+
+    auto pfn_begin_rendering = reinterpret_cast<PFN_vkCmdBeginRendering>(
+        vkGetDeviceProcAddr(device, "vkCmdBeginRendering"));
+    auto pfn_end_rendering = reinterpret_cast<PFN_vkCmdEndRendering>(
+        vkGetDeviceProcAddr(device, "vkCmdEndRendering"));
+    if (pfn_begin_rendering == nullptr || pfn_end_rendering == nullptr) {
+        vkDestroyDevice(device, nullptr);
+        vkDestroyInstance(instance, nullptr);
+        return Fail("vkCmdBeginRendering missing", VK_ERROR_EXTENSION_NOT_PRESENT);
+    }
+
+    VkCommandPoolCreateInfo pool_ci{};
+    pool_ci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    pool_ci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    pool_ci.queueFamilyIndex = family;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    vkCreateCommandPool(device, &pool_ci, nullptr, &pool);
+    VkCommandBufferAllocateInfo cmd_ai{};
+    cmd_ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cmd_ai.commandPool = pool;
+    cmd_ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cmd_ai.commandBufferCount = 1;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    vkAllocateCommandBuffers(device, &cmd_ai, &cmd);
+
+    VkSamplerCreateInfo samp_ci{};
+    samp_ci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    samp_ci.magFilter = VK_FILTER_NEAREST;
+    samp_ci.minFilter = VK_FILTER_NEAREST;
+    samp_ci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samp_ci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samp_ci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    VkSampler sampler = VK_NULL_HANDLE;
+    vkCreateSampler(device, &samp_ci, nullptr, &sampler);
+
+    // Create 2560x1080 final target FIRST (establishes display_extent = 2560x1080), then 1920x1080
+    // 16:9 HDR scene + D32 depth + 64x64 dummy background texture for ui.frag binding 0.
+    Image final_out = CreateImage(device, physical, VK_FORMAT_B8G8R8A8_UNORM, kOutW, kOutH,
+                                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                                  false);
+    Image scene_col = CreateImage(device, physical, VK_FORMAT_R16G16B16A16_SFLOAT, kSceneW, kSceneH,
+                                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                                      VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                      VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                  false);
+    Image scene_dep = CreateImage(device, physical, VK_FORMAT_D32_SFLOAT, kSceneW, kSceneH,
+                                  VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                                      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                                  true);
+    Image dummy_tex = CreateImage(device, physical, VK_FORMAT_R16G16B16A16_SFLOAT, 16, 16,
+                                  VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                  false);
+
+    // Camera UBO at set=0, binding=5 (matching exe_test_upscaler_metaphor.conf camera_ubo=0:5:0).
+    const VkDeviceSize cam_size = 256;
+    VkBuffer cam_buf = VK_NULL_HANDLE;
+    VkDeviceMemory cam_mem = VK_NULL_HANDLE;
+    {
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = cam_size;
+        bci.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+        vkCreateBuffer(device, &bci, nullptr, &cam_buf);
+        VkMemoryRequirements mr{};
+        vkGetBufferMemoryRequirements(device, cam_buf, &mr);
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = mr.size;
+        mai.memoryTypeIndex =
+            MemoryType(physical, mr.memoryTypeBits,
+                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        vkAllocateMemory(device, &mai, nullptr, &cam_mem);
+        vkBindBufferMemory(device, cam_buf, cam_mem, 0);
+    }
+    void* cam_ptr = nullptr;
+    vkMapMemory(device, cam_mem, 0, cam_size, 0, &cam_ptr);
+    auto write_camera = [&](float cam_x) {
+        std::memset(cam_ptr, 0, cam_size);
+        float* view = static_cast<float*>(cam_ptr);
+        view[0] = 1.0f;
+        view[5] = 1.0f;
+        view[10] = 1.0f;
+        view[15] = 1.0f;
+        view[12] = cam_x;
+        float* proj = view + 16;
+        const float f = 1.0f / std::tan(0.5f * 1.04719755f);
+        proj[0] = f / (16.0f / 9.0f);
+        proj[5] = f;
+        proj[10] = -1.001f;
+        proj[11] = -1.0f;
+        proj[14] = -0.1001f;
+    };
+
+    VkDescriptorSetLayoutBinding cam_bind{5, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
+                                          VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                                          nullptr};
+    VkDescriptorSetLayoutCreateInfo cam_dsl_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                               nullptr, 0, 1, &cam_bind};
+    VkDescriptorSetLayout cam_dsl = VK_NULL_HANDLE;
+    vkCreateDescriptorSetLayout(device, &cam_dsl_ci, nullptr, &cam_dsl);
+
+    VkDescriptorSetLayoutBinding tex_bind{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+                                          VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    VkDescriptorSetLayoutCreateInfo tex_dsl_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                               nullptr, 0, 1, &tex_bind};
+    VkDescriptorSetLayout tex_dsl = VK_NULL_HANDLE;
+    vkCreateDescriptorSetLayout(device, &tex_dsl_ci, nullptr, &tex_dsl);
+
+    VkDescriptorPoolSize pool_sizes[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2},
+                                          {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4}};
+    VkDescriptorPoolCreateInfo dp_ci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 4,
+                                     2, pool_sizes};
+    VkDescriptorPool dp = VK_NULL_HANDLE;
+    vkCreateDescriptorPool(device, &dp_ci, nullptr, &dp);
+
+    VkDescriptorSet cam_set = VK_NULL_HANDLE, ui_dummy_set = VK_NULL_HANDLE,
+                    comp_scene_set = VK_NULL_HANDLE;
+    {
+        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, dp,
+                                       1, &cam_dsl};
+        vkAllocateDescriptorSets(device, &ai, &cam_set);
+        ai.pSetLayouts = &tex_dsl;
+        vkAllocateDescriptorSets(device, &ai, &ui_dummy_set);
+        vkAllocateDescriptorSets(device, &ai, &comp_scene_set);
+    }
+    const VkDescriptorBufferInfo cam_bi{cam_buf, 0, 128};
+    const VkDescriptorImageInfo dummy_ii{sampler, dummy_tex.view,
+                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo scene_ii{sampler, scene_col.view,
+                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet writes[3]{};
+    writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, cam_set, 5, 0, 1,
+                 VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &cam_bi, nullptr};
+    writes[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ui_dummy_set, 0, 0, 1,
+                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &dummy_ii, nullptr, nullptr};
+    writes[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, comp_scene_set, 0, 0, 1,
+                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &scene_ii, nullptr, nullptr};
+    vkUpdateDescriptorSets(device, 3, writes, 0, nullptr);
+
+    VkShaderModule scene_vs = CreateModule(device, ReadSpirv(scene_vert_path));
+    VkShaderModule scene_fs = CreateModule(device, ReadSpirv(scene_frag_path));
+    VkShaderModule ui_vs = CreateModule(device, ReadSpirv(ui_vert_path));
+    VkShaderModule ui_fs = CreateModule(device, ReadSpirv(ui_frag_path));
+    VkShaderModule comp_fs = CreateModule(device, ReadSpirv(composite_frag_path));
+
+    VkPushConstantRange scene_pcr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32};
+    VkPipelineLayoutCreateInfo scene_pl_ci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr,
+                                           0, 1, &cam_dsl, 1, &scene_pcr};
+    VkPipelineLayout scene_pl = VK_NULL_HANDLE;
+    vkCreatePipelineLayout(device, &scene_pl_ci, nullptr, &scene_pl);
+
+    VkPushConstantRange ui_pcr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16};
+    VkPipelineLayoutCreateInfo ui_pl_ci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0,
+                                        1, &tex_dsl, 1, &ui_pcr};
+    VkPipelineLayout ui_pl = VK_NULL_HANDLE;
+    vkCreatePipelineLayout(device, &ui_pl_ci, nullptr, &ui_pl);
+
+    // Build dynamic-rendering pipelines:
+    // 1) scene_pipe (1920x1080 R16G16B16A16_SFLOAT + D32_SFLOAT, depthWriteEnable = TRUE)
+    // 2) hud_inpass_pipe (1920x1080 R16G16B16A16_SFLOAT + D32_SFLOAT, depthTest=FALSE, color blend
+    //    writes red HUD quad ONLY inside [kHudX..kHudX+kHudW, kHudY..kHudY+kHudH] via scissor!)
+    // 3) comp_pipe (2560x1080 B8G8R8A8_UNORM, composites 1920x1080 at x=320)
+    VkPipelineVertexInputStateCreateInfo vi{}; vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    VkPipelineInputAssemblyStateCreateInfo ia{
+        VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr, 0,
+        VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE};
+    VkPipelineViewportStateCreateInfo vp_st{
+        VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0, 1, nullptr, 1, nullptr};
+    VkPipelineRasterizationStateCreateInfo rs{}; rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms{}; ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineDepthStencilStateCreateInfo ds{}; ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    ds.depthTestEnable = VK_TRUE;
+    ds.depthWriteEnable = VK_TRUE;
+    ds.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+    VkPipelineColorBlendAttachmentState cba{};
+    cba.colorWriteMask = 0xFu;
+    VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+                                           nullptr, 0, VK_FALSE, VK_LOGIC_OP_COPY, 1, &cba,
+                                           {0, 0, 0, 0}};
+    VkDynamicState dyn_states[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+                                         nullptr, 0, 2, dyn_states};
+
+    VkFormat hdr_fmt = VK_FORMAT_R16G16B16A16_SFLOAT;
+    VkPipelineRenderingCreateInfo hdr_ri{}; hdr_ri.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+    hdr_ri.colorAttachmentCount = 1;
+    hdr_ri.pColorAttachmentFormats = &hdr_fmt;
+    hdr_ri.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
+
+    VkPipelineShaderStageCreateInfo scene_stages[2] = {
+        Stage(VK_SHADER_STAGE_VERTEX_BIT, scene_vs),
+        Stage(VK_SHADER_STAGE_FRAGMENT_BIT, scene_fs),
+    };
+    VkGraphicsPipelineCreateInfo gpci{}; gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    gpci.pNext = &hdr_ri;
+    gpci.stageCount = 2;
+    gpci.pStages = scene_stages;
+    gpci.pVertexInputState = &vi;
+    gpci.pInputAssemblyState = &ia;
+    gpci.pViewportState = &vp_st;
+    gpci.pRasterizationState = &rs;
+    gpci.pMultisampleState = &ms;
+    gpci.pDepthStencilState = &ds;
+    gpci.pColorBlendState = &cb;
+    gpci.pDynamicState = &dyn;
+    gpci.layout = scene_pl;
+    VkPipeline scene_pipe = VK_NULL_HANDLE;
+    vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpci, nullptr, &scene_pipe);
+
+    VkPipelineShaderStageCreateInfo ui_stages[2] = {
+        Stage(VK_SHADER_STAGE_VERTEX_BIT, ui_vs),
+        Stage(VK_SHADER_STAGE_FRAGMENT_BIT, ui_fs),
+    };
+    ds.depthTestEnable = VK_FALSE;
+    ds.depthWriteEnable = VK_FALSE;
+    gpci.pStages = ui_stages;
+    gpci.layout = ui_pl;
+    VkPipeline hud_pipe = VK_NULL_HANDLE;
+    vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpci, nullptr, &hud_pipe);
+
+    VkFormat out_fmt = VK_FORMAT_B8G8R8A8_UNORM;
+    VkPipelineRenderingCreateInfo out_ri{}; out_ri.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+    out_ri.colorAttachmentCount = 1;
+    out_ri.pColorAttachmentFormats = &out_fmt;
+    VkPipelineShaderStageCreateInfo comp_stages[2] = {
+        Stage(VK_SHADER_STAGE_VERTEX_BIT, ui_vs),
+        Stage(VK_SHADER_STAGE_FRAGMENT_BIT, comp_fs),
+    };
+    gpci.pNext = &out_ri;
+    gpci.pStages = comp_stages;
+    VkPipeline comp_pipe = VK_NULL_HANDLE;
+    vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpci, nullptr, &comp_pipe);
+
+    // Initialize dummy_tex once.
+    {
+        VkCommandBufferBeginInfo bi{}; bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        vkBeginCommandBuffer(cmd, &bi);
+        Barrier(cmd, {ImageBarrier(dummy_tex.image, dummy_tex.format, VK_IMAGE_LAYOUT_UNDEFINED,
+                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)});
+        const VkClearColorValue zero{{0.0f, 0.0f, 0.0f, 1.0f}};
+        const VkImageSubresourceRange rg{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(cmd, dummy_tex.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1,
+                             &rg);
+        Barrier(cmd, {ImageBarrier(dummy_tex.image, dummy_tex.format,
+                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)});
+        vkEndCommandBuffer(cmd);
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0,
+                        nullptr};
+        vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
+        vkQueueWaitIdle(queue);
+        vkResetCommandBuffer(cmd, 0);
+    }
+
+    // Run 3 frames (frame 0 start, frame 1 camera cut, frame 2 pan):
+    // In each frame:
+    //  - 1920x1080 dynamic rendering begins; 3D scene draws with camera_ubo bound;
+    //  - HUD draws in the SAME 1920x1080 pass with viewport=(0,0,1920,1080) and two exact
+    //    HUD/corner rects via scissor -> PreUI Native AA 1920x1080->1920x1080 runs BEFORE HUD!
+    //  - 2560x1080 final pass composites 1920x1080 into [320..2239, 0..1079], leaving pillarbox
+    //    bars [0..319] and [2240..2559] black.
+    const uint32_t hud_x0 = 120, hud_y0 = 90, hud_w = 80, hud_h = 60;
+    for (uint32_t frame = 0; frame < 3; ++frame) {
+        const bool pan = (frame == 2);
+        write_camera(frame == 0 ? 0.0f : (pan ? 5.25f : 5.0f));
+
+        VkCommandBufferBeginInfo bi{}; bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        vkBeginCommandBuffer(cmd, &bi);
+        Barrier(cmd, {ImageBarrier(scene_col.image, scene_col.format, VK_IMAGE_LAYOUT_UNDEFINED,
+                                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL),
+                      ImageBarrier(scene_dep.image, scene_dep.format, VK_IMAGE_LAYOUT_UNDEFINED,
+                                   VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+                      ImageBarrier(final_out.image, final_out.format, VK_IMAGE_LAYOUT_UNDEFINED,
+                                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)});
+
+        VkRenderingAttachmentInfo ca{}; ca.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        ca.imageView = scene_col.view;
+        ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        ca.clearValue.color = {{0.0f, 0.0f, 0.0f, 1.0f}};
+        VkRenderingAttachmentInfo da{}; da.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        da.imageView = scene_dep.view;
+        da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        da.clearValue.depthStencil = {1.0f, 0};
+        VkRenderingInfo ri{}; ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        ri.renderArea = {{0, 0}, {kSceneW, kSceneH}};
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &ca;
+        ri.pDepthAttachment = &da;
+
+        const VkViewport vp_scene{0.0f, 0.0f, static_cast<float>(kSceneW),
+                                  static_cast<float>(kSceneH), 0.0f, 1.0f};
+        const VkRect2D sc_scene{{0, 0}, {kSceneW, kSceneH}};
+
+        pfn_begin_rendering(cmd, &ri);
+        vkCmdSetViewport(cmd, 0, 1, &vp_scene);
+        vkCmdSetScissor(cmd, 0, 1, &sc_scene);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, scene_pipe);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, scene_pl, 0, 1, &cam_set, 0,
+                                nullptr);
+        const float scene_push[8] = {0.4f + 0.1f * static_cast<float>(frame),
+                                     1.0f,
+                                     static_cast<float>(kSceneW),
+                                     static_cast<float>(kSceneH),
+                                     0.0f,
+                                     0.0f,
+                                     0.0f,
+                                     0.0f};
+        vkCmdPushConstants(cmd, scene_pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                           0, sizeof(scene_push), scene_push);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+
+        // Bind HUD pipeline inside the 1920x1080 pass, set exact HUD scissor, and draw red HUD
+        // quad (uv covering [0..1] so ui.frag outputs pure vec4(0,0,1,1) inside scissor!).
+        // Also draw 1x1 corner probes at (0,0) and (1919,1079) to prove bitwise viewport/scissor!
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, hud_pipe);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ui_pl, 0, 1, &ui_dummy_set, 0,
+                                nullptr);
+        const float full_hud_push[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+        vkCmdPushConstants(cmd, ui_pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                           sizeof(full_hud_push), full_hud_push);
+
+        const VkRect2D sc_tl{{0, 0}, {1, 1}};
+        vkCmdSetScissor(cmd, 0, 1, &sc_tl);
+        vkCmdDraw(cmd, 3, 1, 0, 0); // <--- triggers PreUI 1920x1080->1920x1080 BEFORE this draw!
+
+        // Re-bind classic descriptor set & push constants after non-heap compute PreUI dispatch,
+        // then draw HUD interior and (0,0) / (1919,1079) 1px corner probes in the resumed pass.
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ui_pl, 0, 1, &ui_dummy_set, 0,
+                                nullptr);
+        vkCmdPushConstants(cmd, ui_pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                           sizeof(full_hud_push), full_hud_push);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+
+        const VkRect2D sc_hud{{static_cast<int32_t>(hud_x0), static_cast<int32_t>(hud_y0)},
+                              {hud_w, hud_h}};
+        vkCmdSetScissor(cmd, 0, 1, &sc_hud);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+
+        const VkRect2D sc_br{{static_cast<int32_t>(kSceneW - 1), static_cast<int32_t>(kSceneH - 1)},
+                             {1, 1}};
+        vkCmdSetScissor(cmd, 0, 1, &sc_br);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+        pfn_end_rendering(cmd);
+
+        Barrier(cmd, {ImageBarrier(scene_col.image, scene_col.format,
+                                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)});
+
+        // Final 2560x1080 pillarboxed presentation pass (1920x1080 viewport at x=320).
+        VkRenderingAttachmentInfo out_ca{}; out_ca.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        out_ca.imageView = final_out.view;
+        out_ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        out_ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        out_ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        out_ca.clearValue.color = {{0.0f, 0.0f, 0.0f, 1.0f}};
+        VkRenderingInfo out_rinfo{}; out_rinfo.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        out_rinfo.renderArea = {{0, 0}, {kOutW, kOutH}};
+        out_rinfo.layerCount = 1;
+        out_rinfo.colorAttachmentCount = 1;
+        out_rinfo.pColorAttachments = &out_ca;
+        pfn_begin_rendering(cmd, &out_rinfo);
+        const VkViewport vp_comp{static_cast<float>(kPillarX), 0.0f, static_cast<float>(kSceneW),
+                                 static_cast<float>(kSceneH), 0.0f, 1.0f};
+        const VkRect2D sc_comp{{static_cast<int32_t>(kPillarX), 0}, {kSceneW, kSceneH}};
+        vkCmdSetViewport(cmd, 0, 1, &vp_comp);
+        vkCmdSetScissor(cmd, 0, 1, &sc_comp);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, comp_pipe);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ui_pl, 0, 1, &comp_scene_set,
+                                0, nullptr);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+        pfn_end_rendering(cmd);
+
+        vkEndCommandBuffer(cmd);
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0,
+                        nullptr};
+        vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
+        vkQueueWaitIdle(queue);
+        vkResetCommandBuffer(cmd, 0);
+    }
+
+    // Read back scene_col (1920x1080 R16G16B16A16_SFLOAT) and final_out (2560x1080 B8G8R8A8_UNORM).
+    auto readback_bytes = [&](const Image& img, VkImageLayout cur_layout, size_t bpp,
+                              std::vector<uint8_t>* out_vec) {
+        VkBufferCreateInfo bci{}; bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = static_cast<VkDeviceSize>(img.width) * img.height * bpp;
+        bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        VkBuffer b = VK_NULL_HANDLE;
+        vkCreateBuffer(device, &bci, nullptr, &b);
+        VkMemoryRequirements mr{};
+        vkGetBufferMemoryRequirements(device, b, &mr);
+        VkMemoryAllocateInfo mai{}; mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = mr.size;
+        mai.memoryTypeIndex =
+            MemoryType(physical, mr.memoryTypeBits,
+                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        VkDeviceMemory m = VK_NULL_HANDLE;
+        vkAllocateMemory(device, &mai, nullptr, &m);
+        vkBindBufferMemory(device, b, m, 0);
+
+        VkCommandBufferBeginInfo bi{}; bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        vkBeginCommandBuffer(cmd, &bi);
+        Barrier(cmd, {ImageBarrier(img.image, img.format, cur_layout,
+                                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)});
+        VkBufferImageCopy bic{};
+        bic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        bic.imageExtent = {img.width, img.height, 1};
+        vkCmdCopyImageToBuffer(cmd, img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, b, 1, &bic);
+        vkEndCommandBuffer(cmd);
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0,
+                        nullptr};
+        vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
+        vkQueueWaitIdle(queue);
+        vkResetCommandBuffer(cmd, 0);
+
+        void* mp = nullptr;
+        vkMapMemory(device, m, 0, bci.size, 0, &mp);
+        out_vec->resize(static_cast<size_t>(bci.size));
+        std::memcpy(out_vec->data(), mp, out_vec->size());
+        vkUnmapMemory(device, m);
+        vkDestroyBuffer(device, b, nullptr);
+        vkFreeMemory(device, m, nullptr);
+    };
+
+    std::vector<uint8_t> scene_raw, final_raw;
+    readback_bytes(scene_col, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 8, &scene_raw);
+    readback_bytes(final_out, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 4, &final_raw);
+
+    const auto* scene_h = reinterpret_cast<const uint16_t*>(scene_raw.data());
+    auto scene_rgba = [&](uint32_t x, uint32_t y, float out[4]) {
+        const size_t idx = (static_cast<size_t>(y) * kSceneW + x) * 4;
+        for (int c = 0; c < 4; ++c) {
+            out[c] = HalfToFloat(scene_h[idx + c]);
+        }
+    };
+    auto is_exact_red_hdr = [&](uint32_t x, uint32_t y) -> bool {
+        float c[4]{};
+        scene_rgba(x, y, c);
+        return std::fabs(c[0] - 1.0f) < 1e-3f && std::fabs(c[1]) < 1e-4f &&
+               std::fabs(c[2]) < 1e-4f && std::fabs(c[3] - 1.0f) < 1e-3f;
+    };
+    auto is_exact_red_bgra8 = [&](uint32_t x, uint32_t y) -> bool {
+        const uint8_t* p = &final_raw[(static_cast<size_t>(y) * kOutW + x) * 4];
+        // B8G8R8A8_UNORM: B=0, G=0, R=255, A=255 (metaphor_ui.frag writes vec3(1.0, 0.0, 0.0))
+        return p[0] == 0 && p[1] == 0 && p[2] == 255 && p[3] == 255;
+    };
+
+    // 1) HUD interior + 1px corner probes (0,0) and (1919,1079) must be bitwise-exact red, while
+    //    adjacent pixels (1,0) and (1918,1079) must NOT be red (proving exact 1920x1080 viewport &
+    //    scissor and zero UI jitter!).
+    const bool hud_scene_ok =
+        is_exact_red_hdr(hud_x0 + hud_w / 2, hud_y0 + hud_h / 2) &&
+        is_exact_red_hdr(0, 0) && is_exact_red_hdr(kSceneW - 1, kSceneH - 1) &&
+        !is_exact_red_hdr(1, 0) && !is_exact_red_hdr(kSceneW - 2, kSceneH - 1);
+    const bool hud_final_ok =
+        is_exact_red_bgra8(kPillarX + hud_x0 + hud_w / 2, hud_y0 + hud_h / 2) &&
+        is_exact_red_bgra8(kPillarX + 0, 0) &&
+        is_exact_red_bgra8(kPillarX + kSceneW - 1, kSceneH - 1);
+
+    // 2) Pillarbox bars [0..319] and [2240..2559] in 2560x1080 must stay untouched black.
+    bool bars_ok = true;
+    for (uint32_t x : {0u, 160u, 319u, 2240u, 2400u, 2559u}) {
+        const uint8_t* p = &final_raw[(540ull * kOutW + x) * 4];
+        if (p[0] != 0 || p[1] != 0 || p[2] != 0) {
+            bars_ok = false;
+        }
+    }
+
+    // 3) Non-HUD 3D scene region in scene_col must contain dummy_backend's encoded camera pan motion
+    //    (> 0.5 px on frame 2), proving PreUI 1:1 temporal dispatch ran BEFORE HUD!
+    float center_scene[4]{};
+    scene_rgba(kSceneW / 2, kSceneH / 2, center_scene);
+    const double motion_center = std::fabs(center_scene[0]);
+
+    std::printf("native_aa 1920x1080->1920x1080 in 2560x1080: motion_center=%.3f hud_scene=%s "
+                "hud_final=%s bars=%s\n",
+                motion_center, hud_scene_ok ? "ok" : "bad", hud_final_ok ? "ok" : "bad",
+                bars_ok ? "ok" : "bad");
+
+    vkDeviceWaitIdle(device);
+    vkUnmapMemory(device, cam_mem);
+    vkDestroyBuffer(device, cam_buf, nullptr);
+    vkFreeMemory(device, cam_mem, nullptr);
+    vkDestroyPipeline(device, comp_pipe, nullptr);
+    vkDestroyPipeline(device, hud_pipe, nullptr);
+    vkDestroyPipeline(device, scene_pipe, nullptr);
+    vkDestroyPipelineLayout(device, ui_pl, nullptr);
+    vkDestroyPipelineLayout(device, scene_pl, nullptr);
+    vkDestroyShaderModule(device, comp_fs, nullptr);
+    vkDestroyShaderModule(device, ui_fs, nullptr);
+    vkDestroyShaderModule(device, ui_vs, nullptr);
+    vkDestroyShaderModule(device, scene_fs, nullptr);
+    vkDestroyShaderModule(device, scene_vs, nullptr);
+    vkDestroyDescriptorPool(device, dp, nullptr);
+    vkDestroyDescriptorSetLayout(device, tex_dsl, nullptr);
+    vkDestroyDescriptorSetLayout(device, cam_dsl, nullptr);
+    vkDestroySampler(device, sampler, nullptr);
+    DestroyImage(device, &dummy_tex);
+    DestroyImage(device, &scene_dep);
+    DestroyImage(device, &scene_col);
+    DestroyImage(device, &final_out);
+    vkDestroyCommandPool(device, pool, nullptr);
+    vkDestroyDevice(device, nullptr);
+    vkDestroyInstance(instance, nullptr);
+
+    return (hud_scene_ok && hud_final_ok && bars_ok && motion_center > 0.2) ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     if (argc != 8) {
         std::fprintf(stderr,
-                     "usage: %s e2e|backend|fallback|pillarbox scene.vert scene.frag upscale.comp "
-                     "ui.vert ui.frag composite.frag\n",
+                     "usage: %s e2e|backend|fallback|pillarbox|native_aa scene.vert scene.frag "
+                     "upscale.comp ui.vert ui.frag composite.frag\n",
                      argv[0]);
         return 2;
     }
     const std::string mode = argv[1];
+    if (mode == "native_aa") {
+        return RunNativeAa1080p(argv[2], argv[3], argv[5], argv[6], argv[7]);
+    }
     if (mode != "e2e" && mode != "backend" && mode != "fallback" && mode != "pillarbox") {
         std::fprintf(stderr, "test_upscaler_metaphor: unknown mode %s\n", mode.c_str());
         return 2;

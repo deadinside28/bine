@@ -7,14 +7,16 @@
 #include "descriptor_buffer_tracker.h"
 
 #include <algorithm>
-#include <atomic>
 #include <array>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <map>
 #include <memory>
+#include <atomic>
+#include <deque>
 #include <mutex>
+#include <shared_mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -151,12 +153,6 @@ enum class QueryMiss {
     kNoHashMatch,
 };
 
-std::atomic<bool> g_db_active{false};
-
-inline bool DbTrackingInactive() {
-    return DrsPerf::FramesSkipUnused() && !g_db_active.load(std::memory_order_relaxed);
-}
-
 Stats stats;
 bool stats_printed = false;
 
@@ -213,7 +209,67 @@ std::unordered_map<VkBuffer, BufferInfo> buffers;
 std::map<VkDeviceAddress, VkBuffer> address_buffers;
 std::unordered_map<VkDescriptorSetLayout, SetLayoutInfo> set_layouts;
 std::unordered_map<VkPipelineLayout, PipelineLayoutInfo> pipeline_layouts;
-std::unordered_map<VkCommandBuffer, CommandState> commands;
+std::atomic<bool> g_any_desc_buffer_active{false};
+
+inline bool DbTrackingInactive() {
+    return DrsPerf::FramesSkipUnused() &&
+           !g_any_desc_buffer_active.load(std::memory_order_relaxed);
+}
+constexpr size_t kDescCmdShards = 64;
+struct alignas(64) DescCmdShard {
+    std::mutex mutex;
+    std::unordered_map<VkCommandBuffer, std::unique_ptr<CommandState>> map;
+};
+DescCmdShard g_cmd_shards[kDescCmdShards];
+std::atomic<uint64_t> g_desc_cmd_epoch{1};
+
+struct DescCmdTls {
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    CommandState* ptr = nullptr;
+    uint64_t epoch = 0;
+};
+thread_local DescCmdTls g_desc_cmd_tls;
+
+size_t DescCmdShardIdx(VkCommandBuffer cmd) noexcept {
+    return ((reinterpret_cast<uintptr_t>(cmd) >> 4) * 0x9e3779b97f4a7c15ull) >> 58;
+}
+
+CommandState* LookupDescCmdFast(VkCommandBuffer cmd, bool create_if_missing) {
+    if (cmd == VK_NULL_HANDLE) {
+        return nullptr;
+    }
+    const uint64_t ep = g_desc_cmd_epoch.load(std::memory_order_acquire);
+    DescCmdTls& tls = g_desc_cmd_tls;
+    if (tls.epoch == ep && tls.cmd == cmd && tls.ptr != nullptr) {
+        return tls.ptr;
+    }
+    DescCmdShard& sh = g_cmd_shards[DescCmdShardIdx(cmd)];
+    std::scoped_lock lk{sh.mutex};
+    auto it = sh.map.find(cmd);
+    if (it == sh.map.end()) {
+        if (!create_if_missing) {
+            return nullptr;
+        }
+        it = sh.map.emplace(cmd, std::make_unique<CommandState>()).first;
+    }
+    CommandState* ptr = it->second.get();
+    tls = DescCmdTls{cmd, ptr, g_desc_cmd_epoch.load(std::memory_order_relaxed)};
+    return ptr;
+}
+
+void ClearAllDescCmdShards() {
+    bool any = false;
+    for (size_t i = 0; i < kDescCmdShards; ++i) {
+        std::scoped_lock lk{g_cmd_shards[i].mutex};
+        if (!g_cmd_shards[i].map.empty()) {
+            g_cmd_shards[i].map.clear();
+            any = true;
+        }
+    }
+    if (any) {
+        g_desc_cmd_epoch.fetch_add(1, std::memory_order_acq_rel);
+    }
+}
 std::unordered_map<uint64_t, DescriptorRef> descriptor_cache;
 std::unordered_map<VkImageView, std::vector<uint64_t>> view_descriptor_hashes;
 struct UniformDescriptorRef {
@@ -367,7 +423,7 @@ void SetDispatch(VkDevice device, const Dispatch& dispatch) {
 }
 
 void NoteDescriptorSizes(const VkPhysicalDeviceDescriptorBufferPropertiesEXT& properties) {
-    g_db_active.store(true, std::memory_order_relaxed);
+    g_any_desc_buffer_active.store(true, std::memory_order_release);
     std::scoped_lock guard{mutex};
     const auto set = [&](VkDescriptorType type, size_t size) {
         descriptor_sizes[static_cast<uint32_t>(type)] = size;
@@ -447,28 +503,115 @@ void PrintStats() {
     }
 }
 
+namespace {
+
+std::shared_mutex g_fast_tmpl_mutex;
+std::atomic<uint64_t> g_fast_tmpl_epoch{1};
+std::unordered_map<VkDescriptorUpdateTemplate, std::shared_ptr<const TemplateFastInfo>>
+    g_fast_templates;
+std::deque<std::shared_ptr<const TemplateFastInfo>> g_retired_fast_templates;
+
+struct TmplTlsSlot {
+    VkDescriptorUpdateTemplate handle = VK_NULL_HANDLE;
+    const TemplateFastInfo* info = nullptr;
+};
+struct TmplTlsCache {
+    uint64_t epoch = 0;
+    uint32_t next_slot = 0;
+    TmplTlsSlot slots[2]{};
+};
+thread_local TmplTlsCache g_tmpl_tls;
+
+bool IsTemplateImageType(VkDescriptorType type) noexcept {
+    return type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+           type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+           type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+           type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+}
+
+bool IsTemplateUniformType(VkDescriptorType type) noexcept {
+    return type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+           type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+}
+
+void RetireFastTemplateLocked(std::shared_ptr<const TemplateFastInfo> ptr) {
+    if (!ptr) {
+        return;
+    }
+    g_retired_fast_templates.push_back(std::move(ptr));
+    while (g_retired_fast_templates.size() > 256) {
+        g_retired_fast_templates.pop_front();
+    }
+}
+
+void ForgetDeviceFastTemplates(VkDevice device) {
+    std::unique_lock guard{g_fast_tmpl_mutex};
+    bool erased = false;
+    for (auto it = g_fast_templates.begin(); it != g_fast_templates.end();) {
+        if (it->second->device == device) {
+            RetireFastTemplateLocked(std::move(it->second));
+            it = g_fast_templates.erase(it);
+            erased = true;
+        } else {
+            ++it;
+        }
+    }
+    if (erased) {
+        g_fast_tmpl_epoch.fetch_add(1, std::memory_order_acq_rel);
+    }
+}
+
+void ResetFastTemplates() {
+    std::unique_lock guard{g_fast_tmpl_mutex};
+    g_fast_templates.clear();
+    g_retired_fast_templates.clear();
+    g_fast_tmpl_epoch.fetch_add(1, std::memory_order_acq_rel);
+}
+
+} // namespace
+
 void NoteUpdateTemplate(VkDevice device, VkDescriptorUpdateTemplate descriptor_template,
                         const VkDescriptorUpdateTemplateCreateInfo* info) {
     if (info == nullptr) {
         return;
     }
-    // Descriptor-set templates feed vkUpdateDescriptorSetWithTemplate; push templates feed
-    // vkCmdPushDescriptorSet(WithTemplate)2KHR (the DXVK d3d11 path). Both describe the same
-    // (offset, stride, binding, count) layout, so the entry list is recorded for either type.
     if (info->templateType != VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET &&
         info->templateType != VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS) {
         return;
     }
     auto entries = std::make_shared<std::vector<UpdateTemplateEntry>>();
+    auto fast = std::make_shared<TemplateFastInfo>();
+    fast->device = device;
+    fast->bind_point = info->pipelineBindPoint;
     entries->reserve(info->descriptorUpdateEntryCount);
+    fast->entries.reserve(info->descriptorUpdateEntryCount);
     for (uint32_t i = 0; i < info->descriptorUpdateEntryCount; ++i) {
+        if (info->pDescriptorUpdateEntries == nullptr) {
+            break;
+        }
         const VkDescriptorUpdateTemplateEntry& entry = info->pDescriptorUpdateEntries[i];
         if (entry.descriptorCount == 0) {
             continue;
         }
-        entries->push_back(
-            UpdateTemplateEntry{entry.dstBinding, entry.descriptorCount, entry.dstArrayElement,
-                                entry.descriptorType, entry.offset, entry.stride});
+        const UpdateTemplateEntry rec{entry.dstBinding, entry.descriptorCount,
+                                      entry.dstArrayElement, entry.descriptorType, entry.offset,
+                                      entry.stride};
+        if (IsTemplateImageType(entry.descriptorType)) {
+            fast->has_image_entries = true;
+        } else if (IsTemplateUniformType(entry.descriptorType)) {
+            fast->has_uniform_entries = true;
+        }
+        entries->push_back(rec);
+        fast->entries.push_back(rec);
+    }
+    {
+        std::unique_lock guard{g_fast_tmpl_mutex};
+        auto prev = g_fast_templates.find(descriptor_template);
+        if (prev != g_fast_templates.end()) {
+            RetireFastTemplateLocked(std::move(prev->second));
+            g_fast_tmpl_epoch.fetch_add(1, std::memory_order_acq_rel);
+        }
+        g_fast_templates[descriptor_template] = std::move(fast);
     }
     TemplateInfo template_info;
     template_info.device = device;
@@ -479,24 +622,59 @@ void NoteUpdateTemplate(VkDevice device, VkDescriptorUpdateTemplate descriptor_t
 }
 
 void ForgetUpdateTemplate(VkDescriptorUpdateTemplate descriptor_template) {
+    {
+        std::unique_lock guard{g_fast_tmpl_mutex};
+        auto it = g_fast_templates.find(descriptor_template);
+        if (it != g_fast_templates.end()) {
+            RetireFastTemplateLocked(std::move(it->second));
+            g_fast_templates.erase(it);
+            g_fast_tmpl_epoch.fetch_add(1, std::memory_order_acq_rel);
+        }
+    }
     std::scoped_lock guard{mutex};
     templates.erase(descriptor_template);
 }
 
+const TemplateFastInfo* LookupTemplateFast(VkDescriptorUpdateTemplate descriptor_template) {
+    if (descriptor_template == VK_NULL_HANDLE) {
+        return nullptr;
+    }
+    const uint64_t epoch = g_fast_tmpl_epoch.load(std::memory_order_acquire);
+    TmplTlsCache& tls = g_tmpl_tls;
+    if (tls.epoch == epoch) {
+        if (tls.slots[0].handle == descriptor_template) {
+            return tls.slots[0].info;
+        }
+        if (tls.slots[1].handle == descriptor_template) {
+            return tls.slots[1].info;
+        }
+    } else {
+        tls.epoch = epoch;
+        tls.slots[0] = {};
+        tls.slots[1] = {};
+    }
+    std::shared_lock guard{g_fast_tmpl_mutex};
+    const auto it = g_fast_templates.find(descriptor_template);
+    const TemplateFastInfo* ptr = it != g_fast_templates.end() ? it->second.get() : nullptr;
+    if (ptr != nullptr && tls.epoch == g_fast_tmpl_epoch.load(std::memory_order_relaxed)) {
+        const uint32_t slot = tls.next_slot++ & 1u;
+        tls.slots[slot] = {descriptor_template, ptr};
+    }
+    return ptr;
+}
+
 std::shared_ptr<const std::vector<UpdateTemplateEntry>> UpdateTemplate(
     VkDescriptorUpdateTemplate descriptor_template) {
-    // The caller (shader_frames.cpp) iterates the entries without a lock while a concurrent
-    // vkDestroyDescriptorUpdateTemplate may erase the map node; the shared_ptr keeps the vector
-    // alive for the length of the iteration.
     std::scoped_lock guard{mutex};
     const auto it = templates.find(descriptor_template);
     return it != templates.end() ? it->second.entries : nullptr;
 }
 
 VkPipelineBindPoint UpdateTemplateBindPoint(VkDescriptorUpdateTemplate descriptor_template) {
-    std::scoped_lock guard{mutex};
-    const auto it = templates.find(descriptor_template);
-    return it != templates.end() ? it->second.bind_point : VK_PIPELINE_BIND_POINT_MAX_ENUM;
+    if (const TemplateFastInfo* fast = LookupTemplateFast(descriptor_template); fast != nullptr) {
+        return fast->bind_point;
+    }
+    return VK_PIPELINE_BIND_POINT_MAX_ENUM;
 }
 
 void NoteBuffer(VkDevice device, VkBuffer buffer, const VkBufferCreateInfo* info) {
@@ -511,11 +689,9 @@ void NoteBuffer(VkDevice device, VkBuffer buffer, const VkBufferCreateInfo* info
     if ((info->usage & tracked_usage) == 0) {
         return;
     }
-    const VkBufferUsageFlags db_only_usage =
-        VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
-        VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT;
-    if ((info->usage & db_only_usage) != 0) {
-        g_db_active.store(true, std::memory_order_relaxed);
+    if ((info->usage & (VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
+                        VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT)) != 0) {
+        g_any_desc_buffer_active.store(true, std::memory_order_release);
     } else if (DbTrackingInactive()) {
         return;
     }
@@ -531,7 +707,9 @@ void NoteBuffer(VkDevice device, VkBuffer buffer, const VkBufferCreateInfo* info
 }
 
 void ForgetBuffer(VkBuffer buffer) {
-    if (DbTrackingInactive()) { return; }
+    if (DbTrackingInactive()) {
+        return;
+    }
     std::scoped_lock guard{mutex};
     const auto it = buffers.find(buffer);
     if (it != buffers.end()) {
@@ -543,7 +721,9 @@ void ForgetBuffer(VkBuffer buffer) {
 }
 
 void NoteBufferMemory(VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize offset) {
-    if (DbTrackingInactive()) { return; }
+    if (DbTrackingInactive()) {
+        return;
+    }
     std::scoped_lock guard{mutex};
     if (StatsEnabledImpl()) {
         ++stats.note_buf_mem_calls;
@@ -556,7 +736,9 @@ void NoteBufferMemory(VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize offse
 }
 
 void NoteBufferAddress(VkBuffer buffer, VkDeviceAddress address) {
-    if (DbTrackingInactive()) { return; }
+    if (DbTrackingInactive()) {
+        return;
+    }
     std::scoped_lock guard{mutex};
     if (StatsEnabledImpl()) {
         ++stats.note_bda_calls;
@@ -573,7 +755,9 @@ void NoteBufferAddress(VkBuffer buffer, VkDeviceAddress address) {
 }
 
 void NoteMemoryMap(VkDeviceMemory memory, void* pointer, VkDeviceSize offset, VkDeviceSize size) {
-    if (DbTrackingInactive()) { return; }
+    if (DbTrackingInactive()) {
+        return;
+    }
     std::scoped_lock guard{mutex};
     if (StatsEnabledImpl()) {
         ++stats.map_mem_calls;
@@ -582,7 +766,9 @@ void NoteMemoryMap(VkDeviceMemory memory, void* pointer, VkDeviceSize offset, Vk
 }
 
 void ForgetMemoryMap(VkDeviceMemory memory) {
-    if (DbTrackingInactive()) { return; }
+    if (DbTrackingInactive()) {
+        return;
+    }
     std::scoped_lock guard{mutex};
     if (StatsEnabledImpl()) {
         ++stats.unmap_mem_calls;
@@ -596,7 +782,7 @@ void NoteDescriptorSetLayout(VkDevice device, VkDescriptorSetLayout set_layout,
         (info->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT) == 0) {
         return;
     }
-    g_db_active.store(true, std::memory_order_relaxed);
+    g_any_desc_buffer_active.store(true, std::memory_order_release);
     Dispatch dispatch;
     {
         std::scoped_lock guard{mutex};
@@ -639,14 +825,18 @@ void NoteDescriptorSetLayout(VkDevice device, VkDescriptorSetLayout set_layout,
 }
 
 void ForgetDescriptorSetLayout(VkDescriptorSetLayout set_layout) {
-    if (DbTrackingInactive()) { return; }
+    if (DbTrackingInactive()) {
+        return;
+    }
     std::scoped_lock guard{mutex};
     set_layouts.erase(set_layout);
 }
 
 void NoteSetLayoutBindingOffset(VkDescriptorSetLayout set_layout, uint32_t binding,
                                 VkDeviceSize offset) {
-    if (DbTrackingInactive()) { return; }
+    if (DbTrackingInactive()) {
+        return;
+    }
     std::scoped_lock guard{mutex};
     const auto layout_it = set_layouts.find(set_layout);
     if (layout_it == set_layouts.end()) {
@@ -661,7 +851,9 @@ void NoteSetLayoutBindingOffset(VkDescriptorSetLayout set_layout, uint32_t bindi
 }
 
 void NoteSetLayoutSize(VkDescriptorSetLayout set_layout, VkDeviceSize size) {
-    if (DbTrackingInactive()) { return; }
+    if (DbTrackingInactive()) {
+        return;
+    }
     std::scoped_lock guard{mutex};
     const auto it = set_layouts.find(set_layout);
     if (it != set_layouts.end()) {
@@ -671,8 +863,7 @@ void NoteSetLayoutSize(VkDescriptorSetLayout set_layout, VkDeviceSize size) {
 
 void NotePipelineLayout(VkDevice device, VkPipelineLayout pipeline_layout,
                         const VkPipelineLayoutCreateInfo* info) {
-    if (DbTrackingInactive()) { return; }
-    if (info == nullptr) {
+    if (DbTrackingInactive() || info == nullptr) {
         return;
     }
     PipelineLayoutInfo layout;
@@ -683,14 +874,16 @@ void NotePipelineLayout(VkDevice device, VkPipelineLayout pipeline_layout,
 }
 
 void ForgetPipelineLayout(VkPipelineLayout pipeline_layout) {
-    if (DbTrackingInactive()) { return; }
+    if (DbTrackingInactive()) {
+        return;
+    }
     std::scoped_lock guard{mutex};
     pipeline_layouts.erase(pipeline_layout);
 }
 
 void NoteDescriptor(VkDescriptorType type, const void* bytes, size_t size, VkImageView view,
                     VkImageLayout layout) {
-    g_db_active.store(true, std::memory_order_relaxed);
+    g_any_desc_buffer_active.store(true, std::memory_order_release);
     bool storage = false;
     if (bytes == nullptr || size == 0 || view == VK_NULL_HANDLE || !ImageDescriptor(type, &storage)) {
         return;
@@ -715,7 +908,7 @@ void NoteDescriptor(VkDescriptorType type, const void* bytes, size_t size, VkIma
 
 void NoteUniformDescriptor(VkDescriptorType type, const void* bytes, size_t size,
                            VkDeviceAddress address, VkDeviceSize range) {
-    g_db_active.store(true, std::memory_order_relaxed);
+    g_any_desc_buffer_active.store(true, std::memory_order_release);
     if (bytes == nullptr || size == 0 || address == 0 ||
         (type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
          type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)) {
@@ -732,8 +925,7 @@ void NoteUniformDescriptor(VkDescriptorType type, const void* bytes, size_t size
 }
 
 void ForgetImageView(VkDevice /*device*/, VkImageView view) {
-    if (DbTrackingInactive()) { return; }
-    if (view == VK_NULL_HANDLE) {
+    if (DbTrackingInactive() || view == VK_NULL_HANDLE) {
         return;
     }
     std::scoped_lock guard{mutex};
@@ -767,52 +959,70 @@ bool ResolveDescriptor(const void* bytes, size_t size, VkImageView* view, VkImag
 }
 
 void BeginCommandBuffer(VkCommandBuffer command_buffer) {
-    if (DbTrackingInactive()) { return; }
-    if (command_buffer == VK_NULL_HANDLE) {
+    if (command_buffer == VK_NULL_HANDLE ||
+        (!g_any_desc_buffer_active.load(std::memory_order_acquire) && !StatsEnabledImpl())) {
         return;
     }
-    std::scoped_lock guard{mutex};
-    commands[command_buffer] = CommandState{};
+    if (CommandState* st = LookupDescCmdFast(command_buffer, /*create_if_missing=*/false)) {
+        st->buffers.clear();
+        st->graphics.layout = VK_NULL_HANDLE;
+        st->graphics.sets.clear();
+        st->compute.layout = VK_NULL_HANDLE;
+        st->compute.sets.clear();
+        st->ray.layout = VK_NULL_HANDLE;
+        st->ray.sets.clear();
+        st->push_valid_bytes = 0;
+    }
 }
 
 void ForgetCommandBuffer(VkCommandBuffer command_buffer) {
-    if (DbTrackingInactive()) { return; }
-    std::scoped_lock guard{mutex};
-    commands.erase(command_buffer);
+    if (DbTrackingInactive() || command_buffer == VK_NULL_HANDLE) {
+        return;
+    }
+    DescCmdShard& sh = g_cmd_shards[DescCmdShardIdx(command_buffer)];
+    std::scoped_lock lk{sh.mutex};
+    if (sh.map.erase(command_buffer) > 0) {
+        g_desc_cmd_epoch.fetch_add(1, std::memory_order_acq_rel);
+    }
 }
 
 void NotePushConstants(VkCommandBuffer command_buffer, uint32_t offset, uint32_t size,
                        const void* values) {
-    if (DbTrackingInactive()) { return; }
     if (command_buffer == VK_NULL_HANDLE || values == nullptr || size == 0 ||
         offset >= kMaxPushBytes) {
         return;
     }
+    const bool stats_on = StatsEnabledImpl();
+    if (!g_any_desc_buffer_active.load(std::memory_order_acquire) && !stats_on) {
+        return;
+    }
     const uint32_t copied = std::min(size, kMaxPushBytes - offset);
-    std::scoped_lock guard{mutex};
-    if (StatsEnabledImpl()) {
+    if (stats_on) {
+        std::scoped_lock guard{mutex};
         ++stats.push_const_calls;
     }
-    CommandState& state = commands[command_buffer];
-    std::memcpy(state.push_bytes.data() + offset, values, copied);
-    state.push_valid_bytes = std::max(state.push_valid_bytes, offset + copied);
+    if (CommandState* state = LookupDescCmdFast(command_buffer, /*create_if_missing=*/true)) {
+        std::memcpy(state->push_bytes.data() + offset, values, copied);
+        state->push_valid_bytes = std::max(state->push_valid_bytes, offset + copied);
+    }
 }
 
 void BindDescriptorBuffers(VkCommandBuffer command_buffer, uint32_t count,
                            const VkDescriptorBufferBindingInfoEXT* bindings) {
-    g_db_active.store(true, std::memory_order_relaxed);
     if (command_buffer == VK_NULL_HANDLE || count == 0 || bindings == nullptr) {
         return;
     }
-    std::scoped_lock guard{mutex};
+    g_any_desc_buffer_active.store(true, std::memory_order_release);
     if (StatsEnabledImpl()) {
+        std::scoped_lock guard{mutex};
         ++stats.bind_buf_calls;
     }
-    CommandState& state = commands[command_buffer];
-    state.buffers.clear();
-    state.buffers.reserve(count);
-    for (uint32_t i = 0; i < count; ++i) {
-        state.buffers.push_back(BoundBuffer{bindings[i].address, bindings[i].usage});
+    if (CommandState* state = LookupDescCmdFast(command_buffer, /*create_if_missing=*/true)) {
+        state->buffers.clear();
+        state->buffers.reserve(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            state->buffers.push_back(BoundBuffer{bindings[i].address, bindings[i].usage});
+        }
     }
 }
 
@@ -827,21 +1037,25 @@ static void SetDescriptorBufferOffsetsImpl(VkCommandBuffer command_buffer,
     }
     BindPointState* state = nullptr;
     {
-        std::scoped_lock guard{mutex};
+        g_any_desc_buffer_active.store(true, std::memory_order_release);
         if (StatsEnabledImpl()) {
+            std::scoped_lock guard{mutex};
             if (extended) {
                 ++stats.set_offsets2_calls;
             } else {
                 ++stats.set_offsets_calls;
             }
         }
-        CommandState& command = commands[command_buffer];
+        CommandState* command = LookupDescCmdFast(command_buffer, /*create_if_missing=*/true);
+        if (command == nullptr) {
+            return;
+        }
         if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
-            state = &command.graphics;
+            state = &command->graphics;
         } else if (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) {
-            state = &command.compute;
+            state = &command->compute;
         } else if (bind_point == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR) {
-            state = &command.ray;
+            state = &command->ray;
         } else {
             return;
         }
@@ -887,7 +1101,6 @@ void SetDescriptorBufferOffsets2(VkCommandBuffer command_buffer, VkPipelineBindP
 
 void DescriptorBufferImages(VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point,
                             VkPipelineLayout layout, std::vector<BoundImage>* images) {
-    if (DbTrackingInactive()) { return; }
     if (images == nullptr || command_buffer == VK_NULL_HANDLE) {
         return;
     }
@@ -938,39 +1151,42 @@ void DescriptorBufferImages(VkCommandBuffer command_buffer, VkPipelineBindPoint 
             NotePushSampleLocked(*command);
         }
     };
+    if (!g_any_desc_buffer_active.load(std::memory_order_acquire) && !StatsEnabledImpl()) {
+        return;
+    }
+    const CommandState* cmd_ptr = LookupDescCmdFast(command_buffer, /*create_if_missing=*/false);
     std::scoped_lock guard{mutex};
-    const auto command_it = commands.find(command_buffer);
-    if (command_it == commands.end()) {
+    if (cmd_ptr == nullptr) {
         finish(QueryMiss::kNoCmdState, nullptr);
         return;
     }
     const BindPointState* state = bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS
-                                      ? &command_it->second.graphics
+                                      ? &cmd_ptr->graphics
                                       : bind_point == VK_PIPELINE_BIND_POINT_COMPUTE
-                                            ? &command_it->second.compute
+                                            ? &cmd_ptr->compute
                                             : bind_point == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR
-                                                  ? &command_it->second.ray
+                                                  ? &cmd_ptr->ray
                                                   : nullptr;
     if (state == nullptr) {
-        finish(QueryMiss::kNoBindings, &command_it->second);
+        finish(QueryMiss::kNoBindings, cmd_ptr);
         return;
     }
     if (state->sets.empty()) {
-        finish(command_it->second.buffers.empty() ? QueryMiss::kNoBindings
+        finish(cmd_ptr->buffers.empty() ? QueryMiss::kNoBindings
                                                   : QueryMiss::kNoOffsets,
-               &command_it->second);
+               cmd_ptr);
         return;
     }
-    if (command_it->second.buffers.empty()) {
+    if (cmd_ptr->buffers.empty()) {
         // Offsets without a vkCmdBindDescriptorBuffersEXT cannot resolve an address.
-        finish(QueryMiss::kNoBindings, &command_it->second);
+        finish(QueryMiss::kNoBindings, cmd_ptr);
         return;
     }
     const VkPipelineLayout pipeline_layout =
         layout != VK_NULL_HANDLE ? layout : state->layout;
     const auto pipeline_it = pipeline_layouts.find(pipeline_layout);
     if (pipeline_it == pipeline_layouts.end()) {
-        finish(QueryMiss::kNoLayout, &command_it->second);
+        finish(QueryMiss::kNoLayout, cmd_ptr);
         return;
     }
     for (const SetOffset& set : state->sets) {
@@ -984,7 +1200,7 @@ void DescriptorBufferImages(VkCommandBuffer command_buffer, VkPipelineBindPoint 
             layout_missing = true;
             continue;
         }
-        const VkDeviceAddress address = BoundBufferAddressLocked(set.buffer_index, command_it->second);
+        const VkDeviceAddress address = BoundBufferAddressLocked(set.buffer_index, *cmd_ptr);
         if (address == 0) {
             host_missing = true;
             continue;
@@ -1082,9 +1298,9 @@ void DescriptorBufferImages(VkCommandBuffer command_buffer, VkPipelineBindPoint 
                 probes.push_back(index);
             };
             for (uint32_t byte = 0;
-                 byte + sizeof(uint32_t) <= command_it->second.push_valid_bytes; byte += 4) {
+                 byte + sizeof(uint32_t) <= cmd_ptr->push_valid_bytes; byte += 4) {
                 uint32_t index = 0;
-                std::memcpy(&index, command_it->second.push_bytes.data() + byte, sizeof(index));
+                std::memcpy(&index, cmd_ptr->push_bytes.data() + byte, sizeof(index));
                 add_probe(index);
             }
             const size_t head = std::min<size_t>(binding.count, 32);
@@ -1162,29 +1378,31 @@ void DescriptorBufferImages(VkCommandBuffer command_buffer, VkPipelineBindPoint 
     } else if (image_binding_seen) {
         reason = QueryMiss::kNoHashMatch;
     }
-    finish(reason, &command_it->second);
+    finish(reason, cmd_ptr);
 }
 
 void DescriptorBufferUniforms(VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point,
                               VkPipelineLayout layout, std::vector<BoundUniform>* uniforms) {
-    if (DbTrackingInactive()) { return; }
     if (uniforms == nullptr || command_buffer == VK_NULL_HANDLE) {
+        return;
+    }
+    if (!g_any_desc_buffer_active.load(std::memory_order_acquire)) {
+        return;
+    }
+    const CommandState* cmd_ptr = LookupDescCmdFast(command_buffer, /*create_if_missing=*/false);
+    if (cmd_ptr == nullptr || cmd_ptr->buffers.empty()) {
         return;
     }
     std::scoped_lock guard{mutex};
     if (uniform_descriptor_cache.empty()) {
         return;
     }
-    const auto command_it = commands.find(command_buffer);
-    if (command_it == commands.end() || command_it->second.buffers.empty()) {
-        return;
-    }
     const BindPointState* state = bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS
-                                      ? &command_it->second.graphics
+                                      ? &cmd_ptr->graphics
                                       : bind_point == VK_PIPELINE_BIND_POINT_COMPUTE
-                                            ? &command_it->second.compute
+                                            ? &cmd_ptr->compute
                                             : bind_point == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR
-                                                  ? &command_it->second.ray
+                                                  ? &cmd_ptr->ray
                                                   : nullptr;
     if (state == nullptr || state->sets.empty()) {
         return;
@@ -1203,7 +1421,7 @@ void DescriptorBufferUniforms(VkCommandBuffer command_buffer, VkPipelineBindPoin
         if (layout_it == set_layouts.end()) {
             continue;
         }
-        const VkDeviceAddress address = BoundBufferAddressLocked(set.buffer_index, command_it->second);
+        const VkDeviceAddress address = BoundBufferAddressLocked(set.buffer_index, *cmd_ptr);
         if (address == 0) {
             continue;
         }
@@ -1268,6 +1486,7 @@ void DescriptorBufferUniforms(VkCommandBuffer command_buffer, VkPipelineBindPoin
 }
 
 void ForgetDevice(VkDevice device) {
+    ForgetDeviceFastTemplates(device);
     std::scoped_lock guard{mutex};
     dispatches.erase(device);
     for (auto it = templates.begin(); it != templates.end();) {
@@ -1292,16 +1511,17 @@ void ForgetDevice(VkDevice device) {
     if (dispatches.empty()) {
         // The last device is gone: views, maps and command-buffer records are stale.
         maps.clear();
-        commands.clear();
+        ClearAllDescCmdShards();
+        g_any_desc_buffer_active.store(false, std::memory_order_release);
         descriptor_cache.clear();
         view_descriptor_hashes.clear();
         uniform_descriptor_cache.clear();
         descriptor_sizes.clear();
-        g_db_active.store(false, std::memory_order_relaxed);
     }
 }
 
 void Reset() {
+    ResetFastTemplates();
     std::scoped_lock guard{mutex};
     dispatches.clear();
     templates.clear();
@@ -1310,13 +1530,13 @@ void Reset() {
     address_buffers.clear();
     set_layouts.clear();
     pipeline_layouts.clear();
-    commands.clear();
+    ClearAllDescCmdShards();
+    g_any_desc_buffer_active.store(false, std::memory_order_release);
     descriptor_cache.clear();
     view_descriptor_hashes.clear();
     uniform_descriptor_cache.clear();
     descriptor_sizes.clear();
     stats = Stats{};
-    g_db_active.store(false, std::memory_order_relaxed);
 }
 
 } // namespace BineShaderMods::Descriptors

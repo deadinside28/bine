@@ -18,6 +18,7 @@
 
 #include <dlfcn.h>
 #include <sys/stat.h>
+#include <ctime>
 #include <unistd.h>
 
 #include "layer_state.h"
@@ -44,6 +45,9 @@ struct X11Api {
     unsigned char right_code = 0;
     unsigned char enter_code = 0;
     unsigned char escape_code = 0;
+    unsigned char tab_code = 0;
+    unsigned char q_code = 0;
+    unsigned char e_code = 0;
     bool previous_toggle = false;
     bool previous_fallbacks[3] = {};
     bool previous_up = false;
@@ -52,6 +56,9 @@ struct X11Api {
     bool previous_right = false;
     bool previous_enter = false;
     bool previous_escape = false;
+    bool previous_tab = false;
+    bool previous_q = false;
+    bool previous_e = false;
     bool ready = false;
 };
 
@@ -66,6 +73,8 @@ enum ActionBit : uint32_t {
     kActionRight = 1u << 4,
     kActionEnter = 1u << 5,
     kActionEscape = 1u << 6,
+    kActionTabNext = 1u << 7,
+    kActionTabPrev = 1u << 8,
 };
 
 std::atomic<uint32_t> g_pending_actions{0};
@@ -167,6 +176,9 @@ void LoadX11() {
     g_x11.right_code = code("Right");
     g_x11.enter_code = code("Return");
     g_x11.escape_code = code("Escape");
+    g_x11.tab_code = code("Tab");
+    g_x11.q_code = code("q");
+    g_x11.e_code = code("e");
     g_x11.ready = true;
     Log("bine-shader-mods: overlay input: X11 active (key=%s code=%u, fallbacks=%zu, "
         "ctl=%s)\n",
@@ -200,6 +212,9 @@ void PollX11() {
     const bool right = Down(keys, g_x11.right_code);
     const bool enter = Down(keys, g_x11.enter_code);
     const bool escape = Down(keys, g_x11.escape_code);
+    const bool tab = Down(keys, g_x11.tab_code);
+    const bool q = Down(keys, g_x11.q_code);
+    const bool e = Down(keys, g_x11.e_code);
     // The first sample only establishes the baseline: a key held while the game starts must not
     // open the menu by itself.
     if (!g_x11.baseline) {
@@ -214,6 +229,9 @@ void PollX11() {
         g_x11.previous_right = right;
         g_x11.previous_enter = enter;
         g_x11.previous_escape = escape;
+        g_x11.previous_tab = tab;
+        g_x11.previous_q = q;
+        g_x11.previous_e = e;
         return;
     }
     uint32_t actions = 0;
@@ -239,6 +257,12 @@ void PollX11() {
         if (escape && !g_x11.previous_escape) {
             actions |= kActionEscape;
         }
+        if ((tab && !g_x11.previous_tab) || (e && !g_x11.previous_e)) {
+            actions |= kActionTabNext;
+        }
+        if (q && !g_x11.previous_q) {
+            actions |= kActionTabPrev;
+        }
     }
     if (actions != 0) {
         QueueAction(actions);
@@ -253,6 +277,9 @@ void PollX11() {
     g_x11.previous_right = right;
     g_x11.previous_enter = enter;
     g_x11.previous_escape = escape;
+    g_x11.previous_tab = tab;
+    g_x11.previous_q = q;
+    g_x11.previous_e = e;
 }
 
 struct ControlFile {
@@ -269,13 +296,12 @@ struct ControlFile {
 ControlFile g_control;
 ControlFile g_toggle_trigger;
 
-void PollToggleTrigger(const char* ctl_path) {
-    if (ctl_path == nullptr || ctl_path[0] == '\0') {
+void PollToggleTrigger(const char* trigger_path) {
+    if (trigger_path == nullptr || trigger_path[0] == '\0') {
         return;
     }
-    const std::string trigger_path = std::string{ctl_path} + ".toggle";
     struct stat status {};
-    if (stat(trigger_path.c_str(), &status) != 0) {
+    if (stat(trigger_path, &status) != 0) {
         if (!g_toggle_trigger.seen) {
             g_toggle_trigger.baseline = true;
         }
@@ -299,17 +325,16 @@ void PollToggleTrigger(const char* ctl_path) {
         g_toggle_trigger.baseline = true;
         return;
     }
-    unlink(trigger_path.c_str());
+    unlink(trigger_path);
     g_toggle_trigger.initialized = false;
     QueueAction(kActionToggle);
 }
 
-void PollControlFile() {
-    const char* path = ControlPath();
+void PollControlFile(const char* path, const char* trigger_path) {
     if (path == nullptr || path[0] == '\0') {
         return;
     }
-    PollToggleTrigger(path);
+    PollToggleTrigger(trigger_path);
     struct stat status {};
     if (stat(path, &status) != 0) {
         // No file at startup means there is no stale command to protect against: the first file
@@ -361,17 +386,18 @@ void PollControlFile() {
     size_t begin = 0;
     int executed = 0;
     while (begin < count && executed < 16) {
-        const size_t newline = std::strchr(buffer + begin, '\n') != nullptr
-                                   ? static_cast<size_t>(std::strchr(buffer + begin, '\n') -
-                                                         buffer)
-                                   : count;
-        std::string line{buffer + begin, newline - begin};
-        if (!line.empty() && line.back() == '\r') {
-            line.pop_back();
+        char* nl_ptr = std::strchr(buffer + begin, '\n');
+        const size_t newline = nl_ptr != nullptr ? static_cast<size_t>(nl_ptr - buffer) : count;
+        size_t end = newline;
+        if (end > begin && buffer[end - 1] == '\r') {
+            --end;
         }
-        if (HandleCommand(line.c_str())) {
+        const char saved_ch = buffer[end];
+        buffer[end] = '\0';
+        if (HandleCommand(buffer + begin)) {
             ++executed;
         }
+        buffer[end] = saved_ch;
         if (newline == count) {
             break;
         }
@@ -415,15 +441,34 @@ struct InputWorker {
         to_join.join();
     }
 
+    void NotifyWake() { cv.notify_one(); }
+
     void Run() {
+        std::string cached_ctl;
+        std::string cached_trigger;
+        if (const char* init_ctl = ControlPath(); init_ctl != nullptr && init_ctl[0] != '\0') {
+            cached_ctl = init_ctl;
+            cached_trigger = cached_ctl + ".toggle";
+        }
         for (;;) {
-            PollControlFile();
+            const uint64_t t0 = CpuTelemetry::MonoNs();
+            if (cached_ctl.empty()) {
+                if (const char* p = ControlPath(); p != nullptr && p[0] != '\0') {
+                    cached_ctl = p;
+                    cached_trigger = cached_ctl + ".toggle";
+                }
+            }
+            PollControlFile(cached_ctl.c_str(), cached_trigger.c_str());
             PollX11();
+            CpuTelemetry::AddInputNs(CpuTelemetry::MonoNs() - t0);
             if (StatusWriter writer = g_status_writer.load(std::memory_order_acquire)) {
                 writer();
             }
+            // Adaptive background polling: ~16.7 Hz (60 ms) while closed, ~55.6 Hz (18 ms) open.
+            const auto sleep_dur =
+                IsOpen() ? std::chrono::milliseconds(18) : std::chrono::milliseconds(60);
             std::unique_lock lock{mutex};
-            if (cv.wait_for(lock, std::chrono::milliseconds(30), [this] { return stop; })) {
+            if (cv.wait_for(lock, sleep_dur, [this] { return stop; })) {
                 break;
             }
         }
@@ -449,10 +494,13 @@ void PollInput() {
     if (actions == 0) {
         return;
     }
+    const uint64_t t0 = CpuTelemetry::MonoNs();
     if ((actions & kActionToggle) != 0) {
         Toggle();
+        g_worker.NotifyWake();
     }
     if (!IsOpen()) {
+        CpuTelemetry::AddInputNs(CpuTelemetry::MonoNs() - t0);
         return;
     }
     if ((actions & kActionUp) != 0) {
@@ -473,6 +521,13 @@ void PollInput() {
     if ((actions & kActionEscape) != 0) {
         Close();
     }
+    if ((actions & kActionTabNext) != 0) {
+        SwitchTab(1);
+    }
+    if ((actions & kActionTabPrev) != 0) {
+        SwitchTab(-1);
+    }
+    CpuTelemetry::AddInputNs(CpuTelemetry::MonoNs() - t0);
 }
 
 void ShutdownInput() {
