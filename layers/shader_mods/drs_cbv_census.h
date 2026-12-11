@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <vector>
 
@@ -49,8 +50,20 @@ struct PassCapture {
 /// `target_frame` on `device` when found, deleting the trigger file immediately.
 void PollTrigger(VkDevice device, uint64_t target_frame);
 
+namespace detail {
+extern std::atomic<bool> g_active;
+bool IsCapturingSlow(VkDevice device, uint64_t frame);
+} // namespace detail
+
+inline bool IsCapturingFast() noexcept {
+    return detail::g_active.load(std::memory_order_relaxed);
+}
+
 /// Fast check whether `device` and `frame` are currently being captured.
-bool IsCapturing(VkDevice device, uint64_t frame);
+inline bool IsCapturing(VkDevice device, uint64_t frame) {
+    return detail::g_active.load(std::memory_order_acquire) &&
+           detail::IsCapturingSlow(device, frame);
+}
 
 /// Appends a unique UBO reference to `pass` if `total_refs` < kMaxCensusUboRefs.
 void AddUniqueUboRef(PassCapture* pass, uint32_t* total_refs, const UboRefCapture& ref);

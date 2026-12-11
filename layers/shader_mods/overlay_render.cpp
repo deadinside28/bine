@@ -243,10 +243,23 @@ std::atomic<bool> g_drs_upscaled{false};
 std::mutex g_drs_reason_mutex;
 char g_drs_reason[64] = {};
 
-std::mutex g_fps_mutex;
-uint64_t g_fps_frames = 0;
-Clock::time_point g_fps_start{};
+std::atomic<uint64_t> g_fps_frames{0};
+std::atomic<uint64_t> g_fps_start_ns{0};
 std::atomic<float> g_fps{0.0f};
+
+std::atomic<uint64_t> g_fast_swapchain_bits{0};
+std::atomic<uint32_t> g_fast_swap_width{0};
+std::atomic<uint32_t> g_fast_swap_height{0};
+std::atomic<bool> g_status_writer_registered{false};
+
+template <typename H>
+inline uint64_t SwapchainBits(H swapchain) noexcept {
+    if constexpr (std::is_pointer_v<H>) {
+        return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(swapchain));
+    } else {
+        return static_cast<uint64_t>(swapchain);
+    }
+}
 
 std::mutex g_status_mutex;
 std::mutex g_status_file_mutex; // one temp file per pid: serialize the rename across presenters
@@ -339,6 +352,10 @@ const char* UpscalerName() {
         return "spatial";
     case UpscalerMode::kExternal: {
         const char* backend = Overlay::HostBackendPath();
+        if (backend != nullptr && (std::strcmp(backend, "fsr4") == 0 ||
+                                   std::strstr(backend, "fsr4") != nullptr)) {
+            return "FSR 4";
+        }
         if (backend != nullptr && (std::strcmp(backend, "fsr3") == 0 ||
                                    std::strstr(backend, "fsr3") != nullptr)) {
             return "FSR 3.1";
@@ -375,21 +392,26 @@ uint32_t FindMemoryType(const DeviceState& state, uint32_t bits, VkMemoryPropert
 }
 
 void NotePresentInternal() {
-    std::scoped_lock guard{g_fps_mutex};
-    const Clock::time_point now = Clock::now();
-    if (g_fps_start.time_since_epoch().count() == 0) {
-        g_fps_start = now;
+    const uint64_t now_ns = CpuTelemetry::MonoNs();
+    uint64_t start_ns = g_fps_start_ns.load(std::memory_order_relaxed);
+    if (start_ns == 0) {
+        if (g_fps_start_ns.compare_exchange_strong(start_ns, now_ns, std::memory_order_relaxed)) {
+            start_ns = now_ns;
+        }
     }
-    ++g_fps_frames;
-    const auto elapsed =
-        std::chrono::duration_cast<std::chrono::milliseconds>(now - g_fps_start).count();
-    if (elapsed >= 1000) {
-        g_fps.store(static_cast<float>(g_fps_frames) * 1000.0f /
-                        static_cast<float>(elapsed),
-                    std::memory_order_relaxed);
-        g_fps_frames = 0;
-        g_fps_start = now;
+    const uint64_t frames = g_fps_frames.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (now_ns > start_ns && (now_ns - start_ns) >= 1000000000ull) {
+        uint64_t expected = start_ns;
+        if (g_fps_start_ns.compare_exchange_strong(expected, now_ns, std::memory_order_relaxed)) {
+            const uint64_t taken = g_fps_frames.exchange(0, std::memory_order_relaxed);
+            const double sec = static_cast<double>(now_ns - start_ns) * 1e-9;
+            if (sec > 0.0) {
+                g_fps.store(static_cast<float>(static_cast<double>(taken) / sec),
+                            std::memory_order_relaxed);
+            }
+        }
     }
+    (void)frames;
 }
 
 void BuildStatusLines(char lines[6][192], int* count, uint32_t width, uint32_t height) {
@@ -484,12 +506,18 @@ void MaybeWriteStatus(uint32_t width, uint32_t height, bool mesh_open) {
     const char* drs_state = !drs_active
                                 ? "off"
                                 : (drs_vetoed ? "vetoed" : (drs_upscaled ? "active" : "standby"));
-    char buffer[1280];
+    uint32_t layer_cpu_us = 0;
+    uint32_t submit_us = 0;
+    uint32_t present_us = 0;
+    uint32_t input_us = 0;
+    GetCpuTelemetry(&layer_cpu_us, &submit_us, &present_us, &input_us);
+    char buffer[1408];
     std::snprintf(buffer, sizeof(buffer),
                   "open=%d\nupscaler=%s\npreset=%s\nrender_scale=%.2f\nsharpness=%.2f\n"
                   "scale_mode=%s\nrender=%ux%u\ndisplay=%ux%u\nplugin_status=%s\nfps=%.1f\n"
                   "profile=%s\nsaved=%d\ndrs=%s\ndrs_veto_remaining=%u\ndrs_passes=%u\n"
-                  "drs_patched=%u\nstatus=%s\n",
+                  "drs_patched=%u\nlayer_cpu_us=%u\nsubmit_us=%u\npresent_us=%u\n"
+                  "input_us=%u\nstatus=%s\n",
                   mesh_open ? 1 : 0, UpscalerName(), preset.c_str(),
                   static_cast<double>(RuntimeRenderScale() > 0.0f
                                           ? RuntimeRenderScale()
@@ -511,7 +539,8 @@ void MaybeWriteStatus(uint32_t width, uint32_t height, bool mesh_open) {
                       : 0,
                   drs_state, g_drs_veto_remaining.load(std::memory_order_relaxed),
                   g_drs_passes.load(std::memory_order_relaxed),
-                  g_drs_patched.load(std::memory_order_relaxed), StatusText());
+                  g_drs_patched.load(std::memory_order_relaxed), layer_cpu_us, submit_us,
+                  present_us, input_us, StatusText());
     {
         std::scoped_lock guard{g_status_mutex};
         if (g_last_status_content == buffer) {
@@ -1440,6 +1469,41 @@ bool SubmitOverlay(VkQueue queue, const VkPresentInfoKHR* info, DeviceState* sta
         status_ptrs[i] = status_lines[i];
     }
     if (menu_open) {
+        const uint32_t rw = g_render_width.load(std::memory_order_relaxed) != 0
+                                ? g_render_width.load(std::memory_order_relaxed)
+                                : width;
+        const uint32_t rh = g_render_height.load(std::memory_order_relaxed) != 0
+                                ? g_render_height.load(std::memory_order_relaxed)
+                                : height;
+        const uint32_t dw = g_display_width.load(std::memory_order_relaxed) != 0
+                                ? g_display_width.load(std::memory_order_relaxed)
+                                : width;
+        const uint32_t dh = g_display_height.load(std::memory_order_relaxed) != 0
+                                ? g_display_height.load(std::memory_order_relaxed)
+                                : height;
+        const float fps = g_fps.load(std::memory_order_relaxed);
+        const float ms = fps > 0.1f ? (1000.0f / fps) : 0.0f;
+        char res_buf[64]{};
+        std::snprintf(res_buf, sizeof(res_buf), "%ux%u -> %ux%u", rw, rh, dw, dh);
+        char drs_buf[96]{};
+        if (g_drs_active.load(std::memory_order_relaxed)) {
+            std::snprintf(drs_buf, sizeof(drs_buf), "%s (%u p, %u sh)",
+                          g_drs_upscaled.load(std::memory_order_relaxed) ? "active" : "standby",
+                          g_drs_passes.load(std::memory_order_relaxed),
+                          g_drs_patched.load(std::memory_order_relaxed));
+        } else {
+            std::snprintf(drs_buf, sizeof(drs_buf), "inactive");
+        }
+        char badge_buf[128]{};
+        if (fps > 0.1f) {
+            std::snprintf(badge_buf, sizeof(badge_buf), "%s | %.1f FPS (%.1f ms)", UpscalerName(),
+                          static_cast<double>(fps), static_cast<double>(ms));
+        } else {
+            std::snprintf(badge_buf, sizeof(badge_buf), "%s", UpscalerName());
+        }
+        NoteTelemetrySnapshot(UpscalerName(), res_buf, drs_buf,
+                              PluginStatusName(g_plugin_status.load(std::memory_order_relaxed)),
+                              badge_buf);
         BuildUi(Snapshot(), status_ptrs, status_count, width, height, &draw_list);
     }
     bool ui = menu_open && !draw_list.vertices.empty() && state->ui_ready &&
@@ -1610,6 +1674,9 @@ void NoteSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR* info,
     record.height = info->imageExtent.height;
     record.usage = info->imageUsage;
     g_swapchains[swapchain] = std::move(record);
+    g_fast_swap_width.store(info->imageExtent.width, std::memory_order_relaxed);
+    g_fast_swap_height.store(info->imageExtent.height, std::memory_order_relaxed);
+    g_fast_swapchain_bits.store(SwapchainBits(swapchain), std::memory_order_release);
 }
 
 void NoteSwapchainImages(VkSwapchainKHR swapchain, uint32_t count, const VkImage* images) {
@@ -1649,6 +1716,16 @@ void ForgetSwapchain(VkDevice device, VkSwapchainKHR swapchain) {
         }
     }
     g_swapchains.erase(swapchain);
+    if (g_fast_swapchain_bits.load(std::memory_order_relaxed) == SwapchainBits(swapchain)) {
+        if (!g_swapchains.empty()) {
+            const auto& first = g_swapchains.begin()->second;
+            g_fast_swap_width.store(first.width, std::memory_order_relaxed);
+            g_fast_swap_height.store(first.height, std::memory_order_relaxed);
+            g_fast_swapchain_bits.store(SwapchainBits(first.swapchain), std::memory_order_release);
+        } else {
+            g_fast_swapchain_bits.store(0, std::memory_order_release);
+        }
+    }
 }
 
 void ForgetDevice(VkDevice device) {
@@ -1680,6 +1757,9 @@ void ForgetDevice(VkDevice device) {
                 ++swapchain;
             }
         }
+        if (g_swapchains.empty()) {
+            g_fast_swapchain_bits.store(0, std::memory_order_release);
+        }
         no_devices = g_devices.empty();
     }
     if (no_devices) {
@@ -1695,6 +1775,29 @@ VkResult Present(VkQueue queue, const VkPresentInfoKHR* info,
     if (!Enabled() || info == nullptr || info->swapchainCount != 1 ||
         info->pSwapchains == nullptr || info->pImageIndices == nullptr) {
         return next_present(queue, info);
+    }
+    const uint64_t prs_t0 = CpuTelemetry::MonoNs();
+    if (!g_status_writer_registered.load(std::memory_order_acquire)) {
+        std::call_once(g_status_writer_once, [] {
+            SetStatusWriter(&MaybeWriteStatusFromWorker);
+            g_status_writer_registered.store(true, std::memory_order_release);
+        });
+    }
+    // Lock-free steady-state fast path: when the menu is closed and sharpness is 0, avoid taking
+    // g_mutex or looking up g_swapchains on every present.
+    const uint64_t fast_sw = g_fast_swapchain_bits.load(std::memory_order_acquire);
+    if (fast_sw != 0 && fast_sw == SwapchainBits(info->pSwapchains[0])) {
+        PollInput();
+        if (!IsOpen() && Sharpness() <= 0.0f) {
+            NotePresentInternal();
+            g_display_width.store(g_fast_swap_width.load(std::memory_order_relaxed),
+                                  std::memory_order_relaxed);
+            g_display_height.store(g_fast_swap_height.load(std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
+            g_present_seen.store(true, std::memory_order_release);
+            CpuTelemetry::AddPresentNs(CpuTelemetry::MonoNs() - prs_t0);
+            return next_present(queue, info);
+        }
     }
     VkImage image = VK_NULL_HANDLE;
     VkFormat format = VK_FORMAT_UNDEFINED;
@@ -1768,7 +1871,13 @@ VkResult PresentImage(VkQueue queue, const VkPresentInfoKHR* info, VkImage image
     if (!Enabled() || info == nullptr) {
         return next_present(queue, info);
     }
-    std::call_once(g_status_writer_once, [] { SetStatusWriter(&MaybeWriteStatusFromWorker); });
+    const uint64_t img_t0 = CpuTelemetry::MonoNs();
+    if (!g_status_writer_registered.load(std::memory_order_acquire)) {
+        std::call_once(g_status_writer_once, [] {
+            SetStatusWriter(&MaybeWriteStatusFromWorker);
+            g_status_writer_registered.store(true, std::memory_order_release);
+        });
+    }
     PollInput();
     NotePresentInternal();
     g_display_width.store(width, std::memory_order_relaxed);
@@ -1777,6 +1886,7 @@ VkResult PresentImage(VkQueue queue, const VkPresentInfoKHR* info, VkImage image
     const bool menu_open = IsOpen();
     const float sharpness = Sharpness();
     if (!menu_open && sharpness <= 0.0f) {
+        CpuTelemetry::AddPresentNs(CpuTelemetry::MonoNs() - img_t0);
         return next_present(queue, info);
     }
     if (image == VK_NULL_HANDLE || width == 0 || height == 0 ||
@@ -1821,6 +1931,7 @@ VkResult PresentImage(VkQueue queue, const VkPresentInfoKHR* info, VkImage image
     VkPresentInfoKHR modified = *info;
     modified.waitSemaphoreCount = 1;
     modified.pWaitSemaphores = &semaphore;
+    CpuTelemetry::AddPresentNs(CpuTelemetry::MonoNs() - img_t0);
     return next_present(queue, &modified);
 }
 

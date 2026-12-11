@@ -35,11 +35,14 @@ struct Profile {
     bool explicit_env = false;
     std::string path;
     std::string source = "none"; // written once by Load(), read without a lock afterwards
-    std::map<std::string, std::string> values;
+    std::map<std::string, std::string, std::less<>> values;
     // Load() runs under call_once; DisableDuplicateInsertion() may still flip `enabled` from
-    // another thread while Active() reads it. `duplicate` is a separate atomic because Source()
-    // must return a pointer that is never invalidated by rewriting a std::string.
+    // another thread while Active() reads it via `enabled_atomic`. `duplicate` is a separate
+    // atomic because Source() must return a pointer that is never invalidated by rewriting a
+    // std::string.
     std::mutex runtime_mutex;
+    std::atomic<bool> initialized_atomic{false};
+    std::atomic<bool> enabled_atomic{false};
     std::atomic<bool> duplicate{false};
 };
 
@@ -498,13 +501,22 @@ void Load(Profile* profile) {
 } // namespace
 
 void Initialize() {
-    std::call_once(once, [] { Load(&State()); });
+    if (State().initialized_atomic.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::call_once(once, [] {
+        Profile& state = State();
+        Load(&state);
+        state.enabled_atomic.store(state.enabled, std::memory_order_relaxed);
+        state.initialized_atomic.store(true, std::memory_order_release);
+    });
 }
 
 bool Active() {
-    Initialize();
-    std::scoped_lock guard{State().runtime_mutex};
-    return State().enabled;
+    if (!State().initialized_atomic.load(std::memory_order_acquire)) {
+        Initialize();
+    }
+    return State().enabled_atomic.load(std::memory_order_acquire);
 }
 
 void DisableDuplicateInsertion() {
@@ -514,6 +526,7 @@ void DisableDuplicateInsertion() {
         std::scoped_lock guard{State().runtime_mutex};
         if (State().enabled) {
             State().enabled = false;
+            State().enabled_atomic.store(false, std::memory_order_release);
             State().duplicate.store(true, std::memory_order_release);
             changed = true;
         }

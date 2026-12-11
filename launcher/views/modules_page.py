@@ -2,8 +2,9 @@
 """Connect, discover and configure frontend modules."""
 
 from pathlib import Path
+import threading
 
-from gi.repository import Adw, Gtk, Pango
+from gi.repository import Adw, GLib, Gtk, Pango
 
 from ..i18n import localized, tr
 from ..modules import MANIFEST, discover_modules, is_archive
@@ -32,8 +33,15 @@ class ModulesPage:
             options.append(button(label, select, "flat"))
         popover.set_child(options)
         menu.set_popover(popover)
+        self.connect_menu = menu
         actions.append(menu)
         actions.append(button("Find modules", self._discover))
+        self.install_spinner = Gtk.Spinner(visible=False)
+        self.install_label = Gtk.Label(xalign=0, visible=False)
+        self.install_label.add_css_class("dim-label")
+        actions.append(self.install_spinner)
+        actions.append(self.install_label)
+        self._installing = False
         self.body.append(actions)
         self.card = FolderCard(window, "Modules folder", modules_dir)
         self.body.append(self.card.group)
@@ -83,16 +91,59 @@ class ModulesPage:
             row.add_suffix(button("Connect", lambda module=module: self._connect(module)))
             group.add(row)
 
+    def _set_installing(self, active, label=""):
+        self._installing = active
+        self.connect_menu.set_sensitive(not active)
+        self.install_spinner.set_visible(active)
+        self.install_label.set_visible(active)
+        if active:
+            self.install_spinner.start()
+            self.install_label.set_text(label or tr("Installing module…"))
+        else:
+            self.install_spinner.stop()
+            self.install_label.set_text("")
+
     def _connect(self, source):
-        try:
-            # Archives and directories are unpacked into <portable_root>/modules/<id>/.
-            installed = is_archive(source) or Path(source).is_dir() and (Path(source) / MANIFEST).is_file()
-            self.registry.install(source) if installed else self.registry.connect(source)
-        except (OSError, ValueError) as error:
-            message(self.window, "Operation failed", str(error))
+        if self._installing:
             return
-        self.changed()
-        self._refresh()
+        # Archives and directories are unpacked into <portable_root>/modules/<id>/ on a worker thread
+        # so the GTK4 window never freezes while extracting large bundles.
+        installed = is_archive(source) or (
+            isinstance(source, (str, Path)) and Path(source).is_dir() and (Path(source) / MANIFEST).is_file()
+        )
+        if not installed:
+            try:
+                self.registry.connect(source)
+            except (OSError, ValueError) as error:
+                message(self.window, "Operation failed", str(error))
+                return
+            self.changed()
+            self._refresh()
+            return
+
+        name = Path(source).name
+        self._set_installing(True, tr("Installing module…") + f" ({name})")
+
+        def worker():
+            error_text = None
+            try:
+                self.registry.install(source)
+            except (OSError, ValueError) as error:
+                error_text = str(error)
+
+            def done():
+                self._set_installing(False)
+                if error_text is not None:
+                    message(self.window, "Operation failed", error_text)
+                else:
+                    self.changed()
+                    self._refresh()
+                    message(self.window, "Module installed", name)
+                return False
+
+            GLib.idle_add(done)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _discover(self):
         try:

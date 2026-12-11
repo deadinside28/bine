@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "drs_frame_verdict.h"
+#include "drs_perf_flags.h"
 
 #include <algorithm>
 #include <atomic>
@@ -76,7 +77,7 @@ struct VerdictStore {
     std::unordered_map<VkDevice, DeviceVerdictState> devices;
 };
 
-std::atomic<uint32_t> g_vetoed_device_count{0};
+// Published in detail::g_vetoed_device_count for inline Vetoed() fast path.
 
 void UpdateVetoedCountLocked(const VerdictStore& store) {
     uint32_t count = 0;
@@ -85,7 +86,9 @@ void UpdateVetoedCountLocked(const VerdictStore& store) {
             ++count;
         }
     }
-    g_vetoed_device_count.store(count, std::memory_order_release);
+    if (detail::g_vetoed_device_count.exchange(count, std::memory_order_acq_rel) != count) {
+        DrsPerf::InvalidateInlineFastGuard();
+    }
 }
 
 VerdictStore& Store() {
@@ -174,8 +177,13 @@ void NoteUnresolved(VkDevice device, Reason reason, uint32_t w, uint32_t h, VkFo
     }
 }
 
+namespace detail {
+std::atomic<uint32_t> g_vetoed_device_count{0};
+} // namespace detail
+
 bool VetoedForMixed(VkDevice device) {
-    if (device == VK_NULL_HANDLE || g_vetoed_device_count.load(std::memory_order_acquire) == 0 ||
+    if (device == VK_NULL_HANDLE ||
+        detail::g_vetoed_device_count.load(std::memory_order_acquire) == 0 ||
         !VetoEnabled()) {
         return false;
     }
@@ -195,19 +203,18 @@ void NoteMixedPersistentSeen(VkDevice device) {
     store.devices[device].mixed_persistent_seen = true;
 }
 
-bool Vetoed(VkDevice device) {
-    if (DrsProfile::ForceOff()) {
-        return device != VK_NULL_HANDLE;
-    }
-    if (device == VK_NULL_HANDLE || g_vetoed_device_count.load(std::memory_order_acquire) == 0 ||
-        !VetoEnabled()) {
+namespace detail {
+bool VetoedSlow(VkDevice device) {
+    if (!VetoEnabled()) {
         return false;
     }
     VerdictStore& store = Store();
     std::scoped_lock guard{store.mutex};
     const auto it = store.devices.find(device);
-    return it != store.devices.end() && (it->second.permanent_veto || it->second.veto_remaining > 0);
+    return it != store.devices.end() &&
+           (it->second.permanent_veto || it->second.veto_remaining > 0);
 }
+} // namespace detail
 
 void OnPresent(VkDevice device, bool upscaled, bool had_drs_scene, uint32_t last_w,
                uint32_t last_h, VkFormat last_fmt, bool passive_3d_scene_returned) {

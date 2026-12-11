@@ -133,6 +133,9 @@ RU = {
     ),
     "Open sidebar": "Открыть боковую панель",
     "Operation failed": "Не удалось выполнить действие",
+    "Installing module…": "Установка модуля…",
+    "Module installed": "Модуль установлен",
+    "Launching…": "Запуск игры…",
     "Game process exited with status {status}": "Процесс игры завершился с кодом {status}",
     "Could not read the library": "Не удалось прочитать библиотеку",
 }

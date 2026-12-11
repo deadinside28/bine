@@ -70,8 +70,23 @@ inline bool Enabled() {
                ? detail::EnabledEndless()
                : true;
 }
-/// True when full frame pass/draw/pipeline capture is active (false in drs_lightweight mode when
-/// BINE_DRS_FRAMES_SKIP_UNUSED=1).
+
+/// True when non-lightweight frame capture/interception is active (BindPipeline, Draw*, Dispatch*,
+/// Submit* are pure no-ops in drs_lightweight mode).
+inline bool InterceptActive() {
+    if (!detail::g_initialized.load(std::memory_order_acquire)) {
+        return detail::EnabledSlow() && !detail::g_drs_lightweight.load(std::memory_order_relaxed);
+    }
+    if (!detail::g_capture_on.load(std::memory_order_relaxed) ||
+        detail::g_drs_lightweight.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    return detail::g_capture_endless.load(std::memory_order_relaxed)
+               ? detail::EnabledEndless()
+               : true;
+}
+/// True when full frame pass/draw/pipeline/barrier capture is active (false in drs_lightweight
+/// mode when BINE_DRS_FRAMES_SKIP_UNUSED=1).
 inline bool FullCaptureEnabled() {
     if (detail::g_initialized.load(std::memory_order_acquire) &&
         DrsPerf::FramesSkipUnused() &&
@@ -137,7 +152,8 @@ void ForgetImage(VkImage image);
 void NoteSwapchain(VkSwapchainKHR swapchain, const VkSwapchainCreateInfoKHR* info);
 void ForgetSwapchain(VkSwapchainKHR swapchain);
 void NoteSwapchainImages(VkSwapchainKHR swapchain, uint32_t count, const VkImage* images);
-void NoteImageView(VkImageView view, VkImage image, VkFormat format);
+void NoteImageView(VkImageView view, VkImage image, VkFormat format,
+                   const VkImageSubresourceRange* subresource = nullptr);
 void ForgetImageView(VkImageView view);
 void NoteFramebuffer(VkFramebuffer framebuffer, uint32_t count, const VkImageView* views);
 void ForgetFramebuffer(VkFramebuffer framebuffer);
@@ -292,6 +308,19 @@ struct FrameInterceptInput {
     bool final_pass = false;
     bool had_hdr_scene = false;
     bool duplicate_scene_frame = false;
+    /// Immutable scene snapshot locked before the first 3D draw of the scene.
+    bool has_scene_snapshot = false;
+    bool scene_is_native_aa = false;
+    bool scene_force_history_reset = false;
+    uint32_t snapshot_render_width = 0;
+    uint32_t snapshot_render_height = 0;
+    uint32_t snapshot_display_width = 0;
+    uint32_t snapshot_display_height = 0;
+    /// Actual jitter applied to rendered 3D scene draws (honest registration; 0,0 if suppressed).
+    bool has_applied_jitter = false;
+    bool jitter_was_applied = false;
+    float applied_jitter_px[2] = {0.0f, 0.0f};
+    float applied_prev_jitter_px[2] = {0.0f, 0.0f};
     uint32_t dispatch_groups[3] = {0, 0, 0};
     /// Geometry of the first draw of a graphics pass (a composite is a tiny fullscreen draw).
     uint32_t draw_vertices = 0;
@@ -325,6 +354,12 @@ struct FrameInterceptInput {
     FrameImage scene_transparency_compose;
     bool has_scene_reactive = false;
     FrameImage scene_reactive;
+    bool has_scene_normals = false;
+    FrameImage scene_normals;
+    bool has_translator_camera = false;
+    uint32_t translator_camera_set = 0;
+    uint32_t translator_camera_binding = 0;
+    uint32_t translator_camera_offset = 0;
     /// The buffer the frame was recorded into. For a deferred graphics pass `command_buffer`
     /// points at the plugin's secondary buffer, but frame-level bookkeeping must stay keyed by
     /// this owner.
@@ -351,8 +386,8 @@ void SwapchainExtent(uint32_t* width, uint32_t* height);
 bool IsSwapchainView(VkImageView view);
 bool IsSwapchainImage(VkImage image);
 FrameImage LookupView(VkImageView view, uint32_t fallback_format, VkImageLayout layout);
-FrameImage LookupViewAndSwapchain(VkImageView view, uint32_t fallback_format,
-                                  VkImageLayout layout, bool* out_is_swapchain);
+FrameImage LookupViewAndSwapchain(VkImageView view, uint32_t fallback_format, VkImageLayout layout, bool* out_is_swapchain);
+VkImageSubresourceRange LookupViewSubresource(VkImageView view);
 std::vector<VkImageView> LookupFramebuffer(VkFramebuffer framebuffer);
 void QueryBoundResources(VkCommandBuffer command_buffer, bool is_dispatch,
                          std::vector<FrameImage>* sampled, std::vector<FrameImage>* storage,

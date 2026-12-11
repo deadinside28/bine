@@ -22,25 +22,109 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
 
 #include <vulkan/vulkan.h>
 
+#include "frame_plugin_host.h"
 #include "overlay_model.h"
 #include "shader_frames.h"
+#include "synthesized_upscale.h"
 
-#include <atomic>
+namespace BineShaderMods {
+struct DeviceData;
+namespace DrsHeap {
+struct InlineHeapCmdState;
+} // namespace DrsHeap
+} // namespace BineShaderMods
 
 namespace BineShaderMods::DrsViewport {
 
+enum DrawFastMode : uint8_t {
+    kDrawFastSlow = 0,
+    kDrawFastOutsidePass = 1,
+    kDrawFastInPass = 2,
+    kDrawFastHeapProbe = 3,
+};
+
+struct SceneJitterTelemetry {
+    uint32_t variants_requested = 0;
+    uint32_t position_rewrite_installed = 0;
+    uint32_t bound_and_pushed_draws = 0;
+    bool applied_in_scene = false;
+    float applied_jitter_px[2] = {0.0f, 0.0f};
+    float applied_ndc[2] = {0.0f, 0.0f};
+    bool applied_y_flipped = false;
+};
+
+/// Hot draw state embedded at offset 0 of CommandState for inline CmdDraw* (128B aligned;
+/// ApplyInPassFast() fields fit in the first 64B cache line).
+struct alignas(64) InlineDrawState {
+    uint8_t draw_fast_mode = kDrawFastOutsidePass;
+    uint8_t fast_draw_depth_inc = 0;
+    uint8_t fast_draw_color_inc = 0;
+    uint8_t fast_draw_3d_inc = 0;
+    bool fast_draw_transparent = false;
+    uint8_t fast_jitter_req_inc = 0;
+    uint8_t fast_jitter_inst_inc = 0;
+    uint8_t fast_jitter_push_inc = 0;
+    bool fast_jitter_apply = false;
+    bool fast_jitter_unstamped = false;
+    bool fast_jitter_y_flip = false;
+    bool current_pass_has_draws = false;
+    bool saw_transparent_drs_draws = false;
+    bool in_recording = false;
+    bool inline_same_pipe_probed = false;
+    uint8_t inline_draw_pad[1]{};
+    uint32_t current_pass_depth_writes = 0;
+    uint32_t current_pass_scene_color_writes = 0;
+    uint32_t current_pass_draws = 0;
+    SceneJitterTelemetry scene_jitter{};
+    float fast_jitter_px[2] = {0.0f, 0.0f};
+    float fast_jitter_ndc[2] = {0.0f, 0.0f};
+    uint32_t inline_last_probed_seq = UINT32_MAX;
+
+    [[gnu::noinline]] void StampJitterOnce() noexcept {
+        fast_jitter_unstamped = false;
+        scene_jitter.applied_in_scene = true;
+        scene_jitter.applied_jitter_px[0] = fast_jitter_px[0];
+        scene_jitter.applied_jitter_px[1] = fast_jitter_px[1];
+        scene_jitter.applied_ndc[0] = fast_jitter_ndc[0];
+        scene_jitter.applied_ndc[1] = fast_jitter_ndc[1];
+        scene_jitter.applied_y_flipped = fast_jitter_y_flip;
+    }
+
+    inline void ApplyInPassFast() noexcept {
+        current_pass_has_draws = true;
+        current_pass_depth_writes += fast_draw_depth_inc;
+        current_pass_scene_color_writes += fast_draw_color_inc;
+        current_pass_draws += fast_draw_3d_inc;
+        saw_transparent_drs_draws |= fast_draw_transparent;
+        if (fast_jitter_req_inc != 0) {
+            scene_jitter.variants_requested += fast_jitter_req_inc;
+            scene_jitter.position_rewrite_installed += fast_jitter_inst_inc;
+            scene_jitter.bound_and_pushed_draws += fast_jitter_push_inc;
+            if (__builtin_expect(fast_jitter_unstamped, 0)) {
+                StampJitterOnce();
+            }
+        }
+    }
+};
+static_assert(offsetof(InlineDrawState, fast_jitter_px) == 64);
+
 namespace detail {
 extern std::atomic<uint64_t> g_active_cache;
+extern std::atomic<uint64_t> g_tracking_active_cache;
 extern std::atomic<uint8_t> g_skip_draw_state; // 0 = uninit, 1 = off, 2 = on
 bool ComputeActiveSlow();
+bool ComputeTrackingActiveSlow();
 bool SkipDrawSlow(VkCommandBuffer cmd);
 } // namespace detail
+
+InlineDrawState* TryBindInlineFastCmd(VkCommandBuffer cmd, uint64_t* out_guard_epoch) noexcept;
 
 /// Whether `scale_mode=drs_viewport` is active.
 inline bool Active() {
@@ -50,6 +134,17 @@ inline bool Active() {
         return (cached & 1ull) != 0ull;
     }
     return detail::ComputeActiveSlow();
+}
+
+/// Whether passive resource/descriptor/pipeline tracking for `scale_mode=drs_viewport` is active
+/// (remains true when the user temporarily selects `Upscaler: Off` in the live overlay).
+inline bool TrackingActive() {
+    const uint32_t ep = Overlay::detail::g_publish_epoch.load(std::memory_order_acquire);
+    const uint64_t cached = detail::g_tracking_active_cache.load(std::memory_order_relaxed);
+    if (static_cast<uint32_t>(cached >> 32) == ep && ep != 0u) {
+        return (cached & 1ull) != 0ull;
+    }
+    return detail::ComputeTrackingActiveSlow();
 }
 
 /// Whether the pre-UI upscaler has already executed in `frame`.
@@ -103,18 +198,29 @@ void AfterBeginRenderPass(VkCommandBuffer cmd);
 void EndRenderPass(VkCommandBuffer cmd);
 
 void BeginRendering(VkCommandBuffer cmd, VkRenderingInfo* info);
+void BeginRenderingKnownCmd(VkCommandBuffer cmd, InlineDrawState* known_cs,
+                            const DeviceData* known_dev, VkRenderingInfo* info);
 void AfterBeginRendering(VkCommandBuffer cmd);
+void AfterBeginRenderingKnownCmd(VkCommandBuffer cmd, InlineDrawState* known_cs,
+                                 const DeviceData* known_dev);
 void EndRendering(VkCommandBuffer cmd);
+void EndRenderingKnownCmd(VkCommandBuffer cmd, InlineDrawState* known_cs,
+                          const DeviceData* known_dev);
 
 void OnClearAttachments(VkCommandBuffer cmd, uint32_t attachment_count,
                         const VkClearAttachment* attachments, uint32_t rect_count,
                         const VkClearRect* rects, std::vector<VkClearRect>* out_clamped_rects);
 void OnClearDepthStencilImage(VkCommandBuffer cmd, VkImage image, uint32_t range_count,
-                              const VkImageSubresourceRange* ranges);
+                              const VkImageSubresourceRange* ranges,
+                              VkImageLayout image_layout = VK_IMAGE_LAYOUT_UNDEFINED);
 
 VkPipeline OnBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline pipeline);
 VkPipeline OnBindPipelineFast(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline pipeline,
-                              bool* out_need_after_bind);
+                              bool* out_vp_sc_dirty);
+VkPipeline OnBindPipelineKnownCmd(VkCommandBuffer cmd, InlineDrawState* known_cs,
+                                  VkPipelineBindPoint point, VkPipeline pipeline,
+                                  bool* out_vp_sc_dirty,
+                                  const DeviceData* known_dev = nullptr);
 void AfterBindPipeline(VkCommandBuffer cmd, VkPipelineBindPoint point, VkPipeline app_pipeline);
 void OnBindDescriptorSets(VkCommandBuffer cmd, VkPipelineBindPoint point);
 
@@ -127,7 +233,9 @@ void CmdSetScissorWithCount(VkCommandBuffer cmd, uint32_t count, const VkRect2D*
                             bool ext);
 
 void BeforeDraw(VkCommandBuffer cmd);
-void BeforeDrawActive(VkCommandBuffer cmd);
+bool BeforeDrawAndCheckSkip(VkCommandBuffer cmd);
+void ProbeHeapDrawInlineKnownCmd(VkCommandBuffer cmd, InlineDrawState* known_cs,
+                                 const DrsHeap::InlineHeapCmdState* known_chs) noexcept;
 /// Debug (skip_pass): true when the current pass of cmd must not draw.
 bool SkipDraw(VkCommandBuffer cmd);
 inline bool SkipDrawFast(VkCommandBuffer cmd) {
@@ -138,6 +246,13 @@ inline bool SkipDrawFast(VkCommandBuffer cmd) {
     return detail::SkipDrawSlow(cmd);
 }
 bool AdjustDispatch(VkCommandBuffer cmd, uint32_t* group_x, uint32_t* group_y, uint32_t* group_z);
+bool AdjustDispatchFast(VkCommandBuffer cmd, uint32_t* group_x, uint32_t* group_y,
+                        uint32_t* group_z, bool* out_need_restore);
+bool AdjustDispatchKnownCmd(VkCommandBuffer cmd, InlineDrawState* known_cs, uint32_t* group_x,
+                            uint32_t* group_y, uint32_t* group_z, bool* out_need_restore,
+                            const DeviceData* known_dev = nullptr);
+void EnsureAppComputeForIndirect(VkCommandBuffer cmd, InlineDrawState* known_cs,
+                                 const DeviceData* known_dev);
 void AfterDispatch(VkCommandBuffer cmd, bool was_drs);
 
 void OnQueueSubmit(uint32_t count, const VkSubmitInfo* submits);

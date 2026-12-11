@@ -32,6 +32,8 @@ vkd3d-proton (D3D12) и собственный PS4-путь bine. Слой не 
 | `BINE_CAMERA_UBO=set:binding:offset` | ключ UBO камеры; без него слой ищет 4×4 view/proj в привязанных UBO |
 | `BINE_UPSCALER_HINTS=skinning,cel_shading` | поднимает `SKINNING_HINT`/`CEL_SHADING_HINT` в контракте |
 | `BINE_UPSCALER_BACKEND=/path/lib.so` | внешний апскейлер-бэкенд через открытый ABI `upscaler_backend_abi.h` |
+| `BINE_FSR_REACTIVE=0` | отключает реактивную маску, которую строит слой из шейдеров сцены (профиль `fsr_reactive`) |
+| `BINE_FSR_REACTIVE_SPLIT=0` | возвращает прежние правила реактивной маски (профиль `fsr_reactive_split`). По умолчанию статичный alpha-test сохраняет историю, alpha-blend получает меньший вес, скиннинг без векторов движения костей получает защиту от шлейфов |
 | `BINE_FSR4_ASSETS_DIR=dir` | каталог ресурсов внешнего бэкенда (передаётся в `init` и `dispatch`) |
 | `DISABLE_BINE_MODS=1` / `BINE_SHADER_MODS_LAYER_DISABLE=1` | слой выключается целиком, включая implicit-манифест |
 | `BINE_MODS_CONFIG_DIR=dir` | каталог профилей вместо `$XDG_CONFIG_HOME/bine/games` / `~/.config/bine/games` |

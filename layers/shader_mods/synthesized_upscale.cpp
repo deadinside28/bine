@@ -4,6 +4,7 @@
 // bine shader mods: Scenario 4 split-resolution helpers (synthesized_upscale.h).
 
 #include "synthesized_upscale.h"
+#include "drs_perf_flags.h"
 #include "drs_profile.h"
 
 #include "shader_roles.h"
@@ -53,23 +54,71 @@ DrsTelemetryRegistry& GetDrsTelemetry() {
 
 void SetDrsPreUiInsertion(bool active) { drs_pre_ui_insertion = active; }
 bool IsDrsPreUiInsertion() { return drs_pre_ui_insertion; }
+namespace {
+std::atomic<uint32_t> g_up_seq{0};
+std::atomic<VkDevice> g_last_up_dev{VK_NULL_HANDLE};
+std::atomic<uint64_t> g_last_up_frame{0};
+std::atomic<uint8_t> g_last_up_active{2}; // 2 = invalid sentinel
+std::atomic<uint32_t> g_passes_seq{0};
+std::atomic<VkDevice> g_last_passes_dev{VK_NULL_HANDLE};
+std::atomic<uint64_t> g_last_passes_word{UINT64_MAX};
+} // namespace
+
 void SetDrsUpscaledInFrame(bool active, uint64_t frame, VkDevice device) {
+    const uint8_t act_val = active ? 1u : 0u;
+    if (DrsPerf::BindPassFastR4() && device != VK_NULL_HANDLE) {
+        const uint32_t s1 = g_up_seq.load(std::memory_order_acquire);
+        if ((s1 & 1u) == 0 && s1 != 0 &&
+            g_last_up_dev.load(std::memory_order_relaxed) == device &&
+            g_last_up_frame.load(std::memory_order_relaxed) == frame &&
+            g_last_up_active.load(std::memory_order_relaxed) == act_val) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (g_up_seq.load(std::memory_order_relaxed) == s1) {
+                return;
+            }
+        }
+    }
     DrsTelemetryRegistry& reg = GetDrsTelemetry();
     std::scoped_lock guard{reg.mutex};
     reg.fallback.upscaled_current = active;
     reg.fallback.upscaled_frame = frame;
+    const uint32_t cur_s = g_up_seq.load(std::memory_order_relaxed);
+    g_up_seq.store(cur_s + 1u, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
     if (device != VK_NULL_HANDLE) {
         DeviceDrsTelemetry& dt = reg.per_device[device];
         dt.upscaled_current = active;
         dt.upscaled_frame = frame;
-    } else if (!active && frame == UINT64_MAX) {
-        for (auto& [dev, dt] : reg.per_device) {
-            dt.upscaled_current = false;
-            dt.upscaled_frame = UINT64_MAX;
+        g_last_up_dev.store(device, std::memory_order_relaxed);
+        g_last_up_frame.store(frame, std::memory_order_relaxed);
+        g_last_up_active.store(act_val, std::memory_order_relaxed);
+    } else {
+        if (!active && frame == UINT64_MAX) {
+            for (auto& [dev, dt] : reg.per_device) {
+                dt.upscaled_current = false;
+                dt.upscaled_frame = UINT64_MAX;
+            }
         }
+        g_last_up_active.store(2, std::memory_order_relaxed);
+        g_last_up_dev.store(VK_NULL_HANDLE, std::memory_order_relaxed);
     }
+    uint32_t next_s = cur_s + 2u;
+    if (next_s == 0u) next_s = 2u;
+    g_up_seq.store(next_s, std::memory_order_release);
 }
 bool IsDrsUpscaledInFrame(uint64_t frame, VkDevice device) {
+    if (DrsPerf::BindPassFastR5() && device != VK_NULL_HANDLE) {
+        const uint32_t s1 = g_up_seq.load(std::memory_order_acquire);
+        if ((s1 & 1u) == 0 && s1 != 0) {
+            const VkDevice cdev = g_last_up_dev.load(std::memory_order_relaxed);
+            const uint64_t cframe = g_last_up_frame.load(std::memory_order_relaxed);
+            const uint8_t cact = g_last_up_active.load(std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (g_up_seq.load(std::memory_order_relaxed) == s1 && cdev == device && cact != 2u) {
+                return (cact != 0u) || (cframe == frame);
+            }
+        }
+    }
     DrsTelemetryRegistry& reg = GetDrsTelemetry();
     std::shared_lock guard{reg.mutex};
     if (device != VK_NULL_HANDLE) {
@@ -85,18 +134,53 @@ void SetDrsPatchedShaders(uint32_t count) {
 }
 uint32_t DrsPatchedShaders() { return drs_patched_shaders.load(std::memory_order_relaxed); }
 void SetDrsPassesInFrame(uint32_t count, VkDevice device) {
+    if (DrsPerf::BindPassFastR4() && device != VK_NULL_HANDLE) {
+        const uint32_t s1 = g_passes_seq.load(std::memory_order_acquire);
+        if ((s1 & 1u) == 0 && s1 != 0 &&
+            g_last_passes_dev.load(std::memory_order_relaxed) == device &&
+            g_last_passes_word.load(std::memory_order_relaxed) == count) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (g_passes_seq.load(std::memory_order_relaxed) == s1) {
+                return;
+            }
+        }
+    }
     DrsTelemetryRegistry& reg = GetDrsTelemetry();
     std::scoped_lock guard{reg.mutex};
     reg.fallback.passes_in_frame = count;
+    const uint32_t cur_s = g_passes_seq.load(std::memory_order_relaxed);
+    g_passes_seq.store(cur_s + 1u, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
     if (device != VK_NULL_HANDLE) {
         reg.per_device[device].passes_in_frame = count;
-    } else if (count == 0) {
-        for (auto& [dev, dt] : reg.per_device) {
-            dt.passes_in_frame = 0;
+        g_last_passes_dev.store(device, std::memory_order_relaxed);
+        g_last_passes_word.store(count, std::memory_order_relaxed);
+    } else {
+        if (count == 0) {
+            for (auto& [dev, dt] : reg.per_device) {
+                dt.passes_in_frame = 0;
+            }
         }
+        g_last_passes_word.store(UINT64_MAX, std::memory_order_relaxed);
+        g_last_passes_dev.store(VK_NULL_HANDLE, std::memory_order_relaxed);
     }
+    uint32_t next_s = cur_s + 2u;
+    if (next_s == 0u) next_s = 2u;
+    g_passes_seq.store(next_s, std::memory_order_release);
 }
 uint32_t DrsPassesInFrame(VkDevice device) {
+    if (DrsPerf::BindPassFastR5() && device != VK_NULL_HANDLE) {
+        const uint32_t s1 = g_passes_seq.load(std::memory_order_acquire);
+        if ((s1 & 1u) == 0 && s1 != 0) {
+            const VkDevice cdev = g_last_passes_dev.load(std::memory_order_relaxed);
+            const uint64_t cword = g_last_passes_word.load(std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (g_passes_seq.load(std::memory_order_relaxed) == s1 && cdev == device &&
+                cword != UINT64_MAX) {
+                return static_cast<uint32_t>(cword);
+            }
+        }
+    }
     DrsTelemetryRegistry& reg = GetDrsTelemetry();
     std::shared_lock guard{reg.mutex};
     if (device != VK_NULL_HANDLE) {
@@ -279,23 +363,76 @@ void NotePassImpl(const FrameInterceptInput& input) {
 
 void NotePass(const FrameInterceptInput& input) { NotePassImpl(input); }
 
-ScaleMode GetScaleMode() {
-    static const ScaleMode mode = [] {
-        const char* value = ProfileOrEnv("BINE_SCALE_MODE", "scale_mode");
-        if (value == nullptr || value[0] == '\0' || Equals(value, "native_split")) {
-            return ScaleMode::kNativeSplit;
-        }
-        if (Equals(value, "drs_viewport")) {
-            return ScaleMode::kDrsViewport;
-        }
-        if (Equals(value, "swapchain_upscale")) {
-            return ScaleMode::kSwapchainUpscale;
-        }
+namespace detail {
+std::atomic<int8_t> g_scale_mode{-1};
+std::atomic<int8_t> g_configured_by_profile{-1};
+std::atomic<int8_t> g_configured_jitter_mode{-1};
+
+ScaleMode GetScaleModeSlow() {
+    const int8_t cur = g_scale_mode.load(std::memory_order_acquire);
+    if (cur >= 0) {
+        return static_cast<ScaleMode>(cur);
+    }
+    ScaleMode mode = ScaleMode::kNativeSplit;
+    const char* value = ProfileOrEnv("BINE_SCALE_MODE", "scale_mode");
+    if (value == nullptr || value[0] == '\0' || Equals(value, "native_split")) {
+        mode = ScaleMode::kNativeSplit;
+    } else if (Equals(value, "drs_viewport")) {
+        mode = ScaleMode::kDrsViewport;
+    } else if (Equals(value, "swapchain_upscale")) {
+        mode = ScaleMode::kSwapchainUpscale;
+    } else {
         Log("bine-shader-mods: unknown scale_mode=%s, falling back to native_split\n", value);
-        return ScaleMode::kNativeSplit;
-    }();
+        mode = ScaleMode::kNativeSplit;
+    }
+    g_scale_mode.store(static_cast<int8_t>(mode), std::memory_order_release);
     return mode;
 }
+
+bool ConfiguredByProfileSlow() {
+    const int8_t cur = g_configured_by_profile.load(std::memory_order_acquire);
+    if (cur >= 0) {
+        return cur != 0;
+    }
+    bool configured = false;
+    if (GetScaleMode() != ScaleMode::kNativeSplit) {
+        configured = true;
+    } else {
+        const char* role = ProfileOrEnv("BINE_UPSCALER_ROLE", "upscaler_role");
+        if (role != nullptr &&
+            (Equals(role, "synthesized") || Equals(role, "layer") || Equals(role, "on") ||
+             Equals(role, "1"))) {
+            configured = true;
+        } else {
+            const char* scenario = ProfileOrEnv("BINE_FRAME_SCENARIO_HINT", "scenario");
+            configured = scenario != nullptr && (Equals(scenario, "synthesized") ||
+                                                 Equals(scenario, "synthesized_layer"));
+        }
+    }
+    g_configured_by_profile.store(configured ? 1 : 0, std::memory_order_release);
+    return configured;
+}
+
+uint8_t ConfiguredJitterModeSlow() {
+    const int8_t cur = g_configured_jitter_mode.load(std::memory_order_acquire);
+    if (cur >= 0) {
+        return static_cast<uint8_t>(cur);
+    }
+    JitterMode mode = JitterMode::kNone;
+    const char* value = ProfileOrEnv("BINE_UPSCALER_JITTER_MODE", "jitter_mode");
+    if (value != nullptr) {
+        if (Equals(value, "viewport")) {
+            mode = JitterMode::kViewport;
+        } else if (Equals(value, "projection")) {
+            mode = JitterMode::kProjection;
+        } else if (Equals(value, "projection_cpu")) {
+            mode = JitterMode::kProjectionCpu;
+        }
+    }
+    g_configured_jitter_mode.store(static_cast<int8_t>(mode), std::memory_order_release);
+    return static_cast<uint8_t>(mode);
+}
+} // namespace detail
 
 const char* ScaleModeName(ScaleMode mode) {
     switch (mode) {
@@ -345,32 +482,46 @@ uint32_t ScaledEven(uint32_t display_dim, float scale) {
 }
 
 bool ExplicitRenderResolution(uint32_t* width, uint32_t* height) {
-    return ParseResolution(ProfileOrEnv("BINE_RENDER_RESOLUTION", "render_resolution"), width,
-                           height);
+    struct CachedRes {
+        bool valid = false;
+        uint32_t w = 0;
+        uint32_t h = 0;
+    };
+    static const CachedRes cached = [] {
+        CachedRes r;
+        r.valid = ParseResolution(ProfileOrEnv("BINE_RENDER_RESOLUTION", "render_resolution"),
+                                  &r.w, &r.h);
+        return r;
+    }();
+    if (!cached.valid) {
+        return false;
+    }
+    if (width != nullptr) *width = cached.w;
+    if (height != nullptr) *height = cached.h;
+    return true;
 }
 
 bool ExplicitDisplayResolution(uint32_t* width, uint32_t* height) {
-    return ParseResolution(ProfileOrEnv("BINE_DISPLAY_RESOLUTION", "display_resolution"), width,
-                           height);
+    struct CachedRes {
+        bool valid = false;
+        uint32_t w = 0;
+        uint32_t h = 0;
+    };
+    static const CachedRes cached = [] {
+        CachedRes r;
+        r.valid = ParseResolution(ProfileOrEnv("BINE_DISPLAY_RESOLUTION", "display_resolution"),
+                                  &r.w, &r.h);
+        return r;
+    }();
+    if (!cached.valid) {
+        return false;
+    }
+    if (width != nullptr) *width = cached.w;
+    if (height != nullptr) *height = cached.h;
+    return true;
 }
 
-bool ConfiguredByProfile() {
-    static const bool configured = [] {
-        if (GetScaleMode() != ScaleMode::kNativeSplit) {
-            return true;
-        }
-        const char* role = ProfileOrEnv("BINE_UPSCALER_ROLE", "upscaler_role");
-        if (role != nullptr &&
-            (Equals(role, "synthesized") || Equals(role, "layer") || Equals(role, "on") ||
-             Equals(role, "1"))) {
-            return true;
-        }
-        const char* scenario = ProfileOrEnv("BINE_FRAME_SCENARIO_HINT", "scenario");
-        return scenario != nullptr && (Equals(scenario, "synthesized") ||
-                                       Equals(scenario, "synthesized_layer"));
-    }();
-    return configured;
-}
+
 
 bool UiBypass() {
     static const bool bypass = [] {
@@ -378,6 +529,25 @@ bool UiBypass() {
         return value == nullptr || value[0] == '\0' || !Equals(value, "0");
     }();
     return bypass;
+}
+
+bool TemporalBackendConfigured() {
+    if (!Active() || Overlay::SuppressFramePlugin()) {
+        return false;
+    }
+    if (Overlay::Enabled() && Overlay::UpscalerChoiceExplicit() &&
+        Overlay::Upscaler() != Overlay::UpscalerMode::kExternal) {
+        return false;
+    }
+    const char* overlay_backend = Overlay::Enabled() ? Overlay::HostBackendPath() : nullptr;
+    const char* backend =
+        overlay_backend != nullptr ? overlay_backend
+                                   : ProfileOrEnv("BINE_UPSCALER_BACKEND", "upscaler_backend");
+    if (backend == nullptr || backend[0] == '\0') {
+        return Overlay::Enabled() && Overlay::Upscaler() == Overlay::UpscalerMode::kExternal;
+    }
+    return !Equals(backend, "none") && !Equals(backend, "off") && !Equals(backend, "0") &&
+           !Equals(backend, "spatial");
 }
 
 Extents ResolveExtents(const FrameInterceptInput& input) {
@@ -988,48 +1158,7 @@ uint32_t HintFlags() {
     return flags;
 }
 
-namespace {
 
-JitterMode ConfiguredJitterMode() {
-    static const JitterMode mode = [] {
-        const char* value = ProfileOrEnv("BINE_UPSCALER_JITTER_MODE", "jitter_mode");
-        if (value == nullptr) {
-            return JitterMode::kNone;
-        }
-        if (Equals(value, "viewport")) {
-            return JitterMode::kViewport;
-        }
-        if (Equals(value, "projection")) {
-            return JitterMode::kProjection;
-        }
-        if (Equals(value, "projection_cpu")) {
-            return JitterMode::kProjectionCpu;
-        }
-        return JitterMode::kNone;
-    }();
-    return mode;
-}
-
-} // namespace
-
-JitterMode ActiveJitterMode() {
-    return DrsProfile::JitterOff() ? JitterMode::kNone : ConfiguredJitterMode();
-}
-
-bool JitterInjection() { return ActiveJitterMode() != JitterMode::kNone; }
-
-bool ViewportJitterInjection() { return ActiveJitterMode() == JitterMode::kViewport; }
-
-bool ProjectionJitterInjection() {
-    const JitterMode m = ActiveJitterMode();
-    return m == JitterMode::kProjection || m == JitterMode::kProjectionCpu;
-}
-
-bool ProjectionVsJitterInjection() { return ActiveJitterMode() == JitterMode::kProjection; }
-
-bool ConfiguredProjectionVsJitter() { return ConfiguredJitterMode() == JitterMode::kProjection; }
-
-bool ProjectionCpuJitterInjection() { return ActiveJitterMode() == JitterMode::kProjectionCpu; }
 
 namespace {
 
@@ -1054,18 +1183,14 @@ void HaltonOffset(uint64_t frame, uint32_t phases, float out[2]) {
 } // namespace
 
 uint32_t JitterPhases(uint32_t render_width, uint32_t display_width) {
-    if (render_width == 0) {
-        return 8;
+    if (render_width == 0 || display_width == 0) {
+        return 8u;
     }
-    const double ratio = static_cast<double>(display_width) / static_cast<double>(render_width);
-    const double phases = std::ceil(8.0 * ratio * ratio);
-    if (phases < 8.0) {
-        return 8;
+    const float ratio = static_cast<float>(display_width) / static_cast<float>(render_width);
+    if (!(ratio > 0.0f) || !std::isfinite(ratio)) {
+        return 8u;
     }
-    if (phases > 32.0) {
-        return 32;
-    }
-    return static_cast<uint32_t>(phases);
+    return std::max(8u, static_cast<uint32_t>(8.0f * ratio * ratio));
 }
 
 void JitterPixels(uint64_t frame, uint32_t phases, float out[2], float prev[2]) {
@@ -1912,6 +2037,42 @@ bool ReadCamera(const FrameInterceptInput& input, Camera* camera,
     uint32_t key_offset = 0;
     const bool explicit_key = ParseUbo(
         ProfileOrEnv("BINE_CAMERA_UBO", "camera_ubo"), &key_set, &key_binding, &key_offset);
+    if (!explicit_key && input.has_translator_camera) {
+        std::vector<float> tbytes;
+        for (const FrameUniform& uniform : input.uniforms) {
+            if (uniform.set != input.translator_camera_set ||
+                uniform.binding != input.translator_camera_binding) {
+                continue;
+            }
+            const size_t rel = input.translator_camera_offset;
+            const size_t tsize = ReadableBytes(uniform, rel) & ~static_cast<size_t>(3);
+            if (tsize < 64) {
+                continue;
+            }
+            tbytes.assign(tsize / sizeof(float), 0.0f);
+            size_t tgot = 0;
+            if (!ReadUniform(uniform, rel, tbytes.data(), tbytes.size() * sizeof(float), 64,
+                             &tgot) ||
+                (tgot & ~static_cast<size_t>(3)) < 64) {
+                continue;
+            }
+            tbytes.resize((tgot & ~static_cast<size_t>(3)) / sizeof(float));
+            ScanMatch tmatch;
+            Camera tcam;
+            if (ScanMatrices(tbytes.data(), tbytes.size() * sizeof(float), &tmatch) &&
+                FinalizeCameraMatch(tmatch, input.viewport_y_flipped, true, &tcam)) {
+                *camera = tcam;
+                if (ubo != nullptr) {
+                    ubo->valid = true;
+                    ubo->set = uniform.set;
+                    ubo->binding = uniform.binding;
+                    ubo->offset = static_cast<uint64_t>(uniform.offset + rel);
+                    ubo->buffer = (uint64_t)uniform.buffer;
+                }
+                return true;
+            }
+        }
+    }
     if (!explicit_key && slot != nullptr && slot->valid) {
         if (TryReadCachedSlot(input, *slot, camera, ubo)) {
             return true;
@@ -2190,6 +2351,9 @@ void Reset() {
         std::scoped_lock frame_guard{state.mutex};
         state.upscaled_frame = UINT64_MAX;
     }
+    detail::g_scale_mode.store(-1, std::memory_order_release);
+    detail::g_configured_by_profile.store(-1, std::memory_order_release);
+    detail::g_configured_jitter_mode.store(-1, std::memory_order_release);
 }
 
 // --- recording hooks ---------------------------------------------------------

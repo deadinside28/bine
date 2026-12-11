@@ -32,15 +32,47 @@ struct DrawUboRef {
     uint32_t display_w = 0;
     bool y_flipped = false;
     bool for_object_mv_probe = false;
+    uint64_t scene_frame = 0;
 };
 
 struct ObjectMvLayout {
     bool valid = false;
+    bool use_kinematic_bda = false;
     uint32_t set = 0;
     uint32_t binding = 0;
     uint32_t cur_byte_offset = 0;
     uint32_t prev_byte_offset = 0;
     bool transposed = false;
+    bool has_bone_palette = false;
+    bool bone_is_buffer_srv = false;
+    uint32_t bone_set = 0;
+    uint32_t bone_binding = 0;
+    uint32_t bone_byte_offset = 0;
+    uint32_t bone_stride = 0;
+};
+
+struct PipelineSemanticsHint {
+    bool has_camera = false;
+    uint32_t camera_set = 0;
+    uint32_t camera_binding = 0;
+    uint32_t camera_byte_offset = 0;
+    bool camera_row_major = false;
+    bool has_projection = false;
+    uint32_t projection_set = 0;
+    uint32_t projection_binding = 0;
+    uint32_t projection_byte_offset = 0;
+    bool has_prev_camera = false;
+    uint32_t prev_camera_set = 0;
+    uint32_t prev_camera_binding = 0;
+    uint32_t prev_camera_byte_offset = 0;
+    bool has_bone_palette = false;
+    bool bone_is_buffer_srv = false;
+    uint32_t bone_set = 0;
+    uint32_t bone_binding = 0;
+    uint32_t bone_byte_offset = 0;
+    uint32_t bone_stride = 0;
+    bool is_skybox = false;
+    bool is_ui2d = false;
 };
 
 struct SliceKey {
@@ -96,6 +128,7 @@ struct SharedCameraSnapshot {
     uint32_t binding = 0;
     uint64_t buffer = 0;
     uint64_t offset = 0;
+    uint64_t scene_frame = 0;
     float view[16] = {};
     float proj[16] = {};
     float vp[16] = {};
@@ -124,19 +157,30 @@ CameraProbeHint MakeCameraProbeHint(const FramePatchState& state, uint64_t frame
 /// references per frame while no key is known. Once a camera key is known, only references with
 /// that pipeline/set/binding are resolved (one or two descriptors). The probe state lives in
 /// `frame_state` and survives frame changes.
-struct ObjMvStateUpdate {
-    VkPipeline pipeline = VK_NULL_HANDLE;
-    uint8_t state = 0; // 1 = exhausted_none, 2 = learned_valid
-};
-
 void SubmitAndPatch(VkDevice device, uint64_t frame, const std::vector<DrawUboRef>& refs,
                     bool cmd_y_flipped, FramePatchState* frame_state,
                     bool shared_camera_only = false, bool apply_patch = true,
-                    SharedCameraSnapshot* out_shared_cam = nullptr,
-                    std::vector<ObjMvStateUpdate>* out_obj_mv_updates = nullptr);
+                    SharedCameraSnapshot* out_shared_cam = nullptr);
 
+inline constexpr uint32_t kMaxObjectMvProbeFrames = 8u;
+
+struct PipelineFastObjMvInfo {
+    uint64_t epoch = 0;
+    bool is_probed = false;
+    bool needs_kinematic_feed = false;
+    bool has_valid_layout = false;
+    ObjectMvLayout layout{};
+};
+
+uint64_t StateEpoch() noexcept;
+void QueryPipelineFastObjMv(VkDevice device, VkPipeline pipeline, PipelineFastObjMvInfo* out);
+
+bool KinematicHistoryEnabled();
+void RegisterPipelineSemantics(VkDevice device, VkPipeline pipeline,
+                               const PipelineSemanticsHint& hint);
 bool GetObjectMvLayout(VkDevice device, VkPipeline pipeline, ObjectMvLayout* out);
 bool IsObjectMvProbed(VkDevice device, VkPipeline pipeline);
+bool NeedsKinematicHistoryFeed(VkDevice device, VkPipeline pipeline);
 
 void ForgetPipeline(VkDevice device, VkPipeline pipeline);
 void ForgetDevice(VkDevice device);

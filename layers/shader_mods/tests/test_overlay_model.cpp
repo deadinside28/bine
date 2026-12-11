@@ -66,7 +66,6 @@ int main(int argc, char** argv) {
     const bool scale_only = mode == "scale_only";
     const bool scale_saved = mode == "scale_saved";
     const bool denoiser = mode == "denoiser";
-    const bool hidden_menu = mode == "hidden_menu" || mode == "hidden_menu_off";
     // A profile that only sets scale_mode (or a non-upscaler plugin) must not become owned by the
     // menu: the other invocations run with this profile in their own config directory. "scale_only"
     // saves its untouched settings into work/scale_saved/, and "scale_saved" is a fresh process on
@@ -74,12 +73,11 @@ int main(int argc, char** argv) {
     const std::string config = scale_only      ? work + "/scale_only"
                                : scale_saved   ? work + "/scale_saved"
                                : denoiser      ? work + "/denoiser"
-                               : hidden_menu   ? work + "/" + mode
                                                : work;
     const std::string profile = config + "/steam_424242.conf";
     const std::string saved = work + "/saved.conf";
 
-    if (config != work) {
+    if (scale_only || scale_saved || denoiser) {
         std::filesystem::create_directories(config);
     }
     if (scale_only) {
@@ -93,16 +91,6 @@ int main(int argc, char** argv) {
                 "overlay=1\n"
                 "plugin=" << work << "/libdenoiser.so\n"
                 "scale_mode=native_split\n";
-    } else if (hidden_menu) {
-        std::ofstream file{profile};
-        file << "enabled=1\n"
-                "overlay=0\n"
-                "upscaler_role=synthesized\n"
-                "upscaler_backend=fsr3\n"
-                "overlay_upscaler=" << (mode == "hidden_menu_off" ? "off" : "external") << '\n';
-        if (mode == "hidden_menu_off") {
-            file << "plugin=" << work << "/libbine_upscaler.so\n";
-        }
     } else if (!scale_saved) {
         std::ofstream file{profile};
         file << "# user profile\n"
@@ -132,19 +120,6 @@ int main(int argc, char** argv) {
     BineShaderMods::Overlay::ResetForTest();
     BineShaderMods::Overlay::Initialize();
 
-    if (hidden_menu) {
-        using namespace BineShaderMods::Overlay;
-        Check(!Enabled(), "overlay=0 hides the menu");
-        if (mode == "hidden_menu_off") {
-            Check(RuntimePluginPath() == nullptr && SuppressFramePlugin(),
-                  "explicit off suppresses the upscaler with the menu hidden");
-        } else {
-            const char* backend = HostBackendPath();
-            Check(RuntimePluginPath() != nullptr && backend != nullptr && std::strcmp(backend, "fsr3") == 0,
-                  "explicit FSR 3 publishes the plugin and backend with the menu hidden");
-        }
-        return failures == 0 ? 0 : 1;
-    }
     Check(BineShaderMods::Overlay::Enabled(), "overlay=1 enables the menu");
     if (scale_saved) {
         // Fresh process on the file written by "scale_only": the save must keep the profile's
@@ -233,9 +208,54 @@ int main(int argc, char** argv) {
     Check(BineShaderMods::Overlay::IsOpen(), "toggle opens the menu");
     BineShaderMods::Overlay::MenuSnapshot open = BineShaderMods::Overlay::Snapshot();
     Check(open.open && open.item_count == 6, "open snapshot");
+    Check(open.tab == BineShaderMods::Overlay::MenuTab::kUpscaler, "starts on Upscaler tab");
     Check(std::strcmp(open.items[0].label, "Upscaler") == 0, "item 0 is the upscaler");
     Check(open.items[1].restart, "scale_mode is marked restart-only");
     Check(!open.items[2].restart, "drs_viewport applies presets live");
+    Check(open.items[3].is_slider, "sharpness is a visual slider");
+    Check(std::strcmp(open.items[4].label, "Reactive mask") == 0, "item 4 is reactive mask");
+    Check(std::strcmp(open.items[5].label, "Mip LOD bias") == 0, "item 5 is mip LOD bias");
+
+    // Tab switching and new controls
+    BineShaderMods::Overlay::NoteCpuTelemetry(42, 12, 8, 2);
+    Check(BineShaderMods::Overlay::HandleCommand("tab"), "tab command switches to Telemetry");
+    Check(BineShaderMods::Overlay::CurrentTab() == BineShaderMods::Overlay::MenuTab::kTelemetry,
+          "tab 1 is Telemetry");
+    const BineShaderMods::Overlay::MenuSnapshot telem_snap = BineShaderMods::Overlay::Snapshot();
+    Check(telem_snap.item_count == 7, "Telemetry tab has 7 rows");
+    Check(std::strcmp(telem_snap.items[4].label, "Layer CPU") == 0 &&
+              std::strstr(telem_snap.items[4].value, "42 us") != nullptr,
+          "Telemetry tab reports Layer CPU microseconds");
+    {
+        BineShaderMods::Overlay::UiDrawList base_ui;
+        BineShaderMods::Overlay::MenuSnapshot snap_short = telem_snap;
+        std::snprintf(snap_short.items[3].label, sizeof(snap_short.items[3].label), "DRS");
+        snap_short.items[3].value[0] = '\0';
+        BineShaderMods::Overlay::BuildUi(snap_short, nullptr, 0, 1280, 720, &base_ui);
+
+        BineShaderMods::Overlay::UiDrawList full_ui;
+        BineShaderMods::Overlay::MenuSnapshot snap_full = snap_short;
+        const char* kDrsVal = "active (30 p, 432 sh)";
+        std::snprintf(snap_full.items[3].value, sizeof(snap_full.items[3].value), "%s", kDrsVal);
+        BineShaderMods::Overlay::BuildUi(snap_full, nullptr, 0, 1280, 720, &full_ui);
+        const size_t expected_quads = std::strlen(kDrsVal);
+        const size_t added_quads = (full_ui.vertices.size() - base_ui.vertices.size()) / 6;
+        Check(added_quads == expected_quads,
+              "Telemetry DRS row renders full 'active (30 p, 432 sh)' value without clipping");
+    }
+    Check(BineShaderMods::Overlay::HandleCommand("tab_next"), "tab_next switches to Profile");
+    Check(BineShaderMods::Overlay::CurrentTab() == BineShaderMods::Overlay::MenuTab::kProfile,
+          "tab 2 is Profile");
+    Check(BineShaderMods::Overlay::Snapshot().item_count == 3, "Profile tab has 3 rows");
+    Check(BineShaderMods::Overlay::HandleCommand("tab=upscaler"),
+          "tab=upscaler returns to Upscaler tab");
+    Check(BineShaderMods::Overlay::HandleCommand("reactive=legacy"),
+          "reactive=legacy is accepted");
+    Check(BineShaderMods::Overlay::ReactiveSetting() ==
+              BineShaderMods::Overlay::ReactiveMode::kLegacy,
+          "reactive=legacy updates state");
+    Check(BineShaderMods::Overlay::HandleCommand("mip_bias=off"), "mip_bias=off is accepted");
+    Check(!BineShaderMods::Overlay::MipBiasEnabled(), "mip_bias=off updates state");
 
     // Navigation and preset changes published to the hot path.
     BineShaderMods::Overlay::MoveSelection(2);

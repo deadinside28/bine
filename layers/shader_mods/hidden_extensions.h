@@ -17,13 +17,13 @@ namespace BineShaderMods::Hidden {
 
 /// Removes the hidden extensions from a vkEnumerateDeviceExtensionProperties result `all` and
 /// answers the call (`count`/`properties` as the caller passed them).
-VkResult Answer(const std::vector<VkExtensionProperties>& all, uint32_t* count,
+VkResult Answer(const std::vector<VkExtensionProperties>& all, bool drs_active, uint32_t* count,
                 VkExtensionProperties* properties);
 
 /// Clears the hidden extensions' feature bits in a VkPhysicalDeviceFeatures2 pNext chain.
-void ClearFeatures(void* pnext);
+void ClearFeatures(void* pnext, bool drs_active);
 
 /// Whether `name` is a hidden extension (a device create info enabling it is stripped).
-bool Is(const char* name);
+bool Is(const char* name, bool drs_active);
 
 } // namespace BineShaderMods::Hidden

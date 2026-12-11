@@ -9,6 +9,7 @@
 #include <span>
 
 #include "shader/core/resource_binding_desc.h"
+#include "shader/core/stage_interface_desc.h"
 #include "shader/v2/ir/program.h"
 
 namespace GcnV2::Plan {
@@ -52,9 +53,9 @@ struct MotionPlan {
 };
 
 /// Platform-neutral motion plan analysis over SSA IR and Core::ResourceBindingDesc.
-[[nodiscard]] MotionPlan AnalyzeMotionPlan(const Ir::Program& program,
-                                           std::span<const Core::ResourceBindingDesc> resources,
-                                           std::span<const u32> node_slots,
-                                           u32 pos0_export_target = 12);
+[[nodiscard]] MotionPlan AnalyzeMotionPlan(
+    const Ir::Program& program, std::span<const Core::ResourceBindingDesc> resources,
+    std::span<const u32> node_slots, u32 pos0_export_target = 12,
+    const Core::StageInterfaceDesc* stage_interface = nullptr);
 
 } // namespace GcnV2::Plan

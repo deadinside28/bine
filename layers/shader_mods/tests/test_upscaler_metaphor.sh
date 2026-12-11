@@ -407,4 +407,67 @@ nix-shell -p gcc vulkan-headers --run "
         -ldl -o '$work/test_truncated_host'"
 ASAN_OPTIONS=detect_leaks=0 "$work/test_truncated_host" "$plugin"
 
+# 5. native_aa: Metaphor 1920x1080 -> 1920x1080 explicit Native AA before HUD inside 2560x1080,
+#    preserving viewport/scissor and HUD pixels bitwise while running 1:1 temporal backend.
+mkdir -p "$work/ui_cat_dir"
+cp "$work/spv/ui.frag.spv" "$work/ui_cat_dir/"
+"$layer_dir/bine-shader-catalog" "$work/ui_cat.jsonl" "$work/ui_cat_dir" >/dev/null
+ui_fs_hash=$(python3 -c "import json; print(next(json.loads(l)['hash'] for l in open('$work/ui_cat.jsonl') if l.strip() and 'hash' in l))")
+: > "$work/native_aa.jsonl"
+: > "$work/dummy_native_aa.log"
+cat > "$work/conf/exe_test_upscaler_metaphor.conf" <<CONF
+enabled=1
+plugin=$plugin
+plugin_mode=replace
+intercept_roles=upscaler
+scenario=synthesized
+upscaler_role=synthesized
+scale_mode=drs_viewport
+render_scale=1.0
+display_resolution=2560x1080
+ui_fragment_shaders=$ui_fs_hash
+camera_ubo=0:5:0
+jitter_mode=projection_cpu
+hints=skinning,cel_shading
+shader_frames=1:40
+shader_catalog=$work/native_aa.jsonl
+upscaler_backend=$backend
+fsr4_assets_dir=$work/assets
+CONF
+env -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATALOG \
+    -u BINE_SHADER_FRAMES -u BINE_SHADER_MODS -u SteamAppId -u SteamGameId \
+    -u XDG_CONFIG_HOME -u DISABLE_BINE_MODS -u BINE_SHADER_MODS_LAYER_DISABLE \
+    -u VK_LAYER_PATH -u VK_INSTANCE_LAYERS -u VK_LOADER_DEBUG -u BINE_UPSCALER_BACKEND \
+    -u BINE_FSR4_ASSETS_DIR -u BINE_CAMERA_UBO -u BINE_UPSCALER_ROLE -u BINE_UPSCALER_JITTER_MODE \
+    -u BINE_UPSCALER_HINTS -u BINE_FRAME_SCENARIO_HINT \
+    HOME="$work/home" VK_ADD_IMPLICIT_LAYER_PATH="$work/implicit" \
+    BINE_MODS_CONFIG_DIR="$work/conf" BINE_TEST_LAYER=implicit \
+    BINE_SHADER_FRAMES_SWAPCHAIN=last BINE_SHADER_MODS_LOG="$work/layer-native-aa.log" \
+    BINE_UPSCALER_REACTIVE=1 \
+    BINE_DUMMY_SPV="$work/spv/dummy_backend.spv" BINE_DUMMY_LOG="$work/dummy_native_aa.log" \
+    "$client" native_aa "$work/spv/scene.vert.spv" "$work/spv/scene.frag.spv" \
+    "$work/spv/upscale.spv" "$work/spv/ui.vert.spv" "$work/spv/ui.frag.spv" "$work/spv/composite.spv" \
+    > "$work/native_aa.out"
+cat "$work/native_aa.out"
+python3 - "$work/native_aa.out" "$work/dummy_native_aa.log" "$work/native_aa.jsonl" <<'PY'
+import json, re, sys
+out, log, catalog = sys.argv[1:]
+txt = open(out).read()
+m = re.search(r'native_aa 1920x1080->1920x1080 in 2560x1080: motion_center=([0-9.]+) hud_scene=(\w+) hud_final=(\w+) bars=(\w+)', txt)
+assert m, txt
+assert float(m.group(1)) > 0.2, txt
+assert m.group(2) == 'ok' and m.group(3) == 'ok' and m.group(4) == 'ok', txt
+
+lines = [l.strip() for l in open(log) if l.strip()]
+assert len(lines) == 3, f'expected exactly 1 PreUI dispatch per frame (3 total), got {len(lines)}: {lines}'
+assert all('render=1920x1080 display=1920x1080' in l for l in lines), lines
+
+contracts = [json.loads(l) for l in open(catalog) if l.strip() and '"frame_contract"' in l]
+pre_ui = [c for c in contracts if c.get('drs_insertion') == 'before_ui_2d']
+assert len(pre_ui) == 3, pre_ui
+assert all(c.get('render_extent') == [1920, 1080] and c.get('display_extent') == [1920, 1080]
+           and c.get('plugin_status') == 'executed' for c in pre_ui), pre_ui
+print('upscaler: native_aa 1920x1080->1920x1080 before HUD in 2560x1080 OK')
+PY
+
 echo "test_upscaler_metaphor: OK"

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "drs_profile.h"
+#include "drs_perf_flags.h"
 
 #include <cmath>
 #include <limits>
@@ -21,15 +22,9 @@
 namespace BineShaderMods::DrsProfile {
 namespace {
 
-std::array<Counter, kSlotCount>& Counters() {
-    static std::array<Counter, kSlotCount> counters;
-    return counters;
-}
-
 std::atomic<uint64_t> g_frames{0};
 std::atomic<uint64_t> g_frame_ns{0};
 std::atomic<uint64_t> g_last_present_ns{0};
-std::atomic<bool> g_force_off{false};
 std::atomic<uint64_t> g_last_poll_ns{0};
 
 const char* SlotName(uint32_t slot) {
@@ -56,18 +51,40 @@ std::string RuntimeFilePath(const char* filename) {
 namespace detail {
 std::atomic<int8_t> g_enabled{-1};
 std::atomic<bool> g_skip_active{false};
+
+std::atomic<int8_t> g_has_native_fs{-1};
+Counter g_counters[kSlotCount]{};
+
+[[gnu::noinline]] uint64_t StartScopeSlow() noexcept {
+    return Enabled() ? NowNs() : 0;
+}
+
+[[gnu::noinline]] void FinishScopeSlow(Slot slot, uint64_t start_ns) noexcept {
+    const uint64_t end_ns = NowNs();
+    Counter& c = At(slot);
+    if (end_ns > start_ns) {
+        c.ns.fetch_add(end_ns - start_ns, std::memory_order_relaxed);
+    }
+    c.calls.fetch_add(1, std::memory_order_relaxed);
+}
 } // namespace detail
+
+using detail::g_force_off;
+using detail::g_ui_split_off;
+using detail::g_jitter_off;
+using detail::g_jitter_cbv_off;
 
 bool EnabledSlow() {
     static const bool enabled = [] {
         const char* value = ImplicitProfile::Lookup("BINE_DRS_PROFILE", "drs_profile");
         return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
     }();
-    detail::g_enabled.store(enabled ? 1 : 0, std::memory_order_relaxed);
+    detail::g_enabled.store(enabled ? 1 : 0, std::memory_order_release);
+    if (enabled) {
+        DrsPerf::InvalidateInlineFastGuard();
+    }
     return enabled;
 }
-
-Counter& At(Slot slot) { return Counters()[slot]; }
 
 void NotePresent() {
     if (!Enabled()) {
@@ -91,8 +108,8 @@ std::string TakeSummary() {
     std::array<uint64_t, kSlotCount> calls{};
     uint64_t total_ns = 0;
     for (uint32_t i = 0; i < kSlotCount; ++i) {
-        ns[i] = Counters()[i].ns.exchange(0, std::memory_order_relaxed);
-        calls[i] = Counters()[i].calls.exchange(0, std::memory_order_relaxed);
+        ns[i] = detail::g_counters[i].ns.exchange(0, std::memory_order_relaxed);
+        calls[i] = detail::g_counters[i].calls.exchange(0, std::memory_order_relaxed);
         // draw_slow and query are nested inside draw / dispatch / pass: not added twice.
         if (i != kDrawSlow && i != kQueryBound) {
             total_ns += ns[i];
@@ -114,20 +131,14 @@ std::string TakeSummary() {
     return buf;
 }
 
-std::atomic<bool> g_ui_split_off{false};
-std::atomic<bool> g_jitter_off{false};
 std::atomic<int32_t> g_jitter_debug{-1};
 int32_t JitterDebug() { return g_jitter_debug.load(std::memory_order_relaxed); }
-bool JitterOff() { return g_jitter_off.load(std::memory_order_relaxed); }
 std::atomic<bool> g_depth_snap_off{false};
 bool DepthSnapOff() { return g_depth_snap_off.load(std::memory_order_relaxed); }
-std::atomic<bool> g_jitter_cbv_off{false};
-bool JitterCbvOff() { return g_jitter_cbv_off.load(std::memory_order_relaxed); }
 std::atomic<bool> g_clear_passthrough{false};
 bool ClearPassthrough() { return g_clear_passthrough.load(std::memory_order_relaxed); }
 std::atomic<float> g_mip_bias_override{std::numeric_limits<float>::quiet_NaN()};
 float MipBiasOverride() { return g_mip_bias_override.load(std::memory_order_relaxed); }
-bool UiSplitOff() { return g_ui_split_off.load(std::memory_order_relaxed); }
 std::atomic<int32_t> g_skip_pass{-1};
 int32_t SkipPass() { return g_skip_pass.load(std::memory_order_relaxed); }
 
@@ -196,7 +207,32 @@ bool IsUiFragmentShader(uint64_t fs_hash) {
     return std::binary_search(kUiFsHashes.begin(), kUiFsHashes.end(), fs_hash);
 }
 
-bool ForceOff() { return g_force_off.load(std::memory_order_relaxed); }
+static const std::vector<uint64_t>& NativeFsHashes() {
+    static const std::vector<uint64_t> hashes = [] {
+        auto list = ParseHexHashList(ImplicitProfile::Lookup("BINE_DRS_NATIVE_FS", "drs_native_fs"));
+        if (!list.empty()) {
+            Log("bine-shader-mods: drs_viewport: drs_native_fs loaded %zu hash(es)\n", list.size());
+        }
+        return list;
+    }();
+    return hashes;
+}
+
+namespace detail {
+bool HasNativeFsSlow() {
+    const bool has = !NativeFsHashes().empty();
+    g_has_native_fs.store(has ? 1 : 0, std::memory_order_relaxed);
+    return has;
+}
+} // namespace detail
+
+bool IsNativeFs(uint64_t fs_hash) {
+    if (!HasNativeFs()) {
+        return false;
+    }
+    const auto& hashes = NativeFsHashes();
+    return std::binary_search(hashes.begin(), hashes.end(), fs_hash);
+}
 
 void PollForceOff() {
     const uint64_t now = NowNs();
@@ -208,7 +244,8 @@ void PollForceOff() {
     static const std::string path = RuntimeFilePath("drs_force_off");
     struct stat st {};
     const bool off = ::stat(path.c_str(), &st) == 0;
-    if (g_force_off.exchange(off, std::memory_order_relaxed) != off) {
+    if (g_force_off.exchange(off, std::memory_order_acq_rel) != off) {
+        DrsPerf::InvalidateInlineFastGuard();
         Log("bine-shader-mods: drs_viewport: runtime DRS %s (%s)\n", off ? "forced off" : "restored",
             path.c_str());
     }
@@ -219,6 +256,8 @@ void PollForceOff() {
                 // (jitter code path active); absent -> normal sequence.
                 static const std::string jd_path = RuntimeFilePath("jitter_debug");
                 int32_t jd = -1;
+                struct stat jdst {};
+                if (::stat(jd_path.c_str(), &jdst) == 0)
                 if (FILE* f = std::fopen(jd_path.c_str(), "r"); f != nullptr) {
                     if (std::fscanf(f, "%d", &jd) != 1) {
                         jd = -1;
@@ -234,6 +273,8 @@ void PollForceOff() {
                     {
                         static const std::string mbs_path = RuntimeFilePath("mip_bias_set");
                         float mbs = std::numeric_limits<float>::quiet_NaN();
+                        struct stat mbsst {};
+                        if (::stat(mbs_path.c_str(), &mbsst) == 0)
                         if (FILE* f = std::fopen(mbs_path.c_str(), "r"); f != nullptr) {
                             if (std::fscanf(f, "%f", &mbs) != 1) {
                                 mbs = std::numeric_limits<float>::quiet_NaN();
@@ -284,6 +325,8 @@ void PollForceOff() {
     // Debug: skip_pass holds a 1-based pass index within the frame whose draws are dropped.
     static const std::string skip_path = RuntimeFilePath("skip_pass");
     int32_t skip = -1;
+    struct stat skst {};
+    if (::stat(skip_path.c_str(), &skst) == 0)
     if (FILE* f = std::fopen(skip_path.c_str(), "r"); f != nullptr) {
         if (std::fscanf(f, "%d", &skip) != 1) {
             skip = -1;
@@ -293,6 +336,8 @@ void PollForceOff() {
     // Debug: skip_fs holds whitespace-separated hex fragment-shader hashes whose draws are dropped.
     static const std::string skip_fs_path = RuntimeFilePath("skip_fs");
     std::vector<uint64_t> next_fs;
+    struct stat skfsst {};
+    if (::stat(skip_fs_path.c_str(), &skfsst) == 0)
     if (FILE* f = std::fopen(skip_fs_path.c_str(), "r"); f != nullptr) {
         char buf[4096];
         const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
@@ -302,7 +347,11 @@ void PollForceOff() {
     }
     // Publish the combined flag before the individual switches: a draw must never see skip_pass
     // already set while SkipDraw() still short-circuits on SkipActive() == false.
-    detail::g_skip_active.store(skip > 0 || !next_fs.empty(), std::memory_order_relaxed);
+    const bool next_skip_active = skip > 0 || !next_fs.empty();
+    if (detail::g_skip_active.exchange(next_skip_active, std::memory_order_acq_rel) !=
+        next_skip_active) {
+        DrsPerf::InvalidateInlineFastGuard();
+    }
     if (g_skip_pass.exchange(skip, std::memory_order_relaxed) != skip) {
         Log("bine-shader-mods: drs_viewport: debug skip_pass=%d\n", skip);
     }

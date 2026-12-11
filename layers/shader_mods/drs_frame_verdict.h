@@ -10,11 +10,19 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 
 #include <vulkan/vulkan.h>
 
+#include "drs_profile.h"
+
 namespace BineShaderMods::DrsViewport::Verdict {
+
+namespace detail {
+extern std::atomic<uint32_t> g_vetoed_device_count;
+bool VetoedSlow(VkDevice device);
+} // namespace detail
 
 enum class Reason {
     MrtBoundary = 0,
@@ -29,7 +37,21 @@ enum class Reason {
 
 void NoteUnresolved(VkDevice device, Reason reason, uint32_t w, uint32_t h, VkFormat fmt);
 void NotePermanentDisable(VkDevice device, Reason reason, uint32_t arg0 = 0, uint32_t arg1 = 0);
-bool Vetoed(VkDevice device);
+inline bool AnyVetoedFast() noexcept {
+    return DrsProfile::ForceOff() ||
+           detail::g_vetoed_device_count.load(std::memory_order_relaxed) != 0;
+}
+
+inline bool Vetoed(VkDevice device) {
+    if (DrsProfile::ForceOff()) {
+        return device != VK_NULL_HANDLE;
+    }
+    if (device == VK_NULL_HANDLE ||
+        detail::g_vetoed_device_count.load(std::memory_order_acquire) == 0) {
+        return false;
+    }
+    return detail::VetoedSlow(device);
+}
 /// The active veto is a MixedResolution one (held while persistent full-resolution images are
 /// still sampled, see NoteMixedPersistentSeen).
 bool VetoedForMixed(VkDevice device);
