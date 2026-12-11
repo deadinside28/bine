@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Copyright 2026 bbport contributors
-// SPDX-License-Identifier: MIT
 #include <vulkan/vulkan.h>
 #include <cstdio>
 #include <cstdlib>

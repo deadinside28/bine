@@ -82,7 +82,8 @@ HeapRewriteResult RewriteHeapTable(const uint32_t* code, size_t size_bytes, uint
                                    bool frag_coord_is_render_space = true,
                                    bool scalarize_subgroup = false,
                                    bool use_hash64 = true,
-                                   uint64_t mip_bias_bda = 0);
+                                   uint64_t mip_bias_bda = 0,
+                                   const std::vector<uint64_t>* surface_uv_bindings = nullptr);
 
 struct FragMipBiasRewriteResult {
     std::vector<uint32_t> words;
@@ -93,8 +94,9 @@ struct FragMipBiasRewriteResult {
 /// Standalone fragment-shader mip-LOD bias rewriter for 3D scene shaders that have no eligible
 /// 2D bindings for `RewriteHeapTable` (e.g. only 2DArray/Cube/3D textures). Loads `float` bias
 /// from `mip_bias_bda` via `PhysicalStorageBuffer` and adds `Bias` to implicit-LOD samples.
-FragMipBiasRewriteResult RewriteFragMipBias(const uint32_t* code, size_t size_bytes,
-                                            uint64_t mip_bias_bda);
+FragMipBiasRewriteResult RewriteFragMipBias(
+    const uint32_t* code, size_t size_bytes, uint64_t mip_bias_bda,
+    const std::vector<uint64_t>* surface_uv_bindings = nullptr);
 
 struct VertexJitterRewriteResult {
     std::vector<uint32_t> words;
@@ -122,13 +124,13 @@ FragTransparentMaskRewriteResult RewriteFragTransparentMask(const uint32_t* code
                                                             uint64_t stride_bda);
 
 /// How the value written to the reactive target is derived from the fragment's colour output.
-/// Matches `ffxFsr3UpscalerContextGenerateReactiveMask`: the mask is the contribution of the
-/// blended draw, not a binary coverage flag.
+/// Selects the contribution of each surviving fragment to the reactive mask.
 enum class ReactiveValueMode : uint32_t {
     kAlpha = 0,          ///< Standard alpha blend: write the source alpha.
     kLuminance = 1,      ///< Additive blend: write the source luminance (the added energy).
     kAlphaLuminance = 2, ///< `SRC_ALPHA / ONE`: write `alpha * luminance`.
     kMaxAlphaLuma = 3,   ///< Unknown blend: `max(alpha, luminance)`.
+    kConstant = 4,       ///< Opaque deformation without a usable motion vector.
 };
 
 /// Rewrites a Fragment SPIR-V module to write `max(value, existing)` per pixel (a `uint32_t` per
@@ -139,7 +141,7 @@ enum class ReactiveValueMode : uint32_t {
 FragTransparentMaskRewriteResult RewriteFragReactiveMask(const uint32_t* code, size_t size_bytes,
                                                          uint64_t value_bda, uint64_t stride_bda,
                                                          ReactiveValueMode mode,
-                                                         uint32_t max_pixels);
+                                                         uint32_t max_pixels, float weight = 1.0f);
 
 struct PreRastObjectMvRewriteResult {
     std::vector<uint32_t> words;
@@ -155,6 +157,18 @@ PreRastObjectMvRewriteResult RewritePreRastObjectMv(const uint32_t* code, size_t
                                                     uint32_t ubo_set, uint32_t ubo_binding,
                                                     uint32_t cur_byte_offset,
                                                     uint32_t prev_byte_offset, bool transposed);
+
+/// Rewrites a 3D Vertex SPIR-V module whose UBO `(ubo_set, ubo_binding)` holds only the
+/// current-frame matrix / bone palette (no in-UBO previous-frame copy) to look up the
+/// CPU-recorded previous-frame 4x4 matrix (and optional bone palette) from a BDA hash-ring table
+/// at `kinematic_table_bda` (keyed by the 64-bit FNV-1a hash of the 16 words at `cur_byte_offset`),
+/// exporting `loc_cur_clip` and `loc_prev_clip` for `RewriteFragObjectMv`.
+PreRastObjectMvRewriteResult RewritePreRastKinematicHistoryMv(
+    const uint32_t* code, size_t size_bytes, uint32_t ubo_set, uint32_t ubo_binding,
+    uint32_t cur_byte_offset, bool transposed, uint64_t kinematic_table_bda,
+    bool has_bone_palette = false, uint32_t bone_set = 0, uint32_t bone_binding = 0,
+    uint32_t bone_byte_offset = 0, uint32_t bone_stride = 64,
+    bool require_bone_motion = false);
 
 struct FragObjectMvRewriteResult {
     std::vector<uint32_t> words;

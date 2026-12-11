@@ -4,7 +4,6 @@
 // bine shader mods: BINE_SHADER_FRAMES (shader_frames.h).
 
 #include "shader_frames.h"
-#include "drs_heap.h"
 
 #include "drs_profile.h"
 #include "synthesized_upscale.h"
@@ -29,6 +28,7 @@
 #include <string>
 #include <shared_mutex>
 #include <mutex>
+#include <type_traits>
 #include <memory>
 #include <map>
 #include <cstring>
@@ -139,6 +139,9 @@ const Capture& Settings() {
         detail::g_capture_endless.store(capture.endless, std::memory_order_relaxed);
         detail::g_drs_lightweight.store(capture.drs_lightweight, std::memory_order_relaxed);
         detail::g_initialized.store(true, std::memory_order_release);
+        if (capture.enabled && !capture.drs_lightweight) {
+            DrsPerf::InvalidateInlineFastGuard();
+        }
         return true;
     }();
     (void)published;
@@ -278,7 +281,49 @@ struct CommandRecord {
     float viewport[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     bool scissor_known = false;
     int32_t scissor[4] = {0, 0, 0, 0};
+    uint32_t lightweight_passes = 0;
+    bool lightweight_had_hdr = false;
+    uint32_t lw_color_count = 0;
+    VkImage lw_color_images[8]{};
+    VkImageLayout lw_color_after_layouts[8]{};
+    VkImage lw_depth_image = VK_NULL_HANDLE;
+    VkImageLayout lw_depth_after_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     FrameDeviceInfo device;
+
+    void ResetKeepCapacity(const FrameDeviceInfo& dev) {
+        passes.clear();
+        dispatches.clear();
+        in_pass = false;
+        lightweight_passes = 0;
+        lightweight_had_hdr = false;
+        lw_color_count = 0;
+        lw_depth_image = VK_NULL_HANDLE;
+        lw_depth_after_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        graphics = {};
+        compute = {};
+        ray = {};
+        vertex_buffers.clear();
+        graphics_sets.clear();
+        compute_sets.clear();
+        ray_sets.clear();
+        for (auto& v : graphics_dynamic) v.clear();
+        for (auto& v : compute_dynamic) v.clear();
+        for (auto& v : ray_dynamic) v.clear();
+        graphics_layout = VK_NULL_HANDLE;
+        compute_layout = VK_NULL_HANDLE;
+        ray_layout = VK_NULL_HANDLE;
+        for (auto& kv : push_graphics) kv.second.clear();
+        for (auto& kv : push_compute) kv.second.clear();
+        for (auto& kv : push_ray) kv.second.clear();
+        for (auto& kv : push_graphics_uniforms) kv.second.clear();
+        for (auto& kv : push_compute_uniforms) kv.second.clear();
+        for (auto& kv : push_ray_uniforms) kv.second.clear();
+        viewport_known = false;
+        std::memset(viewport, 0, sizeof(viewport));
+        scissor_known = false;
+        std::memset(scissor, 0, sizeof(scissor));
+        device = dev;
+    }
 };
 
 struct ImageInfo {
@@ -290,6 +335,7 @@ struct ImageInfo {
 struct ViewInfo {
     VkImage image = VK_NULL_HANDLE;
     VkFormat format = VK_FORMAT_UNDEFINED;
+    VkImageSubresourceRange subresource{0, 0, 1, 0, 1};
 };
 
 std::shared_mutex mutex;
@@ -316,6 +362,11 @@ size_t CmdShardIndex(VkCommandBuffer cmd) {
 
 CommandShard& ShardOf(VkCommandBuffer cmd) { return cmd_shards[CmdShardIndex(cmd)]; }
 
+inline bool IsDrsLightweightFast() noexcept {
+    return detail::g_initialized.load(std::memory_order_acquire) &&
+           detail::g_drs_lightweight.load(std::memory_order_relaxed);
+}
+
 CommandRecord* LockCommandLocked(VkCommandBuffer cmd, std::unique_lock<std::mutex>* guard) {
     CommandShard& shard = ShardOf(cmd);
     *guard = std::unique_lock<std::mutex>(shard.mutex);
@@ -329,6 +380,28 @@ CommandRecord* LockCommandLocked(VkCommandBuffer cmd, std::unique_lock<std::mute
     }
     CommandRecord* rec = it->second.get();
     tls_cmd_cache = CmdTlsCache{cmd, rec, ep};
+    return rec;
+}
+
+CommandRecord* RecordingCommandRecordFast(VkCommandBuffer cmd, bool create_if_missing = false) {
+    if (cmd == VK_NULL_HANDLE) {
+        return nullptr;
+    }
+    const uint64_t ep = cmd_map_epoch.load(std::memory_order_acquire);
+    if (tls_cmd_cache.epoch == ep && tls_cmd_cache.cmd == cmd && tls_cmd_cache.ptr != nullptr) {
+        return tls_cmd_cache.ptr;
+    }
+    CommandShard& shard = ShardOf(cmd);
+    std::scoped_lock guard{shard.mutex};
+    auto it = shard.commands.find(cmd);
+    if (it == shard.commands.end()) {
+        if (!create_if_missing) {
+            return nullptr;
+        }
+        it = shard.commands.emplace(cmd, std::make_unique<CommandRecord>()).first;
+    }
+    CommandRecord* rec = it->second.get();
+    tls_cmd_cache = CmdTlsCache{cmd, rec, cmd_map_epoch.load(std::memory_order_relaxed)};
     return rec;
 }
 
@@ -350,34 +423,140 @@ std::unordered_set<VkSwapchainKHR> swapchains;
 uint32_t swapchain_width = 0;
 uint32_t swapchain_height = 0;
 VkFormat swapchain_format = VK_FORMAT_UNDEFINED;
+std::atomic<uint32_t> fast_swapchain_w{0};
+std::atomic<uint32_t> fast_swapchain_h{0};
+constexpr size_t kFastSwapImgs = 8;
+std::atomic<VkImage> fast_swapchain_imgs[kFastSwapImgs]{};
+std::atomic<uint32_t> fast_swapchain_img_count{0}; // UINT32_MAX => >8 images, fall back to mutex
+
+std::atomic<uint64_t> g_view_cache_epoch{1};
+
+void RebuildFastSwapchainCacheLocked() {
+    fast_swapchain_w.store(swapchain_width, std::memory_order_relaxed);
+    fast_swapchain_h.store(swapchain_height, std::memory_order_release);
+    if (swapchain_images.size() <= kFastSwapImgs) {
+        uint32_t idx = 0;
+        for (VkImage img : swapchain_images) {
+            fast_swapchain_imgs[idx++].store(img, std::memory_order_relaxed);
+        }
+        for (uint32_t i = idx; i < kFastSwapImgs; ++i) {
+            fast_swapchain_imgs[i].store(VK_NULL_HANDLE, std::memory_order_relaxed);
+        }
+        fast_swapchain_img_count.store(idx, std::memory_order_release);
+    } else {
+        fast_swapchain_img_count.store(UINT32_MAX, std::memory_order_release);
+    }
+    g_view_cache_epoch.fetch_add(1, std::memory_order_release);
+}
+
 std::unordered_map<VkImageView, ViewInfo> view_images;
 std::unordered_map<VkImage, ImageInfo> image_info;
 std::unordered_map<VkFramebuffer, std::vector<VkImageView>> framebuffer_views;
-std::unordered_map<VkDescriptorSet, DescriptorBindingMap> descriptor_writes;
-// Pool lifetime: which command buffers/descriptor sets a pool owns, so a pool reset or destroy
-// can drop exactly those records (per-frame pools otherwise leak for the whole session).
+
+struct ViewFastSlot {
+    VkImageView view = VK_NULL_HANDLE;
+    uint64_t epoch = 0;
+    VkImage image = VK_NULL_HANDLE;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    bool is_swapchain = false;
+};
+
+struct ViewTlsTable {
+    static constexpr size_t kBuckets = 128;
+    ViewFastSlot slots[kBuckets][2]{};
+};
+
+thread_local std::unique_ptr<ViewTlsTable> tls_view_table;
+
+constexpr size_t kDescSetShardCount = 64;
+struct alignas(64) DescSetShard {
+    std::mutex mutex;
+    std::unordered_map<VkDescriptorSet, DescriptorBindingMap> sets;
+};
+DescSetShard desc_set_shards[kDescSetShardCount];
+
+template <typename H>
+uint64_t HandleBits(H h) noexcept {
+    if constexpr (std::is_pointer_v<H>) {
+        return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(h));
+    } else {
+        return static_cast<uint64_t>(h);
+    }
+}
+
+size_t DescSetShardIdx(VkDescriptorSet set) noexcept {
+    const uint64_t v = HandleBits(set);
+    return static_cast<size_t>(((v >> 4) * 0x9e3779b97f4a7c15ull) >> 58);
+}
+
+void EraseDescriptorSetSharded(VkDescriptorSet set) {
+    if (set == VK_NULL_HANDLE) return;
+    DescSetShard& sh = desc_set_shards[DescSetShardIdx(set)];
+    std::scoped_lock lk{sh.mutex};
+    sh.sets.erase(set);
+}
+
+void ClearAllDescriptorSetShards() {
+    for (size_t i = 0; i < kDescSetShardCount; ++i) {
+        std::scoped_lock lk{desc_set_shards[i].mutex};
+        desc_set_shards[i].sets.clear();
+    }
+}
+
 std::unordered_map<VkCommandPool, std::unordered_set<VkCommandBuffer>> command_pool_buffers;
 std::unordered_map<VkDescriptorPool, std::unordered_set<VkDescriptorSet>> descriptor_pool_sets;
-/// Last recorded layout of each image. A composite pass often runs after a barrier that moved the
-/// scene colour to SHADER_READ_ONLY; a deferred insertion must transition from that layout, not
-/// from the layout the producing pass had while it was an attachment.
-std::unordered_map<VkImage, VkImageLayout> image_layouts;
 
+constexpr size_t kLayoutShardCount = 32;
+struct alignas(64) LayoutShard {
+    std::mutex mutex;
+    std::unordered_map<VkImage, VkImageLayout> map;
+};
+LayoutShard layout_shards[kLayoutShardCount];
 
-void SetImageLayoutLocked(VkImage image, VkImageLayout layout) {
+size_t LayoutShardIdx(VkImage image) noexcept {
+    const uint64_t v = HandleBits(image);
+    return static_cast<size_t>((v >> 4) ^ (v >> 13)) & (kLayoutShardCount - 1);
+}
+
+void SetImageLayoutSharded(VkImage image, VkImageLayout layout) {
     if (image == VK_NULL_HANDLE) {
         return;
     }
+    LayoutShard& sh = layout_shards[LayoutShardIdx(image)];
+    std::scoped_lock lk{sh.mutex};
     if (layout == VK_IMAGE_LAYOUT_UNDEFINED) {
-        image_layouts.erase(image);
-        return;
+        sh.map.erase(image);
+    } else {
+        sh.map[image] = layout;
     }
-    image_layouts[image] = layout;
+}
+
+VkImageLayout GetImageLayoutSharded(VkImage image, VkImageLayout fallback) {
+    if (image == VK_NULL_HANDLE) {
+        return fallback;
+    }
+    LayoutShard& sh = layout_shards[LayoutShardIdx(image)];
+    std::scoped_lock lk{sh.mutex};
+    const auto it = sh.map.find(image);
+    return it != sh.map.end() ? it->second : fallback;
+}
+
+void ClearAllLayoutShards() {
+    for (size_t i = 0; i < kLayoutShardCount; ++i) {
+        std::scoped_lock lk{layout_shards[i].mutex};
+        layout_shards[i].map.clear();
+    }
+}
+
+
+void SetImageLayoutLocked(VkImage image, VkImageLayout layout) {
+    SetImageLayoutSharded(image, layout);
 }
 
 VkImageLayout ImageLayoutLocked(VkImage image, VkImageLayout fallback) {
-    const auto it = image_layouts.find(image);
-    return it != image_layouts.end() ? it->second : fallback;
+    return GetImageLayoutSharded(image, fallback);
 }
 
 bool IsSwapchainViewLocked(VkImageView view) { // mutex held
@@ -671,8 +850,14 @@ void CollectDescriptorImagesLocked(const CommandRecord& record, VkCommandBuffer 
                             sampled, writes);
     };
     for (uint32_t set = 0; set < sets.size(); ++set) {
-        const auto it = descriptor_writes.find(sets[set]);
-        if (it != descriptor_writes.end()) {
+        const VkDescriptorSet dset = sets[set];
+        if (dset == VK_NULL_HANDLE) {
+            continue;
+        }
+        DescSetShard& sh = desc_set_shards[DescSetShardIdx(dset)];
+        std::scoped_lock lk{sh.mutex};
+        const auto it = sh.sets.find(dset);
+        if (it != sh.sets.end()) {
             VisitDescriptorBindings(it->second, 64, 256,
                                     [&](const DescriptorBinding& binding) {
                                         collect(set, binding);
@@ -1674,45 +1859,28 @@ void BeginCommandBuffer(VkCommandBuffer command_buffer) {
     if (!Recording()) {
         return;
     }
-    if (DrsPerf::FramesSkipUnused() && Settings().drs_lightweight &&
+    if (DrsPerf::FramesSkipUnused() && IsDrsLightweightFast() &&
         DrsHeap::HeapMode(Device(command_buffer).device)) {
         return;
     }
     const FrameDeviceInfo device = DeviceInfoOf(command_buffer);
-    {
-        CommandShard& shard = ShardOf(command_buffer);
-        std::scoped_lock guard{shard.mutex};
-        cmd_map_epoch.fetch_add(1, std::memory_order_acq_rel);
-        const auto existing = shard.commands.find(command_buffer);
-        if (existing != shard.commands.end()) {
-            DestroyDeferredLocked(existing->second.get());
-            *existing->second = CommandRecord{};
-            existing->second->device = device;
-        } else {
-            auto rec = std::make_unique<CommandRecord>();
-            rec->device = device;
-            shard.commands.emplace(command_buffer, std::move(rec));
-        }
+    if (CommandRecord* rec = RecordingCommandRecordFast(command_buffer, /*create_if_missing=*/true)) {
+        DestroyDeferredLocked(rec);
+        rec->ResetKeepCapacity(device);
     }
     Descriptors::BeginCommandBuffer(command_buffer);
 }
 
 void ResetCommandBuffer(VkCommandBuffer command_buffer) {
-    if (DrsPerf::FramesSkipUnused() && Settings().drs_lightweight &&
+    if (DrsPerf::FramesSkipUnused() && IsDrsLightweightFast() &&
         DrsHeap::HeapMode(Device(command_buffer).device)) {
         return;
     }
-    {
-        CommandShard& shard = ShardOf(command_buffer);
-        std::scoped_lock guard{shard.mutex};
-        const auto it = shard.commands.find(command_buffer);
-        if (it != shard.commands.end()) {
-            cmd_map_epoch.fetch_add(1, std::memory_order_acq_rel);
-            DestroyDeferredLocked(it->second.get());
-            shard.commands.erase(it);
-        }
+    if (CommandRecord* rec = RecordingCommandRecordFast(command_buffer, /*create_if_missing=*/false)) {
+        DestroyDeferredLocked(rec);
+        rec->ResetKeepCapacity(rec->device);
     }
-    Descriptors::ForgetCommandBuffer(command_buffer);
+    Descriptors::BeginCommandBuffer(command_buffer);
 }
 
 void ForgetCommandBuffer(VkCommandBuffer command_buffer) {
@@ -1733,7 +1901,7 @@ void BeginRenderPass(VkCommandBuffer command_buffer, const VkRenderPassBeginInfo
     if (!Recording() || info == nullptr) {
         return;
     }
-    if (DrsPerf::FramesSkipUnused() && Settings().drs_lightweight &&
+    if (DrsPerf::FramesSkipUnused() && IsDrsLightweightFast() &&
         DrsHeap::HeapMode(Device(command_buffer).device)) {
         return;
     }
@@ -1758,12 +1926,11 @@ void BeginRenderPass(VkCommandBuffer command_buffer, const VkRenderPassBeginInfo
         pass.depth_attachments = facts.depth_format != 0 ? 1u : 0u;
         pass.formats_known = true;
     }
-    std::unique_lock<std::mutex> cmd_guard;
-    CommandRecord* record = LockCommandLocked(command_buffer, &cmd_guard);
+    CommandRecord* record = RecordingCommandRecordFast(command_buffer);
     if (record == nullptr) {
         return;
     }
-    std::scoped_lock guard{mutex};
+    std::shared_lock guard{mutex};
     const auto framebuffer = framebuffer_views.find(info->framebuffer);
     if (framebuffer != framebuffer_views.end()) {
         const std::vector<VkImageView>& views = framebuffer->second;
@@ -1848,26 +2015,22 @@ void EndRenderPass(VkCommandBuffer command_buffer) {
     if (!Recording()) {
         return;
     }
-    if (DrsPerf::FramesSkipUnused() && Settings().drs_lightweight &&
+    if (DrsPerf::FramesSkipUnused() && IsDrsLightweightFast() &&
         DrsHeap::HeapMode(Device(command_buffer).device)) {
         return;
     }
-    std::unique_lock<std::mutex> cmd_guard;
-    CommandRecord* record = LockCommandLocked(command_buffer, &cmd_guard);
+    CommandRecord* record = RecordingCommandRecordFast(command_buffer);
     if (record != nullptr) {
         record->in_pass = false;
         if (!record->passes.empty()) {
             PassRecord& pass = record->passes.back();
             if (pass.deferred_cb != VK_NULL_HANDLE) {
-                // The game's render pass has ended; this is the first point where the plugin's
-                // dispatch may legally run. The attachments are now in finalLayout, which is what
-                // the contract declared as layout_after.
                 if (record->device.cmd_execute_commands != nullptr) {
                     record->device.cmd_execute_commands(command_buffer, 1, &pass.deferred_cb);
                 }
                 pass.deferred_cb = VK_NULL_HANDLE;
             }
-            std::scoped_lock guard{mutex};
+            std::shared_lock guard{mutex};
             for (size_t i = 0; i < pass.color_views.size() &&
                                i < pass.color_after_layouts.size();
                  ++i) {
@@ -1893,8 +2056,58 @@ void BeginRendering(VkCommandBuffer command_buffer, const VkRenderingInfo* info)
     if (!Recording() || info == nullptr) {
         return;
     }
-    if (DrsPerf::FramesSkipUnused() && Settings().drs_lightweight &&
+    if (DrsPerf::FramesSkipUnused() && IsDrsLightweightFast() &&
         DrsHeap::HeapMode(Device(command_buffer).device)) {
+        return;
+    }
+    if (IsDrsLightweightFast()) {
+        CommandRecord* record = RecordingCommandRecordFast(command_buffer);
+        if (record == nullptr) {
+            return;
+        }
+        uint32_t c_n = 0;
+        bool pass_hdr = false;
+        for (uint32_t i = 0; i < info->colorAttachmentCount; ++i) {
+            const VkRenderingAttachmentInfo& att = info->pColorAttachments[i];
+            if (att.imageView == VK_NULL_HANDLE) {
+                continue;
+            }
+            const FrameImage img =
+                LookupViewAndSwapchain(att.imageView, 0, att.imageLayout, nullptr);
+            if (img.image != VK_NULL_HANDLE) {
+                SetImageLayoutSharded(img.image, att.imageLayout);
+                if (c_n < 8) {
+                    record->lw_color_images[c_n] = img.image;
+                    record->lw_color_after_layouts[c_n] = att.imageLayout;
+                    ++c_n;
+                }
+            }
+            if (IsHdrFormat(static_cast<uint32_t>(img.format))) {
+                pass_hdr = true;
+            }
+        }
+        record->lw_color_count = c_n;
+        record->lw_depth_image = VK_NULL_HANDLE;
+        const VkRenderingAttachmentInfo* depth = info->pDepthAttachment;
+        if (depth == nullptr || depth->imageView == VK_NULL_HANDLE) {
+            depth = info->pStencilAttachment;
+        }
+        if (depth != nullptr && depth->imageView != VK_NULL_HANDLE) {
+            const FrameImage dimg =
+                LookupViewAndSwapchain(depth->imageView, 0, depth->imageLayout, nullptr);
+            if (dimg.image != VK_NULL_HANDLE) {
+                SetImageLayoutSharded(dimg.image, depth->imageLayout);
+                record->lw_depth_image = dimg.image;
+                record->lw_depth_after_layout = depth->imageLayout;
+            }
+        }
+        if (!record->in_pass) {
+            ++record->lightweight_passes;
+        }
+        if (pass_hdr) {
+            record->lightweight_had_hdr = true;
+        }
+        record->in_pass = true;
         return;
     }
     PassRecord pass;
@@ -1930,12 +2143,11 @@ void BeginRendering(VkCommandBuffer command_buffer, const VkRenderingInfo* info)
         pass.depth_layout = depth->imageLayout;
         pass.depth_after_layout = depth->imageLayout;
     }
-    std::unique_lock<std::mutex> cmd_guard;
-    CommandRecord* record = LockCommandLocked(command_buffer, &cmd_guard);
+    CommandRecord* record = RecordingCommandRecordFast(command_buffer);
     if (record == nullptr) {
         return;
     }
-    std::scoped_lock guard{mutex};
+    std::shared_lock guard{mutex};
     pass.swapchain = PassHitsSwapchain(pass);
     for (size_t i = 0; i < pass.color_views.size(); ++i) {
         const auto view = view_images.find(pass.color_views[i]);
@@ -1966,29 +2178,37 @@ void EndRendering(VkCommandBuffer command_buffer) {
     if (!Recording()) {
         return;
     }
-    if (DrsPerf::FramesSkipUnused() && Settings().drs_lightweight &&
+    if (DrsPerf::FramesSkipUnused() && IsDrsLightweightFast() &&
         DrsHeap::HeapMode(Device(command_buffer).device)) {
         return;
     }
-    std::unique_lock<std::mutex> cmd_guard;
-    CommandRecord* record = LockCommandLocked(command_buffer, &cmd_guard);
+    CommandRecord* record = RecordingCommandRecordFast(command_buffer);
     if (record == nullptr) {
         return;
     }
     record->in_pass = false;
+    if (IsDrsLightweightFast()) {
+        for (uint32_t i = 0; i < record->lw_color_count; ++i) {
+            SetImageLayoutSharded(record->lw_color_images[i], record->lw_color_after_layouts[i]);
+        }
+        if (record->lw_depth_image != VK_NULL_HANDLE) {
+            SetImageLayoutSharded(record->lw_depth_image, record->lw_depth_after_layout);
+        }
+        record->lw_color_count = 0;
+        record->lw_depth_image = VK_NULL_HANDLE;
+        return;
+    }
     if (record->passes.empty()) {
         return;
     }
     PassRecord& pass = record->passes.back();
     if (pass.deferred_cb != VK_NULL_HANDLE) {
-        // Dynamic rendering leaves the attachments in imageLayout; the plugin recorded its
-        // transitions from that layout and this is now the correct moment to run them.
         if (record->device.cmd_execute_commands != nullptr) {
             record->device.cmd_execute_commands(command_buffer, 1, &pass.deferred_cb);
         }
         pass.deferred_cb = VK_NULL_HANDLE;
     }
-    std::scoped_lock guard{mutex};
+    std::shared_lock guard{mutex};
     for (size_t i = 0; i < pass.color_views.size() && i < pass.color_after_layouts.size(); ++i) {
         const auto view = view_images.find(pass.color_views[i]);
         if (view != view_images.end()) {
@@ -2007,14 +2227,10 @@ void EndRendering(VkCommandBuffer command_buffer) {
 
 void SetViewport(VkCommandBuffer command_buffer, uint32_t first, uint32_t count,
                  const VkViewport* viewports) {
-    if (DrsPerf::FramesSkipUnused() && Settings().drs_lightweight) {
+    if (IsDrsLightweightFast() || !Recording() || viewports == nullptr || count == 0 || first != 0) {
         return;
     }
-    if (!Recording() || viewports == nullptr || count == 0 || first != 0) {
-        return;
-    }
-    std::unique_lock<std::mutex> cmd_guard;
-    CommandRecord* record = LockCommandLocked(command_buffer, &cmd_guard);
+    CommandRecord* record = RecordingCommandRecordFast(command_buffer);
     if (record == nullptr) {
         return;
     }
@@ -2027,14 +2243,10 @@ void SetViewport(VkCommandBuffer command_buffer, uint32_t first, uint32_t count,
 
 void SetScissor(VkCommandBuffer command_buffer, uint32_t first, uint32_t count,
                 const VkRect2D* scissors) {
-    if (DrsPerf::FramesSkipUnused() && Settings().drs_lightweight) {
+    if (IsDrsLightweightFast() || !Recording() || scissors == nullptr || count == 0 || first != 0) {
         return;
     }
-    if (!Recording() || scissors == nullptr || count == 0 || first != 0) {
-        return;
-    }
-    std::unique_lock<std::mutex> cmd_guard;
-    CommandRecord* record = LockCommandLocked(command_buffer, &cmd_guard);
+    CommandRecord* record = RecordingCommandRecordFast(command_buffer);
     if (record == nullptr) {
         return;
     }
@@ -2047,15 +2259,14 @@ void SetScissor(VkCommandBuffer command_buffer, uint32_t first, uint32_t count,
 
 template <typename BarrierT>
 void RecordBarrierLayouts(uint32_t count, const BarrierT* barriers) {
-    if (DrsPerf::FramesSkipUnused() && Settings().drs_lightweight) {
+    if (DrsPerf::FramesSkipUnused() && IsDrsLightweightFast()) {
         return;
     }
     if (!Recording() || barriers == nullptr || count == 0) {
         return;
     }
-    std::scoped_lock guard{mutex};
     for (uint32_t i = 0; i < count; ++i) {
-        SetImageLayoutLocked(barriers[i].image, barriers[i].newLayout);
+        SetImageLayoutSharded(barriers[i].image, barriers[i].newLayout);
     }
 }
 
@@ -2069,15 +2280,11 @@ void ImageBarriers2(uint32_t count, const VkImageMemoryBarrier2* barriers) {
 
 void BindPipeline(VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point,
                   VkPipeline pipeline) {
-    if (DrsPerf::FramesSkipUnused() && Settings().drs_lightweight) {
-        return;
-    }
-    if (!Recording()) {
+    if (IsDrsLightweightFast() || !Recording()) {
         return;
     }
     std::shared_ptr<const Catalog::PipelineSnapshot> held = Catalog::LookupPipelineShared(pipeline);
-    std::unique_lock<std::mutex> cmd_guard;
-    CommandRecord* record = LockCommandLocked(command_buffer, &cmd_guard);
+    CommandRecord* record = RecordingCommandRecordFast(command_buffer);
     if (record == nullptr) {
         return;
     }
@@ -2112,14 +2319,10 @@ void BindPipeline(VkCommandBuffer command_buffer, VkPipelineBindPoint bind_point
 
 void BindVertexBuffers(VkCommandBuffer command_buffer, uint32_t first, uint32_t count,
                        const VkBuffer* buffers) {
-    if (DrsPerf::FramesSkipUnused() && Settings().drs_lightweight) {
+    if (IsDrsLightweightFast() || !Recording() || count == 0) {
         return;
     }
-    if (!Recording() || count == 0) {
-        return;
-    }
-    std::unique_lock<std::mutex> cmd_guard;
-    CommandRecord* record = LockCommandLocked(command_buffer, &cmd_guard);
+    CommandRecord* record = RecordingCommandRecordFast(command_buffer);
     if (record == nullptr) {
         return;
     }
@@ -2133,7 +2336,7 @@ void BindVertexBuffers(VkCommandBuffer command_buffer, uint32_t first, uint32_t 
 
 bool Draw(VkCommandBuffer command_buffer, uint32_t vertex_count, uint32_t instance_count,
           bool indexed) {
-    if (!Recording() || Settings().drs_lightweight) {
+    if (IsDrsLightweightFast() || !Recording() || Settings().drs_lightweight) {
         return false;
     }
     const uint64_t count = indexed ? 0 : vertex_count;
@@ -2144,7 +2347,7 @@ bool Draw(VkCommandBuffer command_buffer, uint32_t vertex_count, uint32_t instan
 }
 
 bool DrawIndirect(VkCommandBuffer command_buffer, bool indexed, uint32_t draw_count) {
-    if (!Recording() || Settings().drs_lightweight || draw_count == 0) {
+    if (IsDrsLightweightFast() || !Recording() || Settings().drs_lightweight || draw_count == 0) {
         return false;
     }
     return RunFirstDrawIntercept(command_buffer, 0, 1, draw_count, indexed, true, 0, 0, false);
@@ -2152,7 +2355,7 @@ bool DrawIndirect(VkCommandBuffer command_buffer, bool indexed, uint32_t draw_co
 
 bool DrawIndirectCount(VkCommandBuffer command_buffer, bool indexed) {
     // The real draw count lives on the GPU; record the call, not an invented number.
-    if (!Recording() || Settings().drs_lightweight) {
+    if (IsDrsLightweightFast() || !Recording() || Settings().drs_lightweight) {
         return false;
     }
     return RunFirstDrawIntercept(command_buffer, 0, 1, 1, indexed, true, 0, 0, false);
@@ -2160,7 +2363,7 @@ bool DrawIndirectCount(VkCommandBuffer command_buffer, bool indexed) {
 
 bool Dispatch(VkCommandBuffer command_buffer, uint32_t group_x, uint32_t group_y,
               uint32_t group_z) {
-    if (!Recording() || Settings().drs_lightweight) {
+    if (IsDrsLightweightFast() || !Recording() || Settings().drs_lightweight) {
         return false;
     }
     FrameInterceptInput input;
@@ -2189,7 +2392,7 @@ bool Dispatch(VkCommandBuffer command_buffer, uint32_t group_x, uint32_t group_y
 }
 
 bool DispatchIndirect(VkCommandBuffer command_buffer) {
-    if (!Recording() || Settings().drs_lightweight) {
+    if (IsDrsLightweightFast() || !Recording() || Settings().drs_lightweight) {
         return false;
     }
     FrameInterceptInput input;
@@ -2216,7 +2419,7 @@ bool DispatchIndirect(VkCommandBuffer command_buffer) {
 }
 
 bool TraceRays(VkCommandBuffer command_buffer, uint32_t width, uint32_t height, uint32_t depth) {
-    if (!Recording() || Settings().drs_lightweight) {
+    if (IsDrsLightweightFast() || !Recording() || Settings().drs_lightweight) {
         return false;
     }
     FrameInterceptInput input;
@@ -2246,7 +2449,7 @@ bool TraceRays(VkCommandBuffer command_buffer, uint32_t width, uint32_t height, 
 }
 
 bool TraceRaysIndirect(VkCommandBuffer command_buffer) {
-    if (!Recording() || Settings().drs_lightweight) {
+    if (IsDrsLightweightFast() || !Recording() || Settings().drs_lightweight) {
         return false;
     }
     FrameInterceptInput input;
@@ -2282,6 +2485,7 @@ void NoteSwapchain(VkSwapchainKHR swapchain, const VkSwapchainCreateInfoKHR* inf
     swapchain_width = info->imageExtent.width;
     swapchain_height = info->imageExtent.height;
     swapchain_format = info->imageFormat;
+    RebuildFastSwapchainCacheLocked();
     // The images arrive from vkGetSwapchainImagesKHR. A previous swapchain may still be alive
     // (a game creates the new one before destroying the old), so its images stay tracked.
 }
@@ -2317,6 +2521,7 @@ void ForgetSwapchain(VkSwapchainKHR swapchain) {
         swapchain_height = 0;
         swapchain_format = VK_FORMAT_UNDEFINED;
     }
+    RebuildFastSwapchainCacheLocked();
 }
 
 void NoteSwapchainImages(VkSwapchainKHR swapchain, uint32_t count, const VkImage* images) {
@@ -2338,6 +2543,7 @@ void NoteSwapchainImages(VkSwapchainKHR swapchain, uint32_t count, const VkImage
         known.width = swapchain_width;
         known.height = swapchain_height;
     }
+    RebuildFastSwapchainCacheLocked();
 }
 
 void NoteImage(VkImage image, const VkImageCreateInfo* info) {
@@ -2349,24 +2555,35 @@ void NoteImage(VkImage image, const VkImageCreateInfo* info) {
     known.format = info->format;
     known.width = info->extent.width;
     known.height = info->extent.height;
+    g_view_cache_epoch.fetch_add(1, std::memory_order_release);
 }
 
 void ForgetImage(VkImage image) {
     std::scoped_lock guard{mutex};
     image_info.erase(image);
+    g_view_cache_epoch.fetch_add(1, std::memory_order_release);
     // A driver may reuse the handle for a new image; a stale layout would make the next barrier
     // declare the wrong oldLayout.
-    image_layouts.erase(image);
+    SetImageLayoutSharded(image, VK_IMAGE_LAYOUT_UNDEFINED);
 }
 
-void NoteImageView(VkImageView view, VkImage image, VkFormat format) {
+void NoteImageView(VkImageView view, VkImage image, VkFormat format,
+                   const VkImageSubresourceRange* subresource) {
+    ViewInfo vi{};
+    vi.image = image;
+    vi.format = format;
+    if (subresource != nullptr) {
+        vi.subresource = *subresource;
+    }
     std::scoped_lock guard{mutex};
-    view_images[view] = ViewInfo{image, format};
+    view_images[view] = vi;
+    g_view_cache_epoch.fetch_add(1, std::memory_order_release);
 }
 
 void ForgetImageView(VkImageView view) {
     std::scoped_lock guard{mutex};
     view_images.erase(view);
+    g_view_cache_epoch.fetch_add(1, std::memory_order_release);
 }
 
 namespace {
@@ -2381,16 +2598,24 @@ bool IsImageDescriptorType(VkDescriptorType type, bool* storage) {
 } // namespace
 
 void NoteDescriptorWrites(VkDevice device, uint32_t count, const VkWriteDescriptorSet* writes) {
-    if (writes == nullptr || finished.load(std::memory_order_relaxed)) {
+    if (writes == nullptr || count == 0 || finished.load(std::memory_order_relaxed)) {
         return;
     }
     diag_desc_writes.fetch_add(count, std::memory_order_relaxed);
-    // Uniform buffers (Scenario 4 camera UBO) are recorded by the synthesized module; the image
-    // map below only sees image descriptors.
     FramePipeline::Synthesized::NoteDescriptorWrites(device, count, writes);
-    // Recorded for the whole process, not only inside the capture window: a game usually fills
-    // its descriptors once at start-up and only binds the sets in the captured frame.
-    std::scoped_lock guard{mutex};
+    bool any_image = false;
+    for (uint32_t i = 0; i < count; ++i) {
+        bool st = false;
+        if (writes[i].pImageInfo != nullptr && writes[i].descriptorCount > 0 &&
+            writes[i].dstSet != VK_NULL_HANDLE &&
+            IsImageDescriptorType(writes[i].descriptorType, &st)) {
+            any_image = true;
+            break;
+        }
+    }
+    if (!any_image) {
+        return;
+    }
     for (uint32_t i = 0; i < count; ++i) {
         const VkWriteDescriptorSet& write = writes[i];
         bool storage = false;
@@ -2400,7 +2625,9 @@ void NoteDescriptorWrites(VkDevice device, uint32_t count, const VkWriteDescript
             continue;
         }
         diag_desc_image_writes.fetch_add(write.descriptorCount, std::memory_order_relaxed);
-        DescriptorBindingMap& bindings = descriptor_writes[write.dstSet];
+        DescSetShard& sh = desc_set_shards[DescSetShardIdx(write.dstSet)];
+        std::scoped_lock lk{sh.mutex};
+        DescriptorBindingMap& bindings = sh.sets[write.dstSet];
         for (uint32_t element = 0; element < write.descriptorCount; ++element) {
             const VkDescriptorImageInfo& image = write.pImageInfo[element];
             if (image.imageView == VK_NULL_HANDLE) {
@@ -2408,9 +2635,6 @@ void NoteDescriptorWrites(VkDevice device, uint32_t count, const VkWriteDescript
                                              write.dstArrayElement + element, 1);
                 continue;
             }
-            // Sorted in place by (binding, array_element): a later update of binding 0 must not
-            // move it after binding 5, or the contract's channel order would depend on the game's
-            // descriptor update order.
             UpsertDescriptorBinding(&bindings,
                                     DescriptorBinding{write.dstBinding,
                                                       write.dstArrayElement + element,
@@ -2425,9 +2649,10 @@ void RemoveDescriptorRange(VkDescriptorSet set, uint32_t binding, uint32_t first
         return;
     }
     FramePipeline::Synthesized::RemoveUniformRange(set, binding, first, count);
-    std::scoped_lock guard{mutex};
-    const auto it = descriptor_writes.find(set);
-    if (it != descriptor_writes.end()) {
+    DescSetShard& sh = desc_set_shards[DescSetShardIdx(set)];
+    std::scoped_lock lk{sh.mutex};
+    const auto it = sh.sets.find(set);
+    if (it != sh.sets.end()) {
         RemoveDescriptorBindingRange(&it->second, binding, first, count);
     }
 }
@@ -2447,12 +2672,16 @@ void NoteDescriptorImages(VkDevice device, VkDescriptorSet set, uint32_t binding
     // The template's pData is only valid during the call; copy what the contract needs now. A zero
     // stride repeats the same element for every array index (vkUpdateDescriptorSetWithTemplate
     // addresses pData + offset + element * stride).
-    std::scoped_lock guard{mutex};
-    DescriptorBindingMap& bindings = descriptor_writes[set];
-    RemoveDescriptorBindingRange(&bindings, binding, first, count);
+    DescSetShard& sh = desc_set_shards[DescSetShardIdx(set)];
+    std::scoped_lock lk{sh.mutex};
     if (!image || image_info == nullptr) {
+        if (auto sit = sh.sets.find(set); sit != sh.sets.end()) {
+            RemoveDescriptorBindingRange(&sit->second, binding, first, count);
+        }
         return;
     }
+    DescriptorBindingMap& bindings = sh.sets[set];
+    RemoveDescriptorBindingRange(&bindings, binding, first, count);
     diag_desc_template_updates.fetch_add(count, std::memory_order_relaxed);
     const unsigned char* base = static_cast<const unsigned char*>(image_info);
     for (uint32_t element = 0; element < count; ++element) {
@@ -2474,18 +2703,34 @@ void NoteDescriptorTemplateUpdate(VkDevice device, VkDescriptorSet set,
         return;
     }
     FramePipeline::Synthesized::NoteUniformTemplateBatch(device, set, entries, entry_count, data);
-    std::scoped_lock guard{mutex};
-    DescriptorBindingMap& bindings = descriptor_writes[set];
-    const unsigned char* base = static_cast<const unsigned char*>(data);
+    const auto* base = static_cast<const unsigned char*>(data);
+    DescSetShard& sh = desc_set_shards[DescSetShardIdx(set)];
+    std::scoped_lock lk{sh.mutex};
+    auto set_it = sh.sets.find(set);
     for (size_t i = 0; i < entry_count; ++i) {
         const Descriptors::UpdateTemplateEntry& entry = entries[i];
         if (entry.count == 0) {
             continue;
         }
-        RemoveDescriptorBindingRange(&bindings, entry.binding, entry.dst_array_element,
-                                     entry.count);
         bool storage = false;
-        if (base == nullptr || !IsImageDescriptorType(entry.type, &storage)) {
+        const bool is_img = IsImageDescriptorType(entry.type, &storage);
+        if (!is_img) {
+            if (set_it != sh.sets.end()) {
+                RemoveDescriptorBindingRange(&set_it->second, entry.binding,
+                                             entry.dst_array_element, entry.count);
+            }
+            continue;
+        }
+        if (set_it == sh.sets.end()) {
+            if (base == nullptr) {
+                continue;
+            }
+            set_it = sh.sets.emplace(set, DescriptorBindingMap{}).first;
+        } else {
+            RemoveDescriptorBindingRange(&set_it->second, entry.binding, entry.dst_array_element,
+                                         entry.count);
+        }
+        if (base == nullptr) {
             continue;
         }
         diag_desc_template_updates.fetch_add(entry.count, std::memory_order_relaxed);
@@ -2496,7 +2741,7 @@ void NoteDescriptorTemplateUpdate(VkDevice device, VkDescriptorSet set,
             if (info->imageView == VK_NULL_HANDLE) {
                 continue;
             }
-            UpsertDescriptorBinding(&bindings,
+            UpsertDescriptorBinding(&set_it->second,
                                     DescriptorBinding{entry.binding,
                                                       entry.dst_array_element + element,
                                                       info->imageView, info->imageLayout, storage});
@@ -2505,104 +2750,131 @@ void NoteDescriptorTemplateUpdate(VkDevice device, VkDescriptorSet set,
 }
 
 void CopyDescriptorSets(VkDevice device, uint32_t count, const VkCopyDescriptorSet* copies) {
-    if (copies == nullptr || finished.load(std::memory_order_relaxed)) {
+    if (copies == nullptr || count == 0 || finished.load(std::memory_order_relaxed)) {
         return;
     }
     FramePipeline::Synthesized::CopyUniformSets(device, count, copies);
-    std::scoped_lock guard{mutex};
     for (uint32_t i = 0; i < count; ++i) {
         const VkCopyDescriptorSet& copy = copies[i];
         if (copy.srcSet == VK_NULL_HANDLE || copy.dstSet == VK_NULL_HANDLE ||
             copy.descriptorCount == 0) {
             continue;
         }
-        // Insert/lookup target first so any unordered_map rehash happens before looking up srcSet.
-        DescriptorBindingMap& target = descriptor_writes[copy.dstSet];
-        const DescriptorBindingMap* source = nullptr;
-        if (copy.srcSet == copy.dstSet) {
-            source = &target;
-        } else {
-            const auto source_it = descriptor_writes.find(copy.srcSet);
-            if (source_it != descriptor_writes.end()) {
-                source = &source_it->second;
+        const size_t src_idx = DescSetShardIdx(copy.srcSet);
+        const size_t dst_idx = DescSetShardIdx(copy.dstSet);
+        if (src_idx == dst_idx) {
+            DescSetShard& sh = desc_set_shards[dst_idx];
+            std::scoped_lock lk{sh.mutex};
+            DescriptorBindingMap& target = sh.sets[copy.dstSet];
+            const DescriptorBindingMap* source = nullptr;
+            if (copy.srcSet == copy.dstSet) {
+                source = &target;
+            } else {
+                const auto sit = sh.sets.find(copy.srcSet);
+                if (sit != sh.sets.end()) source = &sit->second;
             }
+            CopyDescriptorBindingRange(source, copy.srcBinding, copy.srcArrayElement,
+                                       copy.descriptorCount, &target, copy.dstBinding,
+                                       copy.dstArrayElement);
+        } else {
+            DescSetShard& sh_lo = desc_set_shards[std::min(src_idx, dst_idx)];
+            DescSetShard& sh_hi = desc_set_shards[std::max(src_idx, dst_idx)];
+            std::scoped_lock lk{sh_lo.mutex, sh_hi.mutex};
+            DescSetShard& sh_src = desc_set_shards[src_idx];
+            DescSetShard& sh_dst = desc_set_shards[dst_idx];
+            const auto sit = sh_src.sets.find(copy.srcSet);
+            const DescriptorBindingMap* source = sit != sh_src.sets.end() ? &sit->second : nullptr;
+            DescriptorBindingMap& target = sh_dst.sets[copy.dstSet];
+            CopyDescriptorBindingRange(source, copy.srcBinding, copy.srcArrayElement,
+                                       copy.descriptorCount, &target, copy.dstBinding,
+                                       copy.dstArrayElement);
         }
-        CopyDescriptorBindingRange(source, copy.srcBinding, copy.srcArrayElement,
-                                   copy.descriptorCount, &target, copy.dstBinding,
-                                   copy.dstArrayElement);
     }
 }
 
 void ForgetDescriptorSet(VkDescriptorSet set) {
     FramePipeline::Synthesized::ForgetDescriptorSet(set);
-    std::scoped_lock guard{mutex};
-    descriptor_writes.erase(set);
+    EraseDescriptorSetSharded(set);
 }
 
 void NoteDescriptorSets(VkDescriptorPool pool, uint32_t count, const VkDescriptorSet* sets) {
     if (sets == nullptr || count == 0) {
         return;
     }
-    std::scoped_lock guard{mutex};
-    std::unordered_set<VkDescriptorSet>& children = descriptor_pool_sets[pool];
+    {
+        std::scoped_lock guard{mutex};
+        std::unordered_set<VkDescriptorSet>& children = descriptor_pool_sets[pool];
+        for (uint32_t i = 0; i < count; ++i) {
+            children.insert(sets[i]);
+        }
+    }
     for (uint32_t i = 0; i < count; ++i) {
-        children.insert(sets[i]);
-        descriptor_writes.erase(sets[i]); // a reused handle starts empty
+        EraseDescriptorSetSharded(sets[i]);
         FramePipeline::Synthesized::ForgetDescriptorSet(sets[i]);
     }
 }
 
 void ResetDescriptorPool(VkDescriptorPool pool) {
-    std::scoped_lock guard{mutex};
-    const auto it = descriptor_pool_sets.find(pool);
-    if (it == descriptor_pool_sets.end()) {
-        return;
+    std::vector<VkDescriptorSet> to_clear;
+    {
+        std::scoped_lock guard{mutex};
+        const auto it = descriptor_pool_sets.find(pool);
+        if (it == descriptor_pool_sets.end()) {
+            return;
+        }
+        to_clear.assign(it->second.begin(), it->second.end());
+        it->second.clear();
     }
-    for (const VkDescriptorSet set : it->second) {
-        descriptor_writes.erase(set);
-        // A set reused from this pool must not keep the old layout's camera uniforms.
+    for (const VkDescriptorSet set : to_clear) {
+        EraseDescriptorSetSharded(set);
         FramePipeline::Synthesized::ForgetDescriptorSet(set);
     }
-    it->second.clear(); // the pool keeps its sets until they are allocated again
 }
 
 void ReleaseDescriptorSets(VkDescriptorPool pool, uint32_t count, const VkDescriptorSet* sets) {
     if (sets == nullptr || count == 0) {
         return;
     }
-    std::scoped_lock guard{mutex};
-    const auto it = descriptor_pool_sets.find(pool);
-    for (uint32_t i = 0; i < count; ++i) {
-        descriptor_writes.erase(sets[i]);
-        FramePipeline::Synthesized::ForgetDescriptorSet(sets[i]);
+    {
+        std::scoped_lock guard{mutex};
+        const auto it = descriptor_pool_sets.find(pool);
         if (it != descriptor_pool_sets.end()) {
-            it->second.erase(sets[i]);
+            for (uint32_t i = 0; i < count; ++i) {
+                it->second.erase(sets[i]);
+            }
+            if (it->second.empty()) {
+                descriptor_pool_sets.erase(it);
+            }
         }
     }
-    // A freed set can be handed out by another pool later; do not keep it as this pool's child.
-    if (it != descriptor_pool_sets.end() && it->second.empty()) {
-        descriptor_pool_sets.erase(it);
+    for (uint32_t i = 0; i < count; ++i) {
+        EraseDescriptorSetSharded(sets[i]);
+        FramePipeline::Synthesized::ForgetDescriptorSet(sets[i]);
     }
 }
 
 void ForgetDescriptorPool(VkDescriptorPool pool) {
-    std::scoped_lock guard{mutex};
-    const auto it = descriptor_pool_sets.find(pool);
-    if (it == descriptor_pool_sets.end()) {
-        return;
+    std::vector<VkDescriptorSet> to_clear;
+    {
+        std::scoped_lock guard{mutex};
+        const auto it = descriptor_pool_sets.find(pool);
+        if (it == descriptor_pool_sets.end()) {
+            return;
+        }
+        to_clear.assign(it->second.begin(), it->second.end());
+        descriptor_pool_sets.erase(it);
     }
-    for (const VkDescriptorSet set : it->second) {
-        descriptor_writes.erase(set);
+    for (const VkDescriptorSet set : to_clear) {
+        EraseDescriptorSetSharded(set);
         FramePipeline::Synthesized::ForgetDescriptorSet(set);
     }
-    descriptor_pool_sets.erase(it);
 }
 
 void NoteCommandBuffers(VkCommandPool pool, uint32_t count, const VkCommandBuffer* buffers) {
     if (buffers == nullptr || count == 0) {
         return;
     }
-    if (DrsPerf::FramesSkipUnused() && Settings().drs_lightweight &&
+    if (DrsPerf::FramesSkipUnused() && IsDrsLightweightFast() &&
         DrsHeap::HeapMode(Device(buffers[0]).device)) {
         return;
     }
@@ -2633,13 +2905,12 @@ void ResetCommandPool(VkCommandPool pool) {
             CommandShard& shard = ShardOf(command_buffer);
             std::scoped_lock shard_guard{shard.mutex};
             const auto command = shard.commands.find(command_buffer);
-            if (command != shard.commands.end()) {
-                cmd_map_epoch.fetch_add(1, std::memory_order_acq_rel);
+            if (command != shard.commands.end() && command->second != nullptr) {
                 DestroyDeferredLocked(command->second.get());
-                shard.commands.erase(command);
+                command->second->ResetKeepCapacity(command->second->device);
             }
         }
-        Descriptors::ForgetCommandBuffer(command_buffer);
+        Descriptors::BeginCommandBuffer(command_buffer);
     }
 }
 
@@ -2694,8 +2965,7 @@ void BindDescriptorSets(VkCommandBuffer command_buffer, VkPipelineBindPoint bind
         return;
     }
     diag_desc_binds.fetch_add(1, std::memory_order_relaxed);
-    std::unique_lock<std::mutex> cmd_guard;
-    CommandRecord* record = LockCommandLocked(command_buffer, &cmd_guard);
+    CommandRecord* record = RecordingCommandRecordFast(command_buffer);
     if (record == nullptr) {
         diag_desc_cmd_misses.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -2897,8 +3167,7 @@ void PushDescriptorSet(VkCommandBuffer command_buffer, VkPipelineBindPoint bind_
         return;
     }
     diag_desc_pushes.fetch_add(1, std::memory_order_relaxed);
-    std::unique_lock<std::mutex> cmd_guard;
-    CommandRecord* record = LockCommandLocked(command_buffer, &cmd_guard);
+    CommandRecord* record = RecordingCommandRecordFast(command_buffer);
     if (record == nullptr) {
         diag_desc_cmd_misses.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -2947,8 +3216,7 @@ bool PushDescriptorSetWithTemplate(VkCommandBuffer command_buffer,
         return true;
     }
     diag_desc_push_templates.fetch_add(1, std::memory_order_relaxed);
-    std::unique_lock<std::mutex> cmd_guard;
-    CommandRecord* record = LockCommandLocked(command_buffer, &cmd_guard);
+    CommandRecord* record = RecordingCommandRecordFast(command_buffer);
     if (record == nullptr) {
         diag_desc_cmd_misses.fetch_add(1, std::memory_order_relaxed);
         return true;
@@ -2959,12 +3227,9 @@ bool PushDescriptorSetWithTemplate(VkCommandBuffer command_buffer,
     if (bindings == nullptr) {
         return true;
     }
-    // A template the layer did not create (or a push template from another layer/instance) does
-    // not tell which bindings pData overwrites. Drop the whole set: keeping stale images would
-    // feed the previous pass's targets into the contract.
-    const std::shared_ptr<const std::vector<Descriptors::UpdateTemplateEntry>> entries =
-        Descriptors::UpdateTemplate(descriptor_template);
-    if (entries == nullptr) {
+    const Descriptors::TemplateFastInfo* fast =
+        Descriptors::LookupTemplateFast(descriptor_template);
+    if (fast == nullptr) {
         diag_desc_push_template_misses.fetch_add(1, std::memory_order_relaxed);
         bindings->clear();
         if (pushed_uniforms != nullptr) {
@@ -2974,7 +3239,7 @@ bool PushDescriptorSetWithTemplate(VkCommandBuffer command_buffer,
     }
     bool image_changed = false;
     const unsigned char* base = static_cast<const unsigned char*>(data);
-    for (const Descriptors::UpdateTemplateEntry& entry : *entries) {
+    for (const Descriptors::UpdateTemplateEntry& entry : fast->entries) {
         const size_t prev_count = bindings->size();
         RemoveDescriptorBindingRange(bindings, entry.binding, entry.dst_array_element,
                                      entry.count);
@@ -3107,6 +3372,10 @@ void Present() {
     if (!capture.enabled || finished.load(std::memory_order_relaxed)) {
         return;
     }
+    if (capture.drs_lightweight) {
+        presents.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     bool clear_cmds = false;
     {
         std::scoped_lock guard{mutex};
@@ -3131,10 +3400,9 @@ void Reset() {
         swapchain_format = VK_FORMAT_UNDEFINED;
         view_images.clear();
         image_info.clear();
-        image_layouts.clear();
         framebuffer_views.clear();
-        descriptor_writes.clear();
         descriptor_pool_sets.clear();
+        RebuildFastSwapchainCacheLocked();
         presents.store(0, std::memory_order_relaxed);
         finished.store(false, std::memory_order_relaxed);
     }
@@ -3143,6 +3411,8 @@ void Reset() {
         command_pool_buffers.clear();
         has_tracked_cmd_pools.store(false, std::memory_order_relaxed);
     }
+    ClearAllLayoutShards();
+    ClearAllDescriptorSetShards();
     ClearAllCommandShards();
     Descriptors::Reset();
     DrsViewport::Reset();
@@ -3179,22 +3449,110 @@ void ForgetDevice(VkDevice device) {
 uint64_t CurrentFrame() { return FrameNumber(); }
 
 void SwapchainExtent(uint32_t* width, uint32_t* height) {
-    std::shared_lock guard{mutex};
+    const uint32_t h = fast_swapchain_h.load(std::memory_order_acquire);
+    const uint32_t w = fast_swapchain_w.load(std::memory_order_relaxed);
     if (width != nullptr) {
-        *width = swapchain_width;
+        *width = w;
     }
     if (height != nullptr) {
-        *height = swapchain_height;
+        *height = h;
     }
 }
 
+FrameImage LookupViewAndSwapchain(VkImageView view, uint32_t fallback_format,
+                                  VkImageLayout layout, bool* out_is_swapchain) {
+    if (out_is_swapchain != nullptr) {
+        *out_is_swapchain = false;
+    }
+    FrameImage out;
+    out.view = view;
+    out.layout = layout;
+    if (view == VK_NULL_HANDLE) {
+        if (fallback_format != 0) {
+            out.format = static_cast<VkFormat>(fallback_format);
+        }
+        return out;
+    }
+    const uint64_t ep = g_view_cache_epoch.load(std::memory_order_acquire);
+    ViewTlsTable* tbl = tls_view_table.get();
+    if (tbl == nullptr) {
+        tbl = new ViewTlsTable();
+        tls_view_table.reset(tbl);
+    }
+    const uint64_t h = (HandleBits(view) >> 4) * 0x9e3779b97f4a7c15ull;
+    const size_t b = static_cast<size_t>(h >> 57);
+    ViewFastSlot* bucket = tbl->slots[b];
+    for (int w = 0; w < 2; ++w) {
+        if (bucket[w].epoch == ep && bucket[w].view == view) {
+            out.image = bucket[w].image;
+            out.format = bucket[w].format;
+            out.width = bucket[w].width;
+            out.height = bucket[w].height;
+            if (out.format == VK_FORMAT_UNDEFINED && fallback_format != 0) {
+                out.format = static_cast<VkFormat>(fallback_format);
+            }
+            if (out_is_swapchain != nullptr) {
+                *out_is_swapchain = bucket[w].is_swapchain;
+            }
+            return out;
+        }
+    }
+    bool is_swap = false;
+    bool found_view = false;
+    {
+        std::shared_lock guard{mutex};
+        const uint64_t locked_ep = g_view_cache_epoch.load(std::memory_order_acquire);
+        const auto vit = view_images.find(view);
+        if (vit != view_images.end()) {
+            found_view = true;
+            out.image = vit->second.image;
+            out.format = vit->second.format;
+            const auto iit = image_info.find(out.image);
+            if (iit != image_info.end()) {
+                if (iit->second.format != VK_FORMAT_UNDEFINED) {
+                    out.format = iit->second.format;
+                }
+                out.width = iit->second.width;
+                out.height = iit->second.height;
+            }
+            is_swap = swapchain_images.count(out.image) != 0;
+            const int dst_w = (bucket[0].epoch != locked_ep) ? 0 : 1;
+            if (dst_w == 1 && bucket[1].epoch == locked_ep) {
+                bucket[0] = bucket[1];
+            }
+            bucket[dst_w] = ViewFastSlot{view, locked_ep, out.image, out.format, out.width,
+                                         out.height, is_swap};
+        }
+    }
+    if (!found_view) {
+        diag_desc_views_missing.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (out.format == VK_FORMAT_UNDEFINED && fallback_format != 0) {
+        out.format = static_cast<VkFormat>(fallback_format);
+    }
+    if (out_is_swapchain != nullptr) {
+        *out_is_swapchain = is_swap;
+    }
+    return out;
+}
+
 bool IsSwapchainView(VkImageView view) {
-    std::shared_lock guard{mutex};
-    return IsSwapchainViewLocked(view);
+    bool is_swap = false;
+    (void)LookupViewAndSwapchain(view, 0, VK_IMAGE_LAYOUT_UNDEFINED, &is_swap);
+    return is_swap;
 }
 
 bool IsSwapchainImage(VkImage image) {
     if (image == VK_NULL_HANDLE) {
+        return false;
+    }
+    const uint32_t cnt = fast_swapchain_img_count.load(std::memory_order_acquire);
+    if (cnt <= kFastSwapImgs) {
+        for (uint32_t i = 0; i < cnt; ++i) {
+            if (fast_swapchain_imgs[i].load(std::memory_order_relaxed) == image) {
+                return true;
+            }
+        }
         return false;
     }
     std::shared_lock guard{mutex};
@@ -3202,17 +3560,16 @@ bool IsSwapchainImage(VkImage image) {
 }
 
 FrameImage LookupView(VkImageView view, uint32_t fallback_format, VkImageLayout layout) {
-    std::shared_lock guard{mutex};
-    return ImageOfViewLocked(view, fallback_format, layout);
+    return LookupViewAndSwapchain(view, fallback_format, layout, nullptr);
 }
 
-FrameImage LookupViewAndSwapchain(VkImageView view, uint32_t fallback_format,
-                                  VkImageLayout layout, bool* out_is_swapchain) {
+VkImageSubresourceRange LookupViewSubresource(VkImageView view) {
     std::shared_lock guard{mutex};
-    if (out_is_swapchain != nullptr) {
-        *out_is_swapchain = IsSwapchainViewLocked(view);
+    const auto it = view_images.find(view);
+    if (it != view_images.end()) {
+        return it->second.subresource;
     }
-    return ImageOfViewLocked(view, fallback_format, layout);
+    return VkImageSubresourceRange{0, 0, 1, 0, 1};
 }
 
 std::vector<VkImageView> LookupFramebuffer(VkFramebuffer framebuffer) {
@@ -3226,37 +3583,34 @@ void QueryBoundResources(VkCommandBuffer command_buffer, bool is_dispatch,
                          std::vector<FrameUniform>* uniforms, uint32_t* pass_count,
                          bool* had_hdr_scene) {
     DrsProfile::Scope prof_scope{DrsProfile::kQueryBound};
-    VkDevice dev = VK_NULL_HANDLE;
-    std::vector<VkDescriptorSet> sets;
-    std::vector<std::vector<uint32_t>> dynamic;
-    {
-        std::unique_lock<std::mutex> cmd_guard;
-        CommandRecord* record = LockCommandLocked(command_buffer, &cmd_guard);
-        if (record == nullptr) {
-            return;
-        }
-        if (pass_count != nullptr) {
-            *pass_count = static_cast<uint32_t>(record->passes.size());
-        }
-        if (had_hdr_scene != nullptr) {
-            *had_hdr_scene =
-                SceneBeforeLocked(record->passes, record->passes.size()).had_hdr;
-        }
-        const VkPipelineBindPoint bind_point =
-            is_dispatch ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS;
-        if (sampled != nullptr && storage != nullptr) {
-            std::shared_lock data_guard{mutex};
-            CollectDescriptorImagesLocked(*record, command_buffer, bind_point, sampled, storage);
-        }
-        if (uniforms != nullptr) {
-            AppendPushedAndDbUniforms(*record, command_buffer, bind_point, uniforms);
-        }
-        dev = record->device.device;
-        sets = is_dispatch ? record->compute_sets : record->graphics_sets;
-        dynamic = is_dispatch ? record->compute_dynamic : record->graphics_dynamic;
+    CommandRecord* record = RecordingCommandRecordFast(command_buffer);
+    if (record == nullptr) {
+        return;
     }
-    if (uniforms != nullptr && dev != VK_NULL_HANDLE) {
-        FramePipeline::Synthesized::CollectUniforms(dev, sets, dynamic, uniforms);
+    if (pass_count != nullptr) {
+        *pass_count = !record->passes.empty() ? static_cast<uint32_t>(record->passes.size())
+                                              : record->lightweight_passes;
+    }
+    if (had_hdr_scene != nullptr) {
+        *had_hdr_scene = !record->passes.empty()
+                             ? SceneBeforeLocked(record->passes, record->passes.size()).had_hdr
+                             : record->lightweight_had_hdr;
+    }
+    const VkPipelineBindPoint bind_point =
+        is_dispatch ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS;
+    if (sampled != nullptr && storage != nullptr) {
+        std::shared_lock data_guard{mutex};
+        CollectDescriptorImagesLocked(*record, command_buffer, bind_point, sampled, storage);
+    }
+    if (uniforms != nullptr) {
+        AppendPushedAndDbUniforms(*record, command_buffer, bind_point, uniforms);
+        const VkDevice dev = record->device.device;
+        if (dev != VK_NULL_HANDLE) {
+            const auto& sets = is_dispatch ? record->compute_sets : record->graphics_sets;
+            const auto& dynamic =
+                is_dispatch ? record->compute_dynamic : record->graphics_dynamic;
+            FramePipeline::Synthesized::CollectUniforms(dev, sets, dynamic, uniforms);
+        }
     }
 }
 

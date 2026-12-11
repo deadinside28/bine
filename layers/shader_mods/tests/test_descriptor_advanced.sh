@@ -23,7 +23,8 @@ mkdir -p "$work/spv"
 
 nix-shell -p gcc xxhash vulkan-headers vulkan-loader mesa --run "
     g++ -std=c++20 -O2 -Wall -Wextra -I'$here/..' '$here/test_descriptor_advanced.cpp' \
-        '$here/../descriptor_buffer_tracker.cpp' '$here/../log.cpp' -lxxhash -lvulkan \
+        '$here/../descriptor_buffer_tracker.cpp' '$here/../implicit_profile.cpp' \
+        '$here/../log.cpp' -lxxhash -lvulkan \
         -o '$work/test_descriptor_advanced'"
 env -u VK_LAYER_PATH -u VK_ADD_IMPLICIT_LAYER_PATH -u BINE_SHADER_MODS_LAYER \
     "$work/test_descriptor_advanced"

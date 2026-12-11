@@ -20,11 +20,20 @@
 #include <string>
 #include <vector>
 
+#include <atomic>
+
 #include "bine/frame_plugin.h"
 #include "bine/frame_pipeline_sdk.h"
+#include "overlay_model.h"
 #include "shader_frames.h"
 
 namespace BineShaderMods::FramePipeline {
+
+namespace detail {
+extern std::atomic<int8_t> g_static_plugin_state; ///< -1 uninit, 0 mode=off, 1 no profile path, 2 has profile path
+extern std::atomic<bool> g_plugin_failed;
+bool RequestedInitSlow();
+} // namespace detail
 
 enum class HostStatus {
     kOff,
@@ -44,7 +53,22 @@ struct HostResult {
 };
 
 /// Whether BINE_FRAME_PIPELINE_PLUGIN names a plugin and the mode is not off.
-bool Requested();
+inline bool Requested() {
+    if (Overlay::SuppressFramePlugin()) {
+        return false;
+    }
+    const int8_t st = detail::g_static_plugin_state.load(std::memory_order_relaxed);
+    if (st < 0) {
+        return detail::RequestedInitSlow();
+    }
+    if (st == 0 || detail::g_plugin_failed.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    if (const char* rt = Overlay::RuntimePluginPath(); rt != nullptr) {
+        return rt[0] != '\0';
+    }
+    return st == 2;
+}
 
 /// "replace", "observe" or "off" (BINE_FRAME_PLUGIN_MODE).
 const char* ModeName();

@@ -4,10 +4,12 @@
 // bine shader mods: the Insert menu's model (overlay_model.h).
 
 #include "overlay_model.h"
+#include "drs_perf_flags.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -34,7 +36,9 @@ struct MenuState {
     bool initialized = false;
     bool enabled = false;
     bool open = false;
+    MenuTab tab = MenuTab::kUpscaler;
     int selected = 0;
+    int selected_per_tab[3] = {0, 0, 0};
     UpscalerMode upscaler = UpscalerMode::kOff;
     Preset preset = Preset::kNative;
     bool preset_custom = false;
@@ -43,7 +47,11 @@ struct MenuState {
     float sharpness = 0.0f;
     ScaleMode scale_mode = ScaleMode::kNativeSplit;
     bool scale_mode_changed = false;
+    ReactiveMode reactive_mode = ReactiveMode::kAuto;
+    bool mip_bias = true;
     bool external_available = false;
+    bool fsr3_available = false;
+    bool fsr4_available = false;
     bool builtin_available = false;
     bool configured_upscaler = false;
     bool configured_role = false;
@@ -52,12 +60,19 @@ struct MenuState {
     std::string plugin_profile;  // plugin= from the profile (never replaced unless explicit)
     std::string plugin_builtin; // bundled libbine_upscaler.so (or the profile's upscaler plugin)
     std::string backend;        // upscaler_backend= from the profile (default: fsr3 if present)
+    std::string custom_backend; // non-fsr3/fsr4 backend from profile/env if any
     std::string empty_backend = "none"; // forces the plugin's built-in spatial path
     std::string ctl_path;
     std::string status_path;
     std::string status_text;
     std::string profile_path;
+    std::string telemetry_backend;
+    std::string telemetry_res;
+    std::string telemetry_drs;
+    std::string telemetry_plugin;
+    std::string telemetry_badge;
     bool save_ok = false;
+    std::chrono::steady_clock::time_point saved_until{};
 };
 
 std::mutex g_mutex;
@@ -73,6 +88,8 @@ std::atomic<bool> g_explicit_upscaler_atomic{false};
 std::atomic<const char*> g_plugin_atomic{nullptr};
 /// SuppressFramePlugin() for the hot path (every command checks DrsViewport::Active()).
 std::atomic<bool> g_suppress_plugin_atomic{false};
+std::atomic<int> g_reactive_mode_atomic{static_cast<int>(ReactiveMode::kAuto)};
+std::atomic<bool> g_mip_bias_atomic{true};
 std::atomic<uint32_t> g_publish_epoch{1};
 
 void BumpPublishEpoch() {
@@ -80,6 +97,7 @@ void BumpPublishEpoch() {
     if (next == 0u) {
         g_publish_epoch.fetch_add(1, std::memory_order_acq_rel);
     }
+    DrsPerf::InvalidateInlineFastGuard();
 }
 } // namespace detail
 
@@ -89,10 +107,16 @@ using detail::g_enabled_atomic;
 using detail::g_explicit_upscaler_atomic;
 using detail::g_initialized_atomic;
 using detail::g_plugin_atomic;
+using detail::g_mip_bias_atomic;
+using detail::g_reactive_mode_atomic;
 using detail::g_suppress_plugin_atomic;
 using detail::g_upscaler_atomic;
 
 std::vector<std::unique_ptr<std::string>> g_stable_strings;
+std::atomic<uint32_t> g_layer_cpu_us_atomic{0};
+std::atomic<uint32_t> g_submit_us_atomic{0};
+std::atomic<uint32_t> g_present_us_atomic{0};
+std::atomic<uint32_t> g_input_us_atomic{0};
 std::atomic<bool> g_open_atomic{false};
 std::atomic<float> g_sharpness_atomic{0.0f};
 std::atomic<float> g_render_scale_atomic{0.0f};
@@ -234,7 +258,7 @@ UpscalerMode UpscalerFromName(const char* name) {
         return UpscalerMode::kBuiltin;
     }
     if (EqualsNoCase(name, "external") || EqualsNoCase(name, "backend") ||
-        EqualsNoCase(name, "fsr3") || EqualsNoCase(name, "fsr")) {
+        EqualsNoCase(name, "fsr3") || EqualsNoCase(name, "fsr4") || EqualsNoCase(name, "fsr")) {
         return UpscalerMode::kExternal;
     }
     return static_cast<UpscalerMode>(-1);
@@ -273,6 +297,17 @@ std::string SiblingFsr3BackendPath() {
     }
     const std::string directory = DirName(info.dli_fname);
     const std::string candidate = directory + "/libbine_upscaler_fsr3.so";
+    return access(candidate.c_str(), R_OK) == 0 ? candidate : std::string{};
+}
+
+std::string SiblingFsr4BackendPath() {
+    Dl_info info{};
+    if (dladdr(reinterpret_cast<void*>(&SiblingFsr4BackendPath), &info) == 0 ||
+        info.dli_fname == nullptr) {
+        return {};
+    }
+    const std::string directory = DirName(info.dli_fname);
+    const std::string candidate = directory + "/libbine_upscaler_fsr4.so";
     return access(candidate.c_str(), R_OK) == 0 ? candidate : std::string{};
 }
 
@@ -330,10 +365,8 @@ void PublishLocked() {
     g_sharpness_atomic.store(g.sharpness, std::memory_order_release);
     g_render_scale_atomic.store(g.render_scale_override, std::memory_order_release);
 
-    // A profile may select an upscaler explicitly while keeping the Insert menu hidden.
-    const bool manage_upscaler = g.enabled || (g.explicit_upscaler && ImplicitProfile::Active());
     const std::string* runtime_plugin = nullptr;
-    if (manage_upscaler && g.upscaler != UpscalerMode::kOff) {
+    if (g.enabled && g.upscaler != UpscalerMode::kOff) {
         if (g.explicit_upscaler) {
             // The user picked the menu's own upscaler: load it instead of a profile plugin.
             if (!g.plugin_builtin.empty()) {
@@ -352,12 +385,12 @@ void PublishLocked() {
     StoreRuntimeString(g_plugin_atomic, runtime_plugin);
     // "off" unloads the plugin the menu considers its upscaler. A profile that merely uses a
     // non-upscaler frame plugin (denoiser etc.) or scale_mode without a plugin keeps it.
-    g_suppress_plugin_atomic.store(manage_upscaler && g.upscaler == UpscalerMode::kOff &&
+    g_suppress_plugin_atomic.store(g.enabled && g.upscaler == UpscalerMode::kOff &&
                                        g.configured_upscaler && !g.plugin_profile.empty(),
                                    std::memory_order_release);
 
     const std::string* backend_override = nullptr;
-    if (manage_upscaler) {
+    if (g.enabled) {
         if (g.upscaler == UpscalerMode::kBuiltin) {
             backend_override = &g.empty_backend;
         } else if (g.upscaler == UpscalerMode::kExternal) {
@@ -365,6 +398,8 @@ void PublishLocked() {
         }
     }
     StoreRuntimeString(g_backend_atomic, backend_override);
+    g_reactive_mode_atomic.store(static_cast<int>(g.reactive_mode), std::memory_order_release);
+    g_mip_bias_atomic.store(g.mip_bias, std::memory_order_release);
     detail::BumpPublishEpoch();
 }
 
@@ -403,10 +438,18 @@ void InitializeLocked() {
         backend != nullptr &&
         (backend[0] == '\0' || EqualsNoCase(backend, "none") ||
          EqualsNoCase(backend, "off") || EqualsNoCase(backend, "spatial"));
+    g.fsr3_available = !SiblingFsr3BackendPath().empty();
+    g.fsr4_available = !SiblingFsr4BackendPath().empty();
     if (backend != nullptr && !backend_forced_none) {
         g.backend = backend;
-    } else if (backend == nullptr && !SiblingFsr3BackendPath().empty()) {
+        if (!EqualsNoCase(backend, "fsr3") && !EqualsNoCase(backend, "fsr4") &&
+            !ContainsNoCase(backend, "fsr3") && !ContainsNoCase(backend, "fsr4")) {
+            g.custom_backend = backend;
+        }
+    } else if (backend == nullptr && g.fsr3_available) {
         g.backend = "fsr3";
+    } else if (backend == nullptr && g.fsr4_available) {
+        g.backend = "fsr4";
     }
     const char* plugin = ProfileOrEnv("BINE_FRAME_PIPELINE_PLUGIN", "plugin");
     const std::string configured_plugin = plugin != nullptr ? plugin : std::string{};
@@ -416,7 +459,20 @@ void InitializeLocked() {
     g.plugin_builtin =
         configured_plugin_is_upscaler ? configured_plugin : SiblingUpscalerPath();
     g.builtin_available = !g.plugin_builtin.empty();
-    g.external_available = g.builtin_available && !g.backend.empty();
+    g.external_available =
+        g.builtin_available && (!g.backend.empty() || g.fsr3_available || g.fsr4_available);
+
+    const char* reactive_split = ProfileOrEnv("BINE_FSR_REACTIVE_SPLIT", "fsr_reactive_split");
+    const char* reactive_en = ProfileOrEnv("BINE_FSR_REACTIVE", "fsr_reactive");
+    if (reactive_en != nullptr && EqualsNoCase(reactive_en, "0")) {
+        g.reactive_mode = ReactiveMode::kOff;
+    } else if (reactive_split != nullptr && EqualsNoCase(reactive_split, "0")) {
+        g.reactive_mode = ReactiveMode::kLegacy;
+    } else {
+        g.reactive_mode = ReactiveMode::kAuto;
+    }
+    const char* mip = ProfileOrEnv("BINE_DRS_MIP_BIAS", "drs_mip_bias");
+    g.mip_bias = !(mip != nullptr && EqualsNoCase(mip, "0"));
 
     const char* role = ProfileOrEnv("BINE_UPSCALER_ROLE", "upscaler_role");
     const char* scenario = ProfileOrEnv("BINE_FRAME_SCENARIO_HINT", "scenario");
@@ -435,6 +491,13 @@ void InitializeLocked() {
     if (parsed_upscaler != static_cast<UpscalerMode>(-1)) {
         g.upscaler = parsed_upscaler;
         g.explicit_upscaler = true;
+        if (explicit_mode != nullptr && EqualsNoCase(explicit_mode, "fsr4") &&
+            backend == nullptr && g.fsr4_available) {
+            g.backend = "fsr4";
+        } else if (explicit_mode != nullptr && EqualsNoCase(explicit_mode, "fsr3") &&
+                   backend == nullptr && g.fsr3_available) {
+            g.backend = "fsr3";
+        }
     } else if (g.configured_upscaler) {
         if (backend_forced_none) {
             g.upscaler = UpscalerMode::kBuiltin;
@@ -649,24 +712,78 @@ bool SaveProfileToInternal(const std::string& path, const SaveValues& values) {
     return WriteFileAtomic(path, content);
 }
 
-UpscalerMode CycleUpscalerLocked(UpscalerMode current, int delta) {
-    std::vector<UpscalerMode> order{UpscalerMode::kOff};
+struct UpscalerChoice {
+    UpscalerMode mode;
+    std::string backend;
+};
+
+std::vector<UpscalerChoice> AvailableUpscalerChoicesLocked() {
+    std::vector<UpscalerChoice> order;
+    order.push_back({UpscalerMode::kOff, ""});
     if (g.builtin_available) {
-        order.push_back(UpscalerMode::kBuiltin);
+        order.push_back({UpscalerMode::kBuiltin, ""});
     }
-    if (g.external_available) {
-        order.push_back(UpscalerMode::kExternal);
+    if (g.builtin_available && g.fsr3_available) {
+        order.push_back({UpscalerMode::kExternal, "fsr3"});
+    }
+    if (g.builtin_available && g.fsr4_available) {
+        order.push_back({UpscalerMode::kExternal, "fsr4"});
+    }
+    if (g.builtin_available && !g.custom_backend.empty()) {
+        order.push_back({UpscalerMode::kExternal, g.custom_backend});
+    }
+    return order;
+}
+
+bool CycleUpscalerAndBackendLocked(int delta) {
+    const auto order = AvailableUpscalerChoicesLocked();
+    if (order.empty()) {
+        return false;
     }
     int index = 0;
     for (size_t i = 0; i < order.size(); ++i) {
-        if (order[i] == current) {
-            index = static_cast<int>(i);
-            break;
+        if (order[i].mode == g.upscaler) {
+            if (g.upscaler != UpscalerMode::kExternal ||
+                EqualsNoCase(order[i].backend.c_str(), g.backend.c_str()) ||
+                (order[i].backend == "fsr3" && ContainsNoCase(g.backend, "fsr3")) ||
+                (order[i].backend == "fsr4" && ContainsNoCase(g.backend, "fsr4"))) {
+                index = static_cast<int>(i);
+                break;
+            }
         }
     }
     const int count = static_cast<int>(order.size());
     index = ((index + delta) % count + count) % count;
-    return order[static_cast<size_t>(index)];
+    const UpscalerChoice& next = order[static_cast<size_t>(index)];
+    const bool changed = (next.mode != g.upscaler) ||
+                         (next.mode == UpscalerMode::kExternal && next.backend != g.backend);
+    g.upscaler = next.mode;
+    if (next.mode == UpscalerMode::kExternal) {
+        g.backend = next.backend;
+    }
+    return changed;
+}
+
+int TabItemCountLocked(MenuTab tab) {
+    switch (tab) {
+    case MenuTab::kUpscaler:
+        return 6;
+    case MenuTab::kTelemetry:
+        return 7;
+    case MenuTab::kProfile:
+        return 3;
+    default:
+        return 6;
+    }
+}
+
+void ResetDefaultsLocked() {
+    g.sharpness = 0.0f;
+    g.preset = Preset::kBalanced;
+    g.preset_custom = false;
+    g.render_scale_override = PresetScaleValue(g.preset);
+    g.reactive_mode = ReactiveMode::kAuto;
+    g.mip_bias = true;
 }
 
 void SetSharpnessLocked(float value) {
@@ -756,7 +873,13 @@ void ResetForTest() {
     g_render_scale_atomic.store(0.0f);
     g_plugin_atomic.store(nullptr);
     g_suppress_plugin_atomic.store(false);
+    g_reactive_mode_atomic.store(static_cast<int>(ReactiveMode::kAuto));
+    g_mip_bias_atomic.store(true);
     g_backend_atomic.store(nullptr);
+    g_layer_cpu_us_atomic.store(0);
+    g_submit_us_atomic.store(0);
+    g_present_us_atomic.store(0);
+    g_input_us_atomic.store(0);
 }
 
 bool IsOpen() {
@@ -788,7 +911,38 @@ void MoveSelection(int delta) {
     if (!g.enabled || delta == 0) {
         return;
     }
-    g.selected = ((g.selected + delta) % 6 + 6) % 6;
+    const int count = TabItemCountLocked(g.tab);
+    g.selected = ((g.selected + delta) % count + count) % count;
+    g.selected_per_tab[static_cast<int>(g.tab)] = g.selected;
+}
+
+void SwitchTab(int delta) {
+    std::scoped_lock guard{g_mutex};
+    InitializeLocked();
+    if (!g.enabled || delta == 0) {
+        return;
+    }
+    const int count = static_cast<int>(MenuTab::kCount);
+    const int next = ((static_cast<int>(g.tab) + delta) % count + count) % count;
+    g.tab = static_cast<MenuTab>(next);
+    g.selected = std::clamp(g.selected_per_tab[next], 0, TabItemCountLocked(g.tab) - 1);
+}
+
+void SetTab(MenuTab tab) {
+    std::scoped_lock guard{g_mutex};
+    InitializeLocked();
+    if (!g.enabled || static_cast<int>(tab) < 0 || tab >= MenuTab::kCount) {
+        return;
+    }
+    g.tab = tab;
+    g.selected =
+        std::clamp(g.selected_per_tab[static_cast<int>(tab)], 0, TabItemCountLocked(tab) - 1);
+}
+
+MenuTab CurrentTab() {
+    std::scoped_lock guard{g_mutex};
+    InitializeLocked();
+    return g.tab;
 }
 
 void Adjust(int delta) {
@@ -802,49 +956,57 @@ void Adjust(int delta) {
         if (!g.enabled) {
             return;
         }
-        switch (g.selected) {
-        case 0: {
-            const UpscalerMode next = CycleUpscalerLocked(g.upscaler, delta);
-            reset_plugin = next != g.upscaler;
-            if (reset_plugin) {
-                g.explicit_upscaler = true;
+        if (g.tab == MenuTab::kUpscaler) {
+            switch (g.selected) {
+            case 0: {
+                reset_plugin = CycleUpscalerAndBackendLocked(delta);
+                if (reset_plugin) {
+                    g.explicit_upscaler = true;
+                }
+                break;
             }
-            g.upscaler = next;
-            break;
-        }
-        case 1: {
-            const int count = static_cast<int>(ScaleMode::kCount);
-            int mode = (static_cast<int>(g.scale_mode) + delta) % count;
-            mode = (mode + count) % count;
-            if (static_cast<ScaleMode>(mode) != g.scale_mode) {
-                g.scale_mode = static_cast<ScaleMode>(mode);
-                g.scale_mode_changed = true;
+            case 1: {
+                const int count = static_cast<int>(ScaleMode::kCount);
+                int mode = (static_cast<int>(g.scale_mode) + delta) % count;
+                mode = (mode + count) % count;
+                if (static_cast<ScaleMode>(mode) != g.scale_mode) {
+                    g.scale_mode = static_cast<ScaleMode>(mode);
+                    g.scale_mode_changed = true;
+                }
+                break;
             }
-            break;
-        }
-        case 2: {
-            if (g.preset_custom) {
-                // A custom profile scale starts from the nearest preset; the first change
-                // replaces it with the profile preset scale.
-                g.preset_custom = false;
+            case 2: {
+                if (g.preset_custom) {
+                    g.preset_custom = false;
+                    g.render_scale_override = PresetScaleValue(g.preset);
+                    break;
+                }
+                int preset = (static_cast<int>(g.preset) + delta) %
+                             static_cast<int>(Preset::kCount);
+                preset = (preset + static_cast<int>(Preset::kCount)) %
+                         static_cast<int>(Preset::kCount);
+                g.preset = static_cast<Preset>(preset);
                 g.render_scale_override = PresetScaleValue(g.preset);
                 break;
             }
-            int preset = (static_cast<int>(g.preset) + delta) %
-                         static_cast<int>(Preset::kCount);
-            preset = (preset + static_cast<int>(Preset::kCount)) %
-                     static_cast<int>(Preset::kCount);
-            g.preset = static_cast<Preset>(preset);
-            g.render_scale_override = PresetScaleValue(g.preset);
-            break;
+            case 3:
+                SetSharpnessLocked(g.sharpness + static_cast<float>(delta) * 0.05f);
+                break;
+            case 4: {
+                const int count = static_cast<int>(ReactiveMode::kCount);
+                const int next = ((static_cast<int>(g.reactive_mode) + delta) % count + count) %
+                                 count;
+                g.reactive_mode = static_cast<ReactiveMode>(next);
+                break;
+            }
+            case 5:
+                g.mip_bias = !g.mip_bias;
+                break;
+            default:
+                break;
+            }
+            PublishLocked();
         }
-        case 3:
-            SetSharpnessLocked(g.sharpness + static_cast<float>(delta) * 0.05f);
-            break;
-        default:
-            break;
-        }
-        PublishLocked();
     }
     if (reset_plugin) {
         RequestPluginReset();
@@ -853,64 +1015,68 @@ void Adjust(int delta) {
 
 void Activate() {
     void (*reset_hook)() = nullptr;
+    bool do_save = false;
     {
         std::scoped_lock guard{g_mutex};
         InitializeLocked();
         if (!g.enabled) {
             return;
         }
-        switch (g.selected) {
-        case 0: {
-            const UpscalerMode next = CycleUpscalerLocked(g.upscaler, 1);
-            if (next != g.upscaler) {
-                g.upscaler = next;
-                g.explicit_upscaler = true;
-                reset_hook = g_plugin_reset_hook;
+        if (g.tab == MenuTab::kUpscaler) {
+            switch (g.selected) {
+            case 0:
+                if (CycleUpscalerAndBackendLocked(1)) {
+                    g.explicit_upscaler = true;
+                    reset_hook = g_plugin_reset_hook;
+                }
+                break;
+            case 1: {
+                const int count = static_cast<int>(ScaleMode::kCount);
+                g.scale_mode =
+                    static_cast<ScaleMode>((static_cast<int>(g.scale_mode) + 1) % count);
+                g.scale_mode_changed = true;
+                break;
+            }
+            case 2: {
+                const int count = static_cast<int>(Preset::kCount);
+                g.preset = static_cast<Preset>((static_cast<int>(g.preset) + 1) % count);
+                g.preset_custom = false;
+                g.render_scale_override = PresetScaleValue(g.preset);
+                break;
+            }
+            case 3:
+                SetSharpnessLocked(g.sharpness + 0.05f);
+                break;
+            case 4: {
+                const int count = static_cast<int>(ReactiveMode::kCount);
+                g.reactive_mode = static_cast<ReactiveMode>(
+                    (static_cast<int>(g.reactive_mode) + 1) % count);
+                break;
+            }
+            case 5:
+                g.mip_bias = !g.mip_bias;
+                break;
+            default:
+                break;
             }
             PublishLocked();
-            break;
-        }
-        case 1: {
-            const int count = static_cast<int>(ScaleMode::kCount);
-            g.scale_mode = static_cast<ScaleMode>((static_cast<int>(g.scale_mode) + 1) % count);
-            g.scale_mode_changed = true;
-            PublishLocked();
-            break;
-        }
-        case 2: {
-            const int count = static_cast<int>(Preset::kCount);
-            g.preset = static_cast<Preset>((static_cast<int>(g.preset) + 1) % count);
-            g.preset_custom = false;
-            g.render_scale_override = PresetScaleValue(g.preset);
-            PublishLocked();
-            break;
-        }
-        case 3:
-            SetSharpnessLocked(g.sharpness + 0.05f);
-            PublishLocked();
-            break;
-        case 4:
-            break; // SaveProfile below, outside the lock
-        default:
-            break;
+        } else if (g.tab == MenuTab::kProfile) {
+            if (g.selected == 0) {
+                do_save = true;
+            } else if (g.selected == 1) {
+                ResetDefaultsLocked();
+                PublishLocked();
+            } else if (g.selected == 2) {
+                g.open = false;
+                PublishLocked();
+            }
         }
     }
     if (reset_hook != nullptr) {
         reset_hook();
     }
-    bool save = false;
-    {
-        std::scoped_lock guard{g_mutex};
-        save = g.enabled && g.selected == 4;
-    }
-    if (save) {
+    if (do_save) {
         SaveProfile();
-    } else {
-        std::scoped_lock guard{g_mutex};
-        if (g.selected == 5) {
-            g.open = false;
-            PublishLocked();
-        }
     }
 }
 
@@ -974,6 +1140,24 @@ bool HandleCommand(const char* line) {
         }
         if (command == "save") {
             return SaveProfile();
+        }
+        if (command == "tab" || command == "tab_next") {
+            SwitchTab(1);
+            return true;
+        }
+        if (command == "tab_prev") {
+            SwitchTab(-1);
+            return true;
+        }
+        if (command == "reset_defaults") {
+            std::scoped_lock guard{g_mutex};
+            InitializeLocked();
+            if (!g.enabled) {
+                return false;
+            }
+            ResetDefaultsLocked();
+            PublishLocked();
+            return true;
         }
         return false;
     }
@@ -1044,6 +1228,30 @@ bool HandleCommand(const char* line) {
         return true;
     }
     if (key == "upscaler") {
+        if (EqualsNoCase(value.c_str(), "fsr4") || EqualsNoCase(value.c_str(), "fsr3")) {
+            const bool want_fsr4 = EqualsNoCase(value.c_str(), "fsr4");
+            bool reset_plugin = false;
+            {
+                std::scoped_lock guard{g_mutex};
+                InitializeLocked();
+                if (!g.enabled || !g.builtin_available ||
+                    (want_fsr4 ? !g.fsr4_available : !g.fsr3_available)) {
+                    return false;
+                }
+                const std::string target_backend = want_fsr4 ? "fsr4" : "fsr3";
+                reset_plugin = g.upscaler != UpscalerMode::kExternal ||
+                               !EqualsNoCase(g.backend.c_str(), target_backend.c_str()) ||
+                               !g.explicit_upscaler;
+                g.upscaler = UpscalerMode::kExternal;
+                g.backend = target_backend;
+                g.explicit_upscaler = true;
+                PublishLocked();
+            }
+            if (reset_plugin) {
+                RequestPluginReset();
+            }
+            return true;
+        }
         const UpscalerMode mode = UpscalerFromName(value.c_str());
         if (mode == static_cast<UpscalerMode>(-1)) {
             return false;
@@ -1070,6 +1278,62 @@ bool HandleCommand(const char* line) {
             RequestPluginReset();
         }
         return true;
+    }
+    if (key == "tab") {
+        if (EqualsNoCase(value.c_str(), "upscaler")) {
+            SetTab(MenuTab::kUpscaler);
+            return true;
+        }
+        if (EqualsNoCase(value.c_str(), "telemetry") || EqualsNoCase(value.c_str(), "debug")) {
+            SetTab(MenuTab::kTelemetry);
+            return true;
+        }
+        if (EqualsNoCase(value.c_str(), "profile")) {
+            SetTab(MenuTab::kProfile);
+            return true;
+        }
+        return false;
+    }
+    if (key == "reactive") {
+        std::scoped_lock guard{g_mutex};
+        InitializeLocked();
+        if (!g.enabled) {
+            return false;
+        }
+        if (EqualsNoCase(value.c_str(), "auto") || EqualsNoCase(value.c_str(), "split")) {
+            g.reactive_mode = ReactiveMode::kAuto;
+            PublishLocked();
+            return true;
+        }
+        if (EqualsNoCase(value.c_str(), "legacy")) {
+            g.reactive_mode = ReactiveMode::kLegacy;
+            PublishLocked();
+            return true;
+        }
+        if (EqualsNoCase(value.c_str(), "off") || EqualsNoCase(value.c_str(), "0")) {
+            g.reactive_mode = ReactiveMode::kOff;
+            PublishLocked();
+            return true;
+        }
+        return false;
+    }
+    if (key == "mip_bias") {
+        std::scoped_lock guard{g_mutex};
+        InitializeLocked();
+        if (!g.enabled) {
+            return false;
+        }
+        if (EqualsNoCase(value.c_str(), "on") || EqualsNoCase(value.c_str(), "1")) {
+            g.mip_bias = true;
+            PublishLocked();
+            return true;
+        }
+        if (EqualsNoCase(value.c_str(), "off") || EqualsNoCase(value.c_str(), "0")) {
+            g.mip_bias = false;
+            PublishLocked();
+            return true;
+        }
+        return false;
     }
     if (key == "scale_mode") {
         const ScaleMode mode = ScaleModeFromName(value.c_str());
@@ -1106,6 +1370,9 @@ bool SaveProfile() {
     {
         std::scoped_lock guard{g_mutex};
         g.save_ok = ok;
+        g.saved_until =
+            ok ? (std::chrono::steady_clock::now() + std::chrono::milliseconds(2500))
+               : std::chrono::steady_clock::time_point{};
         g.status_text = ok ? "saved: " + path : "save failed: " + path;
     }
     return ok;
@@ -1126,11 +1393,20 @@ MenuSnapshot Snapshot() {
     std::scoped_lock guard{g_mutex};
     InitializeLocked();
     snapshot.open = g.enabled && g.open;
+    snapshot.tab = g.tab;
     snapshot.selected = g.selected;
-    snapshot.item_count = 6;
+    if (!g.telemetry_badge.empty()) {
+        std::snprintf(snapshot.header_badge, sizeof(snapshot.header_badge), "%s",
+                      g.telemetry_badge.c_str());
+    } else {
+        const char* active = ActiveUpscalerPath();
+        std::snprintf(snapshot.header_badge, sizeof(snapshot.header_badge), "%s",
+                      active != nullptr ? active : "BINE");
+    }
 
     auto set_item = [&](int index, const char* label, const std::string& value, bool enabled,
-                        bool restart) {
+                        bool restart, bool is_slider = false, float slider_val = 0.0f,
+                        bool is_readonly = false) {
         if (index < 0 || index >= kMaxMenuItems) {
             return;
         }
@@ -1140,39 +1416,94 @@ MenuSnapshot Snapshot() {
         item.selected = index == g.selected;
         item.enabled = enabled;
         item.restart = restart;
+        item.is_slider = is_slider;
+        item.slider_value = slider_val;
+        item.is_readonly = is_readonly;
     };
 
-    const char* upscaler_value = "off";
-    if (g.upscaler == UpscalerMode::kBuiltin) {
-        upscaler_value = "spatial";
-    } else if (g.upscaler == UpscalerMode::kExternal) {
-        upscaler_value = (EqualsNoCase(g.backend.c_str(), "fsr3") ||
-                          ContainsNoCase(g.backend, "fsr3"))
-                             ? "FSR 3.1"
-                             : "external backend";
-    }
-    set_item(0, "Upscaler", upscaler_value, true, false);
-    set_item(1, "Scale mode", std::string{ScaleModeName(g.scale_mode)} + " (after restart)",
-             true, true);
+    if (g.tab == MenuTab::kUpscaler) {
+        snapshot.item_count = 6;
+        const char* upscaler_value = "Off";
+        if (g.upscaler == UpscalerMode::kBuiltin) {
+            upscaler_value = "Spatial";
+        } else if (g.upscaler == UpscalerMode::kExternal) {
+            if (EqualsNoCase(g.backend.c_str(), "fsr4") || ContainsNoCase(g.backend, "fsr4")) {
+                upscaler_value = "FSR 4";
+            } else if (EqualsNoCase(g.backend.c_str(), "fsr3") ||
+                       ContainsNoCase(g.backend, "fsr3")) {
+                upscaler_value = "FSR 3.1";
+            } else {
+                upscaler_value = "External";
+            }
+        }
+        set_item(0, "Upscaler", upscaler_value, true, false);
+        set_item(1, "Scale mode", std::string{ScaleModeName(g.scale_mode)} + " (restart)",
+                 true, true);
 
-    std::string preset_value;
-    if (g.render_scale_override > 0.0f && g.preset_custom) {
-        char text[64];
-        std::snprintf(text, sizeof(text), "custom %.2f", g.render_scale_override);
-        preset_value = text;
+        std::string preset_value;
+        if (g.render_scale_override > 0.0f && g.preset_custom) {
+            char text[64];
+            std::snprintf(text, sizeof(text), "custom %.2f", g.render_scale_override);
+            preset_value = text;
+        } else {
+            preset_value = PresetLabel(g.preset);
+        }
+        if (RestartNeededForPresetLocked()) {
+            preset_value += " (after restart)";
+        }
+        set_item(2, "Preset", preset_value, true, RestartNeededForPresetLocked());
+
+        char sharpness[32];
+        std::snprintf(sharpness, sizeof(sharpness), "%.2f", g.sharpness);
+        set_item(3, "Sharpness", sharpness, true, false, true, g.sharpness);
+
+        const char* reactive_label = "Split (Auto)";
+        if (g.reactive_mode == ReactiveMode::kLegacy) {
+            reactive_label = "Legacy";
+        } else if (g.reactive_mode == ReactiveMode::kOff) {
+            reactive_label = "Off";
+        }
+        set_item(4, "Reactive mask", reactive_label, true, false);
+        set_item(5, "Mip LOD bias", g.mip_bias ? "On" : "Off", true, false);
+    } else if (g.tab == MenuTab::kTelemetry) {
+        snapshot.item_count = 7;
+        const char* active = ActiveUpscalerPath();
+        set_item(0, "Backend",
+                 !g.telemetry_backend.empty() ? g.telemetry_backend
+                                              : (active != nullptr ? active : "inactive"),
+                 true, false, false, 0.0f, true);
+        set_item(1, "Resolution",
+                 !g.telemetry_res.empty() ? g.telemetry_res : "native",
+                 true, false, false, 0.0f, true);
+        set_item(2, "DRS",
+                 !g.telemetry_drs.empty() ? g.telemetry_drs : "inactive",
+                 true, false, false, 0.0f, true);
+        set_item(3, "Plugin",
+                 !g.telemetry_plugin.empty() ? g.telemetry_plugin : "off",
+                 true, false, false, 0.0f, true);
+        char cpu_status[kMaxMenuItemText];
+        std::snprintf(cpu_status, sizeof(cpu_status), "%u us (sub %u | prs %u | in %u)",
+                      g_layer_cpu_us_atomic.load(std::memory_order_relaxed),
+                      g_submit_us_atomic.load(std::memory_order_relaxed),
+                      g_present_us_atomic.load(std::memory_order_relaxed),
+                      g_input_us_atomic.load(std::memory_order_relaxed));
+        set_item(4, "Layer CPU", cpu_status, true, false, false, 0.0f, true);
+        char sharp_status[64];
+        std::snprintf(sharp_status, sizeof(sharp_status), "%.2f | %s",
+                      static_cast<double>(g.sharpness),
+                      g.status_text.empty() ? "ready" : g.status_text.c_str());
+        set_item(5, "Sharp / St", sharp_status, true, false, false, 0.0f, true);
+        set_item(6, "Profile",
+                 g.profile_path.empty() ? "(none)" : BaseName(g.profile_path),
+                 true, false, false, 0.0f, true);
     } else {
-        preset_value = PresetLabel(g.preset);
+        snapshot.item_count = 3;
+        const bool show_saved =
+            g.save_ok && std::chrono::steady_clock::now() <= g.saved_until;
+        set_item(0, "Save profile", show_saved ? "Saved!" : "Write to disk", true, false);
+        set_item(1, "Reset defaults", "Sharp 0 / Balanced", true, false);
+        set_item(2, "Close", "Esc / Insert", true, false);
     }
-    if (RestartNeededForPresetLocked()) {
-        preset_value += " (after restart)";
-    }
-    set_item(2, "Preset", preset_value, true, RestartNeededForPresetLocked());
-
-    char sharpness[32];
-    std::snprintf(sharpness, sizeof(sharpness), "%.2f", g.sharpness);
-    set_item(3, "Sharpness", sharpness, true, false);
-    set_item(4, "Save profile", g.save_ok ? "saved" : "write settings", true, false);
-    set_item(5, "Close", "Esc / Insert", true, false);
     return snapshot;
 }
 
@@ -1205,7 +1536,7 @@ const char* HostBackendPath() {
 
 namespace {
 std::mutex g_active_path_mutex;
-char g_active_path[96]{};
+char g_active_path[128]{};
 } // namespace
 
 void NoteActiveUpscalerPath(const char* path) {
@@ -1218,7 +1549,7 @@ void NoteActiveUpscalerPath(const char* path) {
 }
 
 const char* ActiveUpscalerPath() {
-    thread_local char copy[96];
+    thread_local char copy[128];
     std::scoped_lock guard{g_active_path_mutex};
     if (g_active_path[0] == '\0') {
         return nullptr;
@@ -1272,5 +1603,41 @@ const char* StatusPath() {
     std::scoped_lock guard{g_mutex};
     return g.status_path.c_str();
 }
+
+void NoteTelemetrySnapshot(const char* backend_text, const char* res_text, const char* drs_text,
+                           const char* plugin_text, const char* badge_text) {
+    std::scoped_lock guard{g_mutex};
+    g.telemetry_backend = backend_text != nullptr ? backend_text : "";
+    g.telemetry_res = res_text != nullptr ? res_text : "";
+    g.telemetry_drs = drs_text != nullptr ? drs_text : "";
+    g.telemetry_plugin = plugin_text != nullptr ? plugin_text : "";
+    g.telemetry_badge = badge_text != nullptr ? badge_text : "";
+}
+
+void NoteCpuTelemetry(uint32_t layer_cpu_us, uint32_t submit_us, uint32_t present_us,
+                      uint32_t input_us) noexcept {
+    g_layer_cpu_us_atomic.store(layer_cpu_us, std::memory_order_relaxed);
+    g_submit_us_atomic.store(submit_us, std::memory_order_relaxed);
+    g_present_us_atomic.store(present_us, std::memory_order_relaxed);
+    g_input_us_atomic.store(input_us, std::memory_order_relaxed);
+}
+
+void GetCpuTelemetry(uint32_t* out_layer_cpu_us, uint32_t* out_submit_us,
+                     uint32_t* out_present_us, uint32_t* out_input_us) noexcept {
+    if (out_layer_cpu_us != nullptr) {
+        *out_layer_cpu_us = g_layer_cpu_us_atomic.load(std::memory_order_relaxed);
+    }
+    if (out_submit_us != nullptr) {
+        *out_submit_us = g_submit_us_atomic.load(std::memory_order_relaxed);
+    }
+    if (out_present_us != nullptr) {
+        *out_present_us = g_present_us_atomic.load(std::memory_order_relaxed);
+    }
+    if (out_input_us != nullptr) {
+        *out_input_us = g_input_us_atomic.load(std::memory_order_relaxed);
+    }
+}
+
+// ReactiveSetting() and MipBiasEnabled() are inline in overlay_model.h.
 
 } // namespace BineShaderMods::Overlay

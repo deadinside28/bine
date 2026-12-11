@@ -36,6 +36,7 @@ struct PluginState {
     void (*on_present_fn)(void*) = nullptr;
     void (*set_capture_meta_fn)(void*, float, float, float, float, const char*, const char*,
                                 uint32_t) = nullptr;
+    void (*note_device_caps_fn)(void*, uint32_t) = nullptr;
     const bine_frame_plugin_v1_t* legacy_plugin = nullptr;
     BineFramePluginCaps caps{};
     BineFrameHostInfo host{};
@@ -113,8 +114,32 @@ BineFrameImage ToFrameImage(const bine_frame_image_slot_t& slot) {
 }
 
 /// Opens the library and resolves the unified vtable (or legacy v1 fallback); no Vulkan calls yet.
+std::string ResolveRelativeToLayerDir(const char* path) {
+    if (path == nullptr || path[0] == '\0' || std::strchr(path, '/') != nullptr ||
+        std::strchr(path, '\\') != nullptr) {
+        return {};
+    }
+    Dl_info info{};
+    if (dladdr(reinterpret_cast<const void*>(&ResolveRelativeToLayerDir), &info) == 0 ||
+        info.dli_fname == nullptr) {
+        return {};
+    }
+    std::string dir{info.dli_fname};
+    const size_t slash = dir.find_last_of("/\\");
+    if (slash == std::string::npos) {
+        return {};
+    }
+    return dir.substr(0, slash + 1) + path;
+}
+
 bool LoadLibrary(PluginState* state, const char* path) {
     state->library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (state->library == nullptr) {
+        const std::string sibling = ResolveRelativeToLayerDir(path);
+        if (!sibling.empty()) {
+            state->library = dlopen(sibling.c_str(), RTLD_NOW | RTLD_LOCAL);
+        }
+    }
     if (state->library == nullptr) {
         const char* error = dlerror();
         Log("bine-shader-mods: frame plugin %s: dlopen failed: %s\n", path,
@@ -157,6 +182,8 @@ bool LoadLibrary(PluginState* state, const char* path) {
             reinterpret_cast<void (*)(void*, float, float, float, float, const char*, const char*,
                                       uint32_t)>(reinterpret_cast<void (*)()>(
                 dlsym(state->library, "BineUpscalerSetCaptureMeta")));
+        state->note_device_caps_fn = reinterpret_cast<void (*)(void*, uint32_t)>(
+            reinterpret_cast<void (*)()>(dlsym(state->library, "BineUpscalerNoteDeviceCaps")));
         return true;
     }
 
@@ -210,6 +237,9 @@ void UnloadLocked(PluginState* state) {
     state->library = nullptr;
     state->vtable = nullptr;
     state->active_path_fn = nullptr;
+    state->on_present_fn = nullptr;
+    state->set_capture_meta_fn = nullptr;
+    state->note_device_caps_fn = nullptr;
     Overlay::NoteActiveUpscalerPath(nullptr);
     state->legacy_plugin = nullptr;
     state->user_ctx = nullptr;
@@ -262,6 +292,7 @@ bool LoadLocked(PluginState* state, const Frames::FrameDeviceInfo& device) {
         if (!LoadLibrary(state, path)) {
             UnloadLocked(state);
             state->failed.store(true);
+            detail::g_plugin_failed.store(true, std::memory_order_relaxed);
             Overlay::detail::BumpPublishEpoch();
             return false;
         }
@@ -285,7 +316,8 @@ bool LoadLocked(PluginState* state, const Frames::FrameDeviceInfo& device) {
             static_cast<unsigned long long>(caps.required_channels));
         UnloadLocked(state);
         state->failed.store(true);
-            Overlay::detail::BumpPublishEpoch();
+        detail::g_plugin_failed.store(true, std::memory_order_relaxed);
+        Overlay::detail::BumpPublishEpoch();
         return false;
     }
     state->caps = caps;
@@ -331,12 +363,19 @@ bool LoadLocked(PluginState* state, const Frames::FrameDeviceInfo& device) {
             static_cast<int>(init_result));
         UnloadLocked(state);
         state->failed.store(true);
-            Overlay::detail::BumpPublishEpoch();
+        detail::g_plugin_failed.store(true, std::memory_order_relaxed);
+        Overlay::detail::BumpPublishEpoch();
         return false;
     }
     state->user_ctx = user_ctx;
     state->device = device.device;
     state->loaded = true;
+    if (state->note_device_caps_fn != nullptr && device.device != VK_NULL_HANDLE) {
+        const uint32_t dev_caps = BineShaderMods::Device(device.device).upscaler_device_caps;
+        if (dev_caps != 0u) {
+            state->note_device_caps_fn(user_ctx, dev_caps);
+        }
+    }
     Log("bine-shader-mods: frame plugin %s loaded (roles 0x%x, mode %s)\n", state->name.c_str(),
         state->caps.roles, Mode());
     return true;
@@ -554,18 +593,26 @@ void QueryRequiredExtensionsImpl(bool want_instance, std::vector<const char*>* o
 
 } // namespace
 
-bool Requested() {
-    if (Overlay::SuppressFramePlugin()) {
+namespace detail {
+std::atomic<int8_t> g_static_plugin_state{-1};
+std::atomic<bool> g_plugin_failed{false};
+
+bool RequestedInitSlow() {
+    const bool mode_off = std::strcmp(Mode(), "off") == 0;
+    const char* prof_val = ImplicitProfile::Lookup("BINE_FRAME_PIPELINE_PLUGIN", "plugin");
+    const bool has_prof_path = prof_val != nullptr && prof_val[0] != '\0';
+    const int8_t st = mode_off ? 0 : (has_prof_path ? 2 : 1);
+    g_static_plugin_state.store(st, std::memory_order_release);
+    if (Overlay::SuppressFramePlugin() || st == 0 ||
+        g_plugin_failed.load(std::memory_order_relaxed)) {
         return false;
     }
-    static const bool mode_off = std::strcmp(Mode(), "off") == 0;
-    if (mode_off || PluginPath() == nullptr) {
-        return false;
+    if (const char* rt = Overlay::RuntimePluginPath(); rt != nullptr) {
+        return rt[0] != '\0';
     }
-    // A plugin that failed to load or init must not keep the frame hooks and the contract builder
-    // on for the rest of the process: without a plugin there is nothing to record for.
-    return !State().failed.load();
+    return st == 2;
 }
+} // namespace detail
 
 const char* ModeName() { return Mode(); }
 
@@ -719,6 +766,8 @@ void ResetPlugin() {
     WaitIdleLocked(&state);
     UnloadLocked(&state);
     state.failed.store(false);
+    detail::g_plugin_failed.store(false, std::memory_order_relaxed);
+    detail::g_static_plugin_state.store(-1, std::memory_order_release);
     Overlay::detail::BumpPublishEpoch();
 }
 
@@ -731,6 +780,7 @@ void ForgetDevice(VkDevice device) {
     // A failed load/init belongs to no live device: the next device may try again (a successful
     // instance on another live device keeps running untouched).
     state.failed.store(false);
+    detail::g_plugin_failed.store(false, std::memory_order_relaxed);
     Overlay::detail::BumpPublishEpoch();
 }
 

@@ -277,11 +277,13 @@ void DestroySwapchainRecord(SwapchainRecord* rec) {
 
 } // namespace
 
-bool Active() {
-    return FramePipeline::Synthesized::Active() &&
-           FramePipeline::Synthesized::GetScaleMode() ==
-               FramePipeline::Synthesized::ScaleMode::kSwapchainUpscale;
+namespace detail {
+bool ActiveSlow() {
+    return FramePipeline::Synthesized::GetScaleMode() ==
+               FramePipeline::Synthesized::ScaleMode::kSwapchainUpscale &&
+           FramePipeline::Synthesized::Active();
 }
+} // namespace detail
 
 void NoteQueue(VkQueue queue, uint32_t queue_family) {
     if (queue == VK_NULL_HANDLE) {

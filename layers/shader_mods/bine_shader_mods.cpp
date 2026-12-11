@@ -31,8 +31,8 @@
 #include "hot_reload.h"
 #include "hidden_extensions.h"
 #include "frame_plugin_host.h"
-#include "drs_perf_flags.h"
 #include "drs_profile.h"
+#include "drs_perf_flags.h"
 #include "drs_heap.h"
 #include "drs_viewport.h"
 #include "descriptor_buffer_tracker.h"
@@ -44,6 +44,34 @@
 #include <vulkan/vk_layer.h>
 #include <vulkan/utility/vk_safe_struct.hpp>
 
+#ifndef VK_KHR_compute_shader_derivatives
+#define VK_KHR_compute_shader_derivatives 1
+#define VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME "VK_KHR_compute_shader_derivatives"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR \
+    static_cast<VkStructureType>(1000201000)
+typedef struct VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR {
+    VkStructureType sType;
+    void* pNext;
+    VkBool32 computeDerivativeGroupQuads;
+    VkBool32 computeDerivativeGroupLinear;
+} VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR;
+#endif
+
+#ifndef VK_KHR_shader_float16_int8
+#define VK_KHR_shader_float16_int8 1
+#define VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME "VK_KHR_shader_float16_int8"
+#endif
+
+#ifndef VK_KHR_shader_integer_dot_product
+#define VK_KHR_shader_integer_dot_product 1
+#define VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME "VK_KHR_shader_integer_dot_product"
+#endif
+
+#ifndef VK_KHR_maintenance4
+#define VK_KHR_maintenance4 1
+#define VK_KHR_MAINTENANCE_4_EXTENSION_NAME "VK_KHR_maintenance4"
+#endif
+
 #include <vector>
 #include <unordered_set>
 #include <unordered_map>
@@ -52,6 +80,7 @@
 #include <memory>
 #include <fstream>
 #include <cstring>
+#include <ctime>
 #include <cstdlib>
 #include <cstdio>
 #include <atomic>
@@ -83,11 +112,169 @@ constexpr size_t kLayerSlotCount = 2;
 
 struct InstanceData {
     VkInstance instance = VK_NULL_HANDLE;
+    uint32_t api_version = VK_API_VERSION_1_0;
+    bool has_phys_dev_props2 = false;
     PFN_vkGetInstanceProcAddr next_gipa = nullptr;
     PFN_vkDestroyInstance destroy = nullptr;
     PFN_vkEnumerateDeviceExtensionProperties enumerate_device_extensions = nullptr;
+    PFN_vkGetPhysicalDeviceProperties get_properties = nullptr;
+    PFN_vkGetPhysicalDeviceFeatures get_features = nullptr;
     PFN_vkGetPhysicalDeviceFeatures2 get_features2 = nullptr;
 };
+
+uint32_t ApiMajorMinor(uint32_t ver) {
+    return VK_MAKE_API_VERSION(0, VK_API_VERSION_MAJOR(ver), VK_API_VERSION_MINOR(ver), 0);
+}
+
+bool IsPromotedToVulkan12FeatureStruct(VkStructureType st) {
+    switch (st) {
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES:
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES:
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES:
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES:
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES:
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES:
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFORM_BUFFER_STANDARD_LAYOUT_FEATURES:
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES:
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES:
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES:
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES:
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES:
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool IsPromotedToVulkan13FeatureStruct(VkStructureType st) {
+    switch (st) {
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES:
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_FEATURES:
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES:
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES:
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES:
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TERMINATE_INVOCATION_FEATURES:
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES:
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES:
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXTURE_COMPRESSION_ASTC_HDR_FEATURES:
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_WORKGROUP_MEMORY_FEATURES:
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES:
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES:
+    case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES:
+        return true;
+    default:
+        return false;
+    }
+}
+
+uint32_t InspectEnabledUpscalerCaps(const VkDeviceCreateInfo* ci) {
+    if (ci == nullptr) {
+        return 0u;
+    }
+    uint32_t caps = kDevCapKnown;
+    for (uint32_t i = 0; i < ci->enabledExtensionCount; ++i) {
+        const char* ext = ci->ppEnabledExtensionNames != nullptr ? ci->ppEnabledExtensionNames[i]
+                                                                 : nullptr;
+        if (ext != nullptr &&
+            std::strcmp(ext, VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME) == 0) {
+            caps |= kDevCapComputeShaderDerivativesExt;
+        }
+    }
+    if (ci->pEnabledFeatures != nullptr) {
+        if (ci->pEnabledFeatures->shaderInt16) {
+            caps |= kDevCapShaderInt16;
+        }
+        if (ci->pEnabledFeatures->shaderStorageImageExtendedFormats) {
+            caps |= kDevCapStorageImageExtendedFormats;
+        }
+        if (ci->pEnabledFeatures->shaderStorageImageWriteWithoutFormat) {
+            caps |= kDevCapStorageImageWriteWithoutFormat;
+        }
+    }
+    for (const auto* node = static_cast<const VkBaseInStructure*>(ci->pNext); node != nullptr;
+         node = node->pNext) {
+        switch (node->sType) {
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: {
+            const auto* f2 = reinterpret_cast<const VkPhysicalDeviceFeatures2*>(node);
+            if (f2->features.shaderInt16) {
+                caps |= kDevCapShaderInt16;
+            }
+            if (f2->features.shaderStorageImageExtendedFormats) {
+                caps |= kDevCapStorageImageExtendedFormats;
+            }
+            if (f2->features.shaderStorageImageWriteWithoutFormat) {
+                caps |= kDevCapStorageImageWriteWithoutFormat;
+            }
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: {
+            const auto* v12 = reinterpret_cast<const VkPhysicalDeviceVulkan12Features*>(node);
+            if (v12->shaderFloat16) {
+                caps |= kDevCapShaderFloat16;
+            }
+            if (v12->shaderInt8) {
+                caps |= kDevCapShaderInt8;
+            }
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES: {
+            const auto* f16 =
+                reinterpret_cast<const VkPhysicalDeviceShaderFloat16Int8Features*>(node);
+            if (f16->shaderFloat16) {
+                caps |= kDevCapShaderFloat16;
+            }
+            if (f16->shaderInt8) {
+                caps |= kDevCapShaderInt8;
+            }
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: {
+            const auto* v13 = reinterpret_cast<const VkPhysicalDeviceVulkan13Features*>(node);
+            if (v13->shaderIntegerDotProduct) {
+                caps |= kDevCapShaderIntegerDotProduct;
+            }
+            if (v13->subgroupSizeControl) {
+                caps |= kDevCapSubgroupSizeControl;
+            }
+            if (v13->computeFullSubgroups) {
+                caps |= kDevCapComputeFullSubgroups;
+            }
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES: {
+            const auto* sc =
+                reinterpret_cast<const VkPhysicalDeviceSubgroupSizeControlFeatures*>(node);
+            if (sc->subgroupSizeControl) {
+                caps |= kDevCapSubgroupSizeControl;
+            }
+            if (sc->computeFullSubgroups) {
+                caps |= kDevCapComputeFullSubgroups;
+            }
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES: {
+            const auto* idot =
+                reinterpret_cast<const VkPhysicalDeviceShaderIntegerDotProductFeatures*>(node);
+            if (idot->shaderIntegerDotProduct) {
+                caps |= kDevCapShaderIntegerDotProduct;
+            }
+            break;
+        }
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR: {
+            const auto* deriv =
+                reinterpret_cast<const VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR*>(node);
+            if (deriv->computeDerivativeGroupLinear) {
+                caps |= kDevCapComputeDerivativeGroupLinear;
+            }
+            break;
+        }
+        default:
+            break;
+        }
+    }
+    return caps;
+}
 
 std::shared_mutex lock;
 std::mutex dump_lock;
@@ -143,6 +330,100 @@ std::string FileName(uint64_t hash) {
 }
 
 } // namespace
+
+namespace CpuTelemetry {
+namespace {
+
+std::atomic<uint64_t> g_acc_pass_ns{0};
+std::atomic<uint64_t> g_acc_upscale_ns{0};
+std::atomic<uint64_t> g_acc_submit_ns{0};
+std::atomic<uint64_t> g_acc_present_ns{0};
+std::atomic<uint64_t> g_acc_input_ns{0};
+std::atomic<uint32_t> g_acc_frames{0};
+
+std::atomic<uint32_t> g_pub_layer_us{0};
+std::atomic<uint32_t> g_pub_submit_us{0};
+std::atomic<uint32_t> g_pub_present_us{0};
+std::atomic<uint32_t> g_pub_input_us{0};
+std::atomic<uint32_t> g_pub_upscale_us{0};
+
+constexpr uint32_t kWindowFrames = 16;
+
+uint32_t NsToAvgUs(uint64_t ns, uint32_t frames) noexcept {
+    if (frames == 0) {
+        return 0;
+    }
+    const uint64_t denom = static_cast<uint64_t>(frames) * 1000ull;
+    return static_cast<uint32_t>((ns + denom / 2ull) / denom);
+}
+
+} // namespace
+
+uint64_t MonoNs() noexcept {
+    struct timespec ts {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+}
+
+thread_local uint64_t g_tls_nested_upscale_ns = 0;
+
+void AddPassNs(uint64_t ns) noexcept { g_acc_pass_ns.fetch_add(ns, std::memory_order_relaxed); }
+void AddUpscaleNs(uint64_t ns) noexcept {
+    g_tls_nested_upscale_ns += ns;
+    g_acc_upscale_ns.fetch_add(ns, std::memory_order_relaxed);
+}
+uint64_t NestedUpscaleNs() noexcept { return g_tls_nested_upscale_ns; }
+void AddSubmitNs(uint64_t ns) noexcept {
+    g_acc_submit_ns.fetch_add(ns, std::memory_order_relaxed);
+}
+void AddPresentNs(uint64_t ns) noexcept {
+    g_acc_present_ns.fetch_add(ns, std::memory_order_relaxed);
+}
+void AddInputNs(uint64_t ns) noexcept { g_acc_input_ns.fetch_add(ns, std::memory_order_relaxed); }
+
+void OnPresent() noexcept {
+    const uint32_t f = g_acc_frames.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (f < kWindowFrames && g_pub_layer_us.load(std::memory_order_relaxed) != 0) {
+        return;
+    }
+    const uint32_t taken_frames = g_acc_frames.exchange(0, std::memory_order_relaxed);
+    if (taken_frames == 0) {
+        return;
+    }
+    const uint64_t pass_ns = g_acc_pass_ns.exchange(0, std::memory_order_relaxed);
+    const uint64_t up_ns = g_acc_upscale_ns.exchange(0, std::memory_order_relaxed);
+    const uint64_t sub_ns = g_acc_submit_ns.exchange(0, std::memory_order_relaxed);
+    const uint64_t prs_ns = g_acc_present_ns.exchange(0, std::memory_order_relaxed);
+    const uint64_t inp_ns = g_acc_input_ns.exchange(0, std::memory_order_relaxed);
+    // Note: up_ns is recorded inside EvaluateAndEnterPass / BeforeDraw pass scope or standalone;
+    // avoid double-counting when up_ns <= pass_ns, or include excess when outside pass.
+    const uint64_t total_ns = pass_ns + up_ns + sub_ns + prs_ns;
+
+    const uint32_t layer_us = NsToAvgUs(total_ns, taken_frames);
+    const uint32_t sub_us = NsToAvgUs(sub_ns, taken_frames);
+    const uint32_t prs_us = NsToAvgUs(prs_ns, taken_frames);
+    const uint32_t inp_us = NsToAvgUs(inp_ns, taken_frames);
+    const uint32_t up_us = NsToAvgUs(up_ns, taken_frames);
+
+    g_pub_layer_us.store(layer_us, std::memory_order_relaxed);
+    g_pub_submit_us.store(sub_us, std::memory_order_relaxed);
+    g_pub_present_us.store(prs_us, std::memory_order_relaxed);
+    g_pub_input_us.store(inp_us, std::memory_order_relaxed);
+    g_pub_upscale_us.store(up_us, std::memory_order_relaxed);
+    Overlay::NoteCpuTelemetry(layer_us, sub_us, prs_us, inp_us);
+}
+
+Snapshot Read() noexcept {
+    Snapshot out;
+    out.layer_cpu_us = g_pub_layer_us.load(std::memory_order_relaxed);
+    out.submit_us = g_pub_submit_us.load(std::memory_order_relaxed);
+    out.present_us = g_pub_present_us.load(std::memory_order_relaxed);
+    out.input_us = g_pub_input_us.load(std::memory_order_relaxed);
+    out.upscale_us = g_pub_upscale_us.load(std::memory_order_relaxed);
+    return out;
+}
+
+} // namespace CpuTelemetry
 
 namespace detail {
 
@@ -300,7 +581,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateShaderModule(VkDevice device,
         if (HotReload::Enabled()) {
             HotReload::NoteModule(*module, info->pCode, info->codeSize); // by the original code
         }
-        if (DrsViewport::Active()) {
+        if (DrsViewport::TrackingActive()) {
             DrsViewport::NoteShaderModule(device, *module, replaced.pCode, replaced.codeSize,
                                           replaced.pNext);
         }
@@ -313,7 +594,7 @@ VKAPI_ATTR void VKAPI_CALL DestroyShaderModule(VkDevice device, VkShaderModule m
     if (HotReload::Enabled()) {
         HotReload::ForgetModule(module);
     }
-    if (DrsViewport::Active()) {
+    if (DrsViewport::TrackingActive()) {
         DrsViewport::ForgetShaderModule(device, module);
     }
     Names::ForgetModule(module);
@@ -328,7 +609,7 @@ VKAPI_ATTR void VKAPI_CALL DestroyShaderModule(VkDevice device, VkShaderModule m
     }
     const DeviceData& data = Device(device);
     for (const VkShaderModule substitute : made) {
-        if (DrsViewport::Active()) {
+        if (DrsViewport::TrackingActive()) {
             DrsViewport::ForgetShaderModule(device, substitute);
         }
         data.destroy_shader_module(device, substitute, nullptr);
@@ -391,7 +672,7 @@ VkShaderModule NamedSubstitute(VkDevice device, VkShaderModule module) {
     if (Device(device).create_shader_module(device, &info, nullptr, &substitute) != VK_SUCCESS) {
         return VK_NULL_HANDLE;
     }
-    if (DrsViewport::Active()) {
+    if (DrsViewport::TrackingActive()) {
         // Lazy DRS variants compile a private copy of every stage; without the code the
         // substitute handle would have to be reused after the application may have destroyed it.
         DrsViewport::NoteShaderModule(device, substitute, words.data(), words.size() * 4);
@@ -520,7 +801,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateGraphicsPipelines(VkDevice device, VkPipeli
                                  any ? copies.data() : infos, allocator, pipelines);
     if (result == VK_SUCCESS) {
         Catalog::NotePipelines(count, infos, pipelines); // the original infos
-        if (DrsViewport::Active()) {
+        if (DrsViewport::TrackingActive()) {
             DrsViewport::NoteGraphicsPipelines(device, count, any ? copies.data() : infos,
                                                pipelines);
         }
@@ -555,7 +836,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateComputePipelines(VkDevice device, VkPipelin
                                  any ? copies.data() : infos, allocator, pipelines);
     if (result == VK_SUCCESS) {
         Catalog::NotePipelines(count, infos, pipelines);
-        if (DrsViewport::Active()) {
+        if (DrsViewport::TrackingActive()) {
             DrsViewport::NoteComputePipelines(device, count, any ? copies.data() : infos, pipelines);
         }
     }
@@ -650,7 +931,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateRenderPass(VkDevice device,
     const VkResult result = next(device, actual_info, allocator, pass);
     if (result == VK_SUCCESS) {
         Catalog::NoteRenderPass(*pass, actual_info);
-        if (DrsViewport::Active()) {
+        if (DrsViewport::TrackingActive()) {
             DrsViewport::NoteRenderPass(*pass, actual_info);
         }
         if (SwapchainUpscale::Active()) {
@@ -685,7 +966,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateRenderPass2(VkDevice device,
     const VkResult result = next(device, actual_info, allocator, pass);
     if (result == VK_SUCCESS) {
         Catalog::NoteRenderPass(*pass, actual_info);
-        if (DrsViewport::Active()) {
+        if (DrsViewport::TrackingActive()) {
             DrsViewport::NoteRenderPass2(*pass, actual_info);
         }
         if (SwapchainUpscale::Active()) {
@@ -720,7 +1001,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateRenderPass2KHR(VkDevice device,
     const VkResult result = next(device, actual_info, allocator, pass);
     if (result == VK_SUCCESS) {
         Catalog::NoteRenderPass(*pass, actual_info);
-        if (DrsViewport::Active()) {
+        if (DrsViewport::TrackingActive()) {
             DrsViewport::NoteRenderPass2(*pass, actual_info);
         }
         if (SwapchainUpscale::Active()) {
@@ -733,7 +1014,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateRenderPass2KHR(VkDevice device,
 VKAPI_ATTR void VKAPI_CALL DestroyRenderPass(VkDevice device, VkRenderPass pass,
                                              const VkAllocationCallbacks* allocator) {
     Catalog::ForgetRenderPass(pass);
-    if (DrsViewport::Active()) {
+    if (DrsViewport::TrackingActive()) {
         DrsViewport::ForgetRenderPass(pass);
     }
     if (SwapchainUpscale::Active()) {
@@ -749,35 +1030,96 @@ VKAPI_ATTR void VKAPI_CALL DestroyPipeline(VkDevice device, VkPipeline pipeline,
         if (HotReload::Enabled()) {
             HotReload::ForgetPipeline(device, pipeline);
         }
-        if (DrsViewport::Active()) {
+        if (DrsViewport::TrackingActive()) {
             DrsViewport::ForgetPipeline(device, pipeline);
         }
     }
     Device(device).destroy_pipeline(device, pipeline, allocator);
 }
 
+struct FastCmdTlsEntry {
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    uint64_t guard = 0;
+    DrsViewport::InlineDrawState* draw_state = nullptr;
+    const DeviceData* dev = nullptr;
+    DrsHeap::InlineHeapCmdState* heap_state = nullptr;
+};
+
+struct FastCmdTlsPair {
+    FastCmdTlsEntry slots[2]{};
+};
+
+constinit thread_local FastCmdTlsPair g_fast_cmd_tls{};
+
+[[gnu::noinline]] const FastCmdTlsEntry* BindFastCmdTlsSlow(VkCommandBuffer cmdbuf) noexcept {
+    const uint64_t cur_guard =
+        DrsPerf::detail::g_inline_fast_guard.load(std::memory_order_acquire);
+    if (DrsPerf::DrawFastR5() && (cur_guard & 2ull) != 0) {
+        return nullptr;
+    }
+    if ((cur_guard & 1ull) != 0) {
+        FastCmdTlsEntry& s1 = g_fast_cmd_tls.slots[1];
+        if (s1.cmd == cmdbuf && s1.guard == cur_guard) {
+            const FastCmdTlsEntry tmp = g_fast_cmd_tls.slots[0];
+            g_fast_cmd_tls.slots[0] = s1;
+            s1 = tmp;
+            return &g_fast_cmd_tls.slots[0];
+        }
+    }
+    uint64_t bound_guard = 0;
+    DrsViewport::InlineDrawState* ds = DrsViewport::TryBindInlineFastCmd(cmdbuf, &bound_guard);
+    if (ds == nullptr || bound_guard == 0) {
+        return nullptr;
+    }
+    const DeviceData& dev = Device(cmdbuf);
+    DrsHeap::InlineHeapCmdState* hs = DrsHeap::TryBindInlineHeapCmd(dev.device, cmdbuf);
+    g_fast_cmd_tls.slots[1] = g_fast_cmd_tls.slots[0];
+    g_fast_cmd_tls.slots[0] = FastCmdTlsEntry{cmdbuf, bound_guard, ds, &dev, hs};
+    return &g_fast_cmd_tls.slots[0];
+}
+
 VKAPI_ATTR void VKAPI_CALL CmdBindPipeline(VkCommandBuffer cmdbuf, VkPipelineBindPoint point,
                                            VkPipeline pipeline) {
-    VkPipeline actual = pipeline;
-    const bool drs_active = DrsViewport::Active();
-    bool need_after_bind = drs_active;
-    {
-        DrsProfile::Scope prof_scope{DrsProfile::kBindPipeline};
-        if (Frames::FullCaptureEnabled()) {
-            Frames::BindPipeline(cmdbuf, point, pipeline);
+    const uint64_t g = DrsPerf::detail::g_inline_fast_guard.load(std::memory_order_acquire);
+    const FastCmdTlsEntry& s0 = g_fast_cmd_tls.slots[0];
+    if (__builtin_expect(DrsPerf::BindPassFastR4() && !HotReload::Enabled(), 1)) {
+        if (__builtin_expect((g & 1ull) != 0 && s0.cmd == cmdbuf && s0.guard == g, 1)) {
+            bool vp_sc_dirty = false;
+            const VkPipeline actual = DrsViewport::OnBindPipelineKnownCmd(
+                cmdbuf, s0.draw_state, point, pipeline, &vp_sc_dirty, s0.dev);
+            s0.dev->cmd_bind_pipeline(cmdbuf, point, actual);
+            if (__builtin_expect(vp_sc_dirty, 0)) {
+                DrsViewport::AfterBindPipeline(cmdbuf, point, pipeline);
+            }
+            return;
         }
-        actual = HotReload::Enabled() ? HotReload::Current(pipeline) : pipeline;
-        if (drs_active) {
-            if (DrsPerf::CmdRecordFast()) {
-                actual = DrsViewport::OnBindPipelineFast(cmdbuf, point, actual, &need_after_bind);
-            } else {
-                actual = DrsViewport::OnBindPipeline(cmdbuf, point, actual);
+        if ((!DrsPerf::DrawFastR5() || (g & 2ull) == 0)) {
+            if (const FastCmdTlsEntry* hit = BindFastCmdTlsSlow(cmdbuf)) {
+                bool vp_sc_dirty = false;
+                const VkPipeline actual = DrsViewport::OnBindPipelineKnownCmd(
+                    cmdbuf, hit->draw_state, point, pipeline, &vp_sc_dirty, hit->dev);
+                hit->dev->cmd_bind_pipeline(cmdbuf, point, actual);
+                if (__builtin_expect(vp_sc_dirty, 0)) {
+                    DrsViewport::AfterBindPipeline(cmdbuf, point, pipeline);
+                }
+                return;
             }
         }
     }
-    const PFN_vkCmdBindPipeline next = Device(cmdbuf).cmd_bind_pipeline;
-    next(cmdbuf, point, actual);
-    if (need_after_bind) {
+    VkPipeline actual = pipeline;
+    bool vp_sc_dirty = false;
+    {
+        DrsProfile::Scope prof_scope{DrsProfile::kBindPipeline};
+        if (Frames::InterceptActive()) {
+            Frames::BindPipeline(cmdbuf, point, pipeline);
+        }
+        actual = HotReload::Enabled() ? HotReload::Current(pipeline) : pipeline;
+        if (DrsViewport::Active()) {
+            actual = DrsViewport::OnBindPipelineFast(cmdbuf, point, actual, &vp_sc_dirty);
+        }
+    }
+    Device(cmdbuf).cmd_bind_pipeline(cmdbuf, point, actual);
+    if (vp_sc_dirty) {
         DrsViewport::AfterBindPipeline(cmdbuf, point, pipeline);
     }
 }
@@ -883,6 +1225,31 @@ VKAPI_ATTR void VKAPI_CALL CmdEndRenderPass2KHR(VkCommandBuffer cmdbuf,
 
 VKAPI_ATTR void VKAPI_CALL CmdBeginRendering(VkCommandBuffer cmdbuf,
                                              const VkRenderingInfo* info) {
+    if (__builtin_expect(DrsPerf::BindPassFastR5() && info != nullptr &&
+                             !SwapchainUpscale::Active(),
+                         1)) {
+        const uint64_t g = DrsPerf::detail::g_inline_fast_guard.load(std::memory_order_acquire);
+        const FastCmdTlsEntry* hit = nullptr;
+        if (__builtin_expect(
+                (g & 1ull) != 0 && g_fast_cmd_tls.slots[0].cmd == cmdbuf &&
+                    g_fast_cmd_tls.slots[0].guard == g,
+                1)) {
+            hit = &g_fast_cmd_tls.slots[0];
+        } else if ((g & 2ull) == 0) {
+            hit = BindFastCmdTlsSlow(cmdbuf);
+        }
+        if (__builtin_expect(hit != nullptr, 1)) {
+            VkRenderingInfo modified = *info;
+            DrsViewport::BeginRenderingKnownCmd(cmdbuf, hit->draw_state, hit->dev, &modified);
+            if ((hit->heap_state == nullptr || !DrsPerf::FramesSkipUnused()) &&
+                Frames::Enabled()) {
+                Frames::BeginRendering(cmdbuf, &modified);
+            }
+            hit->dev->cmd_begin_rendering(cmdbuf, &modified);
+            DrsViewport::AfterBeginRenderingKnownCmd(cmdbuf, hit->draw_state, hit->dev);
+            return;
+        }
+    }
     VkRenderingInfo modified = info != nullptr ? *info : VkRenderingInfo{};
     const VkRenderingInfo* rendering_info = info;
     if (info != nullptr && (SwapchainUpscale::Active() || DrsViewport::Active())) {
@@ -907,6 +1274,27 @@ VKAPI_ATTR void VKAPI_CALL CmdBeginRendering(VkCommandBuffer cmdbuf,
 }
 
 VKAPI_ATTR void VKAPI_CALL CmdEndRendering(VkCommandBuffer cmdbuf) {
+    if (__builtin_expect(DrsPerf::BindPassFastR5() && !SwapchainUpscale::Active(), 1)) {
+        const uint64_t g = DrsPerf::detail::g_inline_fast_guard.load(std::memory_order_acquire);
+        const FastCmdTlsEntry* hit = nullptr;
+        if (__builtin_expect(
+                (g & 1ull) != 0 && g_fast_cmd_tls.slots[0].cmd == cmdbuf &&
+                    g_fast_cmd_tls.slots[0].guard == g,
+                1)) {
+            hit = &g_fast_cmd_tls.slots[0];
+        } else if ((g & 2ull) == 0) {
+            hit = BindFastCmdTlsSlow(cmdbuf);
+        }
+        if (__builtin_expect(hit != nullptr, 1)) {
+            hit->dev->cmd_end_rendering(cmdbuf);
+            if ((hit->heap_state == nullptr || !DrsPerf::FramesSkipUnused()) &&
+                Frames::Enabled()) {
+                Frames::EndRendering(cmdbuf);
+            }
+            DrsViewport::EndRenderingKnownCmd(cmdbuf, hit->draw_state, hit->dev);
+            return;
+        }
+    }
     Device(cmdbuf).cmd_end_rendering(cmdbuf);
     if (Frames::Enabled()) {
         Frames::EndRendering(cmdbuf);
@@ -921,6 +1309,31 @@ VKAPI_ATTR void VKAPI_CALL CmdEndRendering(VkCommandBuffer cmdbuf) {
 
 VKAPI_ATTR void VKAPI_CALL CmdBeginRenderingKHR(VkCommandBuffer cmdbuf,
                                                 const VkRenderingInfo* info) {
+    if (__builtin_expect(DrsPerf::BindPassFastR5() && info != nullptr &&
+                             !SwapchainUpscale::Active(),
+                         1)) {
+        const uint64_t g = DrsPerf::detail::g_inline_fast_guard.load(std::memory_order_acquire);
+        const FastCmdTlsEntry* hit = nullptr;
+        if (__builtin_expect(
+                (g & 1ull) != 0 && g_fast_cmd_tls.slots[0].cmd == cmdbuf &&
+                    g_fast_cmd_tls.slots[0].guard == g,
+                1)) {
+            hit = &g_fast_cmd_tls.slots[0];
+        } else if ((g & 2ull) == 0) {
+            hit = BindFastCmdTlsSlow(cmdbuf);
+        }
+        if (__builtin_expect(hit != nullptr, 1)) {
+            VkRenderingInfo modified = *info;
+            DrsViewport::BeginRenderingKnownCmd(cmdbuf, hit->draw_state, hit->dev, &modified);
+            if ((hit->heap_state == nullptr || !DrsPerf::FramesSkipUnused()) &&
+                Frames::Enabled()) {
+                Frames::BeginRendering(cmdbuf, &modified);
+            }
+            hit->dev->cmd_begin_rendering_khr(cmdbuf, &modified);
+            DrsViewport::AfterBeginRenderingKnownCmd(cmdbuf, hit->draw_state, hit->dev);
+            return;
+        }
+    }
     VkRenderingInfo modified = info != nullptr ? *info : VkRenderingInfo{};
     const VkRenderingInfo* rendering_info = info;
     if (info != nullptr && (SwapchainUpscale::Active() || DrsViewport::Active())) {
@@ -945,6 +1358,27 @@ VKAPI_ATTR void VKAPI_CALL CmdBeginRenderingKHR(VkCommandBuffer cmdbuf,
 }
 
 VKAPI_ATTR void VKAPI_CALL CmdEndRenderingKHR(VkCommandBuffer cmdbuf) {
+    if (__builtin_expect(DrsPerf::BindPassFastR5() && !SwapchainUpscale::Active(), 1)) {
+        const uint64_t g = DrsPerf::detail::g_inline_fast_guard.load(std::memory_order_acquire);
+        const FastCmdTlsEntry* hit = nullptr;
+        if (__builtin_expect(
+                (g & 1ull) != 0 && g_fast_cmd_tls.slots[0].cmd == cmdbuf &&
+                    g_fast_cmd_tls.slots[0].guard == g,
+                1)) {
+            hit = &g_fast_cmd_tls.slots[0];
+        } else if ((g & 2ull) == 0) {
+            hit = BindFastCmdTlsSlow(cmdbuf);
+        }
+        if (__builtin_expect(hit != nullptr, 1)) {
+            hit->dev->cmd_end_rendering_khr(cmdbuf);
+            if ((hit->heap_state == nullptr || !DrsPerf::FramesSkipUnused()) &&
+                Frames::Enabled()) {
+                Frames::EndRendering(cmdbuf);
+            }
+            DrsViewport::EndRenderingKnownCmd(cmdbuf, hit->draw_state, hit->dev);
+            return;
+        }
+    }
     Device(cmdbuf).cmd_end_rendering_khr(cmdbuf);
     if (Frames::Enabled()) {
         Frames::EndRendering(cmdbuf);
@@ -986,7 +1420,7 @@ VKAPI_ATTR void VKAPI_CALL CmdClearDepthStencilImage(
     const VkClearDepthStencilValue* depth_stencil, uint32_t range_count,
     const VkImageSubresourceRange* ranges) {
     if (DrsViewport::Active()) {
-        DrsViewport::OnClearDepthStencilImage(cmdbuf, image, range_count, ranges);
+        DrsViewport::OnClearDepthStencilImage(cmdbuf, image, range_count, ranges, image_layout);
     }
     Device(cmdbuf).cmd_clear_depth_stencil_image(cmdbuf, image, image_layout, depth_stencil,
                                                  range_count, ranges);
@@ -995,7 +1429,7 @@ VKAPI_ATTR void VKAPI_CALL CmdClearDepthStencilImage(
 VKAPI_ATTR void VKAPI_CALL CmdBindVertexBuffers(VkCommandBuffer cmdbuf, uint32_t first,
                                                 uint32_t count, const VkBuffer* buffers,
                                                 const VkDeviceSize* offsets) {
-    if (Frames::FullCaptureEnabled()) {
+    if (Frames::InterceptActive()) {
         Frames::BindVertexBuffers(cmdbuf, first, count, buffers);
     }
     Device(cmdbuf).cmd_bind_vertex_buffers(cmdbuf, first, count, buffers, offsets);
@@ -1006,7 +1440,7 @@ VKAPI_ATTR void VKAPI_CALL CmdBindVertexBuffers2(VkCommandBuffer cmdbuf, uint32_
                                                  const VkDeviceSize* offsets,
                                                  const VkDeviceSize* sizes,
                                                  const VkDeviceSize* strides) {
-    if (Frames::FullCaptureEnabled()) {
+    if (Frames::InterceptActive()) {
         Frames::BindVertexBuffers(cmdbuf, first, count, buffers);
     }
     Device(cmdbuf).cmd_bind_vertex_buffers2(cmdbuf, first, count, buffers, offsets, sizes,
@@ -1018,96 +1452,311 @@ VKAPI_ATTR void VKAPI_CALL CmdBindVertexBuffers2EXT(VkCommandBuffer cmdbuf, uint
                                                     const VkDeviceSize* offsets,
                                                     const VkDeviceSize* sizes,
                                                     const VkDeviceSize* strides) {
-    if (Frames::FullCaptureEnabled()) {
+    if (Frames::InterceptActive()) {
         Frames::BindVertexBuffers(cmdbuf, first, count, buffers);
     }
     Device(cmdbuf).cmd_bind_vertex_buffers2_ext(cmdbuf, first, count, buffers, offsets, sizes,
                                                 strides);
 }
 
-VKAPI_ATTR void VKAPI_CALL CmdDraw(VkCommandBuffer cmdbuf, uint32_t vertex_count,
-                                   uint32_t instance_count, uint32_t first_vertex,
-                                   uint32_t first_instance) {
-    if (DrsPerf::FastActive()) {
-        if (DrsViewport::Active()) {
-            DrsViewport::BeforeDrawActive(cmdbuf);
-            if (DrsProfile::SkipActive() && DrsViewport::SkipDrawFast(cmdbuf)) {
+[[gnu::noinline, gnu::cold]] static void CmdDrawSlow(VkCommandBuffer cmdbuf, uint32_t vertex_count,
+                                                     uint32_t instance_count, uint32_t first_vertex,
+                                                     uint32_t first_instance, uint64_t g) {
+    const FastCmdTlsEntry& s0 = g_fast_cmd_tls.slots[0];
+    if (!((g & 1ull) != 0 && s0.cmd == cmdbuf && s0.guard == g) &&
+        ((g & 1ull) != 0 || DrsPerf::DrawFastR4()) &&
+        (!DrsPerf::DrawFastR5() || (g & 2ull) == 0)) {
+        if (const FastCmdTlsEntry* hit = BindFastCmdTlsSlow(cmdbuf)) {
+            const uint8_t mode = hit->draw_state->draw_fast_mode;
+            if (mode == DrsViewport::kDrawFastInPass) {
+                hit->draw_state->ApplyInPassFast();
+                hit->dev->cmd_draw(cmdbuf, vertex_count, instance_count, first_vertex,
+                                   first_instance);
+                return;
+            }
+            if (mode == DrsViewport::kDrawFastOutsidePass) {
+                hit->dev->cmd_draw(cmdbuf, vertex_count, instance_count, first_vertex,
+                                   first_instance);
+                return;
+            }
+            if (mode == DrsViewport::kDrawFastHeapProbe && DrsPerf::DrawFastR5()) {
+                if (hit->draw_state->inline_same_pipe_probed && hit->heap_state != nullptr &&
+                    hit->draw_state->inline_last_probed_seq == hit->heap_state->push_seq) {
+                    hit->draw_state->ApplyInPassFast();
+                } else {
+                    DrsViewport::ProbeHeapDrawInlineKnownCmd(cmdbuf, hit->draw_state,
+                                                             hit->heap_state);
+                }
+                hit->dev->cmd_draw(cmdbuf, vertex_count, instance_count, first_vertex,
+                                   first_instance);
                 return;
             }
         }
-        if (Frames::FullCaptureEnabled() &&
-            Frames::Draw(cmdbuf, vertex_count, instance_count, false)) {
-            return;
-        }
-        Device(cmdbuf).cmd_draw(cmdbuf, vertex_count, instance_count, first_vertex, first_instance);
+    }
+    if (DrsViewport::Active() && DrsViewport::BeforeDrawAndCheckSkip(cmdbuf)) {
         return;
     }
-    if (DrsViewport::Active()) {
-        DrsViewport::BeforeDraw(cmdbuf);
-    }
-    if (DrsViewport::Active() && DrsViewport::SkipDrawFast(cmdbuf)) {
-        return;
-    }
-    if (Frames::FullCaptureEnabled() &&
+    if (Frames::InterceptActive() &&
         Frames::Draw(cmdbuf, vertex_count, instance_count, false)) {
         return; // a frame plugin replaced this pass
     }
     Device(cmdbuf).cmd_draw(cmdbuf, vertex_count, instance_count, first_vertex, first_instance);
 }
 
-VKAPI_ATTR void VKAPI_CALL CmdDrawIndexed(VkCommandBuffer cmdbuf, uint32_t index_count,
-                                          uint32_t instance_count, uint32_t first_index,
-                                          int32_t vertex_offset, uint32_t first_instance) {
-    if (DrsPerf::FastActive()) {
-        if (DrsViewport::Active()) {
-            DrsViewport::BeforeDrawActive(cmdbuf);
-            if (DrsProfile::SkipActive() && DrsViewport::SkipDrawFast(cmdbuf)) {
+VKAPI_ATTR void VKAPI_CALL CmdDraw(VkCommandBuffer cmdbuf, uint32_t vertex_count,
+                                   uint32_t instance_count, uint32_t first_vertex,
+                                   uint32_t first_instance) {
+    const uint64_t g = DrsPerf::detail::g_inline_fast_guard.load(std::memory_order_acquire);
+    const FastCmdTlsEntry& s0 = g_fast_cmd_tls.slots[0];
+    if (__builtin_expect((g & 1ull) != 0 && s0.cmd == cmdbuf && s0.guard == g, 1)) {
+        const uint8_t mode = s0.draw_state->draw_fast_mode;
+        if (__builtin_expect(mode == DrsViewport::kDrawFastInPass, 1)) {
+            s0.draw_state->ApplyInPassFast();
+            s0.dev->cmd_draw(cmdbuf, vertex_count, instance_count, first_vertex, first_instance);
+            return;
+        }
+        if (mode == DrsViewport::kDrawFastOutsidePass) {
+            s0.dev->cmd_draw(cmdbuf, vertex_count, instance_count, first_vertex, first_instance);
+            return;
+        }
+        if (mode == DrsViewport::kDrawFastHeapProbe && __builtin_expect(DrsPerf::DrawFastR5(), 1)) {
+            if (__builtin_expect(
+                    s0.draw_state->inline_same_pipe_probed && s0.heap_state != nullptr &&
+                        s0.draw_state->inline_last_probed_seq == s0.heap_state->push_seq,
+                    1)) {
+                s0.draw_state->ApplyInPassFast();
+            } else {
+                DrsViewport::ProbeHeapDrawInlineKnownCmd(cmdbuf, s0.draw_state, s0.heap_state);
+            }
+            s0.dev->cmd_draw(cmdbuf, vertex_count, instance_count, first_vertex, first_instance);
+            return;
+        }
+    }
+    CmdDrawSlow(cmdbuf, vertex_count, instance_count, first_vertex, first_instance, g);
+}
+
+[[gnu::noinline, gnu::cold]] static void CmdDrawIndexedSlow(
+    VkCommandBuffer cmdbuf, uint32_t index_count, uint32_t instance_count, uint32_t first_index,
+    int32_t vertex_offset, uint32_t first_instance, uint64_t g) {
+    const FastCmdTlsEntry& s0 = g_fast_cmd_tls.slots[0];
+    if (!((g & 1ull) != 0 && s0.cmd == cmdbuf && s0.guard == g) &&
+        ((g & 1ull) != 0 || DrsPerf::DrawFastR4()) &&
+        (!DrsPerf::DrawFastR5() || (g & 2ull) == 0)) {
+        if (const FastCmdTlsEntry* hit = BindFastCmdTlsSlow(cmdbuf)) {
+            const uint8_t mode = hit->draw_state->draw_fast_mode;
+            if (mode == DrsViewport::kDrawFastInPass) {
+                hit->draw_state->ApplyInPassFast();
+                hit->dev->cmd_draw_indexed(cmdbuf, index_count, instance_count, first_index,
+                                           vertex_offset, first_instance);
+                return;
+            }
+            if (mode == DrsViewport::kDrawFastOutsidePass) {
+                hit->dev->cmd_draw_indexed(cmdbuf, index_count, instance_count, first_index,
+                                           vertex_offset, first_instance);
+                return;
+            }
+            if (mode == DrsViewport::kDrawFastHeapProbe && DrsPerf::DrawFastR5()) {
+                if (hit->draw_state->inline_same_pipe_probed && hit->heap_state != nullptr &&
+                    hit->draw_state->inline_last_probed_seq == hit->heap_state->push_seq) {
+                    hit->draw_state->ApplyInPassFast();
+                } else {
+                    DrsViewport::ProbeHeapDrawInlineKnownCmd(cmdbuf, hit->draw_state,
+                                                             hit->heap_state);
+                }
+                hit->dev->cmd_draw_indexed(cmdbuf, index_count, instance_count, first_index,
+                                           vertex_offset, first_instance);
                 return;
             }
         }
-        if (Frames::FullCaptureEnabled() &&
-            Frames::Draw(cmdbuf, index_count, instance_count, true)) {
-            return;
-        }
-        Device(cmdbuf).cmd_draw_indexed(cmdbuf, index_count, instance_count, first_index,
-                                        vertex_offset, first_instance);
+    }
+    if (DrsViewport::Active() && DrsViewport::BeforeDrawAndCheckSkip(cmdbuf)) {
         return;
     }
-    if (DrsViewport::Active()) {
-        DrsViewport::BeforeDraw(cmdbuf);
-    }
-    if (DrsViewport::Active() && DrsViewport::SkipDrawFast(cmdbuf)) {
-        return;
-    }
-    if (Frames::FullCaptureEnabled() && Frames::Draw(cmdbuf, index_count, instance_count, true)) {
+    if (Frames::InterceptActive() && Frames::Draw(cmdbuf, index_count, instance_count, true)) {
         return;
     }
     Device(cmdbuf).cmd_draw_indexed(cmdbuf, index_count, instance_count, first_index,
                                     vertex_offset, first_instance);
 }
 
-VKAPI_ATTR void VKAPI_CALL CmdDrawIndirect(VkCommandBuffer cmdbuf, VkBuffer buffer,
-                                           VkDeviceSize offset, uint32_t draw_count,
-                                           uint32_t stride) {
+VKAPI_ATTR void VKAPI_CALL CmdDrawIndexed(VkCommandBuffer cmdbuf, uint32_t index_count,
+                                          uint32_t instance_count, uint32_t first_index,
+                                          int32_t vertex_offset, uint32_t first_instance) {
+    const uint64_t g = DrsPerf::detail::g_inline_fast_guard.load(std::memory_order_acquire);
+    const FastCmdTlsEntry& s0 = g_fast_cmd_tls.slots[0];
+    if (__builtin_expect((g & 1ull) != 0 && s0.cmd == cmdbuf && s0.guard == g, 1)) {
+        const uint8_t mode = s0.draw_state->draw_fast_mode;
+        if (__builtin_expect(mode == DrsViewport::kDrawFastInPass, 1)) {
+            s0.draw_state->ApplyInPassFast();
+            s0.dev->cmd_draw_indexed(cmdbuf, index_count, instance_count, first_index,
+                                     vertex_offset, first_instance);
+            return;
+        }
+        if (mode == DrsViewport::kDrawFastOutsidePass) {
+            s0.dev->cmd_draw_indexed(cmdbuf, index_count, instance_count, first_index,
+                                     vertex_offset, first_instance);
+            return;
+        }
+        if (mode == DrsViewport::kDrawFastHeapProbe && __builtin_expect(DrsPerf::DrawFastR5(), 1)) {
+            if (__builtin_expect(
+                    s0.draw_state->inline_same_pipe_probed && s0.heap_state != nullptr &&
+                        s0.draw_state->inline_last_probed_seq == s0.heap_state->push_seq,
+                    1)) {
+                s0.draw_state->ApplyInPassFast();
+            } else {
+                DrsViewport::ProbeHeapDrawInlineKnownCmd(cmdbuf, s0.draw_state, s0.heap_state);
+            }
+            s0.dev->cmd_draw_indexed(cmdbuf, index_count, instance_count, first_index,
+                                     vertex_offset, first_instance);
+            return;
+        }
+    }
+    CmdDrawIndexedSlow(cmdbuf, index_count, instance_count, first_index, vertex_offset,
+                       first_instance, g);
+}
+
+[[gnu::noinline, gnu::cold]] static void CmdDrawIndirectSlow(
+    VkCommandBuffer cmdbuf, VkBuffer buffer, VkDeviceSize offset, uint32_t draw_count,
+    uint32_t stride, uint64_t g) {
+    const FastCmdTlsEntry& s0 = g_fast_cmd_tls.slots[0];
+    if (!((g & 1ull) != 0 && s0.cmd == cmdbuf && s0.guard == g) &&
+        ((g & 1ull) != 0 || DrsPerf::DrawFastR4()) &&
+        (!DrsPerf::DrawFastR5() || (g & 2ull) == 0)) {
+        if (const FastCmdTlsEntry* hit = BindFastCmdTlsSlow(cmdbuf)) {
+            const uint8_t mode = hit->draw_state->draw_fast_mode;
+            if (mode == DrsViewport::kDrawFastInPass) {
+                hit->draw_state->ApplyInPassFast();
+                hit->dev->cmd_draw_indirect(cmdbuf, buffer, offset, draw_count, stride);
+                return;
+            }
+            if (mode == DrsViewport::kDrawFastOutsidePass) {
+                hit->dev->cmd_draw_indirect(cmdbuf, buffer, offset, draw_count, stride);
+                return;
+            }
+            if (mode == DrsViewport::kDrawFastHeapProbe && DrsPerf::DrawFastR5()) {
+                if (hit->draw_state->inline_same_pipe_probed && hit->heap_state != nullptr &&
+                    hit->draw_state->inline_last_probed_seq == hit->heap_state->push_seq) {
+                    hit->draw_state->ApplyInPassFast();
+                } else {
+                    DrsViewport::ProbeHeapDrawInlineKnownCmd(cmdbuf, hit->draw_state,
+                                                             hit->heap_state);
+                }
+                hit->dev->cmd_draw_indirect(cmdbuf, buffer, offset, draw_count, stride);
+                return;
+            }
+        }
+    }
     if (DrsViewport::Active()) {
         DrsViewport::BeforeDraw(cmdbuf);
     }
-    if (Frames::FullCaptureEnabled() && Frames::DrawIndirect(cmdbuf, false, draw_count)) {
+    if (Frames::InterceptActive() && Frames::DrawIndirect(cmdbuf, false, draw_count)) {
         return;
     }
     Device(cmdbuf).cmd_draw_indirect(cmdbuf, buffer, offset, draw_count, stride);
 }
 
-VKAPI_ATTR void VKAPI_CALL CmdDrawIndexedIndirect(VkCommandBuffer cmdbuf, VkBuffer buffer,
-                                                  VkDeviceSize offset, uint32_t draw_count,
-                                                  uint32_t stride) {
+VKAPI_ATTR void VKAPI_CALL CmdDrawIndirect(VkCommandBuffer cmdbuf, VkBuffer buffer,
+                                           VkDeviceSize offset, uint32_t draw_count,
+                                           uint32_t stride) {
+    const uint64_t g = DrsPerf::detail::g_inline_fast_guard.load(std::memory_order_acquire);
+    const FastCmdTlsEntry& s0 = g_fast_cmd_tls.slots[0];
+    if (__builtin_expect((g & 1ull) != 0 && s0.cmd == cmdbuf && s0.guard == g, 1)) {
+        const uint8_t mode = s0.draw_state->draw_fast_mode;
+        if (__builtin_expect(mode == DrsViewport::kDrawFastInPass, 1)) {
+            s0.draw_state->ApplyInPassFast();
+            s0.dev->cmd_draw_indirect(cmdbuf, buffer, offset, draw_count, stride);
+            return;
+        }
+        if (mode == DrsViewport::kDrawFastOutsidePass) {
+            s0.dev->cmd_draw_indirect(cmdbuf, buffer, offset, draw_count, stride);
+            return;
+        }
+        if (mode == DrsViewport::kDrawFastHeapProbe && __builtin_expect(DrsPerf::DrawFastR5(), 1)) {
+            if (__builtin_expect(
+                    s0.draw_state->inline_same_pipe_probed && s0.heap_state != nullptr &&
+                        s0.draw_state->inline_last_probed_seq == s0.heap_state->push_seq,
+                    1)) {
+                s0.draw_state->ApplyInPassFast();
+            } else {
+                DrsViewport::ProbeHeapDrawInlineKnownCmd(cmdbuf, s0.draw_state, s0.heap_state);
+            }
+            s0.dev->cmd_draw_indirect(cmdbuf, buffer, offset, draw_count, stride);
+            return;
+        }
+    }
+    CmdDrawIndirectSlow(cmdbuf, buffer, offset, draw_count, stride, g);
+}
+
+[[gnu::noinline, gnu::cold]] static void CmdDrawIndexedIndirectSlow(
+    VkCommandBuffer cmdbuf, VkBuffer buffer, VkDeviceSize offset, uint32_t draw_count,
+    uint32_t stride, uint64_t g) {
+    const FastCmdTlsEntry& s0 = g_fast_cmd_tls.slots[0];
+    if (!((g & 1ull) != 0 && s0.cmd == cmdbuf && s0.guard == g) &&
+        ((g & 1ull) != 0 || DrsPerf::DrawFastR4()) &&
+        (!DrsPerf::DrawFastR5() || (g & 2ull) == 0)) {
+        if (const FastCmdTlsEntry* hit = BindFastCmdTlsSlow(cmdbuf)) {
+            const uint8_t mode = hit->draw_state->draw_fast_mode;
+            if (mode == DrsViewport::kDrawFastInPass) {
+                hit->draw_state->ApplyInPassFast();
+                hit->dev->cmd_draw_indexed_indirect(cmdbuf, buffer, offset, draw_count, stride);
+                return;
+            }
+            if (mode == DrsViewport::kDrawFastOutsidePass) {
+                hit->dev->cmd_draw_indexed_indirect(cmdbuf, buffer, offset, draw_count, stride);
+                return;
+            }
+            if (mode == DrsViewport::kDrawFastHeapProbe && DrsPerf::DrawFastR5()) {
+                if (hit->draw_state->inline_same_pipe_probed && hit->heap_state != nullptr &&
+                    hit->draw_state->inline_last_probed_seq == hit->heap_state->push_seq) {
+                    hit->draw_state->ApplyInPassFast();
+                } else {
+                    DrsViewport::ProbeHeapDrawInlineKnownCmd(cmdbuf, hit->draw_state,
+                                                             hit->heap_state);
+                }
+                hit->dev->cmd_draw_indexed_indirect(cmdbuf, buffer, offset, draw_count, stride);
+                return;
+            }
+        }
+    }
     if (DrsViewport::Active()) {
         DrsViewport::BeforeDraw(cmdbuf);
     }
-    if (Frames::FullCaptureEnabled() && Frames::DrawIndirect(cmdbuf, true, draw_count)) {
+    if (Frames::InterceptActive() && Frames::DrawIndirect(cmdbuf, true, draw_count)) {
         return;
     }
     Device(cmdbuf).cmd_draw_indexed_indirect(cmdbuf, buffer, offset, draw_count, stride);
+}
+
+VKAPI_ATTR void VKAPI_CALL CmdDrawIndexedIndirect(VkCommandBuffer cmdbuf, VkBuffer buffer,
+                                                  VkDeviceSize offset, uint32_t draw_count,
+                                                  uint32_t stride) {
+    const uint64_t g = DrsPerf::detail::g_inline_fast_guard.load(std::memory_order_acquire);
+    const FastCmdTlsEntry& s0 = g_fast_cmd_tls.slots[0];
+    if (__builtin_expect((g & 1ull) != 0 && s0.cmd == cmdbuf && s0.guard == g, 1)) {
+        const uint8_t mode = s0.draw_state->draw_fast_mode;
+        if (__builtin_expect(mode == DrsViewport::kDrawFastInPass, 1)) {
+            s0.draw_state->ApplyInPassFast();
+            s0.dev->cmd_draw_indexed_indirect(cmdbuf, buffer, offset, draw_count, stride);
+            return;
+        }
+        if (mode == DrsViewport::kDrawFastOutsidePass) {
+            s0.dev->cmd_draw_indexed_indirect(cmdbuf, buffer, offset, draw_count, stride);
+            return;
+        }
+        if (mode == DrsViewport::kDrawFastHeapProbe && __builtin_expect(DrsPerf::DrawFastR5(), 1)) {
+            if (__builtin_expect(
+                    s0.draw_state->inline_same_pipe_probed && s0.heap_state != nullptr &&
+                        s0.draw_state->inline_last_probed_seq == s0.heap_state->push_seq,
+                    1)) {
+                s0.draw_state->ApplyInPassFast();
+            } else {
+                DrsViewport::ProbeHeapDrawInlineKnownCmd(cmdbuf, s0.draw_state, s0.heap_state);
+            }
+            s0.dev->cmd_draw_indexed_indirect(cmdbuf, buffer, offset, draw_count, stride);
+            return;
+        }
+    }
+    CmdDrawIndexedIndirectSlow(cmdbuf, buffer, offset, draw_count, stride, g);
 }
 
 VKAPI_ATTR void VKAPI_CALL CmdDrawIndirectCount(VkCommandBuffer cmdbuf, VkBuffer buffer,
@@ -1117,7 +1766,7 @@ VKAPI_ATTR void VKAPI_CALL CmdDrawIndirectCount(VkCommandBuffer cmdbuf, VkBuffer
     if (DrsViewport::Active()) {
         DrsViewport::BeforeDraw(cmdbuf);
     }
-    if (Frames::Enabled() && Frames::DrawIndirectCount(cmdbuf, false)) {
+    if (Frames::InterceptActive() && Frames::DrawIndirectCount(cmdbuf, false)) {
         return;
     }
     Device(cmdbuf).cmd_draw_indirect_count(cmdbuf, buffer, offset, count_buffer, count_offset,
@@ -1132,7 +1781,7 @@ VKAPI_ATTR void VKAPI_CALL CmdDrawIndexedIndirectCount(VkCommandBuffer cmdbuf, V
     if (DrsViewport::Active()) {
         DrsViewport::BeforeDraw(cmdbuf);
     }
-    if (Frames::Enabled() && Frames::DrawIndirectCount(cmdbuf, true)) {
+    if (Frames::InterceptActive() && Frames::DrawIndirectCount(cmdbuf, true)) {
         return;
     }
     Device(cmdbuf).cmd_draw_indexed_indirect_count(cmdbuf, buffer, offset, count_buffer,
@@ -1146,7 +1795,7 @@ VKAPI_ATTR void VKAPI_CALL CmdDrawIndirectCountKHR(VkCommandBuffer cmdbuf, VkBuf
     if (DrsViewport::Active()) {
         DrsViewport::BeforeDraw(cmdbuf);
     }
-    if (Frames::Enabled() && Frames::DrawIndirectCount(cmdbuf, false)) {
+    if (Frames::InterceptActive() && Frames::DrawIndirectCount(cmdbuf, false)) {
         return;
     }
     Device(cmdbuf).cmd_draw_indirect_count_khr(cmdbuf, buffer, offset, count_buffer,
@@ -1161,7 +1810,7 @@ VKAPI_ATTR void VKAPI_CALL CmdDrawIndexedIndirectCountKHR(VkCommandBuffer cmdbuf
     if (DrsViewport::Active()) {
         DrsViewport::BeforeDraw(cmdbuf);
     }
-    if (Frames::Enabled() && Frames::DrawIndirectCount(cmdbuf, true)) {
+    if (Frames::InterceptActive() && Frames::DrawIndirectCount(cmdbuf, true)) {
         return;
     }
     Device(cmdbuf).cmd_draw_indexed_indirect_count_khr(cmdbuf, buffer, offset, count_buffer,
@@ -1170,23 +1819,83 @@ VKAPI_ATTR void VKAPI_CALL CmdDrawIndexedIndirectCountKHR(VkCommandBuffer cmdbuf
 
 VKAPI_ATTR void VKAPI_CALL CmdDispatch(VkCommandBuffer cmdbuf, uint32_t group_x,
                                        uint32_t group_y, uint32_t group_z) {
+    if (__builtin_expect(DrsPerf::DispatchFastR4(), 1)) {
+        const uint64_t g = DrsPerf::detail::g_inline_fast_guard.load(std::memory_order_acquire);
+        const FastCmdTlsEntry& s0 = g_fast_cmd_tls.slots[0];
+        if (__builtin_expect((g & 1ull) != 0 && s0.cmd == cmdbuf && s0.guard == g, 1)) {
+            bool need_restore = false;
+            const bool was_drs = DrsViewport::AdjustDispatchKnownCmd(
+                cmdbuf, s0.draw_state, &group_x, &group_y, &group_z, &need_restore, s0.dev);
+            s0.dev->cmd_dispatch(cmdbuf, group_x, group_y, group_z);
+            if (__builtin_expect(need_restore, 0)) {
+                DrsViewport::AfterDispatch(cmdbuf, was_drs);
+            }
+            return;
+        }
+        if (!DrsPerf::DrawFastR5() || (g & 2ull) == 0) {
+            if (const FastCmdTlsEntry* hit = BindFastCmdTlsSlow(cmdbuf)) {
+                bool need_restore = false;
+                const bool was_drs = DrsViewport::AdjustDispatchKnownCmd(
+                    cmdbuf, hit->draw_state, &group_x, &group_y, &group_z, &need_restore,
+                    hit->dev);
+                hit->dev->cmd_dispatch(cmdbuf, group_x, group_y, group_z);
+                if (__builtin_expect(need_restore, 0)) {
+                    DrsViewport::AfterDispatch(cmdbuf, was_drs);
+                }
+                return;
+            }
+        }
+        const bool drs_on = DrsViewport::Active();
+        bool need_restore = false;
+        const bool was_drs =
+            drs_on &&
+            DrsViewport::AdjustDispatchFast(cmdbuf, &group_x, &group_y, &group_z, &need_restore);
+        if (Frames::InterceptActive() && Frames::Dispatch(cmdbuf, group_x, group_y, group_z)) {
+            if (drs_on && need_restore) {
+                DrsViewport::AfterDispatch(cmdbuf, was_drs);
+            }
+            return; // a frame plugin replaced this dispatch
+        }
+        Device(cmdbuf).cmd_dispatch(cmdbuf, group_x, group_y, group_z);
+        if (drs_on && need_restore) {
+            DrsViewport::AfterDispatch(cmdbuf, was_drs);
+        }
+        return;
+    }
+    const bool drs_on = DrsViewport::Active();
     const bool was_drs =
-        DrsViewport::Active() && DrsViewport::AdjustDispatch(cmdbuf, &group_x, &group_y, &group_z);
-    if (Frames::Enabled() && Frames::Dispatch(cmdbuf, group_x, group_y, group_z)) {
-        if (DrsViewport::Active()) {
+        drs_on && DrsViewport::AdjustDispatch(cmdbuf, &group_x, &group_y, &group_z);
+    if (Frames::InterceptActive() && Frames::Dispatch(cmdbuf, group_x, group_y, group_z)) {
+        if (drs_on) {
             DrsViewport::AfterDispatch(cmdbuf, was_drs);
         }
         return; // a frame plugin replaced this dispatch
     }
     Device(cmdbuf).cmd_dispatch(cmdbuf, group_x, group_y, group_z);
-    if (DrsViewport::Active()) {
+    if (drs_on) {
         DrsViewport::AfterDispatch(cmdbuf, was_drs);
     }
 }
 
 VKAPI_ATTR void VKAPI_CALL CmdDispatchIndirect(VkCommandBuffer cmdbuf, VkBuffer buffer,
                                                VkDeviceSize offset) {
-    if (Frames::Enabled() && Frames::DispatchIndirect(cmdbuf)) {
+    if (DrsPerf::DispatchFastR5()) {
+        const uint64_t g = DrsPerf::detail::g_inline_fast_guard.load(std::memory_order_acquire);
+        const FastCmdTlsEntry& s0 = g_fast_cmd_tls.slots[0];
+        if (__builtin_expect((g & 1ull) != 0 && s0.cmd == cmdbuf && s0.guard == g, 1)) {
+            DrsViewport::EnsureAppComputeForIndirect(cmdbuf, s0.draw_state, s0.dev);
+            s0.dev->cmd_dispatch_indirect(cmdbuf, buffer, offset);
+            return;
+        }
+        const DeviceData& d = Device(cmdbuf);
+        DrsViewport::EnsureAppComputeForIndirect(cmdbuf, nullptr, &d);
+        if (Frames::InterceptActive() && Frames::DispatchIndirect(cmdbuf)) {
+            return;
+        }
+        d.cmd_dispatch_indirect(cmdbuf, buffer, offset);
+        return;
+    }
+    if (Frames::InterceptActive() && Frames::DispatchIndirect(cmdbuf)) {
         return;
     }
     Device(cmdbuf).cmd_dispatch_indirect(cmdbuf, buffer, offset);
@@ -1199,7 +1908,7 @@ VKAPI_ATTR void VKAPI_CALL CmdTraceRaysKHR(
     const VkStridedDeviceAddressRegionKHR* hit_shader_binding_table,
     const VkStridedDeviceAddressRegionKHR* callable_shader_binding_table,
     uint32_t width, uint32_t height, uint32_t depth) {
-    if (Frames::Enabled() && Frames::TraceRays(cmdbuf, width, height, depth)) {
+    if (Frames::InterceptActive() && Frames::TraceRays(cmdbuf, width, height, depth)) {
         return;
     }
     const PFN_vkCmdTraceRaysKHR next = Device(cmdbuf).cmd_trace_rays_khr;
@@ -1216,7 +1925,7 @@ VKAPI_ATTR void VKAPI_CALL CmdTraceRaysIndirectKHR(
     const VkStridedDeviceAddressRegionKHR* hit_shader_binding_table,
     const VkStridedDeviceAddressRegionKHR* callable_shader_binding_table,
     VkDeviceAddress indirect_device_address) {
-    if (Frames::Enabled() && Frames::TraceRaysIndirect(cmdbuf)) {
+    if (Frames::InterceptActive() && Frames::TraceRaysIndirect(cmdbuf)) {
         return;
     }
     const PFN_vkCmdTraceRaysIndirectKHR next = Device(cmdbuf).cmd_trace_rays_indirect_khr;
@@ -1228,7 +1937,7 @@ VKAPI_ATTR void VKAPI_CALL CmdTraceRaysIndirectKHR(
 
 VKAPI_ATTR void VKAPI_CALL CmdTraceRaysIndirect2KHR(
     VkCommandBuffer cmdbuf, VkDeviceAddress indirect_device_address) {
-    if (Frames::Enabled() && Frames::TraceRaysIndirect(cmdbuf)) {
+    if (Frames::InterceptActive() && Frames::TraceRaysIndirect(cmdbuf)) {
         return;
     }
     const PFN_vkCmdTraceRaysIndirect2KHR next = Device(cmdbuf).cmd_trace_rays_indirect2_khr;
@@ -1239,7 +1948,7 @@ VKAPI_ATTR void VKAPI_CALL CmdTraceRaysIndirect2KHR(
 
 VKAPI_ATTR void VKAPI_CALL CmdSetViewport(VkCommandBuffer cmdbuf, uint32_t first_viewport,
                                           uint32_t viewport_count, const VkViewport* viewports) {
-    if (Frames::FullCaptureEnabled()) {
+    if (Frames::InterceptActive()) {
         Frames::SetViewport(cmdbuf, first_viewport, viewport_count, viewports);
     }
     if (DrsViewport::Active()) {
@@ -1255,7 +1964,7 @@ VKAPI_ATTR void VKAPI_CALL CmdSetViewport(VkCommandBuffer cmdbuf, uint32_t first
 
 VKAPI_ATTR void VKAPI_CALL CmdSetScissor(VkCommandBuffer cmdbuf, uint32_t first_scissor,
                                          uint32_t scissor_count, const VkRect2D* scissors) {
-    if (Frames::FullCaptureEnabled()) {
+    if (Frames::InterceptActive()) {
         Frames::SetScissor(cmdbuf, first_scissor, scissor_count, scissors);
     }
     if (DrsViewport::Active()) {
@@ -1271,7 +1980,7 @@ VKAPI_ATTR void VKAPI_CALL CmdSetScissor(VkCommandBuffer cmdbuf, uint32_t first_
 
 VKAPI_ATTR void VKAPI_CALL CmdSetViewportWithCount(VkCommandBuffer cmdbuf, uint32_t viewport_count,
                                                    const VkViewport* viewports) {
-    if (Frames::FullCaptureEnabled()) {
+    if (Frames::InterceptActive()) {
         Frames::SetViewport(cmdbuf, 0, viewport_count, viewports);
     }
     if (DrsViewport::Active()) {
@@ -1288,7 +1997,7 @@ VKAPI_ATTR void VKAPI_CALL CmdSetViewportWithCount(VkCommandBuffer cmdbuf, uint3
 VKAPI_ATTR void VKAPI_CALL CmdSetViewportWithCountEXT(VkCommandBuffer cmdbuf,
                                                       uint32_t viewport_count,
                                                       const VkViewport* viewports) {
-    if (Frames::FullCaptureEnabled()) {
+    if (Frames::InterceptActive()) {
         Frames::SetViewport(cmdbuf, 0, viewport_count, viewports);
     }
     if (DrsViewport::Active()) {
@@ -1304,7 +2013,7 @@ VKAPI_ATTR void VKAPI_CALL CmdSetViewportWithCountEXT(VkCommandBuffer cmdbuf,
 
 VKAPI_ATTR void VKAPI_CALL CmdSetScissorWithCount(VkCommandBuffer cmdbuf, uint32_t scissor_count,
                                                   const VkRect2D* scissors) {
-    if (Frames::FullCaptureEnabled()) {
+    if (Frames::InterceptActive()) {
         Frames::SetScissor(cmdbuf, 0, scissor_count, scissors);
     }
     if (DrsViewport::Active()) {
@@ -1321,7 +2030,7 @@ VKAPI_ATTR void VKAPI_CALL CmdSetScissorWithCount(VkCommandBuffer cmdbuf, uint32
 VKAPI_ATTR void VKAPI_CALL CmdSetScissorWithCountEXT(VkCommandBuffer cmdbuf,
                                                      uint32_t scissor_count,
                                                      const VkRect2D* scissors) {
-    if (Frames::FullCaptureEnabled()) {
+    if (Frames::InterceptActive()) {
         Frames::SetScissor(cmdbuf, 0, scissor_count, scissors);
     }
     if (DrsViewport::Active()) {
@@ -1344,7 +2053,7 @@ VKAPI_ATTR void VKAPI_CALL CmdPipelineBarrier(
     if (Frames::FullCaptureEnabled()) {
         Frames::ImageBarriers(image_memory_barrier_count, image_memory_barriers);
     }
-    if (DrsViewport::Active() && image_memory_barrier_count > 0) {
+    if (DrsViewport::TrackingActive() && image_memory_barrier_count > 0) {
         DrsViewport::NotePipelineBarrier(cmdbuf, image_memory_barrier_count, image_memory_barriers);
     }
     if (SwapchainUpscale::Active() && image_memory_barrier_count > 0 &&
@@ -1371,7 +2080,7 @@ void DispatchPipelineBarrier2(VkCommandBuffer cmdbuf, const VkDependencyInfo* de
             Frames::ImageBarriers2(dependency_info->imageMemoryBarrierCount,
                                    dependency_info->pImageMemoryBarriers);
         }
-        if (DrsViewport::Active()) {
+        if (DrsViewport::TrackingActive()) {
             DrsViewport::NotePipelineBarrier2(cmdbuf, dependency_info);
         }
         if (SwapchainUpscale::Active()) {
@@ -1412,6 +2121,14 @@ VKAPI_ATTR void VKAPI_CALL CmdUpdateBuffer(VkCommandBuffer cmdbuf, VkBuffer dst_
     update(cmdbuf, dst_buffer, dst_offset, data_size, data);
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL EndCommandBuffer(VkCommandBuffer cmdbuf) {
+    if (DrsViewport::Active()) {
+        DrsViewport::EndCommandBuffer(cmdbuf);
+    }
+    std::atomic_thread_fence(std::memory_order_release);
+    return Device(cmdbuf).end_command_buffer(cmdbuf);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL BeginCommandBuffer(VkCommandBuffer cmdbuf,
                                                   const VkCommandBufferBeginInfo* info) {
     const VkResult result = Device(cmdbuf).begin_command_buffer(cmdbuf, info);
@@ -1428,13 +2145,6 @@ VKAPI_ATTR VkResult VKAPI_CALL BeginCommandBuffer(VkCommandBuffer cmdbuf,
         DrsHeap::BeginCommandBuffer(cmdbuf);
     }
     return result;
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL EndCommandBuffer(VkCommandBuffer cmdbuf) {
-    if (DrsViewport::Active()) {
-        DrsViewport::EndCommandBuffer(cmdbuf);
-    }
-    return Device(cmdbuf).end_command_buffer(cmdbuf);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL ResetCommandBuffer(VkCommandBuffer cmdbuf,
@@ -1463,7 +2173,7 @@ VKAPI_ATTR VkResult VKAPI_CALL AllocateCommandBuffers(VkDevice device,
         if (Frames::Enabled()) {
             Frames::NoteCommandBuffers(info->commandPool, info->commandBufferCount, buffers);
         }
-        if (DrsViewport::Active()) {
+        if (DrsViewport::TrackingActive()) {
             DrsViewport::NoteCommandBuffers(info->commandPool, info->commandBufferCount, buffers);
         }
         if (SwapchainUpscale::Active()) {
@@ -1482,7 +2192,7 @@ VKAPI_ATTR VkResult VKAPI_CALL ResetCommandPool(VkDevice device, VkCommandPool p
         if (Frames::Enabled()) {
             Frames::ResetCommandPool(pool);
         }
-        if (DrsViewport::Active()) {
+        if (DrsViewport::TrackingActive()) {
             DrsViewport::ResetCommandPool(pool);
         }
         if (SwapchainUpscale::Active()) {
@@ -1498,7 +2208,7 @@ VKAPI_ATTR void VKAPI_CALL DestroyCommandPool(VkDevice device, VkCommandPool poo
     if (Frames::Enabled()) {
         Frames::ForgetCommandPool(pool);
     }
-    if (DrsViewport::Active()) {
+    if (DrsViewport::TrackingActive()) {
         DrsViewport::ForgetCommandPool(pool);
     }
     if (SwapchainUpscale::Active()) {
@@ -1513,7 +2223,7 @@ VKAPI_ATTR void VKAPI_CALL FreeCommandBuffers(VkDevice device, VkCommandPool poo
     if (Frames::Enabled() && buffers != nullptr) {
         Frames::ReleaseCommandBuffers(pool, count, buffers);
     }
-    if (DrsViewport::Active() && buffers != nullptr) {
+    if (DrsViewport::TrackingActive() && buffers != nullptr) {
         DrsViewport::ReleaseCommandBuffers(pool, count, buffers);
     }
     if (SwapchainUpscale::Active() && buffers != nullptr) {
@@ -1558,7 +2268,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice device,
     if (SwapchainUpscale::Active()) {
         const VkResult result =
             SwapchainUpscale::CreateSwapchainKHR(device, info, allocator, swapchain);
-        if (result == VK_SUCCESS && info != nullptr && DrsViewport::Active()) {
+        if (result == VK_SUCCESS && info != nullptr && DrsViewport::TrackingActive()) {
             DrsViewport::NoteSwapchain(device, info->imageExtent.width, info->imageExtent.height);
         }
         return result;
@@ -1569,7 +2279,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchainKHR(VkDevice device,
             Frames::NoteSwapchain(*swapchain, info);
         }
         Overlay::NoteSwapchain(device, info, *swapchain);
-        if (info != nullptr && DrsViewport::Active()) {
+        if (info != nullptr && DrsViewport::TrackingActive()) {
             DrsViewport::NoteSwapchain(device, info->imageExtent.width, info->imageExtent.height);
         }
     }
@@ -1611,7 +2321,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateImage(VkDevice device, const VkImageCreateI
                                            VkImage* image) {
     VkImageCreateInfo modified = info != nullptr ? *info : VkImageCreateInfo{};
     const VkImageCreateInfo* actual_info = info;
-    if (info != nullptr && DrsViewport::Active()) {
+    if (info != nullptr && DrsViewport::TrackingActive()) {
         DrsViewport::AdjustImageCreateInfo(device, &modified);
         actual_info = &modified;
     }
@@ -1620,7 +2330,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateImage(VkDevice device, const VkImageCreateI
         if (Frames::Enabled()) {
             Frames::NoteImage(*image, actual_info);
         }
-        if (DrsViewport::Active()) {
+        if (DrsViewport::TrackingActive()) {
             DrsViewport::NoteImage(device, *image, actual_info);
         }
     }
@@ -1632,7 +2342,7 @@ VKAPI_ATTR void VKAPI_CALL DestroyImage(VkDevice device, VkImage image,
     if (Frames::Enabled()) {
         Frames::ForgetImage(image);
     }
-    if (DrsViewport::Active()) {
+    if (DrsViewport::TrackingActive()) {
         DrsViewport::ForgetImage(device, image);
     }
     // The descriptor-hash prefilter outlives DRS activity: it classifies images while the
@@ -1664,15 +2374,19 @@ void NoteTemplateUpdate(VkDevice device, VkDescriptorSet set,
     if (!Frames::Enabled()) {
         return;
     }
-    std::shared_ptr<const std::vector<Descriptors::UpdateTemplateEntry>> entries =
-        Descriptors::UpdateTemplate(descriptor_template);
-    if (entries == nullptr) {
+    const Descriptors::TemplateFastInfo* fast =
+        Descriptors::LookupTemplateFast(descriptor_template);
+    if (fast == nullptr) {
         // A template the layer did not create (or a push-descriptor template): the bindings the
         // game just overwrote must not stay in the contract.
         Frames::ForgetDescriptorSet(set);
         return;
     }
-    Frames::NoteDescriptorTemplateUpdate(device, set, entries->data(), entries->size(), data);
+    if (fast->entries.empty()) {
+        return;
+    }
+    Frames::NoteDescriptorTemplateUpdate(device, set, fast->entries.data(), fast->entries.size(),
+                                         data);
 }
 
 VKAPI_ATTR void VKAPI_CALL UpdateDescriptorSetWithTemplate(VkDevice device,
@@ -1980,11 +2694,14 @@ VKAPI_ATTR VkResult VKAPI_CALL AllocateMemory(VkDevice device,
         return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
     const VkResult result = alloc(device, info, allocator, memory);
-    if (result == VK_SUCCESS && info != nullptr && memory != nullptr && *memory != VK_NULL_HANDLE &&
-        Frames::Enabled()) {
+    if (result == VK_SUCCESS && info != nullptr && memory != nullptr && *memory != VK_NULL_HANDLE) {
         const DeviceData& d = Device(device);
-        FramePipeline::Synthesized::NoteMemoryAllocation(device, *memory, info->memoryTypeIndex,
-                                                         d.physical, d.instance, d.next_gipa);
+        DrsHeap::NoteMemoryAllocation(device, *memory, info->memoryTypeIndex, d.physical,
+                                      d.instance, d.next_gipa);
+        if (Frames::Enabled()) {
+            FramePipeline::Synthesized::NoteMemoryAllocation(device, *memory, info->memoryTypeIndex,
+                                                             d.physical, d.instance, d.next_gipa);
+        }
     }
     return result;
 }
@@ -1997,7 +2714,7 @@ VKAPI_ATTR void VKAPI_CALL FreeMemory(VkDevice device, VkDeviceMemory memory,
     }
     // Vulkan implicitly unmaps a still-mapped VkDeviceMemory on vkFreeMemory; the tracked host
     // pointer would dangle afterwards.
-    DrsHeap::ForgetMemoryMap(device, memory);
+    DrsHeap::ForgetMemoryAllocation(device, memory);
     if (Frames::Enabled()) {
         Descriptors::ForgetMemoryMap(memory);
         FramePipeline::Synthesized::ForgetMemoryMap(memory);
@@ -2116,7 +2833,7 @@ VKAPI_ATTR VkResult VKAPI_CALL WriteResourceDescriptorsEXT(
         return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
     const VkResult result = write(device, resource_count, resources, descriptors);
-    if (result == VK_SUCCESS && DrsViewport::Active()) {
+    if (result == VK_SUCCESS && DrsViewport::TrackingActive()) {
         if (!DrsPerf::HeapFast() && !DrsHeap::HeapMode(device)) {
             return result;
         }
@@ -2163,6 +2880,54 @@ VKAPI_ATTR void VKAPI_CALL CmdBindSamplerHeapEXT(VkCommandBuffer command_buffer,
 
 VKAPI_ATTR void VKAPI_CALL CmdPushDataEXT(VkCommandBuffer command_buffer,
                                           const VkPushDataInfoEXT* push_data_info) {
+    const uint64_t g = DrsPerf::detail::g_inline_fast_guard.load(std::memory_order_acquire);
+    const FastCmdTlsEntry& s0 = g_fast_cmd_tls.slots[0];
+    if (__builtin_expect(DrsPerf::BindPassFastR4() && (g & 1ull) != 0 &&
+                             s0.cmd == command_buffer && s0.guard == g,
+                         1)) {
+        const DeviceData& d = *s0.dev;
+        if (__builtin_expect(d.cmd_push_data_ext != nullptr, 1)) {
+            d.cmd_push_data_ext(command_buffer, push_data_info);
+        }
+        if (__builtin_expect(DrsPerf::DrawFastR5() && s0.heap_state != nullptr &&
+                                 push_data_info != nullptr &&
+                                 push_data_info->data.address != nullptr &&
+                                 push_data_info->data.size > 0,
+                             1)) {
+            DrsHeap::InlineHeapCmdState& hs = *s0.heap_state;
+            const uint32_t off = push_data_info->offset;
+            const uint64_t sz64 = push_data_info->data.size;
+            if (__builtin_expect(
+                    !hs.using_heap_vec && sz64 <= DrsHeap::InlineHeapCmdState::kInlinePushBytes &&
+                        off <= DrsHeap::InlineHeapCmdState::kInlinePushBytes -
+                                   static_cast<uint32_t>(sz64),
+                    1)) {
+                const uint32_t end = off + static_cast<uint32_t>(sz64);
+                const uint32_t max_p = hs.max_push_data_size;
+                const bool overlaps_layer_jitter =
+                    hs.layer_jitter_pushed && off < DrsHeap::kLayerJitterPushOffset + 8u &&
+                    end > DrsHeap::kLayerJitterPushOffset;
+                if (__builtin_expect((max_p == 0 || end <= max_p) && !overlaps_layer_jitter, 1)) {
+                    if (end > hs.push_size) {
+                        if (off > hs.push_size) {
+                            std::memset(hs.push_inline.data() + hs.push_size, 0,
+                                        off - hs.push_size);
+                        }
+                        hs.push_size = end;
+                    }
+                    std::memcpy(hs.push_inline.data() + off, push_data_info->data.address,
+                                end - off);
+                    hs.has_push_data = true;
+                    ++hs.push_seq;
+                    if (off < hs.push_min) hs.push_min = off;
+                    if (end > hs.push_max) hs.push_max = end;
+                    return;
+                }
+            }
+        }
+        DrsHeap::NotePushDataFast(d.device, d.cmd_push_data_ext, command_buffer, push_data_info);
+        return;
+    }
     const DeviceData& d = Device(command_buffer);
     if (d.cmd_push_data_ext != nullptr) {
         d.cmd_push_data_ext(command_buffer, push_data_info);
@@ -2573,7 +3338,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateImageView(VkDevice device,
     const VkResult result = Device(device).create_image_view(device, info, allocator, view);
     if (result == VK_SUCCESS) {
         if (Frames::Enabled()) {
-            Frames::NoteImageView(*view, info->image, info->format);
+            Frames::NoteImageView(*view, info->image, info->format, &info->subresourceRange);
         }
         if (SwapchainUpscale::Active()) {
             SwapchainUpscale::NoteImageView(*view, info);
@@ -2625,11 +3390,18 @@ VKAPI_ATTR void VKAPI_CALL DestroyFramebuffer(VkDevice device, VkFramebuffer fra
 template <typename SubmitsPtr, typename NextFn, typename FrameFn, typename DrsFn>
 VkResult DispatchQueueSubmit(SubmitsPtr submits, uint32_t count, VkQueue queue, VkFence fence,
                              NextFn next_fn, FrameFn frame_fn, DrsFn drs_fn) {
-    if (Frames::Enabled()) {
-        frame_fn(count, submits);
-    }
-    if (DrsViewport::Active()) {
-        drs_fn(count, submits);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const bool frames_on = Frames::InterceptActive();
+    const bool drs_on = DrsViewport::Active();
+    if (frames_on || drs_on) {
+        const uint64_t t0 = CpuTelemetry::MonoNs();
+        if (frames_on) {
+            frame_fn(count, submits);
+        }
+        if (drs_on) {
+            drs_fn(count, submits);
+        }
+        CpuTelemetry::AddSubmitNs(CpuTelemetry::MonoNs() - t0);
     }
     return next_fn(queue, count, submits, fence);
 }
@@ -2654,18 +3426,29 @@ VKAPI_ATTR VkResult VKAPI_CALL QueueSubmit2KHR(VkQueue queue, uint32_t count,
 
 VKAPI_ATTR VkResult VKAPI_CALL QueuePresent(VkQueue queue, const VkPresentInfoKHR* info) {
     DeviceData& data = Device(queue);
+    const uint64_t t0 = CpuTelemetry::MonoNs();
     if (HotReload::Enabled()) {
         HotReload::Poll(queue); // a queue shares its device's dispatch key
     }
-    const VkResult result = SwapchainUpscale::Active()
-                                ? SwapchainUpscale::QueuePresentKHR(queue, info)
-                                : Overlay::Present(queue, info, data.queue_present);
+    VkResult result = VK_SUCCESS;
+    if (SwapchainUpscale::Active()) {
+        CpuTelemetry::AddPresentNs(CpuTelemetry::MonoNs() - t0);
+        result = SwapchainUpscale::QueuePresentKHR(queue, info);
+    } else if (!Overlay::IsOpen() && Overlay::Sharpness() <= 0.0f) {
+        CpuTelemetry::AddPresentNs(CpuTelemetry::MonoNs() - t0);
+        result = Overlay::Present(queue, info, data.queue_present);
+    } else {
+        result = Overlay::Present(queue, info, data.queue_present);
+    }
+    const uint64_t t1 = CpuTelemetry::MonoNs();
     if (DrsViewport::Active()) {
         DrsViewport::OnPresent(data.device);
     }
     if (Frames::Enabled()) {
         Frames::Present();
     }
+    CpuTelemetry::AddPresentNs(CpuTelemetry::MonoNs() - t1);
+    CpuTelemetry::OnPresent();
     return result;
 }
 
@@ -2759,7 +3542,7 @@ VKAPI_ATTR VkResult VKAPI_CALL EnumerateDeviceExtensionProperties(VkPhysicalDevi
         return result;
     }
     all.resize(total);
-    return Hidden::Answer(all, count, properties);
+    return Hidden::Answer(all, DrsViewport::Active(), count, properties);
 }
 
 template <size_t Slot>
@@ -2778,7 +3561,7 @@ VKAPI_ATTR void VKAPI_CALL GetPhysicalDeviceFeatures2(VkPhysicalDevice physical,
     }
     next(physical, features);
     if (ImplicitProfile::Active()) {
-        Hidden::ClearFeatures(features->pNext);
+        Hidden::ClearFeatures(features->pNext, DrsViewport::Active());
     }
 }
 
@@ -2805,10 +3588,18 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo* info,
     auto create = reinterpret_cast<PFN_vkCreateInstance>(next_gipa(nullptr, "vkCreateInstance"));
     std::vector<const char*> instance_extensions;
     VkInstanceCreateInfo modified_info{};
+    const uint32_t req_inst_api =
+        (info != nullptr && info->pApplicationInfo != nullptr &&
+         info->pApplicationInfo->apiVersion != 0u)
+            ? info->pApplicationInfo->apiVersion
+            : VK_API_VERSION_1_0;
     const VkInstanceCreateInfo* create_info = info;
     if (outer && ImplicitProfile::Active() && info != nullptr) {
         std::vector<const char*> plugin_exts;
         FramePipeline::QueryRequiredInstanceExtensions(&plugin_exts);
+        if (ApiMajorMinor(req_inst_api) < VK_API_VERSION_1_1) {
+            plugin_exts.push_back(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
+        }
         if (!plugin_exts.empty()) {
             instance_extensions.reserve(info->enabledExtensionCount + plugin_exts.size());
             for (uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
@@ -2879,13 +3670,33 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo* info,
     };
     InstanceData data;
     data.instance = *instance;
+    data.api_version = req_inst_api;
+    data.has_phys_dev_props2 = ApiMajorMinor(req_inst_api) >= VK_API_VERSION_1_1;
+    if (!data.has_phys_dev_props2 && create_info != nullptr) {
+        for (uint32_t i = 0; i < create_info->enabledExtensionCount; ++i) {
+            const char* ext = create_info->ppEnabledExtensionNames != nullptr
+                                  ? create_info->ppEnabledExtensionNames[i]
+                                  : nullptr;
+            if (ext != nullptr &&
+                std::strcmp(ext, VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME) == 0) {
+                data.has_phys_dev_props2 = true;
+                break;
+            }
+        }
+    }
     data.next_gipa = next_gipa;
     data.destroy = reinterpret_cast<PFN_vkDestroyInstance>(forward("vkDestroyInstance"));
     data.enumerate_device_extensions = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
         forward("vkEnumerateDeviceExtensionProperties"));
-    data.get_features2 =
-        reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(forward("vkGetPhysicalDeviceFeatures2"));
-    if (data.get_features2 == nullptr) {
+    data.get_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
+        forward("vkGetPhysicalDeviceProperties"));
+    data.get_features =
+        reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures>(forward("vkGetPhysicalDeviceFeatures"));
+    if (ApiMajorMinor(req_inst_api) >= VK_API_VERSION_1_1) {
+        data.get_features2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
+            forward("vkGetPhysicalDeviceFeatures2"));
+    }
+    if (data.get_features2 == nullptr && data.has_phys_dev_props2) {
         data.get_features2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
             forward("vkGetPhysicalDeviceFeatures2KHR"));
     }
@@ -2964,76 +3775,561 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical,
             }
         }
     }
+    struct PnextChainGuard {
+        std::vector<VkBaseOutStructure*> chains;
+        ~PnextChainGuard() {
+            for (VkBaseOutStructure* c : chains) {
+                if (c != nullptr) {
+                    c->pNext = nullptr;
+                    vku::FreePnextChain(c);
+                }
+            }
+        }
+    } pnext_guard;
+    std::vector<VkLayerDeviceCreateInfo> loader_node_copies;
+    VkPhysicalDeviceFeatures local_enabled_features{};
+    VkPhysicalDeviceFeatures2 local_features2{};
+    VkPhysicalDeviceVulkan12Features local_v12{};
+    VkPhysicalDeviceShaderFloat16Int8Features local_f16i8{};
+    VkPhysicalDeviceVulkan13Features local_v13{};
+    VkPhysicalDeviceShaderIntegerDotProductFeatures local_idot{};
+    VkPhysicalDeviceMaintenance4Features local_maint4{};
+    VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR local_deriv{};
+
     std::vector<const char*> extensions;
     VkDeviceCreateInfo stripped = *info;
     if (active_before) {
+        const bool drs_active = DrsViewport::Active();
         for (uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
-            if (!Hidden::Is(info->ppEnabledExtensionNames[i])) {
+            if (!Hidden::Is(info->ppEnabledExtensionNames[i], drs_active)) {
                 extensions.push_back(info->ppEnabledExtensionNames[i]);
             }
         }
         if (outer) {
-            std::vector<const char*> plugin_exts;
-            FramePipeline::QueryRequiredDeviceExtensions(physical, &plugin_exts);
-            if (!plugin_exts.empty()) {
-                PFN_vkEnumerateDeviceExtensionProperties enum_exts = nullptr;
-                {
-                    std::scoped_lock guard{lock};
-                    const auto it = instances[Slot].find(Key(physical));
-                    if (it != instances[Slot].end()) {
-                        enum_exts = it->second.enumerate_device_extensions;
-                    }
+            PFN_vkEnumerateDeviceExtensionProperties enum_exts = nullptr;
+            PFN_vkGetPhysicalDeviceProperties get_props = nullptr;
+            PFN_vkGetPhysicalDeviceFeatures get_feats = nullptr;
+            PFN_vkGetPhysicalDeviceFeatures2 get_feats2 = nullptr;
+            uint32_t inst_api_ver = VK_API_VERSION_1_0;
+            bool has_phys_props2 = false;
+            {
+                std::scoped_lock guard{lock};
+                const auto it = instances[Slot].find(Key(physical));
+                if (it != instances[Slot].end()) {
+                    enum_exts = it->second.enumerate_device_extensions;
+                    get_props = it->second.get_properties;
+                    get_feats = it->second.get_features;
+                    get_feats2 = it->second.get_features2;
+                    inst_api_ver = it->second.api_version;
+                    has_phys_props2 = it->second.has_phys_dev_props2;
                 }
-                std::vector<VkExtensionProperties> available;
-                if (enum_exts != nullptr) {
-                    uint32_t avail_count = 0;
-                    if (enum_exts(physical, nullptr, &avail_count, nullptr) == VK_SUCCESS &&
-                        avail_count > 0) {
+            }
+
+            std::vector<VkExtensionProperties> available;
+            bool enum_exts_ok = false;
+            if (enum_exts != nullptr) {
+                uint32_t avail_count = 0;
+                if (enum_exts(physical, nullptr, &avail_count, nullptr) == VK_SUCCESS) {
+                    enum_exts_ok = true;
+                    if (avail_count > 0) {
                         available.resize(avail_count);
                         if (enum_exts(physical, nullptr, &avail_count, available.data()) >= 0) {
                             available.resize(avail_count);
                         } else {
                             available.clear();
+                            enum_exts_ok = false;
                         }
                     }
-                }
-                auto has_ext = [&](const char* target) {
-                    for (const char* existing : extensions) {
-                        if (existing != nullptr && std::strcmp(existing, target) == 0) {
-                            return true;
-                        }
-                    }
-                    return false;
-                };
-                auto is_available = [&](const char* target) {
-                    if (available.empty()) {
-                        return true;
-                    }
-                    for (const VkExtensionProperties& prop : available) {
-                        if (std::strcmp(prop.extensionName, target) == 0) {
-                            return true;
-                        }
-                    }
-                    return false;
-                };
-                for (const char* ext : plugin_exts) {
-                    if (ext == nullptr || ext[0] == '\0' || has_ext(ext)) {
-                        continue;
-                    }
-                    if (!is_available(ext)) {
-                        Log("bine-shader-mods: frame plugin requested unsupported device "
-                            "extension %s; skipping\n",
-                            ext);
-                        continue;
-                    }
-                    extensions.push_back(ext);
                 }
             }
+
+            auto has_ext = [&](const char* target) {
+                for (const char* existing : extensions) {
+                    if (existing != nullptr && std::strcmp(existing, target) == 0) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            auto is_available = [&](const char* target) {
+                if (!enum_exts_ok || Hidden::Is(target, drs_active)) {
+                    return false;
+                }
+                for (const VkExtensionProperties& prop : available) {
+                    if (std::strcmp(prop.extensionName, target) == 0) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            auto add_ext_if_supported = [&](const char* target, bool log_skip) {
+                if (target == nullptr || target[0] == '\0') {
+                    return false;
+                }
+                if (has_ext(target)) {
+                    return true;
+                }
+                if (!is_available(target)) {
+                    if (log_skip) {
+                        Log("bine-shader-mods: frame plugin requested unsupported device "
+                            "extension %s; skipping\n",
+                            target);
+                    }
+                    return false;
+                }
+                extensions.push_back(target);
+                return true;
+            };
+
+            std::vector<const char*> plugin_exts;
+            FramePipeline::QueryRequiredDeviceExtensions(physical, &plugin_exts);
+            for (const char* ext : plugin_exts) {
+                add_ext_if_supported(ext, /*log_skip=*/true);
+            }
+
+            uint32_t effective_api = VK_API_VERSION_1_0;
+            if (get_props != nullptr) {
+                VkPhysicalDeviceProperties phys_props{};
+                get_props(physical, &phys_props);
+                effective_api =
+                    std::min(ApiMajorMinor(inst_api_ver), ApiMajorMinor(phys_props.apiVersion));
+            }
+
+            // Query physical device support for FSR 4 / FSR 3.1 compute features using only
+            // structures valid for the effective API version and supported extensions (0 VUID).
+            const bool can_query_pnext = has_phys_props2 && get_feats2 != nullptr;
+            const bool avail_deriv =
+                can_query_pnext && is_available(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
+            const bool avail_f16i8_ext =
+                can_query_pnext && is_available(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME);
+            const bool avail_idot_ext =
+                can_query_pnext && is_available(VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME);
+            const bool avail_maint4_ext =
+                can_query_pnext && is_available(VK_KHR_MAINTENANCE_4_EXTENSION_NAME);
+
+            bool sup_i16 = false;
+            bool sup_ext_fmt = false;
+            bool sup_write_no_fmt = false;
+            bool sup_f16 = false;
+            bool sup_i8 = false;
+            bool sup_ssbo_i8 = false;
+            bool sup_ubo_i8 = false;
+            bool sup_idot = false;
+            bool sup_maint4 = false;
+            bool sup_subgrp_ctrl = false;
+            bool sup_full_subgrp = false;
+            bool sup_deriv_linear = false;
+
+            if (can_query_pnext) {
+                VkPhysicalDeviceFeatures2 q_f2{};
+                q_f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+                void** q_tail = &q_f2.pNext;
+
+                VkPhysicalDeviceVulkan12Features q_v12{};
+                VkPhysicalDeviceShaderFloat16Int8Features q_f16i8{};
+                if (effective_api >= VK_API_VERSION_1_2) {
+                    q_v12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+                    *q_tail = &q_v12;
+                    q_tail = &q_v12.pNext;
+                } else if (avail_f16i8_ext) {
+                    q_f16i8.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+                    *q_tail = &q_f16i8;
+                    q_tail = &q_f16i8.pNext;
+                }
+
+                VkPhysicalDeviceVulkan13Features q_v13{};
+                VkPhysicalDeviceShaderIntegerDotProductFeatures q_idot{};
+                VkPhysicalDeviceMaintenance4Features q_maint4{};
+                if (effective_api >= VK_API_VERSION_1_3) {
+                    q_v13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+                    *q_tail = &q_v13;
+                    q_tail = &q_v13.pNext;
+                } else {
+                    if (avail_idot_ext) {
+                        q_idot.sType =
+                            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES;
+                        *q_tail = &q_idot;
+                        q_tail = &q_idot.pNext;
+                    }
+                    if (avail_maint4_ext) {
+                        q_maint4.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES;
+                        *q_tail = &q_maint4;
+                        q_tail = &q_maint4.pNext;
+                    }
+                }
+
+                VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR q_deriv{};
+                if (avail_deriv) {
+                    q_deriv.sType =
+                        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR;
+                    *q_tail = &q_deriv;
+                    q_tail = &q_deriv.pNext;
+                }
+
+                get_feats2(physical, &q_f2);
+                sup_i16 = q_f2.features.shaderInt16 == VK_TRUE;
+                sup_ext_fmt = q_f2.features.shaderStorageImageExtendedFormats == VK_TRUE;
+                sup_write_no_fmt = q_f2.features.shaderStorageImageWriteWithoutFormat == VK_TRUE;
+                sup_f16 = (effective_api >= VK_API_VERSION_1_2 ? q_v12.shaderFloat16
+                                                               : q_f16i8.shaderFloat16) == VK_TRUE;
+                sup_i8 = (effective_api >= VK_API_VERSION_1_2 ? q_v12.shaderInt8
+                                                              : q_f16i8.shaderInt8) == VK_TRUE;
+                sup_ssbo_i8 =
+                    effective_api >= VK_API_VERSION_1_2 && q_v12.storageBuffer8BitAccess == VK_TRUE;
+                sup_ubo_i8 = effective_api >= VK_API_VERSION_1_2 &&
+                             q_v12.uniformAndStorageBuffer8BitAccess == VK_TRUE;
+                sup_idot = (effective_api >= VK_API_VERSION_1_3
+                                ? q_v13.shaderIntegerDotProduct
+                                : q_idot.shaderIntegerDotProduct) == VK_TRUE;
+                sup_maint4 = (effective_api >= VK_API_VERSION_1_3
+                                  ? q_v13.maintenance4
+                                  : q_maint4.maintenance4) == VK_TRUE;
+                sup_subgrp_ctrl =
+                    effective_api >= VK_API_VERSION_1_3 && q_v13.subgroupSizeControl == VK_TRUE;
+                sup_full_subgrp =
+                    effective_api >= VK_API_VERSION_1_3 && q_v13.computeFullSubgroups == VK_TRUE;
+                sup_deriv_linear = avail_deriv && q_deriv.computeDerivativeGroupLinear == VK_TRUE;
+            } else if (get_feats != nullptr) {
+                VkPhysicalDeviceFeatures q_f1{};
+                get_feats(physical, &q_f1);
+                sup_i16 = q_f1.shaderInt16 == VK_TRUE;
+                sup_ext_fmt = q_f1.shaderStorageImageExtendedFormats == VK_TRUE;
+                sup_write_no_fmt = q_f1.shaderStorageImageWriteWithoutFormat == VK_TRUE;
+            }
+
+            // Inspect the application's pNext chain without mutating any node in place.
+            // Also detect whether the app already chained any Vulkan-1.2-promoted or
+            // Vulkan-1.3-promoted extension feature struct (such as DynamicRenderingFeatures or
+            // TimelineSemaphoreFeatures in DXVK), in which case appending Vulkan12Features /
+            // Vulkan13Features would violate VUID-VkDeviceCreateInfo-pNext-02830 / 06532.
+            std::vector<const VkBaseInStructure*> orig_nodes;
+            int idx_f2 = -1;
+            int idx_v12 = -1;
+            int idx_f16i8 = -1;
+            int idx_v13 = -1;
+            int idx_idot = -1;
+            int idx_maint4 = -1;
+            int idx_deriv = -1;
+            bool has_promoted_v12_struct = false;
+            bool has_promoted_v13_struct = false;
+            size_t loader_node_count = 0;
+            for (const auto* node = static_cast<const VkBaseInStructure*>(info->pNext);
+                 node != nullptr; node = node->pNext) {
+                const int idx = static_cast<int>(orig_nodes.size());
+                orig_nodes.push_back(node);
+                if (IsPromotedToVulkan12FeatureStruct(node->sType)) {
+                    has_promoted_v12_struct = true;
+                }
+                if (IsPromotedToVulkan13FeatureStruct(node->sType)) {
+                    has_promoted_v13_struct = true;
+                }
+                switch (node->sType) {
+                case VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO:
+                    ++loader_node_count;
+                    break;
+                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2:
+                    if (idx_f2 < 0) idx_f2 = idx;
+                    break;
+                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES:
+                    if (idx_v12 < 0) idx_v12 = idx;
+                    break;
+                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES:
+                    if (idx_f16i8 < 0) idx_f16i8 = idx;
+                    break;
+                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES:
+                    if (idx_v13 < 0) idx_v13 = idx;
+                    break;
+                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES:
+                    if (idx_idot < 0) idx_idot = idx;
+                    break;
+                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES:
+                    if (idx_maint4 < 0) idx_maint4 = idx;
+                    break;
+                case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR:
+                    if (idx_deriv < 0) idx_deriv = idx;
+                    break;
+                default:
+                    break;
+                }
+            }
+
+            // Opportunistically enable device extensions required by FSR 4 even when the user
+            // enables FSR 4 later at runtime from the Insert menu.
+            const bool deriv_ext_enabled =
+                avail_deriv &&
+                add_ext_if_supported(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME, false);
+            const bool use_khr_f16i8 =
+                idx_v12 < 0 && (effective_api < VK_API_VERSION_1_2 || has_promoted_v12_struct);
+            bool f16i8_ext_enabled =
+                effective_api >= VK_API_VERSION_1_2 ||
+                has_ext(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME);
+            if (!f16i8_ext_enabled && (sup_f16 || sup_i8) && use_khr_f16i8 && avail_f16i8_ext) {
+                f16i8_ext_enabled =
+                    add_ext_if_supported(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME, false);
+            }
+            const bool use_khr_v13_structs =
+                idx_v13 < 0 && (effective_api < VK_API_VERSION_1_3 || has_promoted_v13_struct);
+            bool idot_ext_enabled =
+                effective_api >= VK_API_VERSION_1_3 ||
+                has_ext(VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME);
+            if (!idot_ext_enabled && sup_idot && use_khr_v13_structs && avail_idot_ext) {
+                idot_ext_enabled =
+                    add_ext_if_supported(VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME, false);
+            }
+            bool maint4_ext_enabled =
+                effective_api >= VK_API_VERSION_1_3 || has_ext(VK_KHR_MAINTENANCE_4_EXTENSION_NAME);
+            if (!maint4_ext_enabled && sup_maint4 && use_khr_v13_structs && avail_maint4_ext) {
+                maint4_ext_enabled =
+                    add_ext_if_supported(VK_KHR_MAINTENANCE_4_EXTENSION_NAME, false);
+            }
+
+            bool mod_f2 = false;
+            bool mod_v12 = false;
+            bool mod_f16i8 = false;
+            bool mod_v13 = false;
+            bool mod_idot = false;
+            bool mod_maint4 = false;
+            bool mod_deriv = false;
+            std::vector<VkBaseOutStructure*> prepended;
+
+            if (idx_f2 >= 0) {
+                const auto* src =
+                    reinterpret_cast<const VkPhysicalDeviceFeatures2*>(orig_nodes[idx_f2]);
+                if ((sup_i16 && !src->features.shaderInt16) ||
+                    (sup_ext_fmt && !src->features.shaderStorageImageExtendedFormats) ||
+                    (sup_write_no_fmt && !src->features.shaderStorageImageWriteWithoutFormat)) {
+                    local_features2 = *src;
+                    if (sup_i16) local_features2.features.shaderInt16 = VK_TRUE;
+                    if (sup_ext_fmt) {
+                        local_features2.features.shaderStorageImageExtendedFormats = VK_TRUE;
+                    }
+                    if (sup_write_no_fmt) {
+                        local_features2.features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
+                    }
+                    mod_f2 = true;
+                }
+                stripped.pEnabledFeatures = nullptr;
+            } else {
+                if (info->pEnabledFeatures != nullptr) {
+                    local_enabled_features = *info->pEnabledFeatures;
+                }
+                const bool need_f1 =
+                    info->pEnabledFeatures != nullptr || sup_i16 || sup_ext_fmt || sup_write_no_fmt;
+                if (sup_i16) local_enabled_features.shaderInt16 = VK_TRUE;
+                if (sup_ext_fmt) {
+                    local_enabled_features.shaderStorageImageExtendedFormats = VK_TRUE;
+                }
+                if (sup_write_no_fmt) {
+                    local_enabled_features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
+                }
+                stripped.pEnabledFeatures = need_f1 ? &local_enabled_features : nullptr;
+            }
+
+            if (can_query_pnext) {
+                if (idx_v12 >= 0) {
+                    const auto* src = reinterpret_cast<const VkPhysicalDeviceVulkan12Features*>(
+                        orig_nodes[idx_v12]);
+                    if ((sup_f16 && !src->shaderFloat16) || (sup_i8 && !src->shaderInt8) ||
+                        (sup_ssbo_i8 && !src->storageBuffer8BitAccess) ||
+                        (sup_ubo_i8 && !src->uniformAndStorageBuffer8BitAccess)) {
+                        local_v12 = *src;
+                        if (sup_f16) local_v12.shaderFloat16 = VK_TRUE;
+                        if (sup_i8) local_v12.shaderInt8 = VK_TRUE;
+                        if (sup_ssbo_i8) local_v12.storageBuffer8BitAccess = VK_TRUE;
+                        if (sup_ubo_i8) local_v12.uniformAndStorageBuffer8BitAccess = VK_TRUE;
+                        mod_v12 = true;
+                    }
+                } else if (idx_f16i8 >= 0) {
+                    const auto* src =
+                        reinterpret_cast<const VkPhysicalDeviceShaderFloat16Int8Features*>(
+                            orig_nodes[idx_f16i8]);
+                    if ((sup_f16 && !src->shaderFloat16) || (sup_i8 && !src->shaderInt8)) {
+                        local_f16i8 = *src;
+                        if (sup_f16) local_f16i8.shaderFloat16 = VK_TRUE;
+                        if (sup_i8) local_f16i8.shaderInt8 = VK_TRUE;
+                        mod_f16i8 = true;
+                    }
+                } else if (sup_f16 || sup_i8) {
+                    if (!use_khr_f16i8) {
+                        local_v12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+                        local_v12.shaderFloat16 = sup_f16 ? VK_TRUE : VK_FALSE;
+                        local_v12.shaderInt8 = sup_i8 ? VK_TRUE : VK_FALSE;
+                        local_v12.storageBuffer8BitAccess = sup_ssbo_i8 ? VK_TRUE : VK_FALSE;
+                        local_v12.uniformAndStorageBuffer8BitAccess =
+                            sup_ubo_i8 ? VK_TRUE : VK_FALSE;
+                        prepended.push_back(reinterpret_cast<VkBaseOutStructure*>(&local_v12));
+                    } else if (f16i8_ext_enabled) {
+                        local_f16i8.sType =
+                            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+                        local_f16i8.shaderFloat16 = sup_f16 ? VK_TRUE : VK_FALSE;
+                        local_f16i8.shaderInt8 = sup_i8 ? VK_TRUE : VK_FALSE;
+                        prepended.push_back(reinterpret_cast<VkBaseOutStructure*>(&local_f16i8));
+                    }
+                }
+
+                if (idx_v13 >= 0) {
+                    const auto* src = reinterpret_cast<const VkPhysicalDeviceVulkan13Features*>(
+                        orig_nodes[idx_v13]);
+                    if ((sup_idot && !src->shaderIntegerDotProduct) ||
+                        (sup_maint4 && !src->maintenance4) ||
+                        (sup_subgrp_ctrl && !src->subgroupSizeControl) ||
+                        (sup_full_subgrp && !src->computeFullSubgroups)) {
+                        local_v13 = *src;
+                        if (sup_idot) local_v13.shaderIntegerDotProduct = VK_TRUE;
+                        if (sup_maint4) local_v13.maintenance4 = VK_TRUE;
+                        if (sup_subgrp_ctrl) local_v13.subgroupSizeControl = VK_TRUE;
+                        if (sup_full_subgrp) local_v13.computeFullSubgroups = VK_TRUE;
+                        mod_v13 = true;
+                    }
+                } else if (!use_khr_v13_structs) {
+                    if (sup_idot || sup_maint4 || sup_subgrp_ctrl || sup_full_subgrp) {
+                        local_v13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+                        local_v13.shaderIntegerDotProduct = sup_idot ? VK_TRUE : VK_FALSE;
+                        local_v13.maintenance4 = sup_maint4 ? VK_TRUE : VK_FALSE;
+                        local_v13.subgroupSizeControl = sup_subgrp_ctrl ? VK_TRUE : VK_FALSE;
+                        local_v13.computeFullSubgroups = sup_full_subgrp ? VK_TRUE : VK_FALSE;
+                        prepended.push_back(reinterpret_cast<VkBaseOutStructure*>(&local_v13));
+                    }
+                } else {
+                    if (idx_idot >= 0) {
+                        const auto* src =
+                            reinterpret_cast<const VkPhysicalDeviceShaderIntegerDotProductFeatures*>(
+                                orig_nodes[idx_idot]);
+                        if (sup_idot && !src->shaderIntegerDotProduct) {
+                            local_idot = *src;
+                            local_idot.shaderIntegerDotProduct = VK_TRUE;
+                            mod_idot = true;
+                        }
+                    } else if (sup_idot && idot_ext_enabled) {
+                        local_idot.sType =
+                            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES;
+                        local_idot.shaderIntegerDotProduct = VK_TRUE;
+                        prepended.push_back(reinterpret_cast<VkBaseOutStructure*>(&local_idot));
+                    }
+
+                    if (idx_maint4 >= 0) {
+                        const auto* src =
+                            reinterpret_cast<const VkPhysicalDeviceMaintenance4Features*>(
+                                orig_nodes[idx_maint4]);
+                        if (sup_maint4 && !src->maintenance4) {
+                            local_maint4 = *src;
+                            local_maint4.maintenance4 = VK_TRUE;
+                            mod_maint4 = true;
+                        }
+                    } else if (sup_maint4 && maint4_ext_enabled) {
+                        local_maint4.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES;
+                        local_maint4.maintenance4 = VK_TRUE;
+                        prepended.push_back(reinterpret_cast<VkBaseOutStructure*>(&local_maint4));
+                    }
+                }
+
+                if (deriv_ext_enabled && sup_deriv_linear) {
+                    if (idx_deriv >= 0) {
+                        const auto* src = reinterpret_cast<
+                            const VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR*>(
+                            orig_nodes[idx_deriv]);
+                        if (!src->computeDerivativeGroupLinear) {
+                            local_deriv = *src;
+                            local_deriv.computeDerivativeGroupLinear = VK_TRUE;
+                            mod_deriv = true;
+                        }
+                    } else {
+                        local_deriv.sType =
+                            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR;
+                        local_deriv.computeDerivativeGroupLinear = VK_TRUE;
+                        prepended.push_back(reinterpret_cast<VkBaseOutStructure*>(&local_deriv));
+                    }
+                }
+            }
+
+            int last_modified_idx = -1;
+            if (mod_f2) last_modified_idx = std::max(last_modified_idx, idx_f2);
+            if (mod_v12) last_modified_idx = std::max(last_modified_idx, idx_v12);
+            if (mod_f16i8) last_modified_idx = std::max(last_modified_idx, idx_f16i8);
+            if (mod_v13) last_modified_idx = std::max(last_modified_idx, idx_v13);
+            if (mod_idot) last_modified_idx = std::max(last_modified_idx, idx_idot);
+            if (mod_maint4) last_modified_idx = std::max(last_modified_idx, idx_maint4);
+            if (mod_deriv) last_modified_idx = std::max(last_modified_idx, idx_deriv);
+
+            const void* chain_head = info->pNext;
+            if (last_modified_idx >= 0) {
+                loader_node_copies.reserve(loader_node_count);
+                std::vector<VkBaseOutStructure*> cloned_prefix(
+                    static_cast<size_t>(last_modified_idx + 1), nullptr);
+                bool clone_ok = true;
+                for (int i = 0; i <= last_modified_idx; ++i) {
+                    if (mod_f2 && i == idx_f2) {
+                        cloned_prefix[i] =
+                            reinterpret_cast<VkBaseOutStructure*>(&local_features2);
+                    } else if (mod_v12 && i == idx_v12) {
+                        cloned_prefix[i] = reinterpret_cast<VkBaseOutStructure*>(&local_v12);
+                    } else if (mod_f16i8 && i == idx_f16i8) {
+                        cloned_prefix[i] = reinterpret_cast<VkBaseOutStructure*>(&local_f16i8);
+                    } else if (mod_v13 && i == idx_v13) {
+                        cloned_prefix[i] = reinterpret_cast<VkBaseOutStructure*>(&local_v13);
+                    } else if (mod_idot && i == idx_idot) {
+                        cloned_prefix[i] = reinterpret_cast<VkBaseOutStructure*>(&local_idot);
+                    } else if (mod_maint4 && i == idx_maint4) {
+                        cloned_prefix[i] = reinterpret_cast<VkBaseOutStructure*>(&local_maint4);
+                    } else if (mod_deriv && i == idx_deriv) {
+                        cloned_prefix[i] = reinterpret_cast<VkBaseOutStructure*>(&local_deriv);
+                    } else if (orig_nodes[i]->sType ==
+                               VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO) {
+                        loader_node_copies.push_back(
+                            *reinterpret_cast<const VkLayerDeviceCreateInfo*>(orig_nodes[i]));
+                        cloned_prefix[i] =
+                            reinterpret_cast<VkBaseOutStructure*>(&loader_node_copies.back());
+                    } else {
+                        auto* copied =
+                            static_cast<VkBaseOutStructure*>(vku::SafePnextCopy(orig_nodes[i]));
+                        if (copied == nullptr || copied->sType != orig_nodes[i]->sType) {
+                            if (copied != nullptr) {
+                                vku::FreePnextChain(copied);
+                            }
+                            clone_ok = false;
+                            break;
+                        }
+                        if (copied->pNext != nullptr) {
+                            vku::FreePnextChain(copied->pNext);
+                            copied->pNext = nullptr;
+                        }
+                        pnext_guard.chains.push_back(copied);
+                        cloned_prefix[i] = copied;
+                    }
+                }
+                if (clone_ok) {
+                    for (int i = 0; i < last_modified_idx; ++i) {
+                        cloned_prefix[i]->pNext = cloned_prefix[i + 1];
+                    }
+                    const size_t tail_idx = static_cast<size_t>(last_modified_idx + 1);
+                    cloned_prefix[last_modified_idx]->pNext =
+                        tail_idx < orig_nodes.size()
+                            ? reinterpret_cast<VkBaseOutStructure*>(
+                                  const_cast<VkBaseInStructure*>(orig_nodes[tail_idx]))
+                            : nullptr;
+                    chain_head = cloned_prefix[0];
+                } else {
+                    Log("bine-shader-mods: skipped in-chain pNext clone due to unrecognized "
+                        "extension struct\n");
+                }
+            }
+
+            if (!prepended.empty()) {
+                for (size_t i = 0; i + 1 < prepended.size(); ++i) {
+                    prepended[i]->pNext = prepended[i + 1];
+                }
+                prepended.back()->pNext =
+                    reinterpret_cast<VkBaseOutStructure*>(const_cast<void*>(chain_head));
+                chain_head = prepended[0];
+            }
+            stripped.pNext = chain_head;
         }
         stripped.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
         stripped.ppEnabledExtensionNames = extensions.data();
     }
-    const VkResult result = create(physical, active_before ? &stripped : info, allocator, device);
+    const VkDeviceCreateInfo* final_device_info = active_before ? &stripped : info;
+    const uint32_t enabled_upscaler_caps = InspectEnabledUpscalerCaps(final_device_info);
+    const VkResult result = create(physical, final_device_info, allocator, device);
     if (result != VK_SUCCESS) {
         return result;
     }
@@ -3051,6 +4347,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical,
     data.instance = instance;
     data.physical = physical;
     data.device = *device;
+    data.upscaler_device_caps = enabled_upscaler_caps;
     if (!outer || !active_before || !ImplicitProfile::Active()) {
         // Passthrough (or nested copy under duplicate insertion): only track vkDestroyDevice so
         // the per-slot dispatch entry is released cleanly on teardown.
@@ -3058,6 +4355,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical,
         std::unique_lock guard{lock};
         devices[Slot][Key(*device)] = std::make_unique<DeviceData>(std::move(data));
         detail::g_device_epoch.fetch_add(1, std::memory_order_acq_rel);
+    DrsPerf::InvalidateInlineFastGuard();
         return VK_SUCCESS;
     }
     // Pick a queue family that can actually take the frame plugin's commands: the first created
@@ -3289,16 +4587,19 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical,
     descriptor_dispatch.get_binding_offset = data.get_descriptor_set_layout_binding_offset_ext;
     descriptor_dispatch.get_descriptor = data.get_descriptor_ext;
     Descriptors::SetDispatch(*device, descriptor_dispatch);
-    const bool has_desc_buf_ext = [&] {
-        for (const char* ext : extensions) {
-            if (ext != nullptr && std::strcmp(ext, "VK_EXT_descriptor_buffer") == 0) {
-                return true;
+    bool has_desc_buf_ext = false;
+    if (final_device_info != nullptr && final_device_info->ppEnabledExtensionNames != nullptr) {
+        for (uint32_t i = 0; i < final_device_info->enabledExtensionCount; ++i) {
+            if (final_device_info->ppEnabledExtensionNames[i] != nullptr &&
+                std::strcmp(final_device_info->ppEnabledExtensionNames[i],
+                            "VK_EXT_descriptor_buffer") == 0) {
+                has_desc_buf_ext = true;
+                break;
             }
         }
-        return false;
-    }();
-    if ((!DrsPerf::FramesSkipUnused() || has_desc_buf_ext) &&
-        data.get_descriptor_ext != nullptr && instance != VK_NULL_HANDLE) {
+    }
+    if (data.get_descriptor_ext != nullptr && instance != VK_NULL_HANDLE &&
+        (!DrsPerf::FramesSkipUnused() || has_desc_buf_ext)) {
         const auto get_properties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
             next_gipa(instance, "vkGetPhysicalDeviceProperties2"));
         if (get_properties2 != nullptr) {
@@ -3639,6 +4940,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice physical,
     std::unique_lock guard{lock};
     devices[Slot][Key(*device)] = std::make_unique<DeviceData>(std::move(data));
     detail::g_device_epoch.fetch_add(1, std::memory_order_acq_rel);
+    DrsPerf::InvalidateInlineFastGuard();
     return VK_SUCCESS;
 }
 
@@ -3678,6 +4980,7 @@ VKAPI_ATTR void VKAPI_CALL DestroyDevice(VkDevice device, const VkAllocationCall
     {
         std::unique_lock guard{lock};
         detail::g_device_epoch.fetch_add(1, std::memory_order_acq_rel);
+    DrsPerf::InvalidateInlineFastGuard();
         devices[Slot].erase(key);
         last_device = true;
         for (size_t s = 0; s < kLayerSlotCount; ++s) {
@@ -3708,9 +5011,13 @@ bool IsOverlayHook(const char* name) {
 
 bool IsFrameHook(const char* name) {
     static const char* const names[] = {
-        "vkBeginCommandBuffer",       "vkEndCommandBuffer",         "vkResetCommandBuffer",
+        "vkBeginCommandBuffer",       "vkResetCommandBuffer",
         "vkFreeCommandBuffers",       "vkAllocateCommandBuffers",
         "vkResetCommandPool",         "vkDestroyCommandPool",
+        "vkBeginCommandBuffer",       "vkEndCommandBuffer",
+        "vkResetCommandBuffer",       "vkFreeCommandBuffers",
+        "vkAllocateCommandBuffers",   "vkResetCommandPool",
+        "vkDestroyCommandPool",
         "vkCmdBeginRenderPass",
         "vkCmdEndRenderPass",         "vkCmdBeginRenderPass2",
         "vkCmdEndRenderPass2",        "vkCmdBeginRenderPass2KHR",

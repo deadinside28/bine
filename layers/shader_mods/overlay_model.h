@@ -50,8 +50,22 @@ enum class ScaleMode : int {
     kCount = 3,
 };
 
+enum class MenuTab : int {
+    kUpscaler = 0,
+    kTelemetry = 1,
+    kProfile = 2,
+    kCount = 3,
+};
+
+enum class ReactiveMode : int {
+    kAuto = 0,
+    kLegacy = 1,
+    kOff = 2,
+    kCount = 3,
+};
+
 constexpr int kMaxMenuItems = 8;
-constexpr size_t kMaxMenuItemText = 96;
+constexpr size_t kMaxMenuItemText = 128;
 
 struct MenuItemSnapshot {
     char label[40] = {};
@@ -59,12 +73,17 @@ struct MenuItemSnapshot {
     bool selected = false;
     bool enabled = true;
     bool restart = false;
+    bool is_slider = false;
+    bool is_readonly = false;
+    float slider_value = 0.0f;
 };
 
 struct MenuSnapshot {
     bool open = false;
+    MenuTab tab = MenuTab::kUpscaler;
     int selected = 0;
     int item_count = 0;
+    char header_badge[128] = {};
     MenuItemSnapshot items[kMaxMenuItems];
 };
 
@@ -82,6 +101,8 @@ extern std::atomic<int> g_upscaler_atomic;
 extern std::atomic<bool> g_explicit_upscaler_atomic;
 extern std::atomic<const char*> g_plugin_atomic;
 extern std::atomic<bool> g_suppress_plugin_atomic;
+extern std::atomic<int> g_reactive_mode_atomic;
+extern std::atomic<bool> g_mip_bias_atomic;
 extern std::atomic<uint32_t> g_publish_epoch;
 void BumpPublishEpoch();
 } // namespace detail
@@ -96,6 +117,9 @@ bool IsOpen();
 void Toggle();
 void Close();
 void MoveSelection(int delta);
+void SwitchTab(int delta);
+void SetTab(MenuTab tab);
+MenuTab CurrentTab();
 void Adjust(int delta);
 void Activate();
 
@@ -142,6 +166,25 @@ inline const char* RuntimePluginPath() {
 const char* HostBackendPath();
 void NoteActiveUpscalerPath(const char* path);
 const char* ActiveUpscalerPath();
+void NoteTelemetrySnapshot(const char* backend_text, const char* res_text, const char* drs_text,
+                           const char* plugin_text, const char* badge_text);
+void NoteCpuTelemetry(uint32_t layer_cpu_us, uint32_t submit_us, uint32_t present_us,
+                      uint32_t input_us) noexcept;
+void GetCpuTelemetry(uint32_t* out_layer_cpu_us, uint32_t* out_submit_us,
+                     uint32_t* out_present_us, uint32_t* out_input_us) noexcept;
+inline ReactiveMode ReactiveSetting() {
+    if (!detail::g_initialized_atomic.load(std::memory_order_acquire)) {
+        Initialize();
+    }
+    return static_cast<ReactiveMode>(
+        detail::g_reactive_mode_atomic.load(std::memory_order_relaxed));
+}
+inline bool MipBiasEnabled() {
+    if (!detail::g_initialized_atomic.load(std::memory_order_acquire)) {
+        Initialize();
+    }
+    return detail::g_mip_bias_atomic.load(std::memory_order_relaxed);
+}
 inline bool SuppressFramePlugin() { ///< the configured plugin is an upscaler and the menu says off
     if (!detail::g_initialized_atomic.load(std::memory_order_acquire)) {
         Initialize();

@@ -152,12 +152,15 @@ int main(int argc, char** argv) {
         return 1;
     }
     const std::vector<uint32_t> vs_code = ReadSpv(argv[1]);
-    const std::vector<uint32_t> fs_code = ReadSpv(argv[2]);
+    std::vector<uint32_t> fs_code = ReadSpv(argv[2]);
     const std::vector<uint32_t> trans_fs_code = ReadSpv(argv[3]);
     bool preclear_depth = false;
     bool clear_attach_and_image = false;
     bool menu_clear_only = false;
     bool reactive_probe = false;
+    bool reactive_alpha = false;
+    const char* skin_vs_path = nullptr;
+    bool obj_mv_ring = false;
     const char* camera_mv_spv_path = nullptr;
     for (int i = 4; i < argc; ++i) {
         if (std::strcmp(argv[i], "--preclear-depth") == 0) {
@@ -168,6 +171,16 @@ int main(int argc, char** argv) {
             menu_clear_only = true;
         } else if (std::strcmp(argv[i], "--reactive-probe") == 0) {
             reactive_probe = true;
+        } else if (std::strcmp(argv[i], "--reactive-alpha-probe") == 0) {
+            reactive_probe = true;
+            reactive_alpha = true;
+        } else if (std::strcmp(argv[i], "--reactive-skinning-probe") == 0 && i + 2 < argc) {
+            reactive_probe = true;
+            reactive_alpha = true;
+            skin_vs_path = argv[++i];
+            fs_code = ReadSpv(argv[++i]);
+        } else if (std::strcmp(argv[i], "--obj-mv-ring") == 0) {
+            obj_mv_ring = true;
         } else if (std::strcmp(argv[i], "--camera-mv-sign") == 0 && i + 1 < argc) {
             camera_mv_spv_path = argv[++i];
         }
@@ -339,6 +352,9 @@ int main(int argc, char** argv) {
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bci.size = ubo_size;
     bci.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    if (skin_vs_path != nullptr) {
+        bci.usage |= VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+    }
     VK_CHECK(vkCreateBuffer(dev, &bci, nullptr, &ubo_buf));
     VkMemoryRequirements ubo_req{};
     vkGetBufferMemoryRequirements(dev, ubo_buf, &ubo_req);
@@ -571,6 +587,24 @@ int main(int argc, char** argv) {
     VkPipeline mrt_pipe = VK_NULL_HANDLE;
     VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &mrt_pipe));
 
+    VkPipeline skin_pipe = VK_NULL_HANDLE;
+    if (skin_vs_path != nullptr) {
+        const VkShaderModule skin_vs = make_mod(ReadSpv(skin_vs_path));
+        const VkVertexInputBindingDescription skin_binding{0, 0, VK_VERTEX_INPUT_RATE_VERTEX};
+        const VkVertexInputAttributeDescription skin_attribute{0, 0, VK_FORMAT_R32_UINT, 0};
+        VkPipelineVertexInputStateCreateInfo skin_vi = vi;
+        skin_vi.vertexBindingDescriptionCount = 1;
+        skin_vi.pVertexBindingDescriptions = &skin_binding;
+        skin_vi.vertexAttributeDescriptionCount = 1;
+        skin_vi.pVertexAttributeDescriptions = &skin_attribute;
+        gpci.pVertexInputState = &skin_vi;
+        stages[0].module = skin_vs;
+        VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &skin_pipe));
+        vkDestroyShaderModule(dev, skin_vs, nullptr);
+        stages[0].module = vs_mod;
+        gpci.pVertexInputState = &vi;
+    }
+
     // Single-target transparent pipeline (blend0_on, depth_write_off).
     prci.colorAttachmentCount = 1;
     cb.attachmentCount = 1;
@@ -589,7 +623,7 @@ int main(int argc, char** argv) {
     // Additive variant (ONE/ONE) for the generated reactive mask: the value is the added
     // luminance contribution, so a non-zero mask may only appear on this quad.
     VkPipeline add_pipe = VK_NULL_HANDLE;
-    if (reactive_probe) {
+    if (reactive_probe && !reactive_alpha) {
         cba[0].srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
         cba[0].dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
         VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, nullptr, &add_pipe));
@@ -621,6 +655,50 @@ int main(int argc, char** argv) {
     const uint32_t frame_count =
         menu_clear_only ? 101u
                         : ((preclear_depth || clear_attach_and_image || reactive_probe) ? 4u : 16u);
+    // METAPHOR_OBJ_MV_RING_TEST: auxiliary non-scene 3D target with distinct stride (512) & Y-flip
+    // recorded in the SAME command buffer after the main 320x180 DRS scene pass.
+    VkImage aux_col = VK_NULL_HANDLE, aux_mv = VK_NULL_HANDLE, aux_dep = VK_NULL_HANDLE;
+    VkDeviceMemory aux_col_m = VK_NULL_HANDLE, aux_mv_m = VK_NULL_HANDLE, aux_dep_m = VK_NULL_HANDLE;
+    VkImageView aux_col_v = VK_NULL_HANDLE, aux_mv_v = VK_NULL_HANDLE, aux_dep_v = VK_NULL_HANDLE;
+    if (obj_mv_ring) {
+        auto mk_aux = [&](VkFormat fmt, VkImageUsageFlags usage, VkImageAspectFlags aspect,
+                          VkImage* oi, VkDeviceMemory* om, VkImageView* ov) {
+            VkImageCreateInfo ici2{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+            ici2.imageType = VK_IMAGE_TYPE_2D;
+            ici2.format = fmt;
+            ici2.extent = {512, 384, 1};
+            ici2.mipLevels = 1;
+            ici2.arrayLayers = 1;
+            ici2.samples = VK_SAMPLE_COUNT_1_BIT;
+            ici2.tiling = VK_IMAGE_TILING_OPTIMAL;
+            ici2.usage = usage;
+            VK_CHECK(vkCreateImage(dev, &ici2, nullptr, oi));
+            VkMemoryRequirements mr{};
+            vkGetImageMemoryRequirements(dev, *oi, &mr);
+            VkMemoryAllocateInfo mai2{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            mai2.allocationSize = mr.size;
+            mai2.memoryTypeIndex =
+                FindMemType(mem_props, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            VK_CHECK(vkAllocateMemory(dev, &mai2, nullptr, om));
+            VK_CHECK(vkBindImageMemory(dev, *oi, *om, 0));
+            VkImageViewCreateInfo ivci2{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            ivci2.image = *oi;
+            ivci2.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            ivci2.format = fmt;
+            ivci2.subresourceRange = {aspect, 0, 1, 0, 1};
+            VK_CHECK(vkCreateImageView(dev, &ivci2, nullptr, ov));
+            return 0;
+        };
+        if (mk_aux(VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                   VK_IMAGE_ASPECT_COLOR_BIT, &aux_col, &aux_col_m, &aux_col_v) != 0 ||
+            mk_aux(VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                   VK_IMAGE_ASPECT_COLOR_BIT, &aux_mv, &aux_mv_m, &aux_mv_v) != 0 ||
+            mk_aux(VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                   VK_IMAGE_ASPECT_DEPTH_BIT, &aux_dep, &aux_dep_m, &aux_dep_v) != 0) {
+            return 1;
+        }
+    }
+
     for (uint32_t frame = 0; frame < frame_count; ++frame) {
         uint32_t img_idx = 0;
         VK_CHECK(vkAcquireNextImageKHR(dev, swapchain, UINT64_MAX, img_avail, VK_NULL_HANDLE,
@@ -751,6 +829,12 @@ int main(int argc, char** argv) {
             pdi.data.address = push_idx;
             pfn_push_data(cmd, &pdi);
             vkCmdDraw(cmd, 6, 1, 0, 0);
+            if (skin_pipe != VK_NULL_HANDLE) {
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, skin_pipe);
+                // v[1] of the shared camera slice contains all-zero bits: every vertex uses bone 0.
+                const VkDeviceSize bone_index_offset = total_obj_slices * ubo_stride + sizeof(float);
+                vkCmdBindVertexBuffers(cmd, 0, 1, &ubo_buf, &bone_index_offset);
+            }
             push_idx[0] = static_cast<uint32_t>(res_base_off + 1 * desc_stride);
             pfn_push_data(cmd, &pdi);
             vkCmdDraw(cmd, 6, 1, 0, 0);
@@ -792,7 +876,7 @@ int main(int argc, char** argv) {
                 vkCmdSetViewport(cmd, 0, 1, &vp);
                 vkCmdSetScissor(cmd, 0, 1, &sc);
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                  reactive_probe ? add_pipe : trans_pipe);
+                                  add_pipe != VK_NULL_HANDLE ? add_pipe : trans_pipe);
                 push_idx[0] = static_cast<uint32_t>(res_base_off + 2 * desc_stride);
                 pfn_push_data(cmd, &pdi);
                 vkCmdDraw(cmd, 6, 1, 0, 0);
@@ -806,6 +890,47 @@ int main(int argc, char** argv) {
                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_DEPTH_BIT);
 
         // Pass 3: Swapchain UI boundary -> runs FSR 3.1 into scene_col!
+        if (obj_mv_ring) {
+            // Record a subsequent 3D pass with 512x384 extent and negative viewport height BEFORE
+            // vkQueueSubmit / PreUI so any shared CPU-mapped SceneObjectMvInfo header overwrite
+            // would clobber Pass 1's stride=320 / render_h=180 / y_flipped=false.
+            transition(aux_col, VK_IMAGE_LAYOUT_UNDEFINED,
+                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+            transition(aux_mv, VK_IMAGE_LAYOUT_UNDEFINED,
+                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+            transition(aux_dep, VK_IMAGE_LAYOUT_UNDEFINED,
+                       VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_DEPTH_BIT);
+            VkRenderingAttachmentInfo aux_ca[2]{};
+            aux_ca[0].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+            aux_ca[0].imageView = aux_col_v;
+            aux_ca[0].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            aux_ca[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            aux_ca[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            aux_ca[1].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+            aux_ca[1].imageView = aux_mv_v;
+            aux_ca[1].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            aux_ca[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            aux_ca[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            VkRenderingAttachmentInfo aux_da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            aux_da.imageView = aux_dep_v;
+            aux_da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            aux_da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            aux_da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            VkRenderingInfo aux_ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+            aux_ri.renderArea = {{0, 0}, {512, 384}};
+            aux_ri.layerCount = 1;
+            aux_ri.colorAttachmentCount = 2;
+            aux_ri.pColorAttachments = aux_ca;
+            aux_ri.pDepthAttachment = &aux_da;
+            vkCmdBeginRendering(cmd, &aux_ri);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mrt_pipe);
+            const VkViewport vp_aux_neg{0.0f, 384.0f, 512.0f, -384.0f, 0.0f, 1.0f};
+            const VkRect2D sc_aux{{0, 0}, {512, 384}};
+            vkCmdSetViewport(cmd, 0, 1, &vp_aux_neg);
+            vkCmdSetScissor(cmd, 0, 1, &sc_aux);
+            vkCmdDraw(cmd, 6, 1, 0, 0);
+            vkCmdEndRendering(cmd);
+        }
         transition(sw_imgs[img_idx], VK_IMAGE_LAYOUT_UNDEFINED,
                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
         VkRenderingAttachmentInfo sw_att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
@@ -1238,6 +1363,17 @@ int main(int argc, char** argv) {
     }
 
     VK_CHECK(vkDeviceWaitIdle(dev));
+    if (obj_mv_ring) {
+        vkDestroyImageView(dev, aux_dep_v, nullptr);
+        vkDestroyImage(dev, aux_dep, nullptr);
+        vkFreeMemory(dev, aux_dep_m, nullptr);
+        vkDestroyImageView(dev, aux_mv_v, nullptr);
+        vkDestroyImage(dev, aux_mv, nullptr);
+        vkFreeMemory(dev, aux_mv_m, nullptr);
+        vkDestroyImageView(dev, aux_col_v, nullptr);
+        vkDestroyImage(dev, aux_col, nullptr);
+        vkFreeMemory(dev, aux_col_m, nullptr);
+    }
     for (VkSemaphore s : render_done) {
         vkDestroySemaphore(dev, s, nullptr);
     }
@@ -1251,6 +1387,9 @@ int main(int argc, char** argv) {
     vkDestroyPipeline(dev, trans_pipe, nullptr);
     if (add_pipe != VK_NULL_HANDLE) {
         vkDestroyPipeline(dev, add_pipe, nullptr);
+    }
+    if (skin_pipe != VK_NULL_HANDLE) {
+        vkDestroyPipeline(dev, skin_pipe, nullptr);
     }
     vkDestroyPipeline(dev, mrt_pipe, nullptr);
     vkDestroyShaderModule(dev, trans_fs_mod, nullptr);

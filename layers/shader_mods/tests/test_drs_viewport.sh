@@ -825,22 +825,24 @@ cat > "$work/test_hidden_ext.cpp" <<'CPP'
 #include <cassert>
 #include <cstdlib>
 #include "hidden_extensions.h"
-namespace BineShaderMods::DrsViewport { bool Active() { return true; } }
 int main() {
     using namespace BineShaderMods::Hidden;
     unsetenv("BINE_DRS_HIDE_DESCRIPTOR_HEAP");
     unsetenv("BINE_DRS_HIDE_DESCRIPTOR_BUFFER");
-    assert(!Is("VK_EXT_descriptor_heap"));
-    assert(Is("VK_EXT_descriptor_buffer"));
-    assert(Is(VK_EXT_SHADER_MODULE_IDENTIFIER_EXTENSION_NAME));
+    assert(!Is("VK_EXT_descriptor_heap", true));
+    assert(Is("VK_EXT_descriptor_buffer", true));
+    assert(Is(VK_EXT_SHADER_MODULE_IDENTIFIER_EXTENSION_NAME, true));
+    assert(!Is("VK_EXT_descriptor_buffer", false));
+    assert(Is(VK_EXT_SHADER_MODULE_IDENTIFIER_EXTENSION_NAME, false));
     setenv("BINE_DRS_HIDE_DESCRIPTOR_HEAP", "1", 1);
-    assert(Is("VK_EXT_descriptor_heap"));
+    assert(Is("VK_EXT_descriptor_heap", true));
+    assert(!Is("VK_EXT_descriptor_heap", false));
     setenv("BINE_DRS_HIDE_DESCRIPTOR_HEAP", "0", 1);
-    assert(!Is("VK_EXT_descriptor_heap"));
+    assert(!Is("VK_EXT_descriptor_heap", true));
     setenv("BINE_DRS_HIDE_DESCRIPTOR_BUFFER", "0", 1);
-    assert(!Is("VK_EXT_descriptor_buffer"));
+    assert(!Is("VK_EXT_descriptor_buffer", true));
     setenv("BINE_DRS_HIDE_DESCRIPTOR_BUFFER", "1", 1);
-    assert(Is("VK_EXT_descriptor_buffer"));
+    assert(Is("VK_EXT_descriptor_buffer", true));
     return 0;
 }
 CPP
@@ -1151,6 +1153,50 @@ assert len(pre_ui) >= 9, f'expected >= 9 upscaled city frames after menu, got {l
 assert all(c.get('drs_active') is True and c.get('plugin_status') == 'executed' for c in pre_ui), pre_ui
 assert all(c.get('drs_passes') == 5 for c in pre_ui), pre_ui
 print(f"drs_viewport metaphor_city_transition: {len(pre_ui)} city frames upscaled=1 drs_passes=5, 0 VUID OK")
+PY
+
+# 15. Regression test: 634x356 depth snapshot + distinct 1920x1080 game depth attachment + depth-tested UI split draw.
+: > "$work/split-depth-copyback.jsonl"
+cat > "$work/conf/exe_test_drs_viewport.conf" <<CONF
+enabled=1
+plugin=$plugin
+plugin_mode=replace
+intercept_roles=upscaler
+scenario=synthesized
+upscaler_role=synthesized
+scale_mode=drs_viewport
+render_scale=0.33
+shader_frames=1:4
+shader_catalog=$work/split-depth-copyback.jsonl
+CONF
+
+env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
+    -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATALOG \
+    -u BINE_SHADER_FRAMES -u BINE_SHADER_MODS -u SteamAppId -u SteamGameId \
+    -u XDG_CONFIG_HOME -u DISABLE_BINE_MODS -u BINE_SHADER_MODS_LAYER_DISABLE \
+    -u VK_INSTANCE_LAYERS -u VK_LOADER_DEBUG -u BINE_UPSCALER_BACKEND \
+    -u BINE_FSR4_ASSETS_DIR -u BINE_CAMERA_UBO -u BINE_UPSCALER_ROLE -u BINE_UPSCALER_JITTER_MODE \
+    -u BINE_UPSCALER_HINTS -u BINE_FRAME_SCENARIO_HINT -u BINE_SCALE_MODE -u BINE_RENDER_SCALE \
+    HOME="$work/home" XDG_DATA_HOME="$work/data" \
+    DISABLE_MANGOHUD=1 MANGOHUD=0 \
+    VK_ADD_IMPLICIT_LAYER_PATH="$work/implicit" VK_LAYER_PATH="$vvl_dir" \
+    BINE_ENABLE_VALIDATION=1 \
+    BINE_MODS_CONFIG_DIR="$work/conf" \
+    BINE_SHADER_MODS_LOG="$work/layer-split-depth-copyback.log" \
+    "$client" split_depth_copyback "$work/spv/drs_scene.vert.spv" "$work/spv/drs_scene.frag.spv" \
+    "$work/spv/drs_ui.frag.spv" \
+    > "$work/split-depth-copyback.out" 2> "$work/split-depth-copyback.err"
+
+check_no_vuid "$work/split-depth-copyback.out" "split_depth_copyback stdout"
+check_no_vuid "$work/split-depth-copyback.err" "split_depth_copyback stderr"
+grep -q "drs_viewport split_depth_copyback: ok" "$work/split-depth-copyback.out"
+python3 - "$work/split-depth-copyback.jsonl" <<'PY'
+import json, sys
+contracts = [json.loads(line) for line in open(sys.argv[1]) if line.strip()]
+pre_ui = [c for c in contracts if c.get('type') == 'frame_contract' and c.get('drs_insertion') == 'before_ui_2d']
+assert len(pre_ui) >= 3, f'expected >= 3 upscaled split-depth frames, got {len(pre_ui)}: {pre_ui}'
+assert all(c.get('drs_active') is True and c.get('plugin_status') == 'executed' for c in pre_ui), pre_ui
+print(f"drs_viewport split_depth_copyback: {len(pre_ui)} frames upscaled with 634x356 snapshot + 1920x1080 depth, 0 VUID OK")
 PY
 
 echo "test_drs_viewport: OK"

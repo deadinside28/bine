@@ -438,6 +438,12 @@ void MapChannels(const FrameInterceptInput& input, const char* role, BuiltContra
             SetSlot(&contract, BINE_FRAME_CHANNEL_REACTIVE_MASK, input.scene_reactive,
                     BINE_CHANNEL_EXACT, BINE_FRAME_SLOT_READ);
         }
+        if (!bine_frame_contract_has_channel(&contract, BINE_FRAME_CHANNEL_NORMALS_ROUGHNESS) &&
+            input.has_scene_normals && input.scene_normals.image != VK_NULL_HANDLE &&
+            input.scene_normals.view != VK_NULL_HANDLE) {
+            SetSlot(&contract, BINE_FRAME_CHANNEL_NORMALS_ROUGHNESS, input.scene_normals,
+                    BINE_CHANNEL_EXACT, BINE_FRAME_SLOT_READ);
+        }
         if (!bine_frame_contract_has_channel(&contract, BINE_FRAME_CHANNEL_OUTPUT_COLOR) &&
             !input.colors.empty()) {
             SetSlot(&contract, BINE_FRAME_CHANNEL_OUTPUT_COLOR, input.colors[0],
@@ -647,11 +653,27 @@ BuiltContract Build(const FrameInterceptInput& input, const char* active_role,
         contract.flags |= BINE_FRAME_CONTRACT_IN_RENDER_PASS;
     }
     const bool synthesized = Synthesized::Active();
-    const Synthesized::Extents extents =
-        synthesized ? Synthesized::ResolveExtents(input) : Synthesized::Extents{};
+    Synthesized::Extents extents{};
+    if (synthesized && input.has_scene_snapshot && input.snapshot_render_width != 0 &&
+        input.snapshot_render_height != 0 && input.snapshot_display_width != 0 &&
+        input.snapshot_display_height != 0) {
+        extents.render_width = input.snapshot_render_width;
+        extents.render_height = input.snapshot_render_height;
+        extents.display_width = input.snapshot_display_width;
+        extents.display_height = input.snapshot_display_height;
+        extents.split = extents.render_width < extents.display_width ||
+                        extents.render_height < extents.display_height;
+    } else if (synthesized) {
+        extents = Synthesized::ResolveExtents(input);
+    }
+    const bool explicit_native_aa =
+        synthesized && input.scene_is_native_aa && extents.render_width != 0 &&
+        extents.render_width == extents.display_width &&
+        extents.render_height == extents.display_height;
+    const bool temporal_target = synthesized && (extents.split || explicit_native_aa);
     if (meta.dt_set) {
         contract.dt_seconds = meta.dt;
-    } else if (synthesized && extents.split) {
+    } else if (temporal_target) {
         static std::chrono::steady_clock::time_point s_last_frame_tp{};
         static uint64_t s_last_frame_idx = 0;
         const auto now = std::chrono::steady_clock::now();
@@ -669,7 +691,7 @@ BuiltContract Build(const FrameInterceptInput& input, const char* active_role,
     } else {
         contract.dt_seconds = 1.0f / 60.0f;
     }
-    if (synthesized && extents.split) {
+    if (temporal_target) {
         // Scenario 4: the pass that reads a low-res colour writes at display size; the contract
         // must name both, not the pass extent twice.
         contract.render_width = extents.render_width;
@@ -709,22 +731,41 @@ BuiltContract Build(const FrameInterceptInput& input, const char* active_role,
     contract.jitter_px[1] = meta.jitter_set ? meta.jitter[1] : 0.0f;
     contract.prev_jitter_px[0] = meta.prev_jitter_set ? meta.prev_jitter[0] : contract.jitter_px[0];
     contract.prev_jitter_px[1] = meta.prev_jitter_set ? meta.prev_jitter[1] : contract.jitter_px[1];
-    const bool injected_jitter =
-        synthesized && extents.split && Synthesized::JitterInjection() && !meta.jitter_set;
     if (input.duplicate_scene_frame) {
         contract.flags |= BINE_FRAME_FLAG_DUPLICATE_FRAME;
     }
-    if (injected_jitter) {
-        const uint32_t jitter_phases =
-            Synthesized::JitterPhases(extents.render_width, extents.display_width);
-        const uint64_t jitter_idx = input.has_jitter_frame ? input.jitter_frame : input.frame;
-        Synthesized::JitterPixels(jitter_idx, jitter_phases, contract.jitter_px,
-                                  contract.prev_jitter_px);
-        // The layer shifts rendered geometry by +j in framebuffer pixels (both VS push-data
-        // jitter and CBV P/VP patch add +2*jx/rw, ±2*jy/rh in NDC). FSR3's jitterOffset is
-        // the subpixel offset applied to the rendered image (fSrcUnjitteredPos = p - Jitter()),
-        // so report +j directly.
-        contract.flags &= ~static_cast<uint32_t>(BINE_FRAME_FLAG_JITTER_IN_NDC);
+    if (input.scene_force_history_reset) {
+        contract.flags |= BINE_FRAME_FLAG_CAMERA_CUT;
+    }
+    bool injected_jitter = false;
+    if (!meta.jitter_set && synthesized) {
+        if (input.has_applied_jitter) {
+            if (input.jitter_was_applied) {
+                injected_jitter = true;
+                contract.jitter_px[0] = input.applied_jitter_px[0];
+                contract.jitter_px[1] = input.applied_jitter_px[1];
+                contract.prev_jitter_px[0] = input.applied_prev_jitter_px[0];
+                contract.prev_jitter_px[1] = input.applied_prev_jitter_px[1];
+                contract.flags &= ~static_cast<uint32_t>(BINE_FRAME_FLAG_JITTER_IN_NDC);
+            } else {
+                contract.jitter_px[0] = 0.0f;
+                contract.jitter_px[1] = 0.0f;
+                contract.prev_jitter_px[0] = 0.0f;
+                contract.prev_jitter_px[1] = 0.0f;
+            }
+        } else if (temporal_target && Synthesized::JitterInjection()) {
+            injected_jitter = true;
+            const uint32_t jitter_phases =
+                Synthesized::JitterPhases(extents.render_width, extents.display_width);
+            const uint64_t jitter_idx = input.has_jitter_frame ? input.jitter_frame : input.frame;
+            Synthesized::JitterPixels(jitter_idx, jitter_phases, contract.jitter_px,
+                                      contract.prev_jitter_px);
+            // The layer shifts rendered geometry by +j in framebuffer pixels (both VS push-data
+            // jitter and CBV P/VP patch add +2*jx/rw, ±2*jy/rh in NDC). FSR3's jitterOffset is
+            // the subpixel offset applied to the rendered image (fSrcUnjitteredPos = p - Jitter()),
+            // so report +j directly.
+            contract.flags &= ~static_cast<uint32_t>(BINE_FRAME_FLAG_JITTER_IN_NDC);
+        }
     }
     contract.mv_scale[0] = meta.mv_scale_set ? meta.mv_scale[0] : 1.0f;
     contract.mv_scale[1] = meta.mv_scale_set ? meta.mv_scale[1] : 1.0f;
@@ -926,7 +967,9 @@ std::string ContractJson(const BuiltContract& built, const FrameInterceptInput& 
             const bool is_split = built.contract.render_width < built.contract.display_width ||
                                   built.contract.render_height < built.contract.display_height;
             AppendJsonKey(out, first, "drs_active");
-            out += ((!post_upscale && is_split) || pre_ui) ? "true" : "false";
+            out += ((!post_upscale && (is_split || input.scene_is_native_aa)) || pre_ui)
+                       ? "true"
+                       : "false";
             AppendJsonKey(out, first, "drs_patched_shaders");
             out += std::to_string(Synthesized::DrsPatchedShaders());
             AppendJsonKey(out, first, "drs_passes");

@@ -478,8 +478,6 @@ bool LoadCapture(const std::string& root, std::vector<CapturedFrame>* out_frames
             static_cast<VkFormat>(JsonPlaneVkFormat(json, "depth_plane", VK_FORMAT_D32_SFLOAT));
         f.motion_fmt = static_cast<VkFormat>(
             JsonPlaneVkFormat(json, "motion_plane", VK_FORMAT_R16G16_SFLOAT));
-        f.reactive_fmt =
-            static_cast<VkFormat>(JsonPlaneVkFormat(json, "reactive_plane", VK_FORMAT_R8_UNORM));
         f.out_fmt = static_cast<VkFormat>(
             JsonPlaneVkFormat(json, "output_plane", VK_FORMAT_R16G16B16A16_SFLOAT));
         JsonFloatArray(json, "vs_jitter_px", f.vs_jitter_px, 2);
@@ -509,7 +507,11 @@ bool LoadCapture(const std::string& root, std::vector<CapturedFrame>* out_frames
             !ReadFileBytes(dir + "/motion.raw", &f.motion)) {
             continue;
         }
-        f.has_reactive = ReadFileBytes(dir + "/reactive.raw", &f.reactive);
+        f.has_reactive = ReadFileBytes(dir + "/reactive.raw", &f.reactive) && !f.reactive.empty();
+        if (f.has_reactive) {
+            f.reactive_fmt = static_cast<VkFormat>(
+                JsonPlaneVkFormat(json, "reactive_plane", VK_FORMAT_R8_UNORM));
+        }
         f.has_transparency = ReadFileBytes(dir + "/transparency.raw", &f.transparency);
         out_frames->push_back(std::move(f));
     }
@@ -816,9 +818,15 @@ bool InitVulkan(VkCtx* vk) {
     f12.shaderFloat16 = VK_TRUE;
     f12.storageBuffer8BitAccess = VK_TRUE;
 
+    VkPhysicalDeviceFeatures supported{};
+    vkGetPhysicalDeviceFeatures(vk->physical, &supported);
+    VkPhysicalDeviceFeatures features{};
+    features.shaderStorageImageWriteWithoutFormat = supported.shaderStorageImageWriteWithoutFormat;
+
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.pNext = &f12;
+    dci.pEnabledFeatures = &features;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
     if (vk->create_device(vk->physical, &dci, nullptr, &vk->device) != VK_SUCCESS) {
