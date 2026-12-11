@@ -3,7 +3,7 @@
 > **Russian version:** [UPSCALER_INTEGRATION_PATHS.ru.md](UPSCALER_INTEGRATION_PATHS.ru.md)
 > **Related docs:** [PC_VULKAN_LAYER.md](PC_VULKAN_LAYER.md) · [FRAME_PIPELINE_AND_PLUGIN_API.md](FRAME_PIPELINE_AND_PLUGIN_API.md)
 
-Games running through `bine` frontends (such as `bine-ps4`) or through the PC Vulkan layer (`VkLayer_bine_shader_mods` on native Vulkan, DXVK, or VKD3D-Proton) expose vastly different amounts of temporal and geometric metadata. Rather than forcing fragile temporal guesses onto engines that lack reprojection inputs, `bine` structures upscaling around **four deterministic integration paths** mapped directly to `BineFrameInputTier` (`include/bine/frame_plugin.h`) and `gpu/upscale/`.
+The `bine` frontends and PC Vulkan layer (`VkLayer_bine_shader_mods` for Vulkan, DXVK, and VKD3D-Proton) can use both engine-provided temporal inputs and ordinary 3D render passes. The four integration paths correspond to the scenarios in `BineFrameInputTier` in `include/bine/frame_plugin.h`.
 
 ---
 
@@ -14,31 +14,35 @@ flowchart TD
     START["Inspect Frame Render Graph\n(Pass Extents, Attachments, SPIR-V Roles & UBOs)"]
     Q1{"Has Native Temporal Upscaler?\n(DLSS / FSR / XeSS / TAAU\nextent >= 1.12 * scene)"}
     Q2{"Has Native TAA Pass?\n(Colour + Depth + MV + Jitter\nat 1:1 scene extent)"}
-    Q3{"Has Depth + Recoverable Camera Matrices?\n(Scene Depth + Camera UBO / V2 MotionPlan)"}
+    Q3{"Does the game expose some reprojection inputs?\n(e.g. partial motion vectors)"}
+    Q4{"3D scene depth and recoverable projection available?\nDRS safe to apply?"}
 
-    P1["Path 1: Native Upscaler (planned)"]
-    P2["Path 2: TAA Pass Interception\nBINE_INPUT_TIER_TAA_REPLACE\nDisable native TAA, convert MVs/LDR,\nupscale + redirect post-TAA UI (InfTaaFsr)"]
-    P3["Path 3: Partial Data / Hybrid Synthesis\nBINE_INPUT_TIER_PARTIAL_SYNTH\nSceneTargets / DRS + CameraMotion + ObjectMotion\n+ V2JitterShader / DrsProjJitter + Smart MipBias"]
-    P4["Path 4: Zero Temporal Metadata Fallback\nBINE_INPUT_TIER_SYNTHESIZED_DRS (Spatial)\nFSR 1 (EASU+RCAS) / spatial_upscale.comp /\nSwapchainUpscale + CAS + SMAA + VBAO"]
+    P1["Path 1: Replace Native Upscaler (planned)"]
+    P2["Path 2: Intercept TAA Inputs"]
+    P3["Path 3: Reuse Inputs and Synthesize Missing Data"]
+    P4["Path 4: Full Synthesis from 3D Rendering"]
+    TEMP["Temporal Upscaling\nFSR 3.1 / FSR 4 / DLSS"]
+    SAFE["Safety Fallback\nSpatial Upscaling or Native Rendering"]
 
     START --> Q1
     Q1 -->|"Yes"| P1
     Q1 -->|"No"| Q2
-    Q2 -->|"Yes"| P2
+    Q2 -->|"Yes"| P2 --> TEMP
     Q2 -->|"No"| Q3
-    Q3 -->|"Yes"| P3
-    Q3 -->|"No"| P4
+    Q3 -->|"Yes"| P3 --> TEMP
+    Q3 -->|"No"| Q4
+    Q4 -->|"Yes"| P4 --> TEMP
+    Q4 -->|"No"| SAFE
 ```
 
 ### 1.1. Comparison Matrix Across the 4 Paths
 
-| Dimension | Path 1: Native Temporal Upscaler | Path 2: TAA-Only Engine | Path 3: Partial / Hybrid Reconstruction | Path 4: Zero Temporal Metadata |
-|---|---|---|---|---|
-| **ABI Tier (`include/bine/frame_plugin.h`)** | `BINE_INPUT_TIER_NATIVE_UPSCALER` | `BINE_INPUT_TIER_TAA_REPLACE` | `BINE_INPUT_TIER_PARTIAL_SYNTH` (and temporal `SYNTHESIZED_DRS`) | `BINE_INPUT_TIER_SYNTHESIZED_DRS` (spatial mode) |
-| **Game Provides** | Color, Depth, MVs, Jitter, Exposure, Reactive Mask | Color, Depth, MVs, Jitter (at 1:1 render extent) | Color + Depth + Camera UBO (missing MVs and/or Jitter) | Color only (or Depth without recoverable camera matrices) |
-| **Runtime Synthesizes** | — | Optional Halton jitter override, LDR↔HDR linear bridge, UI target redirection | Camera MVs (`camera_motion.comp` / `camera_mv.comp`), Object MVs, Halton(2,3) jitter, reactive mask, smart mip bias | Subregion DRS or virtual swapchain + spatial edge/ringing-free kernel |
-| **Reference Title / Module** | — | *inFAMOUS: Second Son* (`gpu/upscale/inf_taa_fsr.cpp`) & PC `"taa"` passes | *Bloodborne* (`gpu/upscale/`) & *Metaphor: ReFantazio* (`layers/shader_mods/`) | Legacy fixed-pipeline / 2D-3D hybrid titles (`RecordEasu`, `spatial_upscale.comp`, `swapchain_upscale.cpp`) |
-| **Safety Fallback** | — | Falls back to native TAA draw | `FALLBACK_NATIVE` or `DrsViewport::Verdict` veto | `DrsViewport::Verdict` veto (`BINE_DRS_UNRESOLVED_VETO=1`) or native 1:1 |
+| Path | Game Provides | What `bine` Does | Result |
+|---|---|---|---|
+| **1. Native Upscaler** (`BINE_INPUT_TIER_NATIVE_UPSCALER`) | Built-in temporal FSR, DLSS, or XeSS | Swap out the built-in upscaler | Planned on the [roadmap](../README.md#roadmap) |
+| **2. TAA** (`BINE_INPUT_TIER_TAA_REPLACE`) | TAA with depth, motion vectors (MVs), and jitter | Intercept and adapt the TAA inputs | FSR 3.1 / FSR 4 / DLSS |
+| **3. Partial Data** (`BINE_INPUT_TIER_PARTIAL_SYNTH`) | For example, depth and exposed camera matrices or partial MVs, without full TAA | Reuse available inputs and synthesize the missing ones | FSR 3.1 / FSR 4 / DLSS |
+| **4. Full Synthesis** (`BINE_INPUT_TIER_SYNTHESIZED_DRS`) | Ordinary 3D rendering with FXAA, SMAA, or no AA. No built-in upscaler, TAA, MVs, or jitter. | Analyze and instrument shaders, recover camera and geometry data, capture depth, inject jitter, and build camera/object MVs and a reactive mask | FSR 3.1 / FSR 4 / DLSS. Without usable 3D depth or projection, FSR 1 or Catmull-Rom + RCAS is the last resort. A DRS veto restores native rendering. |
 
 ### 1.2. Built-In Backends vs. External `0BSD` C99 Plugins
 
@@ -79,7 +83,7 @@ Many console-generation and PC titles render at a single internal resolution (`r
 2. **TAA Draw Interception & MV / Color Space Conversion (`IsTaaResolve`, `OnTaaDraw`):**
    - When the rasterizer encounters the game's TAA resolve pixel shader (`InfTaaFsr::IsTaaResolve(ps_hash)`), `InfTaaFsr::OnTaaDraw` suppresses the native fragment draw and records the compute upscaler instead.
    - Converts the game's `RG16F` UV-space velocity `(current - previous)` into render-pixel offsets `(previous - current)` expected by FSR.
-   - For `Fsr411::Upscaler` (which operates in `RGBA16F`), decodes the game's tonemapped `RGBA8` LDR color into linear light prior to `RecordFsr4` and encodes the reconstructed output back via `gpu/upscale/shaders/inf_taa_fsr_store.comp`.
+   - For `Fsr411::Upscaler` (which operates in `RGBA16F`), decodes the game's tonemapped `RGBA8` LDR color into linear light prior to `RecordFsr4` and encodes the reconstructed output back via `gpu/upscale/shaders/inf_taa_fsr_store.comp` in `bine-ps4`.
 3. **Camera-UBO 2-Phase Jitter vs. Halton(2,3) (`ObserveCameraMatrix`, `BB_INF_TAA_JITTER`):**
    - Under `BB_INF_TAA_JITTER=game` (mode `5`), `InfTaaFsr::ObserveCameraMatrix` inspects the 240-byte camera constant buffer (whose first 16 floats hold the combined view-projection matrix), learns the screen-space delta between the engine's alternating two-phase projection matrices, and advances phases deterministically via `AdvanceGameJitter` without shifting scene draws.
    - Under `BB_INF_TAA_JITTER=1`, Stage A applies a multi-phase Halton(2,3) sub-pixel viewport shift across all rasterized scene draws (including instanced MVP draws that bypass the shared camera buffer) and passes the exact packet `jitter_phase` to `OnTaaDraw`.
@@ -95,7 +99,7 @@ Many console-generation and PC titles render at a single internal resolution (`r
 
 ## 4. Path 3: Partial Data / Hybrid Reconstruction (`BINE_INPUT_TIER_PARTIAL_SYNTH` & `gpu/upscale/`)
 
-Engines designed before temporal upscaling—such as *Bloodborne* on PS4 or *Metaphor: ReFantazio* on PC DX11—provide depth buffers and camera constant buffers, **but emit zero motion vectors and zero sub-pixel camera jitter**. `bine` reconstructs every missing temporal signal in hardware without touching guest game code.
+An engine can expose some reprojection inputs, such as depth and camera matrices or an incomplete velocity buffer, without a full TAA pass. `bine` reuses those inputs and synthesizes the rest. The walkthrough below illustrates the shared synthesis components using the Path 4 examples *Bloodborne* and *Metaphor: ReFantazio*.
 
 ```mermaid
 flowchart LR
@@ -134,27 +138,34 @@ flowchart LR
    - Camera depth reprojection alone leaves ghosting trails behind moving characters, bosses, weapon swings, and wind-animated foliage.
    - `ObjectMotion::PrepareDraw` matches dynamic draws across consecutive frames by vertex/index stream identity and base offsets; `ObjectMotion::PrepareInstancedDraw` (`BB_V2_INSTANCE_MOTION`, default on) hashes per-instance transform matrices so frustum-culled or repacked instance buffers still pair each instance with its previous-frame transform.
    - `gpu/shader/v2/spirv/spirv_motion.cpp` emits unjittered `cur_clip` and `prev_clip` positions into an `RG16F` object-velocity attachment. Before running `camera_motion.comp`, `CameraMotion::PrepareObjectMotion` invokes `ObjectMotion::PrepareRead` to transition and bind the object-velocity view, compositing dynamic rigid/skinned/instanced velocity over background camera motion.
-4. **Sub-Pixel Jitter Injection (`Vulkan::V2JitterShader`) (`gpu/render/v2_jitter_shader.h`, `gpu/render/v2_jitter_shader.cpp`):**
+4. **Sub-Pixel Jitter Injection (`Vulkan::V2JitterShader`) (`gpu/render/v2_jitter_shader.h`, `gpu/render/v2_jitter_shader.cpp` in `bine-ps4`):**
    - Allocates a replayable 64-bit BDA uniform buffer (`V2JitterShader::BufferAddress()`) updated at pass boundaries via `V2JitterShader::UpdatePassJitter` using `V2JitterShader::ComputeNdcJitter`.
    - V2 `Scene3D` and `Skybox` vertex shaders (`!clip_disabled`) load `vec2 ndc` from `BufferAddress()` and apply `gl_Position.xy += ndc * gl_Position.w` **strictly after** `spirv_motion.cpp` records the unjittered clip position for `ObjectMotion`, preventing jitter contamination in dynamic velocity vectors while keeping `stage_state_hash` invariant across frames.
 5. **Smart `mip_bias` Management (`TemporalUpscaler::SceneMipBias`, `UpscalerHints::SmartMipBias`):**
    - Rendering at `render_w < out_w` normally causes hardware derivatives (`dFdx`/`dFdy`) to pick blurrier mip levels suited for `render_w` rather than `out_w`.
    - `TemporalUpscaler::SceneMipBias()` (`Motion::UpscalerMipBias` in `gpu/upscale/motion_history.h`) computes $\text{bias} = \log_2(\text{render\_w} / \text{out\_w}) + \text{mip\_bias\_offset}$ (with default `mip_bias_offset = -1.0f`, configurable via `BB_SCENE_MIP_BIAS_OFFSET`).
-   - Crucially, applying negative LOD bias globally would alias shadow maps, bloom/post-FX pyramids, 3D LUTs, and UI atlases. `UpscalerHints::SmartMipBias()` (`gpu/upscale/upscaler_hints.cpp`, `BB_V2_SMART_MIP_BIAS`) gates sampler specialization via `ResourceAppliesSceneMipBias` (`gpu/platforms/ps4/shader/v2/spirv/spirv.h`) so **only** 3D scene surface samplers receive `SceneMipBias()`, keeping post-FX, shadows, and UI completely artifact-free.
+   - Crucially, applying negative LOD bias globally would alias shadow maps, bloom/post-FX pyramids, 3D LUTs, and UI atlases. `UpscalerHints::SmartMipBias()` (`gpu/upscale/upscaler_hints.cpp`, `BB_V2_SMART_MIP_BIAS`) gates sampler specialization via `ResourceAppliesSceneMipBias` (`gpu/platforms/ps4/shader/v2/spirv/spirv.h` in `bine-ps4`) so **only** 3D scene surface samplers receive `SceneMipBias()`, keeping post-FX, shadows, and UI completely artifact-free.
 6. **PC Vulkan Layer Counterpart (`layers/shader_mods/synthesized_upscale.cpp`):**
    - Mirrors the exact same hybrid architecture on DXVK/VKD3D/Vulkan titles: `DrsViewport` sub-region compression + `DrsProjJitter::SubmitAndPatch` shared-camera UBO probing & projection/viewport jitter + `camera_mv.comp` depth reprojection + `DrsSpirv::RewritePreRastObjectMv` / `RewriteFragObjectMv` per-object `RG16F` velocity + `DrsSpirv::RewriteFragReactiveMask` / `reactive_mask.comp` + selective negative mip bias via `DrsHeap::MipBiasAddress` in `DrsSpirv::RewriteHeapTable` and `DrsSpirv::RewriteFragMipBias`.
 
 ---
 
-## 5. Path 4: Zero Temporal Metadata (No TAA, No MVs, No Jitter, No Camera Matrices)
+## 5. Path 4. Full Temporal Synthesis from 3D Rendering
 
-When a game renders pure 2D/isometric scenes, uses fixed/orthographic/baked clip-space geometry with no depth buffer or recoverable camera matrices, or hits an unresolvable render-graph hazard, feeding fabricated temporal data into a history buffer causes severe ghosting and smearing. `bine` instead routes Path 4 through an honest, zero-ghosting spatial and post-AA pipeline:
+*Bloodborne* and *Metaphor: ReFantazio* illustrate how `bine` adds temporal upscaling to 3D games with no built-in upscaler, TAA, motion vectors, or jitter. The engine still draws geometry and writes depth. The `v2` translator and the PC layer's SPIR-V instrumentation derive the required inputs from those passes.
 
-### 5.1. Spatial Upscaling & Fail-Safe Veto
+1. Vertex shader and constant-buffer binding analysis (CBVs/UBOs) recovers view and projection matrices and object transforms. `bine` captures scene color and 3D depth before UI rendering.
+2. The frontend's `V2JitterShader` and the PC layer's `DrsProjJitter` (`layers/shader_mods/drs_proj_jitter.cpp`) inject sub-pixel projection jitter while preserving unjittered transforms for motion estimation.
+3. `CameraMotion` or `camera_mv.comp` reprojects depth using current and previous camera transforms. `ObjectMotion` or the PC layer's SPIR-V instrumentation adds per-object motion vectors.
+4. The upscaler builds a reactive mask from scene color, and the PC layer can also use alpha blending from transparent draws before the UI split. Color, depth, jitter, motion vectors, and the reactive mask feed FSR 3.1 or FSR 4. DLSS is available through the core bridge on supported configurations and receives the inputs its interface consumes. The PC layer ships an FSR 3.1 plugin and can load compatible external backends.
+
+### 5.1. Last-Resort Spatial Upscaling and DRS Safety Veto
+
+Spatial reconstruction is a last resort for scenes without usable 3D depth or recoverable projection, such as pure 2D and sprite-based isometric games. If `DrsViewport::Verdict` vetoes DRS, the layer disables viewport compression and resumes native rendering. A separately configured `SwapchainUpscale` can spatially scale the completed frame. A 3D game's lack of engine-supplied TAA, motion vectors, and jitter alone does not trigger spatial fallback.
 
 - **Core FSR 1 (`BINE_UPSCALER_KIND_FSR1` in `include/bine/gpu_upscale_abi.h`):**
   - Identified via `TemporalUpscaler::IsSpatialKind` (`gpu/upscale/vk_temporal_upscaler.h`). Executes single-frame Edge-Adaptive Spatial Upsampling (`TemporalUpscaler::RecordEasu` using `gpu/upscale/shaders/fsr1_easu.comp`) followed by Robust Contrast-Adaptive Sharpening (`TemporalUpscaler::ExtraSharpen` using `gpu/upscale/shaders/taa_sharpen.comp`).
-  - Also used in `Vulkan::InfDisplayFsr1` (`gpu/platforms/ps4/render/inf_display_fsr1.h`, `gpu/platforms/ps4/render/inf_display_fsr1.cpp`) for 2-pass EASU + RCAS display upscaling without temporal history.
+  - Also used in `Vulkan::InfDisplayFsr1` (`gpu/platforms/ps4/render/inf_display_fsr1.h`, `gpu/platforms/ps4/render/inf_display_fsr1.cpp` in `bine-ps4`) for 2-pass EASU + RCAS display upscaling without temporal history.
 - **PC Layer 16-Tap Catmull-Rom + RCAS (`spatial_upscale.comp`):**
   - Inside `libbine_upscaler.so` (`layers/shader_mods/plugins/upscaler/upscaler_plugin.cpp`), when neither engine motion vectors nor camera matrices are available (`spatial_only = (!use_game_motion && !has_camera)`), the plugin automatically bypasses temporal history and dispatches `layers/shader_mods/plugins/upscaler/shaders/spatial_upscale.comp` (16-tap bicubic Catmull-Rom reconstruction with anti-ringing clamping and integrated RCAS sharpening).
 - **Virtual Swapchain Upscaling (`SwapchainUpscale`):**

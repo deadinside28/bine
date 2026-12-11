@@ -60,6 +60,8 @@ Guest GCN Binary (VS / PS / CS / GS / HS / LS / ES)
 
 ---
 
+The `V2Ready` implementation and guest shader scanner paths below are relative to `bine-ps4`. The shared GPL caches and pipeline linker live in `bine`.
+
 ## 2. `V2Ready` Bindless & BDA Execution Architecture
 
 Traditional per-draw `VkDescriptorSet` allocation and SRT pointer chasing on the CPU bottleneck high-draw-count console titles. `V2Ready` (`gpu/render/v2_ready.h`, `gpu/render/v2_ready.cpp`, `gpu/platforms/ps4/shader/abi_v2/ready.h`) compiles guest shaders against a **single shared `VkPipelineLayout`** so pipelines remain reusable across draws without descriptor-set churn:
@@ -98,7 +100,7 @@ Contributors looking to make high-impact improvements in `bine_shader_core` (`gp
 1. **Decouple `PA_CL_UCP_0..5` from `stage_state_hash` (Top *inFAMOUS: Second Son* Bottleneck):**
    - **Where:** `VertexStageHash` in `gpu/platforms/ps4/render/stage_state_hash.h` and clip-plane emission in `gpu/platforms/ps4/shader/v2/spirv/ps4_spirv_emitter.cpp`.
    - **Problem:** `VertexStageHash` hashes all 6 user clip-plane equations (`info.user_clip_planes[0..5]`, populated from `PA_CL_UCP_0_X..PA_CL_UCP_5_W`) directly into `stage_state_hash`. When a game animates a reflection/culling clip plane every frame, every affected vertex shader recompiles continuously.
-   - **Fix:** Load the 6 `vec4` user clip-plane equations dynamically from a BDA uniform slot or push block, and gate active `gl_ClipDistance[i]` planes via specialization bitmask or `VK_EXT_extended_dynamic_state3` (`vkCmdSetDepthClipEnableEXT` / clip mask) so `stage_state_hash` only depends on whether user clip planes are enabled, not their floating-point coefficients.
+   - **Fix:** Load the 6 `vec4` user clip-plane equations dynamically from a BDA uniform slot or push block, and gate active `gl_ClipDistance[i]` planes via a specialization bitmask so `stage_state_hash` only depends on whether user clip planes are enabled, not their floating-point coefficients.
 2. **Expand `plan_dynamic` Admission in `V2Ready`:**
    - **Where:** `gpu/platforms/ps4/shader/v2/plan/trace.cpp`, `gpu/platforms/ps4/shader/v2/plan/build.cpp`, and `gpu/render/shader_v2.cpp`.
    - **Problem:** Read-only dynamic buffer/constant descriptors already run on `V2Ready` under `BB_V2_READY_DYNAMIC_BDA` (`default 1`), but shaders with writable dynamic `V#` descriptors, non-linear SRT address arithmetic (`DynamicReason::NonLinear`), or multi-hop pointer chains (`DynamicReason::Chain`) still fall back to `"plan_dynamic"`.

@@ -3,7 +3,7 @@
 > **English version:** [UPSCALER_INTEGRATION_PATHS.md](UPSCALER_INTEGRATION_PATHS.md)
 > **Связанные документы:** [PC_VULKAN_LAYER.ru.md](PC_VULKAN_LAYER.ru.md) · [FRAME_PIPELINE_AND_PLUGIN_API.ru.md](FRAME_PIPELINE_AND_PLUGIN_API.ru.md)
 
-Игры, запускаемые через фронтенды прослойки трансляции `bine` (например, `bine-ps4`) либо через универсальный ПК-слой Vulkan (`VkLayer_bine_shader_mods` поверх нативного Vulkan, DXVK или VKD3D-Proton), предоставляют принципиально разный объём темпоральных и геометрических метаданных. Вместо попыток подавать ненадёжные синтетические данные в буфер истории там, где нет данных для репроекции, архитектура `bine` делит интеграцию апскейлеров на **четыре детерминированных пути**, напрямую отражённых в `BineFrameInputTier` (`include/bine/frame_plugin.h`) и модулях `gpu/upscale/`.
+Фронтенды `bine` и ПК-слой Vulkan (`VkLayer_bine_shader_mods` для Vulkan, DXVK и VKD3D-Proton) могут использовать как готовые темпоральные данные игры, так и обычные проходы 3D-рендера. Четыре пути интеграции соответствуют сценариям `BineFrameInputTier` из `include/bine/frame_plugin.h`.
 
 ---
 
@@ -13,32 +13,36 @@
 flowchart TD
     START["Анализ графа рендера кадра\n(Размеры проходов, вложения, роли SPIR-V и UBO)"]
     Q1{"Есть штатный темпоральный апскейлер?\n(DLSS / FSR / XeSS / TAAU\nextent >= 1.12 * scene)"}
-    Q2{"Есть штатный проход TAA?\n(Colour + Depth + MV + Jitter\nв масштабе 1:1 со сценой)"}
-    Q3{"Есть Depth + извлекаемые матрицы камеры?\n(Глубина сцены + UBO камеры / V2 MotionPlan)"}
+    Q2{"Есть штатный проход TAA?\n(Цвет + глубина + MV + джиттер\nв масштабе 1:1 со сценой)"}
+    Q3{"Игра уже передаёт часть данных для репроекции?\n(например, часть векторов движения)"}
+    Q4{"Доступны глубина 3D-сцены и матрицы проекции?\nDRS прошёл проверку?"}
 
-    P1["Путь 1: Штатный апскейлер (в планах)"]
-    P2["Путь 2: Перехват прохода TAA\nBINE_INPUT_TIER_TAA_REPLACE\nОтключение родного TAA, конверсия MV/LDR,\nапскейл + перенаправление UI (InfTaaFsr)"]
-    P3["Путь 3: Частичные данные / Гибридный синтез\nBINE_INPUT_TIER_PARTIAL_SYNTH\nSceneTargets / DRS + CameraMotion + ObjectMotion\n+ V2JitterShader / DrsProjJitter + Smart MipBias"]
-    P4["Путь 4: Полное отсутствие темпоральных данных\nBINE_INPUT_TIER_SYNTHESIZED_DRS (Spatial)\nFSR 1 (EASU+RCAS) / spatial_upscale.comp /\nSwapchainUpscale + CAS + SMAA + VBAO"]
+    P1["Путь 1: Замена штатного апскейлера (в планах)"]
+    P2["Путь 2: Перехват входных данных TAA"]
+    P3["Путь 3: Повторное использование данных и синтез недостающих"]
+    P4["Путь 4: Полный синтез по данным 3D-рендера"]
+    TEMP["Темпоральный апскейл\nFSR 3.1 / FSR 4 / DLSS"]
+    SAFE["Защитный режим\nПространственный апскейл или нативный рендер"]
 
     START --> Q1
     Q1 -->|"Да"| P1
     Q1 -->|"Нет"| Q2
-    Q2 -->|"Да"| P2
+    Q2 -->|"Да"| P2 --> TEMP
     Q2 -->|"Нет"| Q3
-    Q3 -->|"Да"| P3
-    Q3 -->|"Нет"| P4
+    Q3 -->|"Да"| P3 --> TEMP
+    Q3 -->|"Нет"| Q4
+    Q4 -->|"Да"| P4 --> TEMP
+    Q4 -->|"Нет"| SAFE
 ```
 
 ### 1.1. Сравнительная таблица 4 путей интеграции
 
-| Характеристика | Путь 1: Штатный апскейлер | Путь 2: Только TAA | Путь 3: Частичные данные / Гибрид | Путь 4: Ноль темпоральных данных |
-|---|---|---|---|---|
-| **Уровень ABI (`include/bine/frame_plugin.h`)** | `BINE_INPUT_TIER_NATIVE_UPSCALER` | `BINE_INPUT_TIER_TAA_REPLACE` | `BINE_INPUT_TIER_PARTIAL_SYNTH` (и темпоральный `SYNTHESIZED_DRS`) | `BINE_INPUT_TIER_SYNTHESIZED_DRS` (пространственный режим) |
-| **Что даёт сама игра** | Цвет, Глубина, MV, Jitter, Exposure, Reactive Mask | Цвет, Глубина, MV, Jitter (в разрешении 1:1 со сценой) | Цвет + Глубина + UBO камеры (нет MV и/или Jitter) | Только цвет (либо глубина без извлекаемых матриц камеры) |
-| **Что синтезирует `bine`** | — | Опциональный Halton-джиттер, линейный мост LDR↔HDR, перенаправление UI | Камерные MV (`camera_motion.comp` / `camera_mv.comp`), объектные MV, Halton(2,3) jitter, reactive mask, smart mip bias | DRS-сжатие вьюпорта или виртуальный swapchain + пространственное ядро без шлейфов |
-| **Эталонная игра / модуль** | — | *inFAMOUS: Second Son* (`gpu/upscale/inf_taa_fsr.cpp`) и ПК-проходы `"taa"` | *Bloodborne* (`gpu/upscale/`) и *Metaphor: ReFantazio* (`layers/shader_mods/`) | Классические 2D/3D игры без буфера скорости (`RecordEasu`, `spatial_upscale.comp`, `swapchain_upscale.cpp`) |
-| **Защитный откат** | — | Откат на родной draw TAA | `FALLBACK_NATIVE` или вето `DrsViewport::Verdict` | Вето `DrsViewport::Verdict` (`BINE_DRS_UNRESOLVED_VETO=1`) или натив 1:1 |
+| Путь | Что предоставляет игра | Что делает `bine` | Результат |
+|---|---|---|---|
+| **1. Штатный апскейлер** (`BINE_INPUT_TIER_NATIVE_UPSCALER`) | Встроенный темпоральный FSR, DLSS или XeSS | Подмена штатного апскейлера | В [дорожной карте](../README.ru.md#дорожная-карта) |
+| **2. TAA** (`BINE_INPUT_TIER_TAA_REPLACE`) | TAA с глубиной, векторами движения (MV) и джиттером | Перехватывает и преобразует входные данные TAA | FSR 3.1 / FSR 4 / DLSS |
+| **3. Частичные данные** (`BINE_INPUT_TIER_PARTIAL_SYNTH`) | Например, глубина и доступные матрицы камеры либо неполные MV, без полноценного TAA | Переиспользует готовые данные и синтезирует недостающие | FSR 3.1 / FSR 4 / DLSS |
+| **4. Полный синтез** (`BINE_INPUT_TIER_SYNTHESIZED_DRS`) | Обычный 3D-рендер с FXAA, SMAA или без сглаживания. Штатного апскейлера, TAA, MV и джиттера нет. | Анализирует и инструментирует шейдеры, извлекает матрицы камеры и данные геометрии, захватывает глубину, добавляет джиттер и строит камерные и объектные MV и реактивную маску | FSR 3.1 / FSR 4 / DLSS. Крайний защитный вариант при отсутствии пригодной 3D-глубины или проекции — FSR 1 либо Catmull-Rom + RCAS. При вето DRS возвращается нативный рендер. |
 
 ### 1.2. Встроенные бэкенды ядра и внешние `0BSD` C99-плагины
 
@@ -79,7 +83,7 @@ flowchart TD
 2. **Перехват draw TAA и конверсия MV / цветовых пространств (`IsTaaResolve`, `OnTaaDraw`):**
    - При обнаружении пиксельного шейдера TAA игры (`InfTaaFsr::IsTaaResolve(ps_hash)`) метод `InfTaaFsr::OnTaaDraw` отменяет родной фрагментный draw и записывает compute-апскейлер.
    - Переводит игровые `RG16F` векторы скорости из UV-смещений `(current - previous)` в пиксельные смещения `(previous - current)` рендер-разрешения.
-   - Для `Fsr411::Upscaler` (работающего в `RGBA16F`) декодирует тонмапленный `RGBA8` LDR-цвет в линейное пространство перед `RecordFsr4` и кодирует результат обратно через `gpu/upscale/shaders/inf_taa_fsr_store.comp`.
+   - Для `Fsr411::Upscaler` (работающего в `RGBA16F`) декодирует тонмапленный `RGBA8` LDR-цвет в линейное пространство перед `RecordFsr4` и кодирует результат обратно через `gpu/upscale/shaders/inf_taa_fsr_store.comp` во фронтенде `bine-ps4`.
 3. **Извлечение 2-фазного джиттера камеры или инъекция Halton(2,3) (`ObserveCameraMatrix`, `BB_INF_TAA_JITTER`):**
    - В режиме `BB_INF_TAA_JITTER=game` (режим `5`) `InfTaaFsr::ObserveCameraMatrix` анализирует 240-байтный UBO камеры (первые 16 `float` — объединённая матрица view-projection), вычисляет экранный сдвиг между двумя чередующимися фазами проекции игры и синхронно продвигает фазу через `AdvanceGameJitter` без дополнительного сдвига геометрии.
    - В режиме `BB_INF_TAA_JITTER=1` Stage A применяет многофазный субпиксельный вьюпорт-сдвиг Halton(2,3) ко всем геометрическим draw сцены (включая инстансированные MVP-шейдеры, не читающие общий UBO камеры) и передаёт точный `jitter_phase` пакета в `OnTaaDraw`.
@@ -95,7 +99,7 @@ flowchart TD
 
 ## 4. Путь 3: Частичные данные и гибридная реконструкция (`BINE_INPUT_TIER_PARTIAL_SYNTH` и `gpu/upscale/`)
 
-Движки, созданные до эпохи темпоральных апскейлеров — такие как *Bloodborne* на PS4 или *Metaphor: ReFantazio* на ПК (DX11) — имеют буфер глубины и константный буфер камеры, **но не генерируют ни векторов движения, ни субпиксельного джиттера**. `bine` синтезирует все недостающие сигналы на GPU без модификации кода игры.
+Движок может предоставлять часть входных данных для репроекции, например глубину и доступные матрицы камеры или неполный буфер скоростей, без полноценного TAA. `bine` переиспользует доступные данные и достраивает остальные. Ниже показаны общие компоненты синтеза на примерах Пути 4 — *Bloodborne* и *Metaphor: ReFantazio*.
 
 ```mermaid
 flowchart LR
@@ -134,27 +138,34 @@ flowchart LR
    - Одна лишь камерная репроекция оставляет шлейфы за движущимися персонажами, боссами, взмахами оружия и колышущейся травой.
    - `ObjectMotion::PrepareDraw` сопоставляет динамические draw между соседними кадрами по вершинным/индексным потокам и базовым смещениям, а `ObjectMotion::PrepareInstancedDraw` (`BB_V2_INSTANCE_MOTION`, включён по умолчанию) хэширует матрицы отдельных инстансов, сохраняя привязку даже после переупаковки буфера culling-системой.
    - Генератор `gpu/shader/v2/spirv/spirv_motion.cpp` записывает неджиттеренные `cur_clip` и `prev_clip` во вложение объектных скоростей `RG16F`. Перед запуском `camera_motion.comp` метод `CameraMotion::PrepareObjectMotion` вызывает `ObjectMotion::PrepareRead`, переводя буфер в режим чтения для точного слияния объектных и камерных векторов.
-4. **Инъекция субпиксельного джиттера (`Vulkan::V2JitterShader`) (`gpu/render/v2_jitter_shader.h`, `gpu/render/v2_jitter_shader.cpp`):**
+4. **Инъекция субпиксельного джиттера (`Vulkan::V2JitterShader`) (`gpu/render/v2_jitter_shader.h`, `gpu/render/v2_jitter_shader.cpp` во фронтенде `bine-ps4`):**
    - Выделяет 64-битный BDA uniform-буфер (`V2JitterShader::BufferAddress()`), обновляемый на границах проходов методом `V2JitterShader::UpdatePassJitter` по расчёту `V2JitterShader::ComputeNdcJitter`.
    - Вершинные шейдеры V2 с ролями `Scene3D` и `Skybox` (`!clip_disabled`) читают `vec2 ndc` по BDA-адресу и сдвигают `gl_Position.xy += ndc * gl_Position.w` **строго после того**, как `spirv_motion.cpp` зафиксировал неджиттеренную позицию для `ObjectMotion`. Это исключает паразитное дрожание в векторах скорости и не меняет `stage_state_hash` между кадрами.
 5. **Умное управление `mip_bias` (`TemporalUpscaler::SceneMipBias`, `UpscalerHints::SmartMipBias`):**
    - При рендере в `render_w < out_w` аппаратные производные (`dFdx`/`dFdy`) выбирают завышенные (размытые) уровни мип-пирамиды.
    - `TemporalUpscaler::SceneMipBias()` (`Motion::UpscalerMipBias` в `gpu/upscale/motion_history.h`) вычисляет $\text{bias} = \log_2(\text{render\_w} / \text{out\_w}) + \text{mip\_bias\_offset}$ (по умолчанию `mip_bias_offset = -1.0f`, настраивается через `BB_SCENE_MIP_BIAS_OFFSET`).
-   - Глобальный отрицательный LOD bias испортил бы карты теней, пирамиды bloom/post-FX, 3D LUT и атласы UI. Поэтому `UpscalerHints::SmartMipBias()` (`gpu/upscale/upscaler_hints.cpp`, `BB_V2_SMART_MIP_BIAS`) через предикат `ResourceAppliesSceneMipBias` (`gpu/platforms/ps4/shader/v2/spirv/spirv.h`) включает смещение **только** для сэмплеров поверхностей 3D-сцены, оставляя тени, пост-обработку и интерфейс без муара и звона.
+   - Глобальный отрицательный LOD bias испортил бы карты теней, пирамиды bloom/post-FX, 3D LUT и атласы UI. Поэтому `UpscalerHints::SmartMipBias()` (`gpu/upscale/upscaler_hints.cpp`, `BB_V2_SMART_MIP_BIAS`) через предикат `ResourceAppliesSceneMipBias` (`gpu/platforms/ps4/shader/v2/spirv/spirv.h` во фронтенде `bine-ps4`) включает смещение **только** для сэмплеров поверхностей 3D-сцены, оставляя тени, пост-обработку и интерфейс без муара и звона.
 6. **Аналогичный гибридный синтез в ПК-слое (`layers/shader_mods/synthesized_upscale.cpp`):**
    - На DXVK/VKD3D/Vulkan повторяет ту же цепочку: сжатие проходов `DrsViewport` + поиск общего UBO камеры и проекционный/вьюпортный джиттер `DrsProjJitter::SubmitAndPatch` + репроекция глубины `camera_mv.comp` + объектные скорости `DrsSpirv::RewritePreRastObjectMv` / `RewriteFragObjectMv` + реактивная маска `DrsSpirv::RewriteFragReactiveMask` / `reactive_mask.comp` + избирательный отрицательный mip bias через `DrsHeap::MipBiasAddress` в `DrsSpirv::RewriteHeapTable` и `DrsSpirv::RewriteFragMipBias`.
 
 ---
 
-## 5. Путь 4: Полное отсутствие темпоральных метаданных (нет TAA, нет MV, нет Jitter, нет матриц камеры)
+## 5. Путь 4. Полный синтез темпоральных данных из 3D-рендера
 
-Когда игра рендерит чистую 2D/изометрическую сцену, использует предвычисленную или ортографическую геометрию без буфера глубины и матриц камеры либо попадает в неразрешимую конфигурацию рендер-графа, любая попытка темпорального накопления приводит к артефактам и шлейфам. Для таких случаев Путь 4 использует честную пространственную реконструкцию и пост-сглаживание без буфера истории:
+*Bloodborne* и *Metaphor: ReFantazio* показывают, как `bine` добавляет темпоральный апскейл в 3D-игры без штатного апскейлера, TAA, векторов движения и джиттера. undefined геометрию и пишет глубину. Транслятор `v2` и инструментация SPIR-V в ПК-слое строят необходимые входные данные по этим проходам.
 
-### 5.1. Пространственный апскейлинг и защитное вето
+1. Анализ вершинных шейдеров и привязок константных буферов (CBV/UBO) выявляет матрицы вида и проекции камеры, а также преобразования объектов. `bine` захватывает цвет и глубину 3D-сцены до отрисовки интерфейса.
+2. `V2JitterShader` во фронтенде и `DrsProjJitter` (`layers/shader_mods/drs_proj_jitter.cpp`) в ПК-слое добавляют субпиксельный джиттер проекции, сохраняя исходные преобразования для расчёта скоростей.
+3. `CameraMotion` или `camera_mv.comp` репроецирует глубину с матрицами текущего и предыдущего кадров. `ObjectMotion` или инструментация SPIR-V в ПК-слое добавляет векторы движения отдельных объектов.
+4. Апскейлер строит реактивную маску по цвету сцены, а ПК-слой также может учитывать альфа-смешивание прозрачных проходов до отрисовки интерфейса. Цвет, глубина, джиттер, скорости и реактивная маска подаются в темпоральный апскейлер FSR 3.1 или FSR 4. DLSS доступен через мост ядра на поддерживаемых конфигурациях и получает входы согласно своему интерфейсу. ПК-слой поставляет плагин FSR 3.1 и может загружать совместимый внешний бэкенд.
+
+### 5.1. Пространственный апскейл как крайняя мера и защитное вето
+
+Пространственный режим служит последней мерой для сцен без пригодной 3D-глубины или восстанавливаемой проекции, например для чисто двумерных и изометрических игр с отрисовкой спрайтов. Если `DrsViewport::Verdict` запрещает DRS, слой отключает сжатие области рендера и возвращается к нативному разрешению. Отдельно настроенный `SwapchainUpscale` может масштабировать готовый кадр пространственным фильтром. Одного отсутствия TAA, MV и джиттера в 3D-игре для перехода на пространственный режим недостаточно.
 
 - **Встроенный FSR 1 ядра (`BINE_UPSCALER_KIND_FSR1` в `include/bine/gpu_upscale_abi.h`):**
   - Определяется через `TemporalUpscaler::IsSpatialKind` (`gpu/upscale/vk_temporal_upscaler.h`). Выполняет однокадровую адаптивную к граням пространственную реконструкцию (`TemporalUpscaler::RecordEasu`, шейдер `gpu/upscale/shaders/fsr1_easu.comp`) и контрастно-адаптивное повышение резкости (`TemporalUpscaler::ExtraSharpen`, шейдер `gpu/upscale/shaders/taa_sharpen.comp`).
-  - Также применяется в `Vulkan::InfDisplayFsr1` (`gpu/platforms/ps4/render/inf_display_fsr1.h`, `gpu/platforms/ps4/render/inf_display_fsr1.cpp`) для двухпроходного EASU + RCAS масштабирования вывода без истории.
+  - Также применяется в `Vulkan::InfDisplayFsr1` (`gpu/platforms/ps4/render/inf_display_fsr1.h`, `gpu/platforms/ps4/render/inf_display_fsr1.cpp` во фронтенде `bine-ps4`) для двухпроходного EASU + RCAS масштабирования вывода без истории.
 - **16-выборочный Catmull-Rom + RCAS в ПК-слое (`spatial_upscale.comp`):**
   - Внутри `libbine_upscaler.so` (`layers/shader_mods/plugins/upscaler/upscaler_plugin.cpp`) при отсутствии как игровых MV, так и матриц камеры (`spatial_only = (!use_game_motion && !has_camera)`) плагин автоматически отключает темпоральное накопление и запускает `layers/shader_mods/plugins/upscaler/shaders/spatial_upscale.comp` (16-выборочный бикубический фильтр Catmull-Rom с подавлением ореолов и встроенным RCAS).
 - **Масштабирование виртуального Swapchain (`SwapchainUpscale`):**

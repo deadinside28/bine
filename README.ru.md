@@ -43,7 +43,7 @@
 ### В планах, ищем участников
 
 - Замена встроенных апскейлеров в играх.
-- Плагин RT-денойзера.
+- Интеграция и проверка RT-денойзинга в играх. Есть отдельный прототип плагина `libbine_rt_denoiser.so` и тест Vulkan.
 - Дополнительные графические бэкенды, включая Metal для macOS и iOS, и поддержка Android.
 - Фронтенды для других платформ.
 
@@ -61,7 +61,7 @@ flowchart LR
         H3["gpu_vulkan_abi.h · gpu_resources_abi.h\ngpu_upscale_abi.h · gpu_render_abi.h"]
     end
 
-    subgraph CORE["bine (0ded8b0, LGPL-3.0-or-later + MIT слой)"]
+    subgraph CORE["bine (db88b7b, LGPL-3.0-or-later + MIT слой)"]
         LIB["libbine_core.so (15 C-символов через cmake/bine_core.map)\nVulkan · Resources · Upscale · Render · Shader Core · VMA (5)"]
         SH["bine_shader_core (gpu/shader/)\nCFG · SSA IR · Mod DSL · SPIR-V 1.3"]
         LAY["VkLayer_bine_shader_mods (layers/shader_mods/, MIT)\nDRS Heap/Viewport · libbine_upscaler.so · FSR 3.1 / FSR 4"]
@@ -83,7 +83,7 @@ flowchart LR
 ### Правила границ и изоляции символов
 
 1. **`bine-sdk` (`ccb63cf`, `0BSD`):** содержит **14 чистых C99 ABI-заголовков** в `include/bine/` (`base.h`, `sdk.h`, `mod_api.h`, `dev_inspector.h`, `dev_module.h`, `frontend.h`, `frame_plugin.h`, `frame_pipeline_sdk.h`, `upscaler_backend_abi.h`, `shader_frontend_abi.h`, `gpu_vulkan_abi.h`, `gpu_resources_abi.h`, `gpu_upscale_abi.h`, `gpu_render_abi.h`). Не зависит ни от `bine`, ни от `bine-ps4`.
-2. **`bine` (`0ded8b0`, `LGPL-3.0-or-later`; `layers/shader_mods/` `MIT`):** собирается полностью автономно (`libbine_core.so`, `bine_shader_core`, `bine-host`, `bine-replay`, `bb-gpu-capabilities`, `VkLayer_bine_shader_mods`) без `bine-ps4`. Согласно `cmake/bine_core.map`, библиотека `libbine_core.so` экспортирует **ровно 15 C-символов** (ноль манглированных `_Z*` C++-символов):
+2. **`bine` (`db88b7b`, `LGPL-3.0-or-later`; `layers/shader_mods/` `MIT`):** собирается полностью автономно (`libbine_core.so`, `bine_shader_core`, `bine-host`, `bine-replay`, `bb-gpu-capabilities`, `VkLayer_bine_shader_mods`) без `bine-ps4`. Согласно `cmake/bine_core.map`, библиотека `libbine_core.so` экспортирует **ровно 15 C-символов** (ноль манглированных `_Z*` C++-символов):
    - 5 точек получения C99 API подсистем: `bine_gpu_vulkan_get_api`, `bine_gpu_resources_get_api`, `bine_gpu_upscale_get_api`, `bine_gpu_render_get_api`, `bine_shader_core_get_api`;
    - 5 функций регистрации мостов хоста: `bine_core_host_register_guest_memory`, `bine_core_host_register_mod_host`, `bine_core_host_register_game_hints`, `bine_core_host_register_runtime_services`, `bine_core_host_ensure_standalone_core_api`;
    - 5 функций C API аллокатора VMA над `BineGpuVmaAllocator`: `vmaCreateBuffer`, `vmaCreateImage`, `vmaDestroyBuffer`, `vmaDestroyImage`, `vmaInvalidateAllocation`.
