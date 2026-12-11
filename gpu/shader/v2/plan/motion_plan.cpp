@@ -176,9 +176,41 @@ enum class IndexOrigin : u8 { None, Instance, Vertex, Attribute, Uniform, Unknow
 struct IndexTrace {
     IndexOrigin origin = IndexOrigin::None;
     u32 stride = 0; ///< a 48/64 byte stride the expression multiplies by
+    u32 scale = 1;  ///< cumulative integer factor for nested IMul/Shl addressing
 };
 
-IndexTrace TraceIndexImpl(const Ir::Program& program, u32 value, u32 depth) {
+IndexOrigin EntryOriginFromInterface(const Core::StageInterfaceDesc* iface, u32 var) {
+    if (iface == nullptr) {
+        return IndexOrigin::None;
+    }
+    for (const auto& sys : iface->system_inputs) {
+        if (!sys.enabled || sys.entry_var != var) {
+            continue;
+        }
+        if (sys.kind == Core::SystemValueKind::InstanceId ||
+            sys.kind == Core::SystemValueKind::BaseInstance) {
+            return IndexOrigin::Instance;
+        }
+        if (sys.kind == Core::SystemValueKind::VertexId ||
+            sys.kind == Core::SystemValueKind::BaseVertex) {
+            return IndexOrigin::Vertex;
+        }
+    }
+    for (const auto& attr : iface->inputs) {
+        for (const u32 cv : attr.component_entry_vars) {
+            if (cv != 0xFFFFFFFFu && cv == var) {
+                return IndexOrigin::Attribute;
+            }
+        }
+        if (attr.entry_var != 0xFFFFFFFFu && var >= attr.entry_var && var < attr.entry_var + 4u) {
+            return IndexOrigin::Attribute;
+        }
+    }
+    return IndexOrigin::None;
+}
+
+IndexTrace TraceIndexImpl(const Ir::Program& program, const Core::StageInterfaceDesc* iface,
+                          u32 value, u32 depth) {
     if (depth > 12 || value == Ir::NoValue || value >= program.values.size()) {
         return {};
     }
@@ -187,8 +219,15 @@ IndexTrace TraceIndexImpl(const Ir::Program& program, u32 value, u32 depth) {
         if (info.var == Ir::NoVar) {
             return {};
         }
+        if (const IndexOrigin explicit_origin = EntryOriginFromInterface(iface, info.var);
+            explicit_origin != IndexOrigin::None) {
+            return {explicit_origin, 0, 1};
+        }
         if (program.VarUniform(info.var)) {
-            return {IndexOrigin::Uniform, 0};
+            return {IndexOrigin::Uniform, 0, 1};
+        }
+        if (iface != nullptr && (!iface->inputs.empty() || !iface->system_inputs.empty())) {
+            return {IndexOrigin::Unknown, 0, 1};
         }
         const Ir::RegBankDesc* bank =
             program.reg_model != nullptr ? program.reg_model->FindBank(u16(info.var)) : nullptr;
@@ -197,14 +236,14 @@ IndexTrace TraceIndexImpl(const Ir::Program& program, u32 value, u32 depth) {
         }
         const u16 vindex = u16(info.var - bank->base_var);
         if (vindex == 1 || vindex == 2 || vindex == 3) {
-            return {IndexOrigin::Instance, 0};
+            return {IndexOrigin::Instance, 0, 1};
         }
         if (vindex == 0) {
-            return {IndexOrigin::Vertex, 0};
+            return {IndexOrigin::Vertex, 0, 1};
         }
-        // An entry vector register above 3 names a vertex attribute; a bone index is an attribute
-        // the program scales by the palette stride.
-        return {IndexOrigin::Attribute, 0};
+        // Fallback for legacy frontends omitting explicit StageInterfaceDesc: vector registers
+        // above 3 hold vertex attributes.
+        return {IndexOrigin::Attribute, 0, 1};
     }
     if (info.kind == ValueKind::Phi) {
         const Ir::Phi* phi = PhiOf(program, value);
@@ -216,14 +255,14 @@ IndexTrace TraceIndexImpl(const Ir::Program& program, u32 value, u32 depth) {
             if (incoming == Ir::NoValue) {
                 continue;
             }
-            const IndexTrace trace = TraceIndexImpl(program, incoming, depth + 1);
+            const IndexTrace trace = TraceIndexImpl(program, iface, incoming, depth + 1);
             if (trace.origin == IndexOrigin::None) {
                 continue;
             }
             if (first.origin == IndexOrigin::None) {
                 first = trace;
             } else if (first.origin != trace.origin) {
-                return {IndexOrigin::Unknown, std::max(first.stride, trace.stride)};
+                return {IndexOrigin::Unknown, std::max(first.stride, trace.stride), first.scale};
             }
             first.stride = std::max(first.stride, trace.stride);
         }
@@ -243,11 +282,13 @@ IndexTrace TraceIndexImpl(const Ir::Program& program, u32 value, u32 depth) {
     case Op::Bfe:
     case Op::Bfi:
     case Op::And:
-        return args.empty() ? IndexTrace{} : TraceIndexImpl(program, args[0], depth + 1);
+    case Op::CvtFToU:
+    case Op::CvtFToI:
+        return args.empty() ? IndexTrace{} : TraceIndexImpl(program, iface, args[0], depth + 1);
     case Op::Make64: {
         IndexTrace trace;
         for (const u32 arg : args) {
-            const IndexTrace part = TraceIndexImpl(program, arg, depth + 1);
+            const IndexTrace part = TraceIndexImpl(program, iface, arg, depth + 1);
             if (part.origin != IndexOrigin::None) {
                 trace = part;
             }
@@ -265,12 +306,15 @@ IndexTrace TraceIndexImpl(const Ir::Program& program, u32 value, u32 depth) {
         } else if (ConstU32(program, args[1], constant)) {
             other = args[0];
         } else {
-            return {IndexOrigin::Unknown, 0};
+            return {IndexOrigin::Unknown, 0, 1};
         }
-        IndexTrace trace = TraceIndexImpl(program, other, depth + 1);
-        // A palette read through a 16-byte-stride V# multiplies the index by the rows of a
-        // matrix (3 or 4) instead of by its byte size.
-        if (constant == 48 || constant == 64) {
+        IndexTrace trace = TraceIndexImpl(program, iface, other, depth + 1);
+        trace.scale *= constant;
+        // A palette read through a 16-byte-stride V# or vec4 UBO array multiplies the index by
+        // the rows of a matrix (3 or 4) instead of by its byte size.
+        if (trace.scale == 48 || trace.scale == 64) {
+            trace.stride = trace.scale;
+        } else if (constant == 48 || constant == 64) {
             trace.stride = constant;
         } else if (constant == 3 || constant == 4) {
             trace.stride = constant * 16;
@@ -283,10 +327,15 @@ IndexTrace TraceIndexImpl(const Ir::Program& program, u32 value, u32 depth) {
         }
         u32 shift = 0;
         if (!ConstU32(program, args[1], shift)) {
-            return {IndexOrigin::Unknown, 0};
+            return {IndexOrigin::Unknown, 0, 1};
         }
-        IndexTrace trace = TraceIndexImpl(program, args[0], depth + 1);
-        if (shift == 6) {
+        IndexTrace trace = TraceIndexImpl(program, iface, args[0], depth + 1);
+        if (shift < 16) {
+            trace.scale <<= shift;
+        }
+        if (trace.scale == 48 || trace.scale == 64) {
+            trace.stride = trace.scale;
+        } else if (shift == 6) {
             trace.stride = 64;
         }
         return trace;
@@ -295,7 +344,7 @@ IndexTrace TraceIndexImpl(const Ir::Program& program, u32 value, u32 depth) {
     case Op::ISub: {
         IndexTrace trace;
         for (const u32 arg : args) {
-            trace = TraceIndexImpl(program, arg, depth + 1);
+            trace = TraceIndexImpl(program, iface, arg, depth + 1);
             if (trace.origin == IndexOrigin::Instance || trace.origin == IndexOrigin::Attribute ||
                 trace.origin == IndexOrigin::Vertex) {
                 return trace;
@@ -304,12 +353,13 @@ IndexTrace TraceIndexImpl(const Ir::Program& program, u32 value, u32 depth) {
         return trace;
     }
     default:
-        return {IndexOrigin::Unknown, 0};
+        return {IndexOrigin::Unknown, 0, 1};
     }
 }
 
-IndexTrace TraceIndex(const Ir::Program& program, u32 value) {
-    return TraceIndexImpl(program, value, 0);
+IndexTrace TraceIndex(const Ir::Program& program, const Core::StageInterfaceDesc* iface,
+                      u32 value) {
+    return TraceIndexImpl(program, iface, value, 0);
 }
 
 struct WordSite {
@@ -325,6 +375,7 @@ struct MatrixBlock {
     u32 offset = 0;
     u32 rows = 0; ///< 3 (3x4) or 4 (4x4)
     u32 distance = NoDistance;
+    u32 max_distance = NoDistance;
     bool constant = false;
 
     [[nodiscard]] u32 bytes() const noexcept {
@@ -360,7 +411,8 @@ const char* CameraLayoutName(CameraLayout layout) noexcept {
 
 MotionPlan AnalyzeMotionPlan(const Ir::Program& program,
                              std::span<const Core::ResourceBindingDesc> resources,
-                             std::span<const u32> node_slots, u32 pos0_export_target) {
+                             std::span<const u32> node_slots, u32 pos0_export_target,
+                             const Core::StageInterfaceDesc* stage_interface) {
     // Every member has a default member initializer; the struct's padding bytes (after
     // camera_layout and has_instance_matrix) are zeroed when the module is serialized.
     MotionPlan motion;
@@ -404,14 +456,11 @@ MotionPlan AnalyzeMotionPlan(const Ir::Program& program,
             if (slot == NoResourceSlot || slot >= resources.size()) {
                 continue;
             }
-            const bool constant = mem.kind == MemKind::ScalarLoad && mem.resource_arg == Ir::NoArg;
             const ResourceBindingDesc& resource = resources[slot];
-            if (!constant && resource.kind != ResourceKind::Buffer) {
+            if (resource.kind != ResourceKind::Buffer && resource.kind != ResourceKind::Constant) {
                 continue;
             }
-            if (constant && resource.kind != ResourceKind::Constant) {
-                continue;
-            }
+            const bool constant = resource.kind == ResourceKind::Constant;
             const auto args = program.Args(inst);
             // An indexed access is a palette/instance lookup, not a matrix row at a fixed
             // offset. It is classified below; the fixed matrix coverage ignores it. A dynamic
@@ -420,10 +469,10 @@ MotionPlan AnalyzeMotionPlan(const Ir::Program& program,
                 IndexedSite site{&inst, &mem, slot, {}, distance[inst.result]};
                 if ((mem.flags & Ir::MemIdxen) != 0 && mem.index_arg != Ir::NoArg &&
                     mem.index_arg < args.size()) {
-                    site.index = TraceIndex(program, args[mem.index_arg]);
+                    site.index = TraceIndex(program, stage_interface, args[mem.index_arg]);
                 } else if ((mem.flags & Ir::MemOffen) != 0 && mem.address_arg != Ir::NoArg &&
                            mem.address_arg < args.size()) {
-                    site.index = TraceIndex(program, args[mem.address_arg]);
+                    site.index = TraceIndex(program, stage_interface, args[mem.address_arg]);
                 }
                 indexed.push_back(site);
                 continue;
@@ -474,7 +523,16 @@ MotionPlan AnalyzeMotionPlan(const Ir::Program& program,
     std::vector<MatrixBlock> blocks;
     std::vector<MatrixBlock> sparse; // 64-byte windows with fewer than 16 read dwords
     for (SlotWords& slot : slots) {
-        std::ranges::sort(slot.offsets);
+        std::vector<std::pair<u32, u32>> pairs;
+        pairs.reserve(slot.offsets.size());
+        for (size_t i = 0; i < slot.offsets.size(); ++i) {
+            pairs.emplace_back(slot.offsets[i], slot.distances[i]);
+        }
+        std::ranges::sort(pairs);
+        for (size_t i = 0; i < pairs.size(); ++i) {
+            slot.offsets[i] = pairs[i].first;
+            slot.distances[i] = pairs[i].second;
+        }
         const auto covered = [&](u32 byte) {
             return std::ranges::binary_search(slot.offsets, byte);
         };
@@ -495,6 +553,7 @@ MotionPlan AnalyzeMotionPlan(const Ir::Program& program,
                 }
                 bool complete = true;
                 u32 dist = NoDistance;
+                u32 max_dist = 0;
                 for (u32 row = 0; row < rows && complete; ++row) {
                     for (u32 dword = 0; dword < 4; ++dword) {
                         const u32 byte = start + row * 16 + dword * 4;
@@ -502,7 +561,9 @@ MotionPlan AnalyzeMotionPlan(const Ir::Program& program,
                             complete = false;
                             break;
                         }
-                        dist = std::min(dist, distance_at(byte));
+                        const u32 d = distance_at(byte);
+                        dist = std::min(dist, d);
+                        max_dist = std::max(max_dist, d);
                     }
                 }
                 if (!complete) {
@@ -512,7 +573,8 @@ MotionPlan AnalyzeMotionPlan(const Ir::Program& program,
                     return b.slot == slot.slot && b.offset == start && b.rows == rows;
                 });
                 if (!duplicate) {
-                    blocks.push_back(MatrixBlock{slot.slot, start, rows, dist, slot.constant});
+                    blocks.push_back(
+                        MatrixBlock{slot.slot, start, rows, dist, max_dist, slot.constant});
                 }
             }
         }
@@ -535,18 +597,32 @@ MotionPlan AnalyzeMotionPlan(const Ir::Program& program,
                 }
             }
             if (count >= 3) {
-                sparse.push_back(MatrixBlock{slot.slot, base, 4, dist, slot.constant});
+                sparse.push_back(MatrixBlock{slot.slot, base, 4, dist, dist, slot.constant});
             }
         }
     }
 
-    const auto best_of = [](const std::vector<MatrixBlock>& list, u32 rows) {
+    const auto better_block = [](const MatrixBlock& a, const MatrixBlock& b) {
+        if (a.max_distance != b.max_distance) {
+            return a.max_distance < b.max_distance;
+        }
+        if (a.distance != b.distance) {
+            return a.distance < b.distance;
+        }
+        const bool a_aligned = (a.offset % a.bytes()) == 0;
+        const bool b_aligned = (b.offset % b.bytes()) == 0;
+        if (a_aligned != b_aligned) {
+            return a_aligned;
+        }
+        return a.offset < b.offset;
+    };
+    const auto best_of = [&](const std::vector<MatrixBlock>& list, u32 rows) {
         const MatrixBlock* best = nullptr;
         for (const MatrixBlock& block : list) {
             if (block.rows != rows) {
                 continue;
             }
-            if (best == nullptr || block.distance < best->distance) {
+            if (best == nullptr || better_block(block, *best)) {
                 best = &block;
             }
         }
@@ -603,8 +679,22 @@ MotionPlan AnalyzeMotionPlan(const Ir::Program& program,
         motion.camera_layout = CameraLayout::ViewProjection4x4;
         motion.camera_slot = best4->slot;
         motion.camera_offset = best4->offset;
-        motion.projection_slot = NoResourceSlot;
-        motion.projection_offset = 0;
+        const MatrixBlock* upstream4 = nullptr;
+        for (const MatrixBlock& cand : blocks) {
+            if (cand.rows == 4 && !Overlaps(*best4, cand.slot, cand.offset, 64) &&
+                cand.distance >= best4->distance) {
+                if (upstream4 == nullptr || better_block(cand, *upstream4)) {
+                    upstream4 = &cand;
+                }
+            }
+        }
+        if (upstream4 != nullptr) {
+            motion.projection_slot = best4->slot;
+            motion.projection_offset = best4->offset;
+        } else {
+            motion.projection_slot = NoResourceSlot;
+            motion.projection_offset = 0;
+        }
     } else if (best3 != nullptr) {
         // A view without a recognizable projection cannot build a clip transform: leave the
         // plan empty rather than guess the projection layout.
@@ -646,12 +736,9 @@ MotionPlan AnalyzeMotionPlan(const Ir::Program& program,
     if (motion.Valid()) {
         bool procedural = opaque_on_path;
         const auto in_matrix = [&](const WordSite& word) {
-            for (const MatrixBlock* block : {best3, best4, projection}) {
-                if (block == nullptr || block->slot != word.slot ||
-                    block->constant != word.constant) {
-                    continue;
-                }
-                if (word.offset >= block->offset && word.offset < block->offset + block->bytes()) {
+            for (const MatrixBlock& block : blocks) {
+                if (block.slot == word.slot && block.constant == word.constant &&
+                    word.offset >= block.offset && word.offset < block.offset + block.bytes()) {
                     return true;
                 }
             }

@@ -39,7 +39,11 @@ struct UpscaleHints {
     PsMaterialClass ps_class = PsMaterialClass::Opaque;
     /// Some image sample of the program takes its coordinates from FragCoord (a screen buffer).
     u8 screen_sampling = 0;
-    std::array<u8, 5> reserved{}; ///< explicit padding: the struct is written to the cache raw
+    /// Per-MRT colour export masks (bits 0..7 for colour targets 0..7).
+    u8 mrt_color_mask = 0;
+    u8 mrt_normal_mask = 0;
+    u8 mrt_depth_vel_mask = 0;
+    std::array<u8, 2> reserved{}; ///< explicit padding: preserves 40-byte cache/ABI layout
     /// Bit i, indexed by the plan slot of an Image: every sample of it takes coordinates from the
     /// interpolated varyings (SurfaceVaryingUv).
     std::array<u64, 2> surface_uv_mask{};

@@ -157,3 +157,10 @@ def write_json(path, value):
     data = json.dumps(value, ensure_ascii=False, indent=2) + "\n"
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     layer_tools()["atomic_write"](path, data.encode("utf-8"), 0o600)
+
+
+def atomic_write_bytes(path, data, mode=0o600):
+    """Atomic write of raw bytes (creates parent folders) through the layer CLI helper."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    layer_tools()["atomic_write"](path, data, mode)

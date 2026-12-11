@@ -333,10 +333,35 @@ struct StageInterfaceDesc {
     bool dynamic_user_clip_planes = false;
     u32 num_samples = 1;
 
+    /// Multi-API GPU buffer addressing mode:
+    /// - FlatBda64: Vulkan `PhysicalStorageBuffer` or Metal `device T*` (with residency registration).
+    /// - DescriptorHeapIndexed: D3D12 SM 6.6 `ResourceDescriptorHeap[heap_index]` + `byte_offset`,
+    ///   avoiding raw 64-bit pointer dereferences unsupported by HLSL/DXIL.
+    enum class GpuAddressMode : u8 {
+        FlatBda64 = 0,
+        DescriptorHeapIndexed = 1,
+    };
+
+    struct GpuBufferRef {
+        GpuAddressMode mode = GpuAddressMode::FlatBda64;
+        bool requires_residency = false; ///< Metal `MTLResidencySet` / `useResource` hint
+        u32 heap_index = 0xFFFFFFFFu;
+        u32 byte_offset = 0;
+        u64 flat_address = 0;
+
+        [[nodiscard]] constexpr bool Valid() const noexcept {
+            return mode == GpuAddressMode::FlatBda64 ? flat_address != 0
+                                                     : heap_index != 0xFFFFFFFFu;
+        }
+    };
+
     // Motion & jitter hooks
     bool motion_vectors = false;
     u64 motion_params_address = 0;
     u64 motion_positions_address = 0;
+    GpuBufferRef motion_params_ref{};
+    GpuBufferRef motion_positions_ref{};
+    GpuBufferRef scene_jitter_ref{};
     u32 motion_current_location = 30;
     u32 motion_previous_location = 31;
     u32 motion_output_location = 0;

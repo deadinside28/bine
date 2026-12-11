@@ -651,7 +651,7 @@ void LiftLoop(Node& node, std::span<const FlowInst> insts, Program& cfg, const L
             return true;
         }
         if (op.kind == FlowOpKind::UniformReg && u32(op.reg) + 1 < uniform_limit) {
-            return op.reg != s_save && op.reg != s_save + 1 && op.reg + 1 != s_save;
+            return u32(op.reg) != s_save && u32(op.reg) != s_save + 1u && u32(op.reg) + 1u != s_save;
         }
         return false;
     };

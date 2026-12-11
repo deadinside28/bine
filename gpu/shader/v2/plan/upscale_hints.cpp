@@ -3,6 +3,7 @@
 #include "shader/v2/plan/upscale_hints.h"
 
 #include <bit>
+#include <cmath>
 #include <vector>
 
 #include "shader/v2/ir/program.h"
@@ -12,9 +13,12 @@ namespace GcnV2::Plan {
 namespace {
 
 // Where a value comes from, propagated forward through the whole program.
-constexpr u8 FromVarying = 1;  // an interpolated input result
-constexpr u8 FromFragCoord = 2; // the FragCoord entry variable(s)
-constexpr u8 FromAttribute = 4; // a vertex attribute entry variable
+constexpr u8 FromVarying = 1u << 0;     // an interpolated input result
+constexpr u8 FromFragCoord = 1u << 1;   // the FragCoord XY entry variable(s)
+constexpr u8 FromAttribute = 1u << 2;   // a vertex attribute entry variable
+constexpr u8 FromDepthOrPos = 1u << 3;  // FragCoord Z/W or clip/linear depth input
+constexpr u8 FromTexSample = 1u << 4;   // sampled colour/albedo texture value
+constexpr u8 FromNormalize = 1u << 5;   // unit-length vector math (FRsqrt * component)
 
 constexpr u32 AlphaOne = 0x3f800000u;
 
@@ -68,6 +72,12 @@ struct Analysis {
                         continue;
                     }
                     u8 bits = 0;
+                    if (inst.op == Ir::Op::ImageSample || inst.op == Ir::Op::ImageGather ||
+                        inst.op == Ir::Op::ImageLoad) {
+                        bits |= FromTexSample;
+                    } else if (inst.op == Ir::Op::FRsqrt) {
+                        bits |= FromNormalize;
+                    }
                     for (const u32 arg : program.Args(inst)) {
                         bits |= arg != Ir::NoValue ? origin[arg] : u8(0);
                     }
@@ -173,6 +183,48 @@ struct Analysis {
         bits = defs[value]->imm;
         return true;
     }
+
+    /// True if `value` is encoded with a `x * 0.5 + 0.5` normal-packing bias/scale around a
+    /// normalized vector (`FromNormalize`).
+    [[nodiscard]] bool IsPackedNormalComponent(u32 value) const {
+        value = Canonical(value);
+        if (value == Ir::NoValue || (origin[value] & FromNormalize) == 0) {
+            return false;
+        }
+        const Ir::Inst* def = defs[value];
+        if (def == nullptr) {
+            return false;
+        }
+        constexpr u32 HalfBits = 0x3f000000u; // 0.5f
+        const auto is_half = [&](u32 v) {
+            u32 b = 0;
+            return ConstBits(v, b) && b == HalfBits;
+        };
+        const auto is_rsqrt = [&](u32 v) {
+            v = Canonical(v);
+            return v != Ir::NoValue && defs[v] != nullptr && defs[v]->op == Ir::Op::FRsqrt;
+        };
+        const auto args = program.Args(*def);
+        if (def->op == Ir::Op::FFma && args.size() == 3) {
+            return (is_half(args[0]) || is_half(args[1])) && is_half(args[2]);
+        }
+        if (def->op == Ir::Op::FAdd && args.size() == 2) {
+            const auto is_half_scaled = [&](u32 v) {
+                v = Canonical(v);
+                if (v == Ir::NoValue || defs[v] == nullptr || defs[v]->op != Ir::Op::FMul) {
+                    return false;
+                }
+                const auto margs = program.Args(*defs[v]);
+                return margs.size() == 2 && (is_half(margs[0]) || is_half(margs[1]));
+            };
+            return (is_half(args[0]) && is_half_scaled(args[1])) ||
+                   (is_half(args[1]) && is_half_scaled(args[0]));
+        }
+        if (def->op == Ir::Op::FMul && args.size() == 2) {
+            return is_rsqrt(args[0]) || is_rsqrt(args[1]);
+        }
+        return false;
+    }
 };
 
 u32 ExportComponent(const Ir::Program& program, const Ir::Inst& inst, const Ir::MemInfo& info,
@@ -189,11 +241,34 @@ void SetBit(std::array<u64, 2>& mask, u32 slot) {
     mask[slot >> 6] |= u64(1) << (slot & 63);
 }
 
+void MarkStageInputBits(const Core::StageInputAttr& attr, u8 bit, std::vector<u8>& entry_bits) {
+    const size_t var_count = entry_bits.size();
+    bool had_explicit_comp = false;
+    for (u32 c = 0; c < 4; ++c) {
+        const u32 cv = attr.component_entry_vars[c];
+        if (cv != 0xFFFFFFFFu && cv < var_count) {
+            entry_bits[cv] |= bit;
+            had_explicit_comp = true;
+        }
+    }
+    if (!had_explicit_comp && attr.entry_var != 0xFFFFFFFFu) {
+        const u32 comp_count =
+            attr.component_mask != 0
+                ? u32(32 - std::countl_zero(attr.component_mask & 0xFu))
+                : 4u;
+        for (u32 c = 0; c < comp_count && attr.entry_var + c < var_count; ++c) {
+            entry_bits[attr.entry_var + c] |= bit;
+        }
+    }
+}
+
 void AnalyzeVertex(const Ir::Program& program, const Analysis& a,
                    const Core::StageInterfaceDesc& iface, UpscaleHints& hints) {
     u8 reach = 0;
-    u32 w = Ir::NoValue;
+    u32 x = Ir::NoValue;
+    u32 y = Ir::NoValue;
     u32 z = Ir::NoValue;
+    u32 w = Ir::NoValue;
     const u32 pos0_target = iface.export_pos0_target;
     const u32 first_param_target = iface.export_first_param_target;
     for (const auto& block : program.blocks) {
@@ -209,18 +284,39 @@ void AnalyzeVertex(const Ir::Program& program, const Analysis& a,
                 reach |= arg != Ir::NoValue ? a.origin[arg] : u8(0);
             }
             if (info.exp_target == pos0_target) {
-                z = ExportComponent(program, inst, info, 2);
-                w = ExportComponent(program, inst, info, 3);
+                const u32 ex = ExportComponent(program, inst, info, 0);
+                const u32 ey = ExportComponent(program, inst, info, 1);
+                const u32 ez = ExportComponent(program, inst, info, 2);
+                const u32 ew = ExportComponent(program, inst, info, 3);
+                if (x == Ir::NoValue && ex != Ir::NoValue) x = ex;
+                if (y == Ir::NoValue && ey != Ir::NoValue) y = ey;
+                if (z == Ir::NoValue && ez != Ir::NoValue) z = ez;
+                if (w == Ir::NoValue && ew != Ir::NoValue) w = ew;
             }
         }
     }
     if (w == Ir::NoValue) {
         return;
     }
+    const auto is_direct_entry = [&](u32 v) {
+        v = a.Canonical(v);
+        return v != Ir::NoValue && program.values[v].kind == Ir::ValueKind::Entry;
+    };
+    const auto is_const_or_entry = [&](u32 v) {
+        u32 dummy = 0;
+        return v == Ir::NoValue || is_direct_entry(v) || a.ConstBits(v, dummy);
+    };
     u32 w_bits = 0;
     if (a.ConstBits(w, w_bits) && w_bits == AlphaOne) {
-        hints.vs_role =
-            (reach & FromAttribute) != 0 ? VsRole::Ui2D : VsRole::FullscreenPass;
+        // Direct clip-space VB pass-through quad (e.g. Metaphor: ReFantazio post-FX fullscreen VS:
+        // gl_Position = vec4(in_pos.xy, 0.0, 1.0) with at most pos + uv inputs and no ortho math)
+        // is a FullscreenPass rather than transformed 2D UI.
+        const bool clip_vb_fullscreen =
+            is_direct_entry(x) && is_direct_entry(y) && is_const_or_entry(z) &&
+            iface.inputs.size() <= 2;
+        hints.vs_role = ((reach & FromAttribute) == 0 || clip_vb_fullscreen)
+                            ? VsRole::FullscreenPass
+                            : VsRole::Ui2D;
     } else if (z != Ir::NoValue && a.Canonical(z) == a.Canonical(w)) {
         hints.vs_role = VsRole::Skybox;
     } else {
@@ -240,10 +336,14 @@ void AnalyzeFragment(const Ir::Program& program, std::span<const u32> node_slots
     u32 color_targets = 0;
     bool alpha_variable = false;
     const u32 null_target = iface.export_null_target;
-    const u32 num_color_exports = iface.num_color_exports;
+    const u32 num_color_exports = std::min<u32>(iface.num_color_exports, 8u);
 
     for (const auto& block : program.blocks) {
         for (const auto& inst : block.insts) {
+            if (inst.op == Ir::Op::Demote) {
+                killed = true;
+                continue;
+            }
             if (inst.imm >= program.mem.size()) {
                 continue;
             }
@@ -260,8 +360,41 @@ void AnalyzeFragment(const Ir::Program& program, std::span<const u32> node_slots
                               program.values[mask].kind != Ir::ValueKind::Entry;
                 }
                 if (info.exp_target < num_color_exports) {
-                    color_targets |= 1u << info.exp_target;
-                    if (info.exp_target == 0) {
+                    const u32 tgt = info.exp_target;
+                    const u8 tgt_bit = u8(1u << tgt);
+                    color_targets |= tgt_bit;
+
+                    // Semantic MRT target classification (Lit/Albedo vs Normal vs Depth/Velocity).
+                    u32 active_rgb = 0;
+                    u32 non_const_rgb = 0;
+                    u32 normal_rgb = 0;
+                    u8 rgb_origin = 0;
+                    for (u32 c = 0; c < 3; ++c) {
+                        const u32 cv = ExportComponent(program, inst, info, c);
+                        if (cv == Ir::NoValue) {
+                            continue;
+                        }
+                        ++active_rgb;
+                        u32 cbits = 0;
+                        if (!a.ConstBits(cv, cbits)) {
+                            ++non_const_rgb;
+                        }
+                        rgb_origin |= a.origin[cv];
+                        if (a.IsPackedNormalComponent(cv)) {
+                            ++normal_rgb;
+                        }
+                    }
+                    if (active_rgb >= 2 && normal_rgb >= 2) {
+                        hints.mrt_normal_mask |= tgt_bit;
+                    } else if (non_const_rgb >= 1 && non_const_rgb <= 2 &&
+                               (rgb_origin & FromDepthOrPos) != 0 &&
+                               (rgb_origin & FromTexSample) == 0) {
+                        hints.mrt_depth_vel_mask |= tgt_bit;
+                    } else {
+                        hints.mrt_color_mask |= tgt_bit;
+                    }
+
+                    if (tgt == 0) {
                         u32 bits = 0;
                         const u32 alpha = ExportComponent(program, inst, info, 3);
                         if ((info.flags & Ir::MemCompr) != 0 ? (info.exp_en & 0xC) != 0
@@ -366,25 +499,36 @@ UpscaleHints AnalyzeUpscale(const Ir::Program& program,
         stage_interface.stage != Core::ShaderStage::Fragment) {
         return hints;
     }
-    const u32 var_count = program.VarCount() > 0 ? program.VarCount() : 512u;
+    u32 max_var = program.VarCount() > 0 ? program.VarCount() : 512u;
+    for (const auto& val : program.values) {
+        if (val.var != Ir::NoVar && val.var + 1u > max_var) {
+            max_var = val.var + 1u;
+        }
+    }
+    for (const auto& attr : stage_interface.inputs) {
+        if (attr.entry_var != 0xFFFFFFFFu && attr.entry_var + 4u > max_var) {
+            max_var = attr.entry_var + 4u;
+        }
+        for (const u32 cv : attr.component_entry_vars) {
+            if (cv != 0xFFFFFFFFu && cv + 1u > max_var) {
+                max_var = cv + 1u;
+            }
+        }
+    }
+    for (const auto& sys : stage_interface.system_inputs) {
+        if (sys.entry_var != 0xFFFFFFFFu && sys.entry_var + 1u > max_var) {
+            max_var = sys.entry_var + 1u;
+        }
+    }
+
     Analysis analysis{program};
-    std::vector<u8> entry_bits(var_count, 0);
+    std::vector<u8> entry_bits(max_var, 0);
     if (stage_interface.stage == Core::ShaderStage::Vertex) {
         if (!stage_interface.inputs.empty()) {
             for (const auto& attr : stage_interface.inputs) {
-                if (attr.entry_var == 0xFFFFFFFFu) {
-                    continue;
-                }
-                const u32 comp_count =
-                    attr.component_mask != 0
-                        ? u32(32 - std::countl_zero(attr.component_mask & 0xFu))
-                        : 4u;
-                for (u32 c = 0; c < comp_count && attr.entry_var + c < var_count; ++c) {
-                    entry_bits[attr.entry_var + c] = FromAttribute;
-                }
+                MarkStageInputBits(attr, FromAttribute, entry_bits);
             }
         } else if (program.reg_model != nullptr) {
-            // Default vector-bank attributes start after the 4 system input slots.
             for (u8 b = 0; b < program.reg_model->bank_count && b < Ir::kMaxRegBanks; ++b) {
                 const Ir::RegBankDesc& bank = program.reg_model->banks[b];
                 if (bank.is_uniform) {
@@ -392,7 +536,7 @@ UpscaleHints AnalyzeUpscale(const Ir::Program& program,
                 }
                 for (u16 v = 4; v < bank.count; ++v) {
                     const u32 var = u32(bank.base_var) + v;
-                    if (var < var_count) {
+                    if (var < max_var) {
                         entry_bits[var] = FromAttribute;
                     }
                 }
@@ -404,10 +548,25 @@ UpscaleHints AnalyzeUpscale(const Ir::Program& program,
         return hints;
     }
 
+    // Platform-neutral Fragment inputs: mark non-flat StageInputAttrs as FromVarying so frontends
+    // without explicit GCN V_INTERP instructions (SPIR-V, DXBC, DXIL) propagate surface UVs.
+    for (const auto& attr : stage_interface.inputs) {
+        if (attr.interp_mode != Core::InterpMode::Flat && !attr.is_flat) {
+            MarkStageInputBits(attr, FromVarying, entry_bits);
+        }
+    }
     for (const auto& sys : stage_interface.system_inputs) {
-        if (sys.enabled && sys.kind == Core::SystemValueKind::FragCoord &&
-            (sys.component == 0 || sys.component == 1) && sys.entry_var < var_count) {
-            entry_bits[sys.entry_var] = FromFragCoord;
+        if (!sys.enabled || sys.entry_var >= max_var) {
+            continue;
+        }
+        if (sys.kind == Core::SystemValueKind::FragCoord) {
+            if (sys.component == 0 || sys.component == 1) {
+                entry_bits[sys.entry_var] |= FromFragCoord;
+            } else {
+                entry_bits[sys.entry_var] |= FromDepthOrPos;
+            }
+        } else if (sys.kind == Core::SystemValueKind::Position) {
+            entry_bits[sys.entry_var] |= FromDepthOrPos;
         }
     }
     analysis.Propagate(entry_bits);
