@@ -140,7 +140,7 @@ def _launch_via_systemd_dbus(spec):
     return True
 
 
-def launch_process(window, spec):
+def launch_process(window, spec, on_exit=None):
     import os
 
     if os.environ.get("APPIMAGE") or os.environ.get("BINE_BUNDLED_LAYERS_DIR"):
@@ -159,10 +159,14 @@ def launch_process(window, spec):
     try:
         process = launcher.spawnv(spec.argv)
     except GLib.Error as error:
+        if on_exit:
+            on_exit()
         message(window, "Operation failed", error.message)
         return
 
     def exited(child, result):
+        if on_exit:
+            on_exit()
         if child.wait_finish(result) and not child.get_successful():
             message(window, tr("Game process exited with status {status}", status=child.get_status()
                                if child.get_if_signaled() else child.get_exit_status()))

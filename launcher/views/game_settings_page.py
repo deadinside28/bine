@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Game header and settings editors for the PC layer and frontend modules."""
 
-from gi.repository import Adw, Gtk, Pango
+from gi.repository import Adw, GLib, Gtk, Pango
 
 from ..i18n import tr
 from ..module_provider import Launch, LaunchOptions
@@ -164,6 +164,15 @@ class ModuleSettingsPage:
         self.play = button("Play", self._play)
         actions.append(self.play)
         body.append(actions)
+        self.launch_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, visible=False)
+        self.launch_label = Gtk.Label(label=tr("Launching…"), xalign=0)
+        self.launch_label.add_css_class("dim-label")
+        self.launch_progress = Gtk.ProgressBar(pulse_step=0.12)
+        self.launch_box.append(self.launch_label)
+        self.launch_box.append(self.launch_progress)
+        body.append(self.launch_box)
+        self._launch_pulse_id = 0
+        self._launch_stop_id = 0
         for row in (self.profile, self.command, self.arguments):
             row.connect("changed", lambda _row: self._sync())
         self._sync()
@@ -208,6 +217,35 @@ class ModuleSettingsPage:
         except ValueError as error:
             message(self.window, "Operation failed", str(error))
 
+    def _stop_launch_indicator(self):
+        if self._launch_pulse_id:
+            GLib.source_remove(self._launch_pulse_id)
+            self._launch_pulse_id = 0
+        if self._launch_stop_id:
+            GLib.source_remove(self._launch_stop_id)
+            self._launch_stop_id = 0
+        self.launch_box.set_visible(False)
+        self._sync()
+        return False
+
+    def _start_launch_indicator(self):
+        self._stop_launch_indicator()
+        self.launch_label.set_text(tr("Launching…") + f" ({self.game.title})")
+        self.launch_box.set_visible(True)
+        self.play.set_sensitive(False)
+        self.launch_progress.pulse()
+
+        def pulse():
+            if not self.launch_box.get_visible():
+                self._launch_pulse_id = 0
+                return False
+            self.launch_progress.pulse()
+            return True
+
+        self._launch_pulse_id = GLib.timeout_add(80, pulse)
+        self._launch_stop_id = GLib.timeout_add_seconds(8, self._stop_launch_indicator)
+
     def _play(self):
         if self._save(announce=False) and (spec := self._spec()):
-            launch_process(self.window, spec)
+            self._start_launch_indicator()
+            launch_process(self.window, spec, on_exit=self._stop_launch_indicator)
