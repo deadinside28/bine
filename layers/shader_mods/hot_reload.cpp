@@ -226,6 +226,7 @@ bool Rebuild(Record& record) {
 } // namespace
 
 namespace detail {
+std::atomic<int8_t> g_enabled{-1};
 
 [[gnu::noinline]] bool EnabledSlow() {
     static const bool on = [] {
@@ -233,10 +234,9 @@ namespace detail {
         return value != nullptr && value[0] == '1' &&
                ImplicitProfile::Lookup("BINE_SHADER_MODS", "shader_mods") != nullptr;
     }();
-    g_enabled_state.store(on ? 2u : 1u, std::memory_order_release);
+    g_enabled.store(on ? 1 : 0, std::memory_order_release);
     return on;
 }
-
 } // namespace detail
 
 void NoteModule(VkShaderModule module, const uint32_t* code, size_t bytes) {

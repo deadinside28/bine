@@ -15,6 +15,23 @@
 
 namespace BineShaderMods {
 
+/// Bitmask of Vulkan extensions and features actually enabled on VkDevice at vkCreateDevice time.
+/// Forwarded to libbine_upscaler.so / libbine_upscaler_fsr4.so so backends verify enabled VkDevice
+/// state (not just VkPhysicalDevice capabilities) without changing frame_plugin.h C ABI.
+enum DeviceUpscalerCapBits : uint32_t {
+    kDevCapKnown = 1u << 0,
+    kDevCapComputeShaderDerivativesExt = 1u << 1,
+    kDevCapComputeDerivativeGroupLinear = 1u << 2,
+    kDevCapShaderFloat16 = 1u << 3,
+    kDevCapShaderInt8 = 1u << 4,
+    kDevCapShaderIntegerDotProduct = 1u << 5,
+    kDevCapShaderInt16 = 1u << 6,
+    kDevCapStorageImageExtendedFormats = 1u << 7,
+    kDevCapStorageImageWriteWithoutFormat = 1u << 8,
+    kDevCapSubgroupSizeControl = 1u << 9,
+    kDevCapComputeFullSubgroups = 1u << 10,
+};
+
 /// The next layer's (or the driver's) device functions the layer calls.
 struct DeviceData {
     PFN_vkGetDeviceProcAddr next_gdpa = nullptr;
@@ -187,6 +204,7 @@ struct DeviceData {
     PFN_vkCmdClearAttachments cmd_clear_attachments = nullptr;
     PFN_vkCmdClearDepthStencilImage cmd_clear_depth_stencil_image = nullptr;
     bool fragment_stores_and_atomics = false;
+    uint32_t upscaler_device_caps = 0;
     PFN_vkGetImageMemoryRequirements get_image_memory_requirements = nullptr;
     PFN_vkAllocateMemory allocate_memory = nullptr;
     PFN_vkBindImageMemory bind_image_memory = nullptr;
@@ -238,6 +256,30 @@ uint64_t HashCode(const uint32_t* code, size_t bytes);
 /// The mod's SPIR-V for `hash`: dir/<name>.spv when the frontend named the module (shader_names.h),
 /// else dir/<hash>.spv; empty when BINE_SHADER_MODS has neither or it is not SPIR-V.
 std::vector<uint32_t> ReadMod(uint64_t hash);
+
+/// Built-in zero-allocation CPU telemetry sampled only at frame/pass/submit/present/input
+/// boundaries via CLOCK_MONOTONIC (never on per-draw hooks).
+namespace CpuTelemetry {
+
+struct Snapshot {
+    uint32_t layer_cpu_us = 0;
+    uint32_t submit_us = 0;
+    uint32_t present_us = 0;
+    uint32_t input_us = 0;
+    uint32_t upscale_us = 0;
+};
+
+uint64_t MonoNs() noexcept;
+void AddPassNs(uint64_t ns) noexcept;
+void AddUpscaleNs(uint64_t ns) noexcept;
+uint64_t NestedUpscaleNs() noexcept;
+void AddSubmitNs(uint64_t ns) noexcept;
+void AddPresentNs(uint64_t ns) noexcept;
+void AddInputNs(uint64_t ns) noexcept;
+void OnPresentBoundary() noexcept;
+Snapshot Read() noexcept;
+
+} // namespace CpuTelemetry
 
 } // namespace BineShaderMods
 

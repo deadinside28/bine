@@ -14,6 +14,7 @@
 
 #include "drs_profile.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdio>
@@ -269,18 +270,22 @@ void AdoptCurrentFrameLocked(CommandState& cs, DeviceFrameState& ds) {
     // frame's shadow maps into it before a scene pass in another command buffer rolls the frame
     // over. Left on the old number, its later scene passes mix two frames' DRS state.
     if (!cs.began_after_swapchain || cs.recorded_frame == 0 ||
-        cs.recorded_frame >= ds.current_frame || cs.had_drs_scene || cs.upscaled_in_cmd ||
-        cs.saw_swapchain_pass || cs.drs_passes != 0 || cs.mixed_res) {
+        cs.recorded_frame >= ds.current_frame || cs.had_drs_scene || cs.had_temporal_scene ||
+        cs.upscaled_in_cmd || cs.saw_swapchain_pass || cs.drs_passes != 0 || cs.mixed_res) {
         return;
     }
     const uint64_t old_frame = cs.recorded_frame;
     cs.recorded_frame = ds.current_frame;
-    if (!cs.had_drs_scene) {
+    if (!cs.had_temporal_scene) {
         cs.recorded_jitter_frame = ds.scene_jitter_index;
     }
-    if (ds.had_drs_scene_in_frame && !ds.upscaled_in_current_frame) {
-        cs.had_drs_scene = true;
-        cs.ds_had_drs_scene_cached = true;
+    if ((ds.had_drs_scene_in_frame || ds.had_temporal_scene_in_frame) &&
+        !ds.upscaled_in_current_frame) {
+        cs.had_drs_scene = ds.had_drs_scene_in_frame;
+        cs.ds_had_drs_scene_cached = ds.had_drs_scene_in_frame;
+        cs.had_temporal_scene = ds.had_temporal_scene_in_frame;
+        cs.ds_had_temporal_scene_cached = ds.had_temporal_scene_in_frame;
+        cs.scene_snapshot = ds.active_scene_snapshot;
         cs.had_hdr = ds.had_hdr_in_frame;
         cs.drs_passes = ds.drs_passes_in_frame;
         cs.scene_display_w = ds.scene_display_w_in_frame;
@@ -293,6 +298,7 @@ void AdoptCurrentFrameLocked(CommandState& cs, DeviceFrameState& ds) {
         cs.best_scene_uniforms_draws = ds.best_scene_uniforms_draws;
         cs.best_scene_uniforms_mrt = ds.best_scene_uniforms_mrt;
         cs.viewport_y_flipped = ds.viewport_y_flipped_in_frame;
+        cs.viewport_y_known = ds.viewport_y_known_in_frame;
         cs.last_scene_pass_mrt = ds.last_scene_pass_mrt_in_frame;
     } else {
         cs.drs_scaled_images.clear();
@@ -303,7 +309,7 @@ void AdoptCurrentFrameLocked(CommandState& cs, DeviceFrameState& ds) {
                VK_FORMAT_UNDEFINED, 0, 0);
 }
 
-bool TraceEnabled() { return DiagnosticsInterval() > 0; }
+
 
 void TraceEvent(uint16_t kind, VkCommandBuffer cmd, uint64_t rec_frame, uint64_t cur_frame,
                 uint32_t w, uint32_t h, VkFormat fmt, uint32_t flags, uint32_t arg,

@@ -21,6 +21,7 @@
 #include <vulkan/vulkan.h>
 
 #include "bine/frame_pipeline_sdk.h"
+#include "drs_reactive_policy.h"
 #include "frame_contract.h"
 #include "synthesized_upscale.h"
 
@@ -30,7 +31,6 @@ using BineShaderMods::Frames::FrameImage;
 using BineShaderMods::Frames::FrameInterceptInput;
 
 namespace BineShaderMods::DrsProfile {
-bool JitterOff() { return false; }
 int32_t JitterDebug() { return -1; }
 } // namespace BineShaderMods::DrsProfile
 
@@ -1301,6 +1301,217 @@ int CheckSynthesizedLetterbox() {
     return 0;
 }
 
+using BineShaderMods::DrsViewport::HasSkinningMotion;
+using BineShaderMods::DrsViewport::ReactiveSource;
+using BineShaderMods::DrsViewport::SelectReactiveSource;
+
+static_assert(SelectReactiveSource(true, false, false, false) == ReactiveSource::None);
+static_assert(SelectReactiveSource(true, false, true, false) == ReactiveSource::None);
+static_assert(SelectReactiveSource(true, false, false, true) == ReactiveSource::Skinning);
+static_assert(SelectReactiveSource(true, false, true, true) == ReactiveSource::Skinning);
+static_assert(SelectReactiveSource(true, true, true, false) == ReactiveSource::Blend);
+static_assert(SelectReactiveSource(false, false, true, false) == ReactiveSource::Legacy);
+static_assert(!HasSkinningMotion(false, true, false, 64));
+static_assert(!HasSkinningMotion(true, false, false, 64));
+static_assert(!HasSkinningMotion(true, true, true, 64));
+static_assert(!HasSkinningMotion(true, true, false, 48));
+static_assert(HasSkinningMotion(true, true, false, 64));
+
+// === METAPHOR_JITTER_NATIVE_AA_CONTRACT_TESTS ===
+int CheckHaltonPhaseLengths() {
+    if (Synthesized::JitterPhases(1920, 1920) != 8u) {
+        return Fail("Halton phase count for 1.00 Native AA (1920->1920) must be 8");
+    }
+    if (Synthesized::JitterPhases(960, 1920) != 32u) {
+        return Fail("Halton phase count for 0.50 Performance (960->1920) must be 32");
+    }
+    if (Synthesized::JitterPhases(634, 1920) != 73u) {
+        return Fail("Halton phase count for 0.33 Ultra Performance (634->1920) must be 73");
+    }
+    if (Synthesized::JitterPhases(2560, 1920) != 8u) {
+        return Fail("Halton phase count when render >= display must clamp to >= 8");
+    }
+    return 0;
+}
+
+int CheckHonestJitterAndSceneSnapshot() {
+    // 1. Suppressed / unapplied 3D jitter must report (0, 0) and BINE_CHANNEL_MISSING,
+    //    never fabricating raw Halton coordinates in the contract.
+    FrameInterceptInput suppressed{};
+    suppressed.valid = true;
+    suppressed.is_dispatch = false;
+    suppressed.deferred = true;
+    suppressed.frame = 12;
+    suppressed.has_jitter_frame = true;
+    suppressed.jitter_frame = 5;
+    suppressed.pass = 2;
+    suppressed.passes = 3;
+    suppressed.width = 1920;
+    suppressed.height = 1080;
+    suppressed.swapchain_width = 2560;
+    suppressed.swapchain_height = 1080;
+    suppressed.has_scene_snapshot = true;
+    suppressed.snapshot_render_width = 960;
+    suppressed.snapshot_render_height = 540;
+    suppressed.snapshot_display_width = 1920;
+    suppressed.snapshot_display_height = 1080;
+    suppressed.has_applied_jitter = true;
+    suppressed.jitter_was_applied = false;
+    suppressed.applied_jitter_px[0] = 0.0f;
+    suppressed.applied_jitter_px[1] = 0.0f;
+    suppressed.applied_prev_jitter_px[0] = 0.0f;
+    suppressed.applied_prev_jitter_px[1] = 0.0f;
+    suppressed.has_scene_color = true;
+    suppressed.scene_color = Image(10, VK_FORMAT_R16G16B16A16_SFLOAT, 960, 540);
+    suppressed.has_scene_depth = true;
+    suppressed.scene_depth = Image(11, VK_FORMAT_D32_SFLOAT, 960, 540);
+    suppressed.colors = {Image(12, VK_FORMAT_R16G16B16A16_SFLOAT, 1920, 1080)};
+
+    const BuiltContract sup_built =
+        Build(suppressed, "upscaler", BINE_FRAME_SCENARIO_SYNTHESIZED_LAYER);
+    if (sup_built.contract.jitter_px[0] != 0.0f || sup_built.contract.jitter_px[1] != 0.0f ||
+        sup_built.contract.prev_jitter_px[0] != 0.0f ||
+        sup_built.contract.prev_jitter_px[1] != 0.0f) {
+        return Fail("suppressed jitter leaked non-zero jitter_px into contract");
+    }
+    if (sup_built.contract.jitter_quality != BINE_CHANNEL_MISSING ||
+        sup_built.jitter != BINE_CHANNEL_MISSING) {
+        return Fail("suppressed jitter must mark jitter_quality as BINE_CHANNEL_MISSING");
+    }
+    const std::string sup_json =
+        ContractJson(sup_built, suppressed, "upscaler", "replace", "upscaler", "executed", true);
+    if (sup_json.find("\"jitter_quality\":\"missing\"") == std::string::npos ||
+        sup_json.find("\"jitter_px\":") != std::string::npos) {
+        return Fail("ContractJson emitted jitter_px despite suppressed jitter");
+    }
+
+    // 2. Honest applied jitter + immutable SceneSnapshot extents + preset-switch history reset.
+    FrameInterceptInput applied = suppressed;
+    // Simulate a live attachment/pass extent mismatch (e.g. preset changed mid-frame to 0.33),
+    // while SceneSnapshot stays locked to 960x540 -> 1920x1080.
+    applied.width = 634;
+    applied.height = 356;
+    applied.scene_force_history_reset = true;
+    applied.jitter_was_applied = true;
+    applied.applied_jitter_px[0] = 0.3125f;
+    applied.applied_jitter_px[1] = -0.4375f;
+    applied.applied_prev_jitter_px[0] = -0.1875f;
+    applied.applied_prev_jitter_px[1] = 0.25f;
+
+    const BuiltContract app_built =
+        Build(applied, "upscaler", BINE_FRAME_SCENARIO_SYNTHESIZED_LAYER);
+    if (app_built.contract.render_width != 960 || app_built.contract.render_height != 540 ||
+        app_built.contract.display_width != 1920 || app_built.contract.display_height != 1080) {
+        return Fail("SceneSnapshot extents did not override live mid-frame pass extents");
+    }
+    if ((app_built.contract.flags & BINE_FRAME_FLAG_CAMERA_CUT) == 0u) {
+        return Fail("scene_force_history_reset did not set BINE_FRAME_FLAG_CAMERA_CUT");
+    }
+    if (std::fabs(app_built.contract.jitter_px[0] - 0.3125f) > 1e-6f ||
+        std::fabs(app_built.contract.jitter_px[1] - (-0.4375f)) > 1e-6f ||
+        std::fabs(app_built.contract.prev_jitter_px[0] - (-0.1875f)) > 1e-6f ||
+        std::fabs(app_built.contract.prev_jitter_px[1] - 0.25f) > 1e-6f) {
+        return Fail("honest applied jitter coordinates were altered by Build()");
+    }
+    if (app_built.contract.jitter_quality != BINE_CHANNEL_ESTIMATED ||
+        (app_built.contract.flags & BINE_FRAME_FLAG_JITTER_IN_NDC) != 0u) {
+        return Fail("honest applied jitter must be ESTIMATED in pixel space");
+    }
+    // Frame 32 distinguishes the scene phase periods from both swapchain-width periods.
+    struct PillarboxPreset {
+        uint32_t width;
+        uint32_t height;
+        uint32_t phases;
+    };
+    for (const PillarboxPreset preset : {PillarboxPreset{960, 540, 32},
+                                         PillarboxPreset{1286, 724, 17}}) {
+        FrameInterceptInput fallback = suppressed;
+        fallback.has_applied_jitter = false;
+        fallback.jitter_frame = 32;
+        fallback.snapshot_render_width = preset.width;
+        fallback.snapshot_render_height = preset.height;
+        fallback.scene_color = Image(10, VK_FORMAT_R16G16B16A16_SFLOAT, preset.width, preset.height);
+        fallback.scene_depth = Image(11, VK_FORMAT_D32_SFLOAT, preset.width, preset.height);
+        const BuiltContract built =
+            Build(fallback, "upscaler", BINE_FRAME_SCENARIO_SYNTHESIZED_LAYER);
+        const uint32_t phases = Synthesized::JitterPhases(preset.width, 1920);
+        float cur[2], prev[2];
+        Synthesized::JitterPixels(fallback.jitter_frame, phases, cur, prev);
+        if (phases != preset.phases || built.contract.display_width != 1920 ||
+            built.contract.render_width != preset.width ||
+            (built.contract.flags & BINE_FRAME_FLAG_JITTER_IN_NDC) != 0u ||
+            built.contract.jitter_px[0] != cur[0] || built.contract.jitter_px[1] != cur[1] ||
+            built.contract.prev_jitter_px[0] != prev[0] || built.contract.prev_jitter_px[1] != prev[1]) {
+            return Fail("pillarbox phase sequence in contract must use scene width");
+        }
+    }
+    return 0;
+}
+
+int CheckExplicitNativeAaContract(bool expect_temporal) {
+    if (Synthesized::TemporalBackendConfigured() != expect_temporal) {
+        return Fail("TemporalBackendConfigured() mismatch with configured upscaler_backend");
+    }
+    FrameInterceptInput input{};
+    input.valid = true;
+    input.is_dispatch = false;
+    input.deferred = true;
+    input.frame = 20;
+    input.pass = 1;
+    input.passes = 2;
+    input.width = 1920;
+    input.height = 1080;
+    input.swapchain_width = 2560;
+    input.swapchain_height = 1080;
+    input.has_scene_snapshot = true;
+    input.scene_is_native_aa = expect_temporal;
+    input.snapshot_render_width = 1920;
+    input.snapshot_render_height = 1080;
+    input.snapshot_display_width = 1920;
+    input.snapshot_display_height = 1080;
+    input.has_applied_jitter = true;
+    input.jitter_was_applied = expect_temporal;
+    input.applied_jitter_px[0] = expect_temporal ? 0.125f : 0.0f;
+    input.applied_jitter_px[1] = expect_temporal ? -0.25f : 0.0f;
+    input.applied_prev_jitter_px[0] = expect_temporal ? -0.375f : 0.0f;
+    input.applied_prev_jitter_px[1] = expect_temporal ? 0.125f : 0.0f;
+    input.has_scene_color = true;
+    input.scene_color = Image(20, VK_FORMAT_R16G16B16A16_SFLOAT, 1920, 1080);
+    input.has_scene_depth = true;
+    input.scene_depth = Image(21, VK_FORMAT_D32_SFLOAT, 1920, 1080);
+    input.colors = {Image(22, VK_FORMAT_R16G16B16A16_SFLOAT, 1920, 1080)};
+
+    if (expect_temporal) {
+        Synthesized::SetDrsPreUiInsertion(true);
+        const bool is_ip = Synthesized::IsInsertionPoint(input);
+        Synthesized::SetDrsPreUiInsertion(false);
+        if (!is_ip) {
+            return Fail("PreUI Native AA 1:1 was not accepted by IsInsertionPoint()");
+        }
+        const BuiltContract built =
+            Build(input, "upscaler", BINE_FRAME_SCENARIO_SYNTHESIZED_LAYER);
+        if (built.contract.render_width != 1920 || built.contract.render_height != 1080 ||
+            built.contract.display_width != 1920 || built.contract.display_height != 1080) {
+            return Fail("Explicit Native AA 1:1 must preserve 1920x1080->1920x1080 scene extents");
+        }
+        if ((built.contract.flags & BINE_FRAME_FLAG_OUTPUT_REGION) != 0u) {
+            return Fail("1920x1080->1920x1080 PreUI Native AA must not set partial OUTPUT_REGION");
+        }
+        if (built.contract.jitter_quality != BINE_CHANNEL_ESTIMATED ||
+            std::fabs(built.contract.jitter_px[0] - 0.125f) > 1e-6f ||
+            std::fabs(built.contract.jitter_px[1] - (-0.25f)) > 1e-6f) {
+            return Fail("Explicit Native AA 1:1 did not record applied jitter");
+        }
+    } else {
+        const BuiltContract built =
+            Build(input, "upscaler", BINE_FRAME_SCENARIO_SYNTHESIZED_LAYER);
+        if (built.contract.jitter_quality != BINE_CHANNEL_MISSING) {
+            return Fail("Spatial-only 1:1 must keep jitter_quality as BINE_CHANNEL_MISSING");
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     const char* mode = argc > 1 ? argv[1] : "none";
     int result = 0;
@@ -1340,8 +1551,21 @@ int main(int argc, char** argv) {
         result = CheckInsertionPoint(true);
     } else if (std::strcmp(mode, "ui_on") == 0) {
         result = CheckInsertionPoint(false);
+    } else if (std::strcmp(mode, "jitter_native_aa") == 0) {
+        result = CheckHaltonPhaseLengths();
+        if (result == 0) {
+            result = CheckHonestJitterAndSceneSnapshot();
+        }
+        if (result == 0) {
+            result = CheckExplicitNativeAaContract(true);
+        }
+    } else if (std::strcmp(mode, "native_aa_spatial") == 0) {
+        result = CheckExplicitNativeAaContract(false);
     } else {
-        result = CheckDrawDenoiser();
+        result = CheckHaltonPhaseLengths();
+        if (result == 0) {
+            result = CheckDrawDenoiser();
+        }
         if (result == 0) {
             result = CheckComputeDenoiser();
         }

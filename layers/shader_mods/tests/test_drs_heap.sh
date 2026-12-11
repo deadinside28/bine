@@ -15,6 +15,7 @@ nix-shell -p gcc glslang vulkan-loader vulkan-validation-layers --run "
     glslangValidator -V --target-env vulkan1.3 -o '$work/plain.frag.spv' '$here/heap_proto/plain.frag' &&
     glslangValidator -V --target-env vulkan1.3 -o '$work/grad.frag.spv' '$here/shaders/drs_heap_grad.frag' &&
     glslangValidator -V --target-env vulkan1.3 -o '$work/consumer.frag.spv' '$here/shaders/drs_heap_consumer.frag' &&
+    glslangValidator -V --target-env vulkan1.3 -o '$work/native_fs.frag.spv' '$here/shaders/drs_heap_native_fs.frag' &&
     glslangValidator -V --target-env vulkan1.3 -o '$work/ui_pattern.frag.spv' '$here/shaders/drs_heap_ui_pattern.frag' &&
     glslangValidator -V --target-env vulkan1.3 -o '$work/cam.vert.spv' '$here/shaders/drs_heap_cam.vert' &&
     glslangValidator -V --target-env vulkan1.3 -o '$work/mip.frag.spv' '$here/shaders/drs_heap_mip.frag' &&
@@ -64,6 +65,7 @@ for pat in \
     "drs-heap: device=.* enabled" \
     "drs-heap write hash=${expected_hash}" \
     "drs-heap pre table update .*count=2" \
+    "drs-heap pre table update .*scale=\(0.5000,0.4986\)" \
     "drs-heap post table update .*count=1" \
     "drs-heap pre table\[0\] hash=${expected_hash}" \
     "drs-heap pre table update .*count=0" \
@@ -75,6 +77,36 @@ for pat in \
         exit 1
     fi
 done
+
+mkdir "$work/native_catalog"
+cp "$work/native_fs.frag.spv" "$work/native_catalog"
+native_fs_hash=$("$out/bine-shader-catalog" "$work/native_catalog.jsonl" "$work/native_catalog" >/dev/null &&
+    sed -n 's/.*"hash":"\([[:xdigit:]]\{16\}\)".*/\1/p' "$work/native_catalog.jsonl")
+test -n "$native_fs_hash"
+nix-shell -p vulkan-loader vulkan-validation-layers --run "
+    vvl_dir=\$(echo \"\$buildInputs\" | tr ' ' '\n' | grep 'vulkan-validation-layers' | head -1) &&
+    env -u BINE_SHADER_MODS -u BINE_DRS_UI_FRAGMENT_SHADERS \
+        HOME='$work/home' XDG_DATA_HOME='$work/data' XDG_RUNTIME_DIR='$work/runtime' \
+        DISABLE_MANGOHUD=1 MANGOHUD=0 VK_ADD_IMPLICIT_LAYER_PATH='$work/implicit' \
+        VK_LAYER_PATH=\"\$vvl_dir/share/vulkan/explicit_layer.d\" \
+        VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
+        BINE_FRAME_PIPELINE_PLUGIN='$out/libbine_upscaler.so' \
+        BINE_SCALE_MODE=drs_viewport BINE_RENDER_SCALE=0.5 \
+        BINE_DRS_NATIVE_FS='$native_fs_hash' BINE_UPSCALER_DIAGNOSTICS=1 \
+        BINE_SHADER_MODS_LOG='$work/native.log' BINE_MODS_CONFIG_DIR='$work/conf' \
+        '$work/test_drs_heap' '$work/tri.vert.spv' '$work/plain.frag.spv' '$work/grad.frag.spv' \
+        '$work/consumer.frag.spv' '$work/ui_pattern.frag.spv' '$work/cam.vert.spv' \
+        --native-fs '$work/native_fs.frag.spv' > '$work/native.out' 2> '$work/native.err'
+" || {
+    cat "$work/native.out" "$work/native.err" "$work/native.log"
+    exit 1
+}
+if grep -qiE 'VUID-|Validation Error' "$work/native.out" "$work/native.err"; then
+    cat "$work/native.out" "$work/native.err"
+    exit 1
+fi
+grep -F "drs_native_fs active fs=$native_fs_hash extent=1280x720" "$work/native.log"
+grep -F "native_fs composite inside=" "$work/native.out"
 
 # Also verify HEAP_WITH_PUSH_INDEX CBV camera UBO discovery (the DXVK path) + cbv_census.
 touch "$work/runtime/bine/cbv_census"
@@ -453,4 +485,79 @@ if grep -qiE "VUID-|Validation Error" "$work/vvl_mip_on.err" "$work/vvl_mip_off.
     cat "$work/vvl_mip_on.err" "$work/vvl_mip_off.err" "$work/vvl_mip_extra.err"
     exit 1
 fi
-echo "test_drs_heap: PASS (0 VUID, hash=${expected_hash} recorded & synced, ui_split fs=${ui_fs_hash} & skip_fs OK, depth_select & dup_frames & mip_bias OK)"
+# Verify preset transitions 0.50 -> 0.33 -> 1.00 (Native AA) -> Insert toggle -> 0.50 on
+# Metaphor 1920x1080 inside 2560x1080 with history reset & 8-phase Halton (0 VUID).
+rm -f "$work/runtime/bine/skip_fs"
+mkdir -p "$work/cap_preset_naa"
+echo "render_scale=0.5" > "$work/preset_naa.ctl"
+nix-shell -p vulkan-loader vulkan-validation-layers python3 --run "
+    vvl_dir=\$(echo \"\$buildInputs\" | tr ' ' '\n' | grep 'vulkan-validation-layers' | head -1) &&
+    vvl_layer_dir=\"\${vvl_dir}/share/vulkan/explicit_layer.d\" &&
+    env -u ENABLE_VK_LAYER_VALVE_steam_fossilize_1 \
+        -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATALOG \
+        -u BINE_SHADER_FRAMES -u BINE_SHADER_MODS -u BINE_DRS_HIDE_DESCRIPTOR_HEAP \
+        HOME='$work/home' XDG_DATA_HOME='$work/data' XDG_RUNTIME_DIR='$work/runtime' \
+        DISABLE_MANGOHUD=1 MANGOHUD=0 \
+        VK_ADD_IMPLICIT_LAYER_PATH='$work/implicit' \
+        VK_LAYER_PATH=\"\$vvl_layer_dir\" \
+        VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
+        BINE_FRAME_PIPELINE_PLUGIN='$out/libbine_upscaler.so' \
+        BINE_UPSCALER_BACKEND=fsr3 \
+        BINE_SCALE_MODE=drs_viewport \
+        BINE_RENDER_SCALE=0.5 \
+        BINE_UPSCALER_JITTER_MODE=projection \
+        BINE_DRS_UI_FRAGMENT_SHADERS='$ui_fs_hash' \
+        BINE_OVERLAY=1 \
+        BINE_OVERLAY_CTL='$work/preset_naa.ctl' \
+        BINE_SHADER_CATALOG='$work/preset_naa.jsonl' \
+        BINE_SHADER_FRAMES=1:64 \
+        BINE_FSR_CAPTURE_DIR='$work/cap_preset_naa' \
+        BINE_FSR_CAPTURE=32 \
+        BINE_SHADER_MODS_LOG='$work/layer_preset_naa.log' \
+        BINE_MODS_CONFIG_DIR='$work/conf' \
+        '$work/test_drs_heap' '$work/tri.vert.spv' '$work/plain.frag.spv' '$work/grad.frag.spv' \
+        '$work/consumer.frag.spv' '$work/ui_pattern.frag.spv' '$work/cam.vert.spv' \
+        --preset-switch-native-aa > '$work/app_preset_naa.out' 2> '$work/vvl_preset_naa.err' || {
+            cat '$work/app_preset_naa.out' '$work/vvl_preset_naa.err'
+            tail -n 60 '$work/layer_preset_naa.log' || true
+            exit 1
+        }
+"
+if grep -qiE "VUID-|Validation Error" "$work/app_preset_naa.out" "$work/vvl_preset_naa.err"; then
+    echo "ERROR: Validation errors in --preset-switch-native-aa:"
+    cat "$work/app_preset_naa.out" "$work/vvl_preset_naa.err"
+    exit 1
+fi
+grep -q "preset_switch_native_aa OK" "$work/app_preset_naa.out"
+python3 - "$work/cap_preset_naa" "$work/preset_naa.jsonl" <<'PY'
+import glob, json, os, sys
+
+dirs = sorted(glob.glob(os.path.join(sys.argv[1], 'fsr_*')))
+metas = [json.load(open(os.path.join(d, 'meta.json'))) for d in dirs]
+m_1080 = [m for m in metas if m['display_width'] == 1920 and m['display_height'] == 1080]
+assert len(m_1080) >= 15, f'expected >=15 Metaphor 1920x1080 captures, got {len(m_1080)}'
+ext_seq = [(m['render_width'], m['render_height']) for m in m_1080]
+# Frame 0 & 1 must BOTH stay 960x540 (mid-pass ctl write on frame 1 applies on frame 2!).
+assert ext_seq[0] == (960, 540) and ext_seq[1] == (960, 540), f'SceneSnapshot mutated mid-pass: {ext_seq[:4]}'
+assert (634, 356) in ext_seq, f'missing 0.33 preset (634x356): {ext_seq}'
+assert (1920, 1080) in ext_seq, f'missing 1.00 Native AA (1920x1080): {ext_seq}'
+assert ext_seq[-1] == (960, 540), f'missing return to 0.50 (960x540): {ext_seq}'
+
+# Check history reset on every preset change and NO reset on mere Insert open/close at 1.00.
+for i in range(1, len(m_1080)):
+    prev_e = (m_1080[i - 1]['render_width'], m_1080[i - 1]['render_height'])
+    cur_e = (m_1080[i]['render_width'], m_1080[i]['render_height'])
+    if cur_e != prev_e:
+        assert m_1080[i].get('reset') in (True, 1), f'missing history reset on transition {prev_e}->{cur_e}: {m_1080[i]}'
+
+naa = [m for m in m_1080 if m['render_width'] == 1920 and m['render_height'] == 1080]
+assert len(naa) >= 11, f'expected >=11 Native AA frames (9 + 2 overlay toggle), got {len(naa)}'
+# Halton phase length at 1.00 is 8 -> frame 0 and frame 8 of Native AA share identical Halton jitter.
+j0, j8 = naa[0]['fsr_jitter_offset'], naa[8]['fsr_jitter_offset']
+assert abs(j0[0] - j8[0]) < 1e-4 and abs(j0[1] - j8[1]) < 1e-4, f'Native AA Halton period != 8: {j0} vs {j8}'
+# Overlay open/close frames (indices 9 and 10) must NOT trigger reset.
+assert not naa[9].get('reset') and not naa[10].get('reset'), f'Insert toggle caused spurious reset: {naa[9:11]}'
+print(f'preset_switch_native_aa verify OK: seq_len={len(m_1080)} naa_len={len(naa)} j0={j0}')
+PY
+
+echo "test_drs_heap: PASS (0 VUID, hash=${expected_hash} recorded & synced, ui_split fs=${ui_fs_hash} & skip_fs OK, depth_select & dup_frames & mip_bias & preset_switch_native_aa OK)"

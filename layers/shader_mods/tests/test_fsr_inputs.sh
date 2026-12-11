@@ -15,6 +15,8 @@ nix-shell -p gcc glslang spirv-tools vulkan-loader vulkan-validation-layers pyth
     set -euo pipefail
     glslangValidator -V --target-env vulkan1.3 -o '$work/mrt.vert.spv' '$here/shaders/fsr_mv_mrt.vert' &&
     glslangValidator -V --target-env vulkan1.3 -o '$work/mrt.frag.spv' '$here/shaders/fsr_mv_mrt.frag' &&
+    glslangValidator -V --target-env vulkan1.3 -DTEST_SKINNING -o '$work/skin.vert.spv' '$here/shaders/fsr_mv_mrt.vert' &&
+    glslangValidator -V --target-env vulkan1.1 -DTEST_ALPHA_TEST -o '$work/cutout.frag.spv' '$here/shaders/fsr_mv_mrt.frag' &&
     glslangValidator -V --target-env vulkan1.3 -o '$work/trans.frag.spv' '$here/shaders/fsr_trans.frag' &&
     glslangValidator -V --target-env vulkan1.3 -o '$work/camera_mv.spv' '$here/../plugins/upscaler/shaders/camera_mv.comp' &&
     g++ -std=c++20 -O2 -Wall -Wextra -Wno-missing-field-initializers \
@@ -91,6 +93,57 @@ assert not bad, f'{len(bad)} non-zero reactive pixels outside the additive quad 
 print(f'reactive mask OK: peak={peak} on the additive quad, 0 on floor/opaque (0 VUID)')
 PY
 
+    # Standard alpha blend keeps half the previous weight; 0 restores the previous policy.
+    mkdir -p '$work/cap_alpha' '$work/cap_alpha_legacy' '$work/cap_reactive_off'
+    BINE_FSR_CAPTURE_DIR='$work/cap_alpha' BINE_FSR_CAPTURE=4 BINE_FSR_REACTIVE_SPLIT=1 \
+        run_case reactive_alpha off '' --reactive-alpha-probe
+    BINE_FSR_CAPTURE_DIR='$work/cap_alpha_legacy' BINE_FSR_CAPTURE=4 BINE_FSR_REACTIVE_SPLIT=0 \
+        run_case reactive_alpha_legacy off '' --reactive-alpha-probe
+    BINE_FSR_CAPTURE_DIR='$work/cap_reactive_off' BINE_FSR_CAPTURE=4 BINE_FSR_REACTIVE=0 \
+        run_case reactive_off off '' --reactive-alpha-probe
+    python3 - '$work' <<'PY'
+from pathlib import Path
+import sys
+
+work = Path(sys.argv[1])
+for capture, expected in (('cap_alpha', 63), ('cap_alpha_legacy', 127), ('cap_reactive_off', 0)):
+    frames = sorted((work / capture).glob('fsr_*'))
+    assert frames, f'no frames in {capture}'
+    mask = frames[-1] / 'reactive.raw'
+    raw = mask.read_bytes() if mask.exists() else b''
+    if expected:
+        assert len(raw) == 320 * 180, f'{capture}: invalid mask size {len(raw)}'
+    peak = max(raw, default=0)
+    assert peak == expected, f'{capture}: expected {expected}, got {peak}'
+print('reactive alpha OK: split=63, legacy=127, off=0 (0 VUID)')
+PY
+
+    mkdir -p '$work/cap_skinning' '$work/cap_skinning_legacy' '$work/dump_skinning'
+    BINE_FSR_OBJECT_MV=0 BINE_FSR_REACTIVE_SPLIT=1 BINE_FSR_CAPTURE=4 \
+        BINE_FSR_CAPTURE_DIR='$work/cap_skinning' run_case skinning off '$work/dump_skinning' \
+        --reactive-skinning-probe '$work/skin.vert.spv' '$work/cutout.frag.spv'
+    BINE_FSR_OBJECT_MV=0 BINE_FSR_REACTIVE_SPLIT=0 BINE_FSR_CAPTURE=4 \
+        BINE_FSR_CAPTURE_DIR='$work/cap_skinning_legacy' run_case skinning_legacy off '' \
+        --reactive-skinning-probe '$work/skin.vert.spv' '$work/cutout.frag.spv'
+    for spv in '$work/dump_skinning'/drs_patched_heap_frag_reactive*.spv; do
+        spirv-val --target-env vulkan1.3 "\$spv"
+    done
+    python3 - '$work' <<'PY'
+from pathlib import Path
+import sys
+
+work = Path(sys.argv[1])
+for capture, expected in (('cap_skinning', (0, 191)), ('cap_skinning_legacy', (255, 255))):
+    frames = sorted((work / capture).glob('fsr_*'))
+    assert frames, f'no frames in {capture}'
+    raw = (frames[-1] / 'reactive.raw').read_bytes()
+    assert len(raw) == 320 * 180, f'{capture}: invalid mask size {len(raw)}'
+    floor = raw[30 * 320 + 30]
+    box = max(raw[90 * 320 + 125:90 * 320 + 165])
+    assert (floor, box) == expected, f'{capture}: expected {expected}, got {(floor, box)}'
+print('reactive skinning OK: static cutout=0, moving palette=191, legacy=255 (0 VUID)')
+PY
+
     mkdir -p '$work/cap_obj_mv'
     BINE_FSR_CAPTURE_DIR='$work/cap_obj_mv' BINE_FSR_CAPTURE=16 \
         BINE_FSR_OBJECT_MV=1 run_case obj_mv off '$work/spv_dump'
@@ -137,6 +190,40 @@ PY
     '$out/bine-fsr-replay' --capture '$work/cap_obj_mv' --mode replay --use-captured-mv --jitter-scale 1 \
         > '$work/replay_obj_mv.txt'
     cat '$work/replay_obj_mv.txt'
+
+    # Per-scene SceneObjectMvInfoSlot ring isolation: a second 512x384 negative-viewport pass in
+    # the same command buffer must not overwrite stride=320 / render_h=180 / y_flipped=false of the
+    # 320x180 scene pass, and PreUI copy must preserve bufferRowLength == stride (0 VUID).
+    mkdir -p '$work/cap_obj_mv_ring'
+    BINE_FSR_CAPTURE_DIR='$work/cap_obj_mv_ring' BINE_FSR_CAPTURE=16 \
+        BINE_FSR_OBJECT_MV=1 run_case obj_mv_ring off '' --obj-mv-ring
+    python3 - '$work/cap_obj_mv_ring' <<'PY'
+import glob, os, struct, sys
+
+def half_to_float(h):
+    s = (h & 0x8000) << 16
+    e = (h >> 10) & 0x1f
+    m = h & 0x3ff
+    f = s if (e == 0 and m == 0) else (
+        (s | ((127 - 14) << 23) | (m << 13)) if e == 0 else (
+            (s | 0x7f800000 | (m << 13)) if e == 31 else (s | ((e + 127 - 15) << 23) | (m << 13))))
+    return struct.unpack('<f', struct.pack('<I', f))[0]
+
+dirs = sorted(glob.glob(os.path.join(sys.argv[1], 'fsr_*')))
+assert len(dirs) >= 4, f'expected >=4 ring capture dirs, got {len(dirs)}'
+raw = open(os.path.join(dirs[-1], 'motion.raw'), 'rb').read()
+w, h = 320, 180
+assert len(raw) == w * h * 4, f'unexpected motion.raw size {len(raw)}'
+def mv_at(x, y):
+    hx, hy = struct.unpack_from('<HH', raw, (y * w + x) * 4)
+    return half_to_float(hx), half_to_float(hy)
+
+box_mx, box_my = mv_at(187, 90)
+flr_mx, flr_my = mv_at(30, 30)
+print(f'obj_mv_ring capture: box_mv=({box_mx:.3f},{box_my:.3f}) floor_mv=({flr_mx:.3f},{flr_my:.3f})')
+assert abs(box_mx - 3.60) < 0.25 and abs(box_my) < 0.15, f'stride/yflip race corrupted box MV: ({box_mx},{box_my})'
+assert abs(flr_mx - (-0.36)) < 0.25 and abs(flr_my) < 0.15, f'stride/yflip race corrupted floor MV: ({flr_mx},{flr_my})'
+PY
 
     # P0.1: Pre-clear scene depth copy before 0-draw LOAD_OP_CLEAR pass.
     mkdir -p '$work/cap_preclear'

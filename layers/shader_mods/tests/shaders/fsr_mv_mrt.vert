@@ -6,6 +6,13 @@ layout(set = 2, binding = 0, std140) uniform ObjUbo {
     mat4 pad;
 } obj;
 
+#ifdef TEST_SKINNING
+layout(location = 0) in uint bone_index;
+layout(set = 2, binding = 3, std140) uniform BoneUbo {
+    mat4 bones[4];
+} palette;
+#endif
+
 layout(location = 0) out vec4 out_color;
 layout(location = 1) out vec4 out_cur_clip;
 layout(location = 2) out vec4 out_prev_clip;
@@ -20,6 +27,9 @@ void main() {
     vec2 q = corners[gl_VertexIndex % 6];
     // obj.pad[0].xyz = color, obj.pad[1].xyz = (scale_x, scale_y, z_ndc), obj.pad[1].w = pattern_flag
     vec4 local_pos = vec4(q.x * obj.pad[1].x, q.y * obj.pad[1].y, obj.pad[1].z, 1.0);
+#ifdef TEST_SKINNING
+    local_pos = palette.bones[bone_index] * local_pos;
+#endif
     vec4 cur_clip = obj.curr_vp * local_pos;
     vec4 prev_clip = obj.prev_vp * local_pos;
     gl_Position = cur_clip;

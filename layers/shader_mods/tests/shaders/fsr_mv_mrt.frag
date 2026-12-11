@@ -8,6 +8,11 @@ layout(location = 0) out vec4 out_color;
 layout(location = 1) out vec2 out_mv;
 
 void main() {
+#ifdef TEST_ALPHA_TEST
+    if (in_color.a < 0.5) {
+        discard;
+    }
+#endif
     vec4 col = in_color;
     if (in_local.y > 0.5) {
         float g = 0.55 + 0.45 * sin(in_local.x * 9.0);

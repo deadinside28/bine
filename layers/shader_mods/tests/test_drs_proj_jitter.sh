@@ -30,6 +30,8 @@ nix-shell -p gcc glslang spirv-tools vulkan-loader vulkan-validation-layers pyth
             -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATALOG \
             -u BINE_SHADER_FRAMES -u BINE_SHADER_MODS -u BINE_DRS_HIDE_DESCRIPTOR_HEAP \
             -u BINE_DRS_UI_FRAGMENT_SHADERS \
+            \${BINE_SHADER_CATALOG:+BINE_SHADER_CATALOG=\"\$BINE_SHADER_CATALOG\"} \
+            \${BINE_SHADER_FRAMES:+BINE_SHADER_FRAMES=\"\$BINE_SHADER_FRAMES\"} \
             HOME='$work/home' XDG_DATA_HOME='$work/data' XDG_RUNTIME_DIR='$work/runtime' \
             DISABLE_MANGOHUD=1 MANGOHUD=0 \
             VK_ADD_IMPLICIT_LAYER_PATH='$work/implicit' \
@@ -74,10 +76,28 @@ nix-shell -p gcc glslang spirv-tools vulkan-loader vulkan-validation-layers pyth
     [ \"\$spv_count\" -gt 0 ] || { echo 'ERROR: no patched SPIR-V dumped'; exit 1; }
     echo \"spirv-val PASS on \$spv_count patched modules\"
 
-    # Runtime jitter_off and drs_force_off must produce 0 shader jitter and no CPU patch.
+    # Runtime jitter_off and drs_force_off must produce 0 shader jitter, no CPU patch, and
+    # honest (0,0) / missing jitter in the published frame contract.
     touch '$work/runtime/bine/jitter_off'
-    run_case joff projection
+    BINE_SHADER_CATALOG='$work/joff_contracts.jsonl' BINE_SHADER_FRAMES=1:4 \
+        run_case joff projection
+    python3 - '$work/joff_contracts.jsonl' <<'PY'
+import json, sys
+contracts = [json.loads(l) for l in open(sys.argv[1]) if l.strip() and '"frame_contract"' in l]
+executed = [c for c in contracts if c.get('plugin_status') == 'executed']
+assert executed, f'expected executed frame_contract records for jitter_off: {contracts}'
+for c in executed:
+    assert c.get('jitter_quality') == 'missing', f'suppressed jitter not missing: {c}'
+    assert 'jitter_px' not in c, f'suppressed jitter emitted jitter_px: {c}'
+print(f'honest suppressed jitter contract OK ({len(executed)} records)')
+PY
     rm -f '$work/runtime/bine/jitter_off'
+
+    # Dynamic viewport height sign transitions (<0 -> >0 and >0 -> <0) on vkCmdSetViewport
+    # and vkCmdSetViewportWithCount (0 VUID).
+    echo 2 > '$work/runtime/bine/jitter_debug'
+    run_case yflip_trans projection '' --y-flip-transitions --frames 2 --skip-mem-check --scene-only
+    grep -q 'y_flip_transitions OK' '$work/out_yflip_trans.txt'
 
     touch '$work/runtime/bine/drs_force_off'
     run_case foff projection
@@ -117,15 +137,19 @@ assert abs(pr_rb[0] - vp_rb[0]) < 2e-5 and abs(pr_rb[1] - vp_rb[1]) < 2e-5, (vp_
 assert abs(pr_rb[0] - pc_rb[0]) < 2e-5 and abs(pr_rb[1] - pc_rb[1]) < 2e-5, (pc_rb, pr_rb)
 assert abs(pr_rb[0] - jo_rb[0]) > 1e-4, 'projection jitter did not shift geometry!'
 
-# (b) Full-screen reconstruction using shared P matches scene_px.
-assert abs(pr_rb[2] - pr_rb[0]) < 2e-5 and abs(pr_rb[3] - pr_rb[1]) < 2e-5, pr_rb
+# (b) Full-screen reconstruction using shared P: in 6c (VS-jitter) shared cam.p is NOT
+# patched on CPU (otherwise 3D VS reading cam.p would double-jitter), so recon_px stays
+# unjittered (matching jitter_off) while 6b (projection_cpu) patches cam.p and matches scene_px.
+assert abs(pr_rb[2] - jo_rb[0]) < 2e-5 and abs(pr_rb[3] - jo_rb[1]) < 2e-5, (pr_rb, jo_rb)
+assert abs(pc_rb[2] - pc_rb[0]) < 2e-5 and abs(pc_rb[3] - pc_rb[1]) < 2e-5, pc_rb
 
-# (c) 6c: shared cam.p patched once per frame, per-object CBVs NOT written!
-assert abs(pr_mem[0] - pr_rb[4]) < 1e-5 and abs(pr_mem[1] - pr_rb[5]) < 1e-5, (pr_mem, pr_rb)
+# (c) 6c: neither shared cam.p nor per-object CBVs are written on CPU (VS injects jitter).
+assert abs(pr_mem[0]) < 1e-6 and abs(pr_mem[1]) < 1e-6, f'cam.p modified in 6c: {pr_mem}'
 assert abs(pr_mem[4]) < 1e-6 and abs(pr_mem[5]) < 1e-6 and abs(pr_mem[6]) < 1e-6, f'per-object CBV modified in 6c: {pr_mem}'
 assert abs(pr_mem[2]) < 1e-6, f'invP modified: {pr_mem}'
 
 # 6b fallback (projection_cpu) still patches both cam.p and per-object CBVs.
+assert abs(pc_mem[0] - pc_rb[4]) < 1e-5 and abs(pc_mem[1] - pc_rb[5]) < 1e-5, (pc_mem, pc_rb)
 assert abs(pc_mem[4] - pc_mem[0]) < 1e-6 and abs(pc_mem[5] - pc_mem[0]) < 1e-6, pc_mem
 
 # (d) jitter_off and drs_force_off produce 0 shader jitter and no CPU patch.
@@ -144,7 +168,7 @@ PY
 
     # P0.3: transposed P + invP in Metaphor layout (P * invP == I).
     echo 2 > '$work/runtime/bine/jitter_debug'
-    run_case transposed_pinvp projection '' --transposed-pinvp --frames 3
+    run_case transposed_pinvp projection_cpu '' --transposed-pinvp --frames 3
     grep -q 'transposed_pinvp OK' '$work/out_transposed_pinvp.txt'
     rm -f '$work/runtime/bine/jitter_debug'
 
@@ -168,6 +192,8 @@ PY
             -u BINE_SHADER_MODS_LAYER -u BINE_FRAME_PIPELINE_PLUGIN -u BINE_SHADER_CATALOG \
             -u BINE_SHADER_FRAMES -u BINE_SHADER_MODS -u BINE_DRS_HIDE_DESCRIPTOR_HEAP \
             -u BINE_DRS_UI_FRAGMENT_SHADERS \
+            \${BINE_SHADER_CATALOG:+BINE_SHADER_CATALOG=\"\$BINE_SHADER_CATALOG\"} \
+            \${BINE_SHADER_FRAMES:+BINE_SHADER_FRAMES=\"\$BINE_SHADER_FRAMES\"} \
             HOME='$work/home' XDG_DATA_HOME='$work/data' XDG_RUNTIME_DIR='$work/runtime' \
             DISABLE_MANGOHUD=1 MANGOHUD=0 \
             VK_ADD_IMPLICIT_LAYER_PATH='$work/implicit' \

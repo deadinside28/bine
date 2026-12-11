@@ -17,10 +17,29 @@
 
 #include <vulkan/vulkan.h>
 
+#include "drs_perf_flags.h"
+#include "synthesized_upscale.h"
+
 namespace BineShaderMods::SwapchainUpscale {
 
+namespace detail {
+bool ActiveSlow();
+} // namespace detail
+
 /// Whether `scale_mode=swapchain_upscale` is active.
-bool Active();
+inline bool Active() {
+    if (DrsPerf::BindPassFastR4()) {
+        const int8_t sm =
+            FramePipeline::Synthesized::detail::g_scale_mode.load(std::memory_order_relaxed);
+        if (__builtin_expect(
+                sm >= 0 && sm != static_cast<int8_t>(
+                                     FramePipeline::Synthesized::ScaleMode::kSwapchainUpscale),
+                1)) {
+            return false;
+        }
+    }
+    return detail::ActiveSlow();
+}
 
 void NoteQueue(VkQueue queue, uint32_t queue_family);
 

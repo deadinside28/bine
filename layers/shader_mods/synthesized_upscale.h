@@ -14,7 +14,7 @@
 //     display-sized target is offered to the upscaler role. A graphics pass is never relabelled
 //     (contracts inside a render pass must fall back to native). A ui_2d/swapchain/final pass is
 //     never offered (`ui_bypass=1` by default), so HUD/text stay native;
-//   * Halton(2,3) jitter: phases = clamp(ceil(8*(display_w/render_w)^2), 8, 32). The offset is
+//   * Halton(2,3) jitter: phases = max(8, uint32_t(8*(display_w/render_w)^2)). The offset is
 //     reported in render pixels (`JITTER_IN_NDC = 0`). The layer cannot modify the game's
 //     projection/viewport, so `jitter_mode=viewport` reports a proposed sequence (`ESTIMATED`);
 //     with jitter off the contract says `MISSING` instead of pretending a zero jitter is exact.
@@ -43,6 +43,7 @@
 
 #include "bine/frame_pipeline_sdk.h"
 #include "descriptor_buffer_tracker.h"
+#include "drs_profile.h"
 #include "overlay_model.h"
 #include "shader_frames.h"
 
@@ -54,8 +55,20 @@ enum class ScaleMode {
     kSwapchainUpscale = 2,
 };
 
+namespace detail {
+extern std::atomic<int8_t> g_scale_mode;
+extern std::atomic<int8_t> g_configured_by_profile;
+extern std::atomic<int8_t> g_configured_jitter_mode;
+ScaleMode GetScaleModeSlow();
+bool ConfiguredByProfileSlow();
+uint8_t ConfiguredJitterModeSlow();
+} // namespace detail
+
 /// `scale_mode=native_split|drs_viewport|swapchain_upscale` (BINE_SCALE_MODE); default native_split.
-ScaleMode GetScaleMode();
+inline ScaleMode GetScaleMode() {
+    const int8_t v = detail::g_scale_mode.load(std::memory_order_relaxed);
+    return v >= 0 ? static_cast<ScaleMode>(v) : detail::GetScaleModeSlow();
+}
 const char* ScaleModeName(ScaleMode mode);
 
 /// `render_scale=<float>` in 0.25..1.0 (BINE_RENDER_SCALE); 0.0f when unset.
@@ -87,7 +100,10 @@ void NoteUpscaleExecuted(uint64_t frame, VkCommandBuffer command_buffer);
 bool UpscaleExecutedInFrame(uint64_t frame, VkCommandBuffer command_buffer);
 
 /// The profile-only part of Active(): scale_mode / upscaler_role / scenario, read once.
-bool ConfiguredByProfile();
+inline bool ConfiguredByProfile() {
+    const int8_t v = detail::g_configured_by_profile.load(std::memory_order_relaxed);
+    return v >= 0 ? (v != 0) : detail::ConfiguredByProfileSlow();
+}
 
 /// Whether the Scenario 4 split-resolution handling is on: `upscaler_role=synthesized|layer|on`
 /// (BINE_UPSCALER_ROLE), `scenario=synthesized|synthesized_layer`, or a non-default `scale_mode`.
@@ -108,6 +124,10 @@ inline bool Active() {
 /// `ui_bypass=0` (BINE_UPSCALER_UI_BYPASS) lets the upscaler claim a ui_2d/final pass too; the
 /// default is 1 (never blur the native UI).
 bool UiBypass();
+
+/// True when an external temporal backend (e.g. `upscaler_backend=fsr3`) is active and not
+/// overridden to `off` or `spatial` by the Insert menu or profile.
+bool TemporalBackendConfigured();
 
 struct Extents {
     uint32_t render_width = 0;
@@ -173,32 +193,45 @@ enum class JitterMode : uint8_t {
     kProjectionCpu,
 };
 
+inline JitterMode ConfiguredJitterModeFast() {
+    const int8_t v = detail::g_configured_jitter_mode.load(std::memory_order_relaxed);
+    return v >= 0 ? static_cast<JitterMode>(v)
+                  : static_cast<JitterMode>(detail::ConfiguredJitterModeSlow());
+}
+
 /// Active jitter mode from `BINE_UPSCALER_JITTER_MODE` / `jitter_mode` (`viewport`, `projection`,
 /// or `projection_cpu`), returning `kNone` when disabled or suppressed by runtime `jitter_off`.
-JitterMode ActiveJitterMode();
+inline JitterMode ActiveJitterMode() {
+    return DrsProfile::JitterOff() ? JitterMode::kNone : ConfiguredJitterModeFast();
+}
 
 /// True when any jitter mode (`viewport`, `projection`, or `projection_cpu`) is active and not
 /// suppressed by `jitter_off`. Used by the upscaler contract to pass the Halton sequence.
-bool JitterInjection();
+inline bool JitterInjection() { return ActiveJitterMode() != JitterMode::kNone; }
 
 /// True only when `jitter_mode=viewport` is active (not `projection`, `projection_cpu`, or `off`).
-bool ViewportJitterInjection();
+inline bool ViewportJitterInjection() { return ActiveJitterMode() == JitterMode::kViewport; }
 
 /// True when `jitter_mode=projection` (VS + shared CBV) or `jitter_mode=projection_cpu` (6b) is
 /// active and not suppressed by `jitter_off`.
-bool ProjectionJitterInjection();
+inline bool ProjectionJitterInjection() {
+    const JitterMode m = ActiveJitterMode();
+    return m == JitterMode::kProjection || m == JitterMode::kProjectionCpu;
+}
 
 /// True when `jitter_mode=projection` (stage 6c: VS push-data jitter + shared camera CBV) is
 /// active and not suppressed by `jitter_off`.
-bool ProjectionVsJitterInjection();
+inline bool ProjectionVsJitterInjection() { return ActiveJitterMode() == JitterMode::kProjection; }
 
 /// True when `jitter_mode=projection` is configured (ignoring runtime `jitter_off`).
-bool ConfiguredProjectionVsJitter();
+inline bool ConfiguredProjectionVsJitter() {
+    return ConfiguredJitterModeFast() == JitterMode::kProjection;
+}
 
 /// True when `jitter_mode=projection_cpu` (stage 6b fallback: all-UBO CPU patching) is active.
-bool ProjectionCpuJitterInjection();
+inline bool ProjectionCpuJitterInjection() { return ActiveJitterMode() == JitterMode::kProjectionCpu; }
 
-/// Halton(2,3) phase count for a resolution split: clamp(ceil(8*(display_w/render_w)^2), 8, 32).
+/// Halton(2,3) phase count matching FSR 3.1 SDK: max(8u, uint32_t(8.0f * (display_w/render_w)^2)).
 uint32_t JitterPhases(uint32_t render_width, uint32_t display_width);
 
 /// The offset of `frame` in render pixels (x, y), and of the previous frame into `prev`.

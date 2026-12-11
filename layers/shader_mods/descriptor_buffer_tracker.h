@@ -76,9 +76,18 @@ struct UpdateTemplateEntry {
     size_t stride = 0;
 };
 
+struct TemplateFastInfo {
+    VkDevice device = VK_NULL_HANDLE;
+    VkPipelineBindPoint bind_point = VK_PIPELINE_BIND_POINT_MAX_ENUM;
+    bool has_image_entries = false;
+    bool has_uniform_entries = false;
+    std::vector<UpdateTemplateEntry> entries;
+};
+
 void NoteUpdateTemplate(VkDevice device, VkDescriptorUpdateTemplate descriptor_template,
                         const VkDescriptorUpdateTemplateCreateInfo* info);
 void ForgetUpdateTemplate(VkDescriptorUpdateTemplate descriptor_template);
+const TemplateFastInfo* LookupTemplateFast(VkDescriptorUpdateTemplate descriptor_template);
 /// The entries of a template, shared: the caller iterates them while another thread may destroy the
 /// template (vkDestroyDescriptorUpdateTemplate erases the map node at once, not at device teardown).
 std::shared_ptr<const std::vector<UpdateTemplateEntry>> UpdateTemplate(

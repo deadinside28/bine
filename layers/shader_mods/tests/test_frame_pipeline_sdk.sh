@@ -186,6 +186,14 @@ env -u BINE_FRAME_CAMERA_META -u BINE_FRAME_SCENARIO_HINT BINE_UPSCALER_ROLE=syn
 # scene fallback channels and a render-resolution HUD pass before the composite.
 env -u BINE_FRAME_CAMERA_META -u BINE_FRAME_SCENARIO_HINT -u BINE_UPSCALER_UI_BYPASS \
     BINE_UPSCALER_ROLE=synthesized "$work/test_frame_contract" pillarbox
+env -u BINE_FRAME_CAMERA_META -u BINE_FRAME_SCENARIO_HINT -u BINE_UPSCALER_UI_BYPASS \
+    BINE_UPSCALER_ROLE=synthesized BINE_SCALE_MODE=drs_viewport BINE_RENDER_SCALE=0.5 \
+    BINE_UPSCALER_JITTER_MODE=projection BINE_UPSCALER_BACKEND=fsr3 \
+    "$work/test_frame_contract" jitter_native_aa
+env -u BINE_FRAME_CAMERA_META -u BINE_FRAME_SCENARIO_HINT -u BINE_UPSCALER_UI_BYPASS \
+    BINE_UPSCALER_ROLE=synthesized BINE_SCALE_MODE=drs_viewport BINE_RENDER_SCALE=1.0 \
+    BINE_UPSCALER_JITTER_MODE=projection BINE_UPSCALER_BACKEND=spatial \
+    "$work/test_frame_contract" native_aa_spatial
 
 # The offline catalog is the same role table: denoiser_ray.comp must be a confident denoiser,
 # not a temporal upscaler.
