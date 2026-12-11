@@ -5,11 +5,13 @@
 
 `VkLayer_bine_shader_mods` (`layers/shader_mods/`, MIT-licensed) is `bine`'s standalone Vulkan interception, dynamic resolution scaling (DRS), shader modding, and C99 frame-plugin layer for regular PC games running natively on Vulkan or through translation layers such as DXVK (D3D8–D3D11) and VKD3D-Proton (D3D12). It operates completely independently of any console frontend and requires zero modifications to game executables.
 
+Vulkan is the first and current graphics backend of the `bine` cross-platform meta-engine.
+
 ---
 
 ## 1. Interception Architecture (`layers/shader_mods/bine_shader_mods.cpp`)
 
-The layer sits in the standard Khronos Vulkan loader chain between the application (or D3D-to-Vulkan translation layer) and the GPU ICD. It inspects SPIR-V modules, pipeline state, render passes, dynamic rendering scopes, and descriptor bindings in flight to classify frame passes and inject C99 frame plugins (`libbine_upscaler.so`, `libbine_rt_denoiser.so`) or SPIR-V replacements.
+The layer sits in the standard Khronos Vulkan loader chain between the application (or D3D-to-Vulkan translation layer) and the GPU ICD. It inspects SPIR-V modules, pipeline state, render passes, dynamic rendering scopes, and descriptor bindings in flight to classify frame passes and inject C99 frame plugins (`libbine_upscaler.so`) or SPIR-V replacements.
 
 ```mermaid
 flowchart TB
@@ -26,7 +28,7 @@ flowchart TB
         HOST["FramePipeline Host\n(frame_contract.cpp, frame_intercept.cpp,\nframe_plugin_host.cpp)"]
     end
 
-    PLUG["C99 Frame Plugins (include/bine/frame_plugin.h)\nlibbine_upscaler.so -> libbine_upscaler_fsr3.so / FSR 4 / Custom\nlibbine_rt_denoiser.so"]
+    PLUG["C99 Frame Plugins (include/bine/frame_plugin.h)\nlibbine_upscaler.so -> libbine_upscaler_fsr3.so / FSR 4 / Custom"]
     ICD["Downstream Layer / Vulkan ICD (RADV, NVIDIA, ANV)"]
 
     APP --> LOADER --> PROF
@@ -183,24 +185,22 @@ For PC games without a native internal resolution slider or temporal upscaler, t
 
 ## 4. Upscaler Injection & Backend Plugins (`include/bine/frame_plugin.h`, `include/bine/upscaler_backend_abi.h`)
 
-The layer decouples pass interception from upscaling/denoising algorithms across two clean `0BSD` C99 ABI boundaries so plugins and third-party backends remain license-isolated and hot-swappable:
+The layer decouples pass interception from upscaling algorithms across two clean `0BSD` C99 ABI boundaries so plugins and third-party backends remain license-isolated and hot-swappable:
 
 ```text
 FramePipeline::Intercept / InterceptDeferred (layers/shader_mods/frame_intercept.cpp)
   └─> FramePipeline::Evaluate (layers/shader_mods/frame_plugin_host.cpp)
         ├─> BineFramePluginGetVtable() [include/bine/frame_plugin.h]
-        │     ├─> libbine_upscaler.so (layers/shader_mods/plugins/upscaler/upscaler_plugin.cpp)
-        │     │     ├─> camera_mv.comp & reactive_mask.comp (when channels are synthesized)
-        │     │     ├─> bine_upscaler_backend_get_v1() [include/bine/upscaler_backend_abi.h]
-        │     │     │     ├─> libbine_upscaler_fsr3.so (fsr3_backend.cpp, FidelityFX FSR 3.1.4)
-        │     │     │     └─> Custom / FSR 4 / XeSS .so (upscaler_backend + fsr4_assets_dir)
-        │     │     └─> Built-in fallback: temporal_upscale.comp (YCoCg) or spatial_upscale.comp
-        │     └─> libbine_rt_denoiser.so (layers/shader_mods/plugins/rt_denoiser/rt_denoiser_plugin.cpp)
-        │           └─> rt_denoise_temporal.comp + 3x 5x5 rt_denoise_atrous.comp
-        └─> Returns EXECUTED (suppresses game pass in replace mode) or FALLBACK_NATIVE
+        │     └─> libbine_upscaler.so (layers/shader_mods/plugins/upscaler/upscaler_plugin.cpp)
+        │           ├─> camera_mv.comp & reactive_mask.comp (when channels are synthesized)
+        │           ├─> bine_upscaler_backend_get_v1() [include/bine/upscaler_backend_abi.h]
+        │           │     ├─> libbine_upscaler_fsr3.so (fsr3_backend.cpp, FidelityFX FSR 3.1.4)
+        │           │     └─> Custom / FSR 4 / XeSS .so (upscaler_backend + fsr4_assets_dir)
+        │           └─> Built-in fallback: temporal_upscale.comp (YCoCg) or spatial_upscale.comp
+        └─> Returns EXECUTED or FALLBACK_NATIVE
 ```
 
-- **Host-Resolved Vulkan Dispatch:** Both `BineFrameHostInfo` (`include/bine/frame_plugin.h`) and `bine_upscaler_host_v1_t` (`include/bine/upscaler_backend_abi.h`) pass `get_instance_proc_addr` and `get_device_proc_addr` already resolved *below* `VkLayer_bine_shader_mods`. Plugins (`libbine_upscaler.so`, `libbine_upscaler_fsr3.so`, `libbine_rt_denoiser.so`) never link against `libvulkan.so` directly and never re-enter the layer's hooks.
+- **Host-Resolved Vulkan Dispatch:** Both `BineFrameHostInfo` (`include/bine/frame_plugin.h`) and `bine_upscaler_host_v1_t` (`include/bine/upscaler_backend_abi.h`) pass `get_instance_proc_addr` and `get_device_proc_addr` already resolved *below* `VkLayer_bine_shader_mods`. Plugins (`libbine_upscaler.so`, `libbine_upscaler_fsr3.so`) never link against `libvulkan.so` directly and never re-enter the layer's hooks.
 - **FSR 3.1.4 Default Backend (`libbine_upscaler_fsr3.so`):** Implemented in `layers/shader_mods/plugins/upscaler/fsr3_backend.cpp` wrapping `gpu/third_party/fsr-vulkan` (`FfxVkPortableUpscaleContext`) with 4-frame deferred context retirement (`kFramesInFlight = 4`).
 - **External FSR 4 / Custom `.so` Backends:** Configured via `upscaler_backend=/path/to/backend.so` (`BINE_UPSCALER_BACKEND`) and `fsr4_assets_dir=/path/to/assets` (`BINE_FSR4_ASSETS_DIR`). Before recording a single barrier, `upscaler_plugin.cpp` validates `struct_size`, `abi_version`, image formats, extents, and render-pass state; on `BINE_UPSCALER_RESULT_FALLBACK` it transparently falls back to its built-in shaders, and on invalid input channels it returns `BINE_FRAME_EVAL_FALLBACK_NATIVE` so the game's original pass executes untouched.
 
@@ -237,7 +237,7 @@ Explicit `BINE_*` environment variables always override individual keys in the l
    ```
    Launch the game normally from Steam (zero Steam launch options needed), enter a 3D scene, and inspect `/tmp/game_catalog.jsonl` (or analyze dumped `.spv` modules offline with `bine-shader-catalog` built from `layers/shader_mods/catalog_main.cpp`).
 3. **Choose the integration tier from `frame_pass` / `frame_dispatch` roles** (see [UPSCALER_INTEGRATION_PATHS.md](UPSCALER_INTEGRATION_PATHS.md)):
-   - Existing `compute_upscaler` / `upscaler` pass → Tier 1 (`intercept_roles=upscaler`).
+   - Existing native upscaler → see the [roadmap](../README.md#roadmap) for replacement plans.
    - Existing `taa` pass at 1:1 scene extent → Tier 2 (`intercept_roles=taa,upscaler`, optionally paired with `scale_mode=drs_viewport`).
    - Pure 3D render without upscaler/TAA → Tier 3/4 (`upscaler_role=synthesized`, `scale_mode=drs_viewport`, `render_scale=0.67`, `jitter_mode=viewport` or `projection`).
 4. **Diagnose insertion rejections if needed:** Add `diagnostics=60` (`BINE_UPSCALER_DIAGNOSTICS=60`) and `log=/tmp/bine_layer.log` (`BINE_SHADER_MODS_LOG`) to inspect structural `not_target` reasons and `DrsViewport::Verdict` summaries, or press `Insert` in-game to adjust `render_scale` and `sharpness` live via the overlay (`layers/shader_mods/overlay_ui.cpp`).
@@ -251,13 +251,13 @@ Explicit `BINE_*` environment variables always override individual keys in the l
 # Master switch for implicit zero-launch-options activation (0 or 1)
 enabled=1
 
-# Primary C99 frame plugin (`libbine_upscaler.so` or `libbine_rt_denoiser.so`)
+# Primary C99 frame plugin (`libbine_upscaler.so`)
 plugin=/usr/local/lib/bine/layers/libbine_upscaler.so
 
-# Execution mode: replace (suppress native pass on EXECUTED) | observe | off
+# Enable the plugin for synthesized upscaling
 plugin_mode=replace
 
-# Comma-separated roles to intercept: upscaler, taa, denoiser, frame_gen
+# Comma-separated roles to intercept: upscaler, taa, frame_gen
 intercept_roles=upscaler
 
 # Enable synthesized pre-UI upscaling for games without a native upscaler pass

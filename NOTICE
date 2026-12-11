@@ -1,10 +1,11 @@
-bine — Cross-Platform Vulkan Meta-Engine
+bine — Cross-Platform Meta-Engine
 https://github.com/deadinside28/bine
 
 Copyright 2026 bine contributors (the authors of this repository's commits and merged pull
 requests). Licensed under the GNU Lesser General Public License, version 3 or (at your option)
 any later version (LGPL-3.0-or-later), with additional terms under GPLv3 sections 7(b) and 7(e)
-and an explicit Mod Exception: see LICENSE and ADDITIONAL_TERMS.md.
+and an explicit Mod Exception. See LICENSE and ADDITIONAL_TERMS.md. LGPLv3 incorporates
+GPLv3, whose full text is in LICENSES/GPL-3.0-or-later.txt.
 No game code or data is part of this project.
 
 Files of this project carry SPDX license headers indicating their applicable license and

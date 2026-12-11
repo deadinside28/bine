@@ -16,7 +16,7 @@ flowchart TD
     Q2{"Есть штатный проход TAA?\n(Colour + Depth + MV + Jitter\nв масштабе 1:1 со сценой)"}
     Q3{"Есть Depth + извлекаемые матрицы камеры?\n(Глубина сцены + UBO камеры / V2 MotionPlan)"}
 
-    P1["Путь 1: Замена штатного апскейлера\nBINE_INPUT_TIER_NATIVE_UPSCALER\nТочные каналы, подавление родного dispatch,\nнулевое вмешательство в граф рендера"]
+    P1["Путь 1: Штатный апскейлер (в планах)"]
     P2["Путь 2: Перехват прохода TAA\nBINE_INPUT_TIER_TAA_REPLACE\nОтключение родного TAA, конверсия MV/LDR,\nапскейл + перенаправление UI (InfTaaFsr)"]
     P3["Путь 3: Частичные данные / Гибридный синтез\nBINE_INPUT_TIER_PARTIAL_SYNTH\nSceneTargets / DRS + CameraMotion + ObjectMotion\n+ V2JitterShader / DrsProjJitter + Smart MipBias"]
     P4["Путь 4: Полное отсутствие темпоральных данных\nBINE_INPUT_TIER_SYNTHESIZED_DRS (Spatial)\nFSR 1 (EASU+RCAS) / spatial_upscale.comp /\nSwapchainUpscale + CAS + SMAA + VBAO"]
@@ -36,9 +36,9 @@ flowchart TD
 |---|---|---|---|---|
 | **Уровень ABI (`include/bine/frame_plugin.h`)** | `BINE_INPUT_TIER_NATIVE_UPSCALER` | `BINE_INPUT_TIER_TAA_REPLACE` | `BINE_INPUT_TIER_PARTIAL_SYNTH` (и темпоральный `SYNTHESIZED_DRS`) | `BINE_INPUT_TIER_SYNTHESIZED_DRS` (пространственный режим) |
 | **Что даёт сама игра** | Цвет, Глубина, MV, Jitter, Exposure, Reactive Mask | Цвет, Глубина, MV, Jitter (в разрешении 1:1 со сценой) | Цвет + Глубина + UBO камеры (нет MV и/или Jitter) | Только цвет (либо глубина без извлекаемых матриц камеры) |
-| **Что синтезирует `bine`** | Ничего (`EXACT`-привязки) | Опциональный Halton-джиттер, линейный мост LDR↔HDR, перенаправление UI | Камерные MV (`camera_motion.comp` / `camera_mv.comp`), объектные MV, Halton(2,3) jitter, reactive mask, smart mip bias | DRS-сжатие вьюпорта или виртуальный swapchain + пространственное ядро без шлейфов |
-| **Эталонная игра / модуль** | ПК-игры с FSR/DLSS/XeSS (`frame_contract.cpp`) | *inFAMOUS: Second Son* (`gpu/upscale/inf_taa_fsr.cpp`) и ПК-проходы `"taa"` | *Bloodborne* (`gpu/upscale/`) и *Metaphor: ReFantazio* (`layers/shader_mods/`) | Классические 2D/3D игры без буфера скорости (`RecordEasu`, `spatial_upscale.comp`, `swapchain_upscale.cpp`) |
-| **Защитный откат** | `BINE_FRAME_EVAL_FALLBACK_NATIVE` запускает родной проход | Откат на родной draw TAA | `FALLBACK_NATIVE` или вето `DrsViewport::Verdict` | Вето `DrsViewport::Verdict` (`BINE_DRS_UNRESOLVED_VETO=1`) или натив 1:1 |
+| **Что синтезирует `bine`** | — | Опциональный Halton-джиттер, линейный мост LDR↔HDR, перенаправление UI | Камерные MV (`camera_motion.comp` / `camera_mv.comp`), объектные MV, Halton(2,3) jitter, reactive mask, smart mip bias | DRS-сжатие вьюпорта или виртуальный swapchain + пространственное ядро без шлейфов |
+| **Эталонная игра / модуль** | — | *inFAMOUS: Second Son* (`gpu/upscale/inf_taa_fsr.cpp`) и ПК-проходы `"taa"` | *Bloodborne* (`gpu/upscale/`) и *Metaphor: ReFantazio* (`layers/shader_mods/`) | Классические 2D/3D игры без буфера скорости (`RecordEasu`, `spatial_upscale.comp`, `swapchain_upscale.cpp`) |
+| **Защитный откат** | — | Откат на родной draw TAA | `FALLBACK_NATIVE` или вето `DrsViewport::Verdict` | Вето `DrsViewport::Verdict` (`BINE_DRS_UNRESOLVED_VETO=1`) или натив 1:1 |
 
 ### 1.2. Встроенные бэкенды ядра и внешние `0BSD` C99-плагины
 
@@ -53,7 +53,7 @@ flowchart TD
   └─ BineCore::Upscale::Dlss   (gpu/upscale/vk_dlss.h)              — динамический мост DLSS Super Resolution и FG (gpu/dlss_bridge/)
 
 Внешние C99-плагины (ПК-слой и внешние хосты, без правки LGPL-ядра)
-  ├─ include/bine/frame_plugin.h         -> BineFramePluginGetVtable()   (libbine_upscaler.so, libbine_rt_denoiser.so, внешние плагины)
+  ├─ include/bine/frame_plugin.h         -> BineFramePluginGetVtable()   (libbine_upscaler.so, внешние плагины)
   └─ include/bine/upscaler_backend_abi.h -> bine_upscaler_backend_get_v1() (libbine_upscaler_fsr3.so, FSR 4, XeSS, кастомные .so/.dll)
 ```
 
@@ -63,18 +63,7 @@ flowchart TD
 
 ## 2. Путь 1: В игре уже есть штатный темпоральный апскейлер (`BINE_INPUT_TIER_NATIVE_UPSCALER`)
 
-Когда ПК-игра уже содержит встроенный темпоральный апскейлер (FSR 2/3, DLSS через трансляционные обёртки, XeSS или движковый compute-TAAU), сам движок рендерит 3D-сцену в `render_w × render_h`, накладывает субпиксельный джиттер проекции, пишет точные векторы движения (включая скиннинг, частицы и шейдерную анимацию), а интерфейс рисует после апскейла в `display_w × display_h`.
-
-1. **Вендор-нейтральное структурное обнаружение (`layers/shader_mods/shader_roles.cpp`, `layers/shader_mods/shader_frames.cpp`):**
-   - `shader_roles.cpp` выделяет роли `compute_upscaler` (2D compute-шейдер, не являющийся SPD-пирамидой мипов, читающий `>= 3` 2D-образов или выполняющий gather/clamp-ядро с записью в 2D storage image) и `upscaler` (полноэкранный фрагментный проход без блендинга с `>= 3` `OpImageGather` и neighborhood clamp).
-   - `shader_frames.cpp` подтверждает точку врезки при росте разрешения цели относительно активной 3D-сцены (`extent >= 1.12 * scene`) до начала `ui_2d`. Хэши конкретных вендорских шейдеров не используются.
-2. **Точное (`EXACT`) извлечение каналов (`layers/shader_mods/frame_contract.cpp`):**
-   - Разрешает привязанные `VkImageView` через обычные `VkDescriptorSet`, `vkUpdateDescriptorSetWithTemplate*`, `DescriptorBufferTracker` (`VK_EXT_descriptor_buffer`), отсортированные массивы `VK_EXT_descriptor_indexing` и `DrsHeap` (`VK_EXT_descriptor_heap`).
-   - Заполняет `color_unresolved`, `depth`, `motion_vectors`, `jitter`, `exposure`, `reactive_mask`, `transparency_compose_mask` и `output_color` с меткой качества `EXACT`.
-3. **Подавление родного прохода без вмешательства в рендер (`FramePipeline::Intercept`):**
-   - В режиме `plugin_mode=replace` `FramePipeline::Intercept` (`layers/shader_mods/frame_intercept.cpp`) вызывает `FramePipeline::Evaluate` (`layers/shader_mods/frame_plugin_host.cpp`) и передаёт управление `BineFramePluginVtable::dispatch_upscaler`.
-   - Сжатие вьюпортов DRS и переписывание SPIR-V не требуются: граф разрешений игры уже разделён.
-   - При любом несовпадении форматов или размеров до записи первого барьера возвращается `BINE_FRAME_EVAL_FALLBACK_NATIVE`, и штатный апскейлер игры отрабатывает без изменений.
+Замена штатного апскейлера описана в [дорожной карте](../README.ru.md#дорожная-карта).
 
 ---
 
