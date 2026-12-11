@@ -88,6 +88,8 @@ private:
     std::vector<vk::Image> images;
     std::vector<vk::ImageView> views;
     std::vector<vk::Semaphore> acquired;
+    std::vector<vk::Fence> acquire_fences;
+    std::vector<u8> acquire_fence_pending;
     std::vector<vk::Semaphore> present_ready;
 
     vk::SurfaceFormatKHR sdr_format{};

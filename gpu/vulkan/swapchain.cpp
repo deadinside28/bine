@@ -307,17 +307,24 @@ void Swapchain::Create(u32 new_width, u32 new_height) {
                     image_count, extent.width, extent.height);
     }
 
+    const u32 acquire_count = image_count + 1u;
     views.resize(image_count);
-    acquired.resize(image_count);
+    acquired.resize(acquire_count);
+    acquire_fences.resize(acquire_count);
+    acquire_fence_pending.assign(acquire_count, 0u);
     present_ready.resize(image_count);
     for (u32 idx = 0; idx < image_count; ++idx) {
         views[idx] = CreateSwapchainView(dev, images[idx], active_fmt.format);
-        acquired[idx] = Check<"create swapchain semaphore">(dev.createSemaphore({}));
         present_ready[idx] = Check<"create swapchain semaphore">(dev.createSemaphore({}));
         SetObjectName(dev, images[idx], "swapchain image {}", idx);
         SetObjectName(dev, views[idx], "swapchain view {}", idx);
-        SetObjectName(dev, acquired[idx], "swapchain acquired {}", idx);
         SetObjectName(dev, present_ready[idx], "swapchain present ready {}", idx);
+    }
+    for (u32 idx = 0; idx < acquire_count; ++idx) {
+        acquired[idx] = Check<"create swapchain semaphore">(dev.createSemaphore({}));
+        acquire_fences[idx] = Check<"create swapchain acquire fence">(dev.createFence({}));
+        SetObjectName(dev, acquired[idx], "swapchain acquired {}", idx);
+        SetObjectName(dev, acquire_fences[idx], "swapchain acquire fence {}", idx);
     }
     frame_index = 0;
     image_index = 0;
@@ -341,11 +348,16 @@ void Swapchain::DestroyResources() {
     for (const vk::Semaphore sem : acquired) {
         dev.destroySemaphore(sem);
     }
+    for (const vk::Fence fence : acquire_fences) {
+        dev.destroyFence(fence);
+    }
     for (const vk::Semaphore sem : present_ready) {
         dev.destroySemaphore(sem);
     }
     views.clear();
     acquired.clear();
+    acquire_fences.clear();
+    acquire_fence_pending.clear();
     present_ready.clear();
 }
 
@@ -364,11 +376,37 @@ void Swapchain::SetHDR(bool enable_hdr) {
 }
 
 bool Swapchain::AcquireNextImage() {
+    const vk::Device dev = instance.GetDevice();
+    if (frame_index < acquire_fence_pending.size() && acquire_fence_pending[frame_index] != 0u) {
+        while (true) {
+            const vk::Result wait_res = dev.waitForFences(
+                acquire_fences[frame_index], VK_TRUE, std::numeric_limits<u64>::max());
+            if (wait_res == vk::Result::eSuccess) {
+                break;
+            }
+            if (wait_res != vk::Result::eTimeout) {
+                Check<"wait for swapchain acquire fence">(wait_res,
+                                                          instance.GetDeviceLostCallback(),
+                                                          instance.GetCallbackUserData());
+                break;
+            }
+        }
+        Check<"reset swapchain acquire fence">(dev.resetFences(acquire_fences[frame_index]),
+                                               instance.GetDeviceLostCallback(),
+                                               instance.GetCallbackUserData());
+        acquire_fence_pending[frame_index] = 0u;
+    }
     const bool trace_lat = config_.on_wsi_latency_ns != nullptr;
     const u64 acq_t0 = trace_lat ? NowSteadyNs() : 0ull;
-    const vk::Result res = instance.GetDevice().acquireNextImageKHR(
-        swapchain, std::numeric_limits<u64>::max(), acquired[frame_index], VK_NULL_HANDLE,
+    const vk::Fence acq_fence =
+        frame_index < acquire_fences.size() ? acquire_fences[frame_index] : vk::Fence{};
+    const vk::Result res = dev.acquireNextImageKHR(
+        swapchain, std::numeric_limits<u64>::max(), acquired[frame_index], acq_fence,
         &image_index);
+    if ((res == vk::Result::eSuccess || res == vk::Result::eSuboptimalKHR) &&
+        frame_index < acquire_fence_pending.size()) {
+        acquire_fence_pending[frame_index] = 1u;
+    }
     if (trace_lat) [[unlikely]] {
         const u64 acq_t1 = NowSteadyNs();
         if (acq_t1 >= acq_t0) {
@@ -427,7 +465,8 @@ bool Swapchain::Present(u64 present_id) {
     } else {
         Check<"present">(res, instance.GetDeviceLostCallback(), instance.GetCallbackUserData());
     }
-    frame_index = (frame_index + 1u) % image_count;
+    const u32 slot_count = !acquired.empty() ? static_cast<u32>(acquired.size()) : image_count;
+    frame_index = slot_count != 0u ? ((frame_index + 1u) % slot_count) : 0u;
     SyncState();
     return !needs_recreation;
 }
