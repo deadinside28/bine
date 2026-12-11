@@ -10,7 +10,7 @@ This document is an engineering snapshot of the `bine` graphics meta-engine and 
 
 ### 1.1. Completed 3-Repository C99 ABI & Symbol Isolation (December 2026)
 - **`bine-sdk` (`ccb63cf`, `0BSD`):** 14 pure C99 ABI headers in `include/bine/` (`base.h`, `sdk.h`, `mod_api.h`, `dev_inspector.h`, `dev_module.h`, `frontend.h`, `frame_plugin.h`, `frame_pipeline_sdk.h`, `upscaler_backend_abi.h`, `shader_frontend_abi.h`, `gpu_vulkan_abi.h`, `gpu_resources_abi.h`, `gpu_upscale_abi.h`, `gpu_render_abi.h`).
-- **`bine` (`0ded8b0`, `LGPL-3.0-or-later`; `layers/shader_mods/` `MIT`):** Standalone GPU core, shader translator core (`bine_shader_core`), and universal PC Vulkan layer. Enforced by `cmake/bine_core.map`, `libbine_core.so` exports **only 15 C symbols** (`bine_gpu_{vulkan,resources,upscale,render}_get_api`, `bine_shader_core_get_api`, `bine_core_host_register_{guest_memory,mod_host,game_hints,runtime_services}`, `bine_core_host_ensure_standalone_core_api`, and 5 VMA C functions `vmaCreateBuffer`, `vmaCreateImage`, `vmaDestroyBuffer`, `vmaDestroyImage`, `vmaInvalidateAllocation`) with **zero mangled `_Z*` C++ symbols**.
+- **`bine` (`db88b7b`, `LGPL-3.0-or-later`; `layers/shader_mods/` `MIT`):** Standalone GPU core, shader translator core (`bine_shader_core`), and universal PC Vulkan layer. Enforced by `cmake/bine_core.map`, `libbine_core.so` exports **only 15 C symbols** (`bine_gpu_{vulkan,resources,upscale,render}_get_api`, `bine_shader_core_get_api`, `bine_core_host_register_{guest_memory,mod_host,game_hints,runtime_services}`, `bine_core_host_ensure_standalone_core_api`, and 5 VMA C functions `vmaCreateBuffer`, `vmaCreateImage`, `vmaDestroyBuffer`, `vmaDestroyImage`, `vmaInvalidateAllocation`) with **zero mangled `_Z*` C++ symbols**.
 - **`bine-ps4` (`2b544cb`, `GPL-3.0-or-later`):** PS4 translation-layer frontend executing guest x86-64 code directly. Enforced by `cmake/bine_ps4.map`, `libbine_ps4.so` exports **only 4 C symbols** (`BineFrontendGetModule`, `bine_dev_register_module`, `bine_dev_register_export`, `bine_dev_log_stub`) and compiles with **zero `#include` of `bine` C++ headers**.
 
 ### 1.2. Verified December 2026 Benchmarks (Post-Split C99 ABI Build)
@@ -24,7 +24,10 @@ This document is an engineering snapshot of the `bine` graphics meta-engine and 
 - ***inFAMOUS: Second Son* (Bridge scene, `12.3k` draws/frame):** **`5.2 FPS`**, clean scene rendering and full HUD, **`0`** GPU faults or resets.
 
 ### 1.3. D1 / R2 / Zero-CP Direct Execution & `V2Ready`
-- **Zero-CP / D1 Fast Path (`BB_GAME_VK_DIRECT=1`):** Pre-dispatches descriptor and flat-argument preparation (`PREDISPATCH` lookahead & compact modes in `gpu/render/game_vk_prep_arena.cpp`), keeps compatible render passes open across pre-recorded secondary command buffers (`keep_open` via `Scheduler::CanAppendPreRecordedSecondaries`), executes Set 2 BDA page-table and GPU `T#`/`S#` table updates in `V2Ready::PreparePass`, and falls back automatically to the PM4 Stage A/B pipeline whenever a draw or compute packet falls outside D1 admission criteria.
+
+The D1 and `V2Ready` details below describe the `bine-ps4` frontend.
+
+- **Zero-CP / D1 Fast Path (`BB_GAME_VK_DIRECT=1`):** Pre-dispatches descriptor and flat-argument preparation (`PREDISPATCH` lookahead & compact modes in `bine-ps4`), keeps compatible render passes open across pre-recorded secondary command buffers (`keep_open` via `Scheduler::CanAppendPreRecordedSecondaries`), executes Set 2 BDA page-table and GPU `T#`/`S#` table updates in `V2Ready::PreparePass`, and falls back automatically to the PM4 Stage A/B pipeline whenever a draw or compute packet falls outside D1 admission criteria.
 - **`V2Ready` Shader Compression & Validation:** **20,221** offline corpus shaders (*Bloodborne* + *inFAMOUS*) compile to **100% valid SPIR-V** (`0` `spirv-val` errors) at both `subgroup_size=64` (AMD) and `subgroup_size=32` (NVIDIA); across 309 *Bloodborne* pixel shaders, instruction counts drop by **`−68%`** (`801k → 255k`).
 
 ### 1.4. 4-Cache GPL Shader Precompilation (`BB_SHADER_PRECOMPILE_GPL=1`)
@@ -49,7 +52,7 @@ This document is an engineering snapshot of the `bine` graphics meta-engine and 
 
 | Area | Current Status / Limitation |
 |---|---|
-| **`PA_CL_UCP_0..5` & `stage_state_hash` Compile Storm** | `VertexStageHash` (`gpu/platforms/ps4/render/stage_state_hash.h`) currently hashes user clip-plane equations (`PA_CL_UCP_0..5`) into `stage_state_hash`. In *inFAMOUS: Second Son*, per-frame clip-plane updates continuously spawn new VS SPIR-V variants. Moving clip planes to a dynamic UBO/push slot + `VK_EXT_extended_dynamic_state3` clip-enable mask is the #1 FPS unlock for *inFAMOUS*. |
+| **`PA_CL_UCP_0..5` & `stage_state_hash` Compile Storm** | `VertexStageHash` (`gpu/platforms/ps4/render/stage_state_hash.h`) currently hashes user clip-plane equations (`PA_CL_UCP_0..5`) into `stage_state_hash`. In *inFAMOUS: Second Son*, per-frame clip-plane updates continuously spawn new VS SPIR-V variants. Moving clip planes to a dynamic UBO or push-constant block is the #1 FPS unlock for *inFAMOUS*. |
 | **`plan_dynamic` Descriptor Shapes** | Read-only dynamic constant/buffer descriptors run on Ready via `BB_V2_READY_DYNAMIC_BDA` (`default 1`), but writable or non-linear dynamic resource uses (`plan_dynamic` in `gpu/render/shader_v2.cpp`) still refuse `V2Ready` and fall back to slower binding paths. |
 | **Vertex-Stage `sampler:vgpr`** | Vertex shaders indexing `S#` sampler descriptors dynamically from a VGPR (`sampler:vgpr` in `gpu/platforms/ps4/shader/v2/plan/build.cpp`) refuse `V2Ready`; lowering via subgroup-uniform `readfirstlane` waterfall loops or bindless sampler indexing remains open. |
 | **Compute & `DrawIndexIndirect` in D1** | Direct compute dispatches (~920/frame on the *inFAMOUS* bridge) and `DrawIndexIndirect` (`rec_indirect`) are not yet recorded on the D1 secondary fast path and fall back to PM4 Stage B. |
@@ -62,4 +65,4 @@ This document is an engineering snapshot of the `bine` graphics meta-engine and 
 
 - **Linux (Desktop PC & Steam Deck / SteamOS):** Primary target (Mesa `RADV` Vulkan 1.3+, `VK_EXT_graphics_pipeline_library`, `VK_EXT_descriptor_heap`, SDL3, AppImage packaging).
 - **NVIDIA GPUs:** Validated against the NVIDIA Turing limit profile (`BB_EMULATE_NV_LIMITS=turing` in `gpu/vulkan/nv_emulation.cpp`: `subgroup_size=32`, `VK_KHR_fragment_shader_barycentric`, no `VK_AMD_*` extensions) with DLSS Super Resolution & Frame Generation bridge (`gpu/dlss_bridge/`).
-- **Windows:** Supported build target (`gpu/vulkan/platform.cpp`, `gpu/platform/win32/`, desktop launcher and packaging).
+- **Windows:** Supported build target (`gpu/vulkan/platform.cpp`, desktop launcher and packaging).
