@@ -911,8 +911,7 @@ bool Builder::EmitScalarLoad(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         }
     }
     if (AccessWordsEnabled() && mem.words >= 2 &&
-        !(MemSlot(inst) == Core::NoResourceSlot && custom_emitter_ != nullptr &&
-          stage_ == Core::ShaderStage::Compute)) {
+        !(MemSlot(inst) == Core::NoResourceSlot && custom_emitter_ != nullptr)) {
         Sirit::Id buffer{};
         if (PlainWordBuffer(inst, mem, buffer)) {
             const Sirit::Id base = WordIndex(address);
@@ -1011,8 +1010,7 @@ bool Builder::EmitBufferLoad(const Ir::Inst& inst, const Ir::MemInfo& mem) {
         }
     }
     if (AccessWordsEnabled() && mem.words >= 2 &&
-        !(MemSlot(inst) == Core::NoResourceSlot && custom_emitter_ != nullptr &&
-          stage_ == Core::ShaderStage::Compute)) {
+        !(MemSlot(inst) == Core::NoResourceSlot && custom_emitter_ != nullptr)) {
         Sirit::Id buffer{};
         if (PlainWordBuffer(inst, mem, buffer)) {
             const Sirit::Id base = WordIndex(address);
@@ -1329,11 +1327,14 @@ Sirit::Id Builder::LoadSampledImage(const Ir::Inst& inst, const Ir::MemInfo& mem
     const auto args = program_.Args(inst);
     Sirit::Id sampler{};
     if (sampler_slot == Core::NoResourceSlot) {
-        const u32 sampler_root =
-            mem.sampler_arg != Ir::NoArg && mem.sampler_arg < args.size()
-                ? ConstantRoot(args[mem.sampler_arg])
-                : 0xFFFFFFFFu;
-        sampler = module_.OpLoad(module_.TypeSampler(), FallbackSampler(sampler_root));
+        if (custom_emitter_ == nullptr ||
+            !custom_emitter_->TryLoadSampler(*this, inst, mem, Core::NoResourceSlot, sampler)) {
+            const u32 sampler_root =
+                mem.sampler_arg != Ir::NoArg && mem.sampler_arg < args.size()
+                    ? ConstantRoot(args[mem.sampler_arg])
+                    : 0xFFFFFFFFu;
+            sampler = module_.OpLoad(module_.TypeSampler(), FallbackSampler(sampler_root));
+        }
     } else {
         sampler = LoadSampler(inst, mem, sampler_slot);
     }
