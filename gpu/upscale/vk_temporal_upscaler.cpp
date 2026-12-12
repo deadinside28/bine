@@ -691,14 +691,13 @@ bool TemporalUpscaler::RecordOpaqueSnapshot(u32 render_w, u32 render_h, u32 out_
     if (snapshot_taken || !source_image || !ReactiveOn()) {
         return false;
     }
-    snapshot_taken = true;
-    if (!hdr && resources_ready && (render_w != width || render_h != height)) {
-        return false;
-    }
     if (!EnsureResources(render_w, render_h, out_w, out_h, hdr)) {
         MarkEnsureResourcesFailed();
         return false;
     }
+    // A live preset change can reach the opaque pass before the first upscaler dispatch at
+    // the new size. Allocate here so that dispatch has a snapshot from this very frame.
+    snapshot_taken = true;
     sync.EndRendering();
     const vk::Image opaque = vk::Image(opaque_image);
     const auto region = UpscaleVk::MakeCopy2D(render_w, render_h);
