@@ -1403,6 +1403,10 @@ static BineGpuVkPipeline AbiGplGetOrCreateFragmentShader(BineGpuGplManagerHandle
             !CopyAbiStruct(desc, local_desc, bine_gpu_gpl_fragment_shader_desc_init)) {
             return BineGpuVkPipeline{};
         }
+        if (local_key.has_spec_constants == 0u || m->UsesDynamicFsSpec()) {
+            bine_gpu_gpl_fragment_shader_key_clear_spec(&local_key);
+            std::memset(local_desc.spec_values, 0, sizeof(local_desc.spec_values));
+        }
         bool miss = false;
         const vk::Pipeline pipe = m->GetOrCreateFragmentShader(
             local_key, local_desc, vk::PipelineCache{static_cast<VkPipelineCache>(cache)},
@@ -1671,11 +1675,20 @@ static void AbiGplPipelineCacheClear(BineGpuGplPipelineCacheHandle h) {
     }
 }
 
+static inline void NormalizeSpirvCacheAbiKey(BineGpuGplCacheKey& k) noexcept {
+    if ((k.header_flags & BINE_GPU_GPL_CACHE_FLAG_FS_DYNAMIC_SPEC) != 0u) {
+        k.ready_flags |= (1ull << 62);
+    }
+}
+
 static void AbiGplSpirvCacheRecordRuntime(const BineGpuGplSpirvEntry* entry) {
     try {
         BineGpuGplSpirvEntry local{};
         if (!CopyAbiStruct(entry, local, bine_gpu_gpl_spirv_entry_init)) {
             return;
+        }
+        if (local.stage == 0u && local.has_spec_constants == 0u) {
+            std::memset(local.spec_values, 0, sizeof(local.spec_values));
         }
         GplSpirvCache::RecordRuntimeEntry(local);
     } catch (...) {
@@ -1706,6 +1719,7 @@ static int32_t AbiGplSpirvCacheSaveRuntimeIfDirty(const char* path_utf8,
             !CopyAbiStruct(key, local_key, bine_gpu_gpl_cache_key_init)) {
             return 0;
         }
+        NormalizeSpirvCacheAbiKey(local_key);
         return GplSpirvCache::SaveRuntimeIfDirty(PathFromUtf8(path_utf8), local_key) ? 1 : 0;
     } catch (...) {
         return 0;
@@ -1720,6 +1734,7 @@ static int32_t AbiGplSpirvCacheIsHeaderValid(const char* path_utf8,
             !CopyAbiStruct(expected_key, local_key, bine_gpu_gpl_cache_key_init)) {
             return 0;
         }
+        NormalizeSpirvCacheAbiKey(local_key);
         return GplSpirvCache::IsHeaderValid(PathFromUtf8(path_utf8), local_key) ? 1 : 0;
     } catch (...) {
         return 0;
@@ -1734,6 +1749,7 @@ static int32_t AbiGplSpirvCacheLoad(const char* path_utf8, const BineGpuGplCache
             !CopyAbiStruct(expected_key, local_key, bine_gpu_gpl_cache_key_init)) {
             return 0;
         }
+        NormalizeSpirvCacheAbiKey(local_key);
         return GplSpirvCache::Load(PathFromUtf8(path_utf8), local_key, visit_fn, user_data) ? 1
                                                                                             : 0;
     } catch (...) {
@@ -1749,6 +1765,7 @@ static int32_t AbiGplSpirvCacheSave(const char* path_utf8, const BineGpuGplCache
             !CopyAbiStruct(key, local_key, bine_gpu_gpl_cache_key_init)) {
             return 0;
         }
+        NormalizeSpirvCacheAbiKey(local_key);
         if (entry_count > 0u && entries == nullptr) {
             return 0;
         }
@@ -1758,6 +1775,9 @@ static int32_t AbiGplSpirvCacheSave(const char* path_utf8, const BineGpuGplCache
             BineGpuGplSpirvEntry item{};
             if (!CopyAbiStruct(&entries[i], item, bine_gpu_gpl_spirv_entry_init)) {
                 return 0;
+            }
+            if (item.stage == 0u && item.has_spec_constants == 0u) {
+                std::memset(item.spec_values, 0, sizeof(item.spec_values));
             }
             validated.push_back(item);
         }

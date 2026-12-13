@@ -125,6 +125,9 @@ public:
     [[nodiscard]] bool RetainsLtoInfo() const noexcept {
         return config_.retain_lto != 0u;
     }
+    [[nodiscard]] bool UsesDynamicFsSpec() const noexcept {
+        return (config_.statics_ext_enabled & BINE_GPU_GPL_CONFIG_FS_DYNAMIC_SPEC) != 0u;
+    }
 
     [[nodiscard]] static u64 HashColorSpecConstants(const u32* values, u32 count) noexcept;
     [[nodiscard]] static u64 HashBlendState(const BineGpuGplFragmentOutputDesc& desc,

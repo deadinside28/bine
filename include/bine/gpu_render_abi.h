@@ -832,13 +832,15 @@ typedef void (*BineGpuPipelineCacheUnlockFn)(void *user_data, int32_t exclusive)
 typedef enum BineGpuGplConfigFlags {
     BINE_GPU_GPL_CONFIG_NONE = 0u,
     BINE_GPU_GPL_CONFIG_STATICS_EXT = (1u << 0),
-    BINE_GPU_GPL_CONFIG_EDS3_PRE_RASTER = (1u << 1)
+    BINE_GPU_GPL_CONFIG_EDS3_PRE_RASTER = (1u << 1),
+    BINE_GPU_GPL_CONFIG_FS_DYNAMIC_SPEC = (1u << 2)
 } BineGpuGplConfigFlags;
 
 typedef enum BineGpuGplCacheHeaderFlags {
     BINE_GPU_GPL_CACHE_FLAG_NONE = 0u,
     BINE_GPU_GPL_CACHE_FLAG_DYNAMIC_TOPOLOGY = (1u << 0),
-    BINE_GPU_GPL_CACHE_FLAG_EDS3_PRE_RASTER = (1u << 1)
+    BINE_GPU_GPL_CACHE_FLAG_EDS3_PRE_RASTER = (1u << 1),
+    BINE_GPU_GPL_CACHE_FLAG_FS_DYNAMIC_SPEC = (1u << 2)
 } BineGpuGplCacheHeaderFlags;
 
 #define BINE_GPU_GPL_CANONICAL_POLYGON_MODE 0u
@@ -1024,6 +1026,14 @@ static inline void bine_gpu_gpl_fragment_shader_key_init(BineGpuGplFragmentShade
     k->struct_size = (uint32_t)sizeof(*k);
     k->abi_version = BINE_GPU_RENDER_ABI_VERSION;
     k->rasterization_samples = 1u;
+}
+
+static inline void bine_gpu_gpl_fragment_shader_key_clear_spec(BineGpuGplFragmentShaderKey *k) {
+    if (k == NULL) {
+        return;
+    }
+    k->color_spec_hash = 0u;
+    k->has_spec_constants = 0u;
 }
 
 typedef struct BineGpuGplFragmentShaderDesc {

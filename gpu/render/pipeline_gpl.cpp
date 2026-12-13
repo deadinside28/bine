@@ -146,13 +146,14 @@ GplPreRasterKey ToInternalPrKey(const BineGpuGplPreRasterKey& k, bool eds3_pre_r
 }
 
 GplFragmentShaderKey ToInternalFsKey(const BineGpuGplFragmentShaderKey& k) noexcept {
+    const bool has_spec = (k.has_spec_constants != 0);
     return GplFragmentShaderKey{
         .fs_hash = k.fs_hash,
-        .color_spec_hash = k.color_spec_hash,
+        .color_spec_hash = has_spec ? k.color_spec_hash : 0ull,
         .layout_bits = HandleToU64(k.layout),
         .rasterization_samples = k.rasterization_samples != 0u ? k.rasterization_samples : 1u,
         .sample_shading_enable = static_cast<u8>(k.sample_shading_enable != 0 ? 1 : 0),
-        .has_spec_constants = static_cast<u8>(k.has_spec_constants != 0 ? 1 : 0),
+        .has_spec_constants = static_cast<u8>(has_spec ? 1 : 0),
     };
 }
 
@@ -347,10 +348,14 @@ vk::Pipeline GplManager::GetOrCreatePreRaster(const BineGpuGplPreRasterKey& key,
 vk::Pipeline GplManager::GetOrCreateFragmentShader(const BineGpuGplFragmentShaderKey& key,
                                                    const BineGpuGplFragmentShaderDesc& desc,
                                                    vk::PipelineCache cache, bool* out_miss) {
-    return GetOrCreateImpl(fs_shards_, ToInternalFsKey(key), GplFragmentShaderKeyHash{}, fs_count_,
-                           &fs_hits_, &fs_misses_, BINE_GPU_GPL_STAT_FS_HIT,
+    BineGpuGplFragmentShaderKey norm_key = key;
+    if (UsesDynamicFsSpec() || norm_key.has_spec_constants == 0u) {
+        bine_gpu_gpl_fragment_shader_key_clear_spec(&norm_key);
+    }
+    return GetOrCreateImpl(fs_shards_, ToInternalFsKey(norm_key), GplFragmentShaderKeyHash{},
+                           fs_count_, &fs_hits_, &fs_misses_, BINE_GPU_GPL_STAT_FS_HIT,
                            BINE_GPU_GPL_STAT_FS_MISS,
-                           [&] { return BuildFragmentShader(key, desc, cache); }, out_miss);
+                           [&] { return BuildFragmentShader(norm_key, desc, cache); }, out_miss);
 }
 
 vk::Pipeline GplManager::GetOrCreateFragmentOutput(const BineGpuGplFragmentOutputKey& key,
@@ -528,13 +533,18 @@ vk::Pipeline GplManager::BuildPreRaster(const BineGpuGplPreRasterKey& key,
 vk::Pipeline GplManager::BuildFragmentShader(const BineGpuGplFragmentShaderKey& key,
                                              const BineGpuGplFragmentShaderDesc& desc,
                                              vk::PipelineCache cache) const {
+    BineGpuGplFragmentShaderKey norm_key = key;
+    if (UsesDynamicFsSpec() || norm_key.has_spec_constants == 0u) {
+        bine_gpu_gpl_fragment_shader_key_clear_spec(&norm_key);
+    }
+    const bool use_spec = (norm_key.has_spec_constants != 0u);
     const vk::Device device = instance_.GetDevice();
     vk::GraphicsPipelineLibraryCreateInfoEXT gpl_info{};
     gpl_info.flags = vk::GraphicsPipelineLibraryFlagBitsEXT::eFragmentShader;
 
     std::array<vk::SpecializationMapEntry, kGplMaxSpecConstants> spec_entries{};
     vk::SpecializationInfo spec_info{};
-    if (key.has_spec_constants != 0) {
+    if (use_spec) {
         for (u32 id = 0; id < kGplMaxSpecConstants; ++id) {
             spec_entries[id] =
                 vk::SpecializationMapEntry{id, id * u32(sizeof(u32)), u32(sizeof(u32))};
@@ -557,7 +567,7 @@ vk::Pipeline GplManager::BuildFragmentShader(const BineGpuGplFragmentShaderKey& 
     stage_info.stage = vk::ShaderStageFlagBits::eFragment;
     stage_info.module = vk::ShaderModule{static_cast<VkShaderModule>(desc.fs_module)};
     stage_info.pName = "main";
-    stage_info.pSpecializationInfo = (key.has_spec_constants != 0) ? &spec_info : nullptr;
+    stage_info.pSpecializationInfo = use_spec ? &spec_info : nullptr;
 
     vk::PipelineMultisampleStateCreateInfo ms_state{};
     ms_state.rasterizationSamples = SafeSampleBits(key.rasterization_samples);
@@ -718,7 +728,11 @@ vk::Pipeline GplManager::LinkPipeline(vk::Pipeline vi, vk::Pipeline pre_raster,
 }
 
 vk::Pipeline GplManager::FindOptimized(const BineGpuGplFullPipelineKey& key) const {
-    GplFullPipelineKey ikey = ToInternalFullKey(key);
+    BineGpuGplFullPipelineKey norm_key = key;
+    if (UsesDynamicFsSpec() || norm_key.fs.has_spec_constants == 0u) {
+        bine_gpu_gpl_fragment_shader_key_clear_spec(&norm_key.fs);
+    }
+    GplFullPipelineKey ikey = ToInternalFullKey(norm_key);
     if (IsEds3PreRasterEnabled()) {
         NormalizePreRasterKeyEds3(ikey.pr);
     }
@@ -738,7 +752,11 @@ void GplManager::StoreOptimized(const BineGpuGplFullPipelineKey& key, vk::Pipeli
     if (!pipeline) {
         return;
     }
-    GplFullPipelineKey ikey = ToInternalFullKey(key);
+    BineGpuGplFullPipelineKey norm_key = key;
+    if (UsesDynamicFsSpec() || norm_key.fs.has_spec_constants == 0u) {
+        bine_gpu_gpl_fragment_shader_key_clear_spec(&norm_key.fs);
+    }
+    GplFullPipelineKey ikey = ToInternalFullKey(norm_key);
     if (IsEds3PreRasterEnabled()) {
         NormalizePreRasterKeyEds3(ikey.pr);
     }
