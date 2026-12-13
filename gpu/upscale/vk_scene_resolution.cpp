@@ -311,7 +311,11 @@ bool SceneTargets::SampleProxy(const BineSceneNativeImageDesc& native_desc,
         return false;
     }
     auto& e = *entries.find(Key(native_desc.uid, view_desc.base_mip))->second;
-    const auto layout = PrepareSample(native_desc, view_desc.base_mip);
+    const bool no_transit = (native_desc.flags & BINE_SCENE_IMAGE_NO_TRANSIT) != 0u;
+    const auto layout = no_transit
+                            ? (is_depth ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
+                                        : vk::ImageLayout::eShaderReadOnlyOptimal)
+                            : PrepareSample(native_desc, view_desc.base_mip);
     bine_scene_target_out_init(&out_target);
     out_target.image = reinterpret_cast<BineGpuVkImage>(static_cast<VkImage>(vk::Image(e.image)));
     out_target.view = reinterpret_cast<BineGpuVkImageView>(
