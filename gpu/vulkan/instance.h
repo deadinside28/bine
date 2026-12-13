@@ -354,6 +354,18 @@ public:
     [[nodiscard]] bool IsDynamicDepthClampEnableSupported() const noexcept {
         return ext.dynamic_state_3 && dynamic_depth_clamp_enable;
     }
+    [[nodiscard]] bool IsDynamicPolygonModeSupported() const noexcept {
+        return ext.dynamic_state_3 && dynamic_polygon_mode;
+    }
+    [[nodiscard]] bool IsDynamicProvokingVertexModeSupported() const noexcept {
+        return ext.dynamic_state_3 && dynamic_provoking_vertex_mode && ext.provoking_vertex;
+    }
+    [[nodiscard]] bool IsGplEds3Supported() const noexcept {
+        return IsDynamicPolygonModeSupported() && IsDynamicDepthClampEnableSupported() &&
+               IsDynamicDepthClipEnableSupported() &&
+               IsDynamicDepthClipNegativeOneToOneSupported() &&
+               IsDynamicProvokingVertexModeSupported();
+    }
     [[nodiscard]] bool HasMaintenance7() const noexcept {
         return ext.maintenance_7;
     }
@@ -611,6 +623,8 @@ private:
     bool dynamic_color_write_mask = false;
     bool dynamic_depth_clip_enable = false;
     bool dynamic_depth_clamp_enable = false;
+    bool dynamic_polygon_mode = false;
+    bool dynamic_provoking_vertex_mode = false;
     bool dynamic_depth_clip_negative_one_to_one = false;
     bool validation_enabled = false;
     bool gpl_fast_linking = false;

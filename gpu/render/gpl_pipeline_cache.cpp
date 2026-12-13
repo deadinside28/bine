@@ -21,7 +21,10 @@ namespace BineCore::Render {
 namespace {
 
 constexpr u32 GplPipelinesMagic = 0x504C5047u; // "GPLP"
-constexpr u32 GplPipelinesVersion = 1u;
+constexpr u32 GplPipelinesVersion = 2u;
+constexpr u32 kGplCacheHeaderFlagsMask =
+    static_cast<u32>(BINE_GPU_GPL_CACHE_FLAG_DYNAMIC_TOPOLOGY) |
+    static_cast<u32>(BINE_GPU_GPL_CACHE_FLAG_EDS3_PRE_RASTER);
 
 #pragma pack(push, 1)
 struct GplPipelinesHeader {
@@ -221,8 +224,7 @@ bool HeaderMatches(const GplPipelinesHeader& h, const BineGpuGplCacheKey& key) n
     if (h.magic != GplPipelinesMagic || h.version != GplPipelinesVersion) {
         return false;
     }
-    const u32 expected_dyn_topo = key.header_flags & 1u;
-    if ((h.reserved & 1u) != expected_dyn_topo) {
+    if ((h.reserved & kGplCacheHeaderFlagsMask) != (key.header_flags & kGplCacheHeaderFlagsMask)) {
         return false;
     }
     if (h.v2_module_version != key.v2_module_version ||
@@ -250,14 +252,20 @@ bool WriteSnapshot(const std::filesystem::path& path, const BineGpuGplCacheKey& 
         }
     }
 
+    const bool eds3 =
+        (key.header_flags & static_cast<u32>(BINE_GPU_GPL_CACHE_FLAG_EDS3_PRE_RASTER)) != 0u;
     std::vector<DiskPipelineEntry> disk_entries;
     disk_entries.reserve(entries.size());
     for (const auto& e : entries) {
-        disk_entries.push_back(ToDisk(e));
+        BineGpuGplPipelineStateEntry norm = e;
+        if (eds3) {
+            bine_gpu_gpl_pre_raster_key_normalize_eds3(&norm.pr_key);
+        }
+        disk_entries.push_back(ToDisk(norm));
     }
 
     GplPipelinesHeader header{};
-    header.reserved = key.header_flags & 1u;
+    header.reserved = key.header_flags & kGplCacheHeaderFlagsMask;
     header.v2_module_version = key.v2_module_version;
     header.translator_hash = key.translator_hash;
     header.ready_flags = key.ready_flags;
