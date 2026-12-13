@@ -21,7 +21,11 @@ namespace BineCore::Render {
 namespace {
 
 constexpr u32 GplPipelinesMagic = 0x504C5047u; // "GPLP"
-constexpr u32 GplPipelinesVersion = 1u;
+constexpr u32 GplPipelinesVersion = 2u;
+constexpr u32 kGplCacheHeaderFlagsMask =
+    static_cast<u32>(BINE_GPU_GPL_CACHE_FLAG_DYNAMIC_TOPOLOGY) |
+    static_cast<u32>(BINE_GPU_GPL_CACHE_FLAG_EDS3_PRE_RASTER) |
+    static_cast<u32>(BINE_GPU_GPL_CACHE_FLAG_FS_DYNAMIC_SPEC);
 
 #pragma pack(push, 1)
 struct GplPipelinesHeader {
@@ -120,15 +124,20 @@ DiskPipelineEntry ToDisk(const BineGpuGplPipelineStateEntry& in) noexcept {
     d.vs_stage_state_hash = in.vs_stage_state_hash;
     d.vs_subgroup_size = in.vs_subgroup_size;
 
+    const bool has_fs_spec = (in.fs_key.has_spec_constants != 0);
     d.fs_hash = in.fs_key.fs_hash;
-    d.fs_color_spec_hash = in.fs_key.color_spec_hash;
+    d.fs_color_spec_hash = has_fs_spec ? in.fs_key.color_spec_hash : 0ull;
     d.fs_rasterization_samples = in.fs_key.rasterization_samples;
     d.fs_sample_shading_enable = in.fs_key.sample_shading_enable != 0 ? 1 : 0;
-    d.fs_has_spec_constants = in.fs_key.has_spec_constants != 0 ? 1 : 0;
+    d.fs_has_spec_constants = has_fs_spec ? 1 : 0;
     d.fs_pgm_hash = in.fs_pgm_hash;
     d.fs_stage_state_hash = in.fs_stage_state_hash;
     d.fs_subgroup_size = in.fs_subgroup_size;
-    std::memcpy(d.fs_spec_values, in.fs_spec_values, sizeof(d.fs_spec_values));
+    if (has_fs_spec) {
+        std::memcpy(d.fs_spec_values, in.fs_spec_values, sizeof(d.fs_spec_values));
+    } else {
+        std::memset(d.fs_spec_values, 0, sizeof(d.fs_spec_values));
+    }
 
     d.fo_num_color_attachments = in.fo_key.num_color_attachments;
     for (u32 i = 0; i < kGplMaxColorAttachments; ++i) {
@@ -179,16 +188,21 @@ BineGpuGplPipelineStateEntry FromDisk(const DiskPipelineEntry& d) noexcept {
     out.vs_stage_state_hash = d.vs_stage_state_hash;
     out.vs_subgroup_size = d.vs_subgroup_size;
 
+    const bool has_fs_spec = (d.fs_has_spec_constants != 0);
     out.fs_key.fs_hash = d.fs_hash;
-    out.fs_key.color_spec_hash = d.fs_color_spec_hash;
+    out.fs_key.color_spec_hash = has_fs_spec ? d.fs_color_spec_hash : 0ull;
     out.fs_key.rasterization_samples =
         d.fs_rasterization_samples != 0u ? d.fs_rasterization_samples : 1u;
     out.fs_key.sample_shading_enable = d.fs_sample_shading_enable != 0 ? 1u : 0u;
-    out.fs_key.has_spec_constants = d.fs_has_spec_constants != 0 ? 1u : 0u;
+    out.fs_key.has_spec_constants = has_fs_spec ? 1u : 0u;
     out.fs_pgm_hash = d.fs_pgm_hash;
     out.fs_stage_state_hash = d.fs_stage_state_hash;
     out.fs_subgroup_size = d.fs_subgroup_size;
-    std::memcpy(out.fs_spec_values, d.fs_spec_values, sizeof(out.fs_spec_values));
+    if (has_fs_spec) {
+        std::memcpy(out.fs_spec_values, d.fs_spec_values, sizeof(out.fs_spec_values));
+    } else {
+        std::memset(out.fs_spec_values, 0, sizeof(out.fs_spec_values));
+    }
 
     out.fo_key.num_color_attachments = d.fo_num_color_attachments;
     for (u32 i = 0; i < kGplMaxColorAttachments; ++i) {
@@ -221,8 +235,7 @@ bool HeaderMatches(const GplPipelinesHeader& h, const BineGpuGplCacheKey& key) n
     if (h.magic != GplPipelinesMagic || h.version != GplPipelinesVersion) {
         return false;
     }
-    const u32 expected_dyn_topo = key.header_flags & 1u;
-    if ((h.reserved & 1u) != expected_dyn_topo) {
+    if ((h.reserved & kGplCacheHeaderFlagsMask) != (key.header_flags & kGplCacheHeaderFlagsMask)) {
         return false;
     }
     if (h.v2_module_version != key.v2_module_version ||
@@ -250,14 +263,20 @@ bool WriteSnapshot(const std::filesystem::path& path, const BineGpuGplCacheKey& 
         }
     }
 
+    const bool eds3 =
+        (key.header_flags & static_cast<u32>(BINE_GPU_GPL_CACHE_FLAG_EDS3_PRE_RASTER)) != 0u;
     std::vector<DiskPipelineEntry> disk_entries;
     disk_entries.reserve(entries.size());
     for (const auto& e : entries) {
-        disk_entries.push_back(ToDisk(e));
+        BineGpuGplPipelineStateEntry norm = e;
+        if (eds3) {
+            bine_gpu_gpl_pre_raster_key_normalize_eds3(&norm.pr_key);
+        }
+        disk_entries.push_back(ToDisk(norm));
     }
 
     GplPipelinesHeader header{};
-    header.reserved = key.header_flags & 1u;
+    header.reserved = key.header_flags & kGplCacheHeaderFlagsMask;
     header.v2_module_version = key.v2_module_version;
     header.translator_hash = key.translator_hash;
     header.ready_flags = key.ready_flags;
@@ -370,8 +389,14 @@ bool GplPipelineStateCache::Load(const std::filesystem::path& path,
 
     entries_.reserve(disk_entries.size());
     seen_.reserve(disk_entries.size());
+    const bool dyn_fs_spec =
+        (expected_key.header_flags & BINE_GPU_GPL_CACHE_FLAG_FS_DYNAMIC_SPEC) != 0u;
     for (const auto& d : disk_entries) {
         BineGpuGplPipelineStateEntry entry = FromDisk(d);
+        if (dyn_fs_spec || entry.fs_key.has_spec_constants == 0u) {
+            bine_gpu_gpl_fragment_shader_key_clear_spec(&entry.fs_key);
+            std::memset(entry.fs_spec_values, 0, sizeof(entry.fs_spec_values));
+        }
         const GplFullPipelineKey dk = MakeDedupKey(entry);
         if (seen_.insert(dk).second) {
             entries_.push_back(entry);
@@ -420,6 +445,10 @@ bool GplPipelineStateCache::RecordPipeline(const BineGpuGplPipelineStateEntry& e
     entry.abi_version = BINE_GPU_RENDER_ABI_VERSION;
     entry.pr_key.layout = BineGpuVkPipelineLayout{};
     entry.fs_key.layout = BineGpuVkPipelineLayout{};
+    if (entry.fs_key.has_spec_constants == 0u) {
+        bine_gpu_gpl_fragment_shader_key_clear_spec(&entry.fs_key);
+        std::memset(entry.fs_spec_values, 0, sizeof(entry.fs_spec_values));
+    }
 
     const GplFullPipelineKey dk = MakeDedupKey(entry);
     std::lock_guard lock{mutex_};

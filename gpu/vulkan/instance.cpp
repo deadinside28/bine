@@ -567,6 +567,9 @@ void Instance::CreateDevice() {
         vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR,
         vk::PhysicalDeviceMaintenance7FeaturesKHR,
         vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT,
+        vk::PhysicalDeviceDepthClipControlFeaturesEXT,
+        vk::PhysicalDeviceDepthClipEnableFeaturesEXT,
+        vk::PhysicalDeviceProvokingVertexFeaturesEXT,
         vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT>();
     features = query.get().features;
     const auto& vk11 = query.get<vk::PhysicalDeviceVulkan11Features>();
@@ -632,18 +635,28 @@ void Instance::CreateDevice() {
     ext.depth_range_unrestricted = enable(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
     ext.dynamic_state_3 = enable(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
     const auto& dyn3_feats = query.get<vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT>();
-    dynamic_color_write_mask = dyn3_feats.extendedDynamicState3ColorWriteMask;
-    dynamic_depth_clip_enable = dyn3_feats.extendedDynamicState3DepthClipEnable;
-    dynamic_depth_clip_negative_one_to_one =
-        dyn3_feats.extendedDynamicState3DepthClipNegativeOneToOne;
-    dynamic_depth_clamp_enable = dyn3_feats.extendedDynamicState3DepthClampEnable;
     ext.dynamic_rendering_unused_attachments =
         query.get<vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT>()
             .dynamicRenderingUnusedAttachments &&
         enable(VK_EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_EXTENSION_NAME);
     ext.custom_border_color = enable(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
-    ext.depth_clip_control = enable(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
-    ext.depth_clip_enable = enable(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
+    ext.depth_clip_control =
+        query.get<vk::PhysicalDeviceDepthClipControlFeaturesEXT>().depthClipControl &&
+        enable(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
+    ext.depth_clip_enable =
+        query.get<vk::PhysicalDeviceDepthClipEnableFeaturesEXT>().depthClipEnable &&
+        enable(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
+    dynamic_color_write_mask =
+        ext.dynamic_state_3 && bool(dyn3_feats.extendedDynamicState3ColorWriteMask);
+    dynamic_depth_clip_enable = ext.dynamic_state_3 && ext.depth_clip_enable &&
+                                bool(dyn3_feats.extendedDynamicState3DepthClipEnable);
+    dynamic_depth_clip_negative_one_to_one =
+        ext.dynamic_state_3 && ext.depth_clip_control &&
+        bool(dyn3_feats.extendedDynamicState3DepthClipNegativeOneToOne);
+    dynamic_depth_clamp_enable = ext.dynamic_state_3 && bool(features.depthClamp) &&
+                                 bool(dyn3_feats.extendedDynamicState3DepthClampEnable);
+    dynamic_polygon_mode = ext.dynamic_state_3 && bool(features.fillModeNonSolid) &&
+                           bool(dyn3_feats.extendedDynamicState3PolygonMode);
     ext.vertex_input_dynamic_state = enable(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
 
     const bool gpl_wanted =
@@ -670,7 +683,11 @@ void Instance::CreateDevice() {
     ext.explicit_vertex_parameter = enable(VK_AMD_SHADER_EXPLICIT_VERTEX_PARAMETER_EXTENSION_NAME);
     ext.barycentric = !ext.explicit_vertex_parameter &&
                       enable(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
-    ext.provoking_vertex = enable(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
+    ext.provoking_vertex =
+        query.get<vk::PhysicalDeviceProvokingVertexFeaturesEXT>().provokingVertexLast &&
+        enable(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
+    dynamic_provoking_vertex_mode = ext.dynamic_state_3 && ext.provoking_vertex &&
+                                    bool(dyn3_feats.extendedDynamicState3ProvokingVertexMode);
     ext.stencil_export = enable(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME);
     ext.image_load_store_lod = enable(VK_AMD_SHADER_IMAGE_LOAD_STORE_LOD_EXTENSION_NAME);
     ext.amd_gcn_shader = enable(VK_AMD_GCN_SHADER_EXTENSION_NAME);
@@ -886,8 +903,10 @@ void Instance::CreateDevice() {
         .customBorderColors = true, .customBorderColorWithoutFormat = true};
     vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT dynamic3{
         .extendedDynamicState3DepthClampEnable = dynamic_depth_clamp_enable,
+        .extendedDynamicState3PolygonMode = dynamic_polygon_mode,
         .extendedDynamicState3ColorWriteMask = dynamic_color_write_mask,
         .extendedDynamicState3DepthClipEnable = dynamic_depth_clip_enable,
+        .extendedDynamicState3ProvokingVertexMode = dynamic_provoking_vertex_mode,
         .extendedDynamicState3DepthClipNegativeOneToOne = dynamic_depth_clip_negative_one_to_one};
     vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT unused_attachments{
         .dynamicRenderingUnusedAttachments = true};
@@ -1083,6 +1102,13 @@ void Instance::CreateDevice() {
     require_cmd(ext.vertex_input_dynamic_state,
                 reinterpret_cast<const void*>(dispatch.vkCmdSetVertexInputEXT),
                 VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
+    const char* const kEds3Name = VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME;
+    require_cmd(dynamic_color_write_mask, reinterpret_cast<const void*>(dispatch.vkCmdSetColorWriteMaskEXT), kEds3Name);
+    require_cmd(dynamic_depth_clamp_enable, reinterpret_cast<const void*>(dispatch.vkCmdSetDepthClampEnableEXT), kEds3Name);
+    require_cmd(dynamic_polygon_mode, reinterpret_cast<const void*>(dispatch.vkCmdSetPolygonModeEXT), kEds3Name);
+    require_cmd(dynamic_depth_clip_enable, reinterpret_cast<const void*>(dispatch.vkCmdSetDepthClipEnableEXT), kEds3Name);
+    require_cmd(dynamic_provoking_vertex_mode, reinterpret_cast<const void*>(dispatch.vkCmdSetProvokingVertexModeEXT), kEds3Name);
+    require_cmd(dynamic_depth_clip_negative_one_to_one, reinterpret_cast<const void*>(dispatch.vkCmdSetDepthClipNegativeOneToOneEXT), kEds3Name);
     require_cmd(ext.multi_draw, reinterpret_cast<const void*>(dispatch.vkCmdDrawMultiEXT),
                 VK_EXT_MULTI_DRAW_EXTENSION_NAME);
     require_cmd(ext.multi_draw, reinterpret_cast<const void*>(dispatch.vkCmdDrawMultiIndexedEXT),
@@ -1566,6 +1592,8 @@ void Instance::FillCaps(BineVkDeviceCaps& out) const noexcept {
     set_f(dynamic_depth_clip_enable, BINE_VK_FEAT_DYNAMIC_DEPTH_CLIP_ENABLE);
     set_f(dynamic_depth_clamp_enable, BINE_VK_FEAT_DYNAMIC_DEPTH_CLAMP_ENABLE);
     set_f(dynamic_depth_clip_negative_one_to_one, BINE_VK_FEAT_DYNAMIC_DEPTH_CLIP_NEG_ONE_ONE);
+    set_f(dynamic_polygon_mode, (1ull << 46));
+    set_f(dynamic_provoking_vertex_mode, (1ull << 47));
     set_f(IsValidationEnabled(), BINE_VK_FEAT_VALIDATION_ENABLED);
     set_f(EmulatesNvidiaLimits(), BINE_VK_FEAT_EMULATES_NV_LIMITS);
     set_f(IsIntegrated(), BINE_VK_FEAT_IS_INTEGRATED);

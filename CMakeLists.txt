@@ -205,6 +205,8 @@ set(SHADER_CORE_SOURCES
     gpu/shader/v2/inject_eval.cpp
     gpu/shader/v2/validate.cpp
     gpu/shader/v2/validate.h
+    gpu/shader/v2/plan/wave_plan.cpp
+    gpu/shader/v2/plan/wave_plan.h
     gpu/shader/v2/plan/motion_plan.cpp
     gpu/shader/v2/plan/motion_plan.h
     gpu/shader/v2/plan/upscale_hints.cpp
@@ -557,6 +559,14 @@ target_compile_options(test_gpu_upscale_abi PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-UNDEBUG -Wall -Wextra -Werror>)
 target_include_directories(test_gpu_upscale_abi PRIVATE gpu gpu/shim include)
 target_link_libraries(test_gpu_upscale_abi PRIVATE bine_core Vulkan::Headers)
+add_executable(test_pipeline_gpl tests/test_pipeline_gpl.cpp
+    gpu/render/pipeline_gpl.cpp gpu/render/gpl_pipeline_cache.cpp gpu/render/disk_blob_store.cpp)
+target_compile_options(test_pipeline_gpl PRIVATE -UNDEBUG -ffunction-sections -fdata-sections)
+target_link_options(test_pipeline_gpl PRIVATE -Wl,--gc-sections)
+target_include_directories(test_pipeline_gpl PRIVATE gpu gpu/shim include)
+target_link_libraries(test_pipeline_gpl PRIVATE bine_core_internal Vulkan::Headers)
+add_test(NAME test_pipeline_gpl COMMAND test_pipeline_gpl)
+
 
 
 add_executable(test_gpu_render_abi

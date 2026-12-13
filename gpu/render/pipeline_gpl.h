@@ -105,7 +105,9 @@ struct GplFullPipelineKeyHash {
 };
 
 [[nodiscard]] GplVertexInputKey ToInternalViKey(const BineGpuGplVertexInputKey& k) noexcept;
-[[nodiscard]] GplPreRasterKey ToInternalPrKey(const BineGpuGplPreRasterKey& k) noexcept;
+[[nodiscard]] GplPreRasterKey ToInternalPrKey(const BineGpuGplPreRasterKey& k,
+                                              bool eds3_pre_raster = false) noexcept;
+void NormalizePreRasterKeyEds3(GplPreRasterKey& key) noexcept;
 [[nodiscard]] GplFragmentShaderKey ToInternalFsKey(const BineGpuGplFragmentShaderKey& k) noexcept;
 [[nodiscard]] GplFragmentOutputKey ToInternalFoKey(const BineGpuGplFragmentOutputKey& k) noexcept;
 [[nodiscard]] GplFullPipelineKey ToInternalFullKey(const BineGpuGplFullPipelineKey& k) noexcept;
@@ -119,8 +121,12 @@ public:
     GplManager& operator=(const GplManager&) = delete;
 
     [[nodiscard]] bool IsSupported() const noexcept;
+    [[nodiscard]] bool IsEds3PreRasterEnabled() const noexcept;
     [[nodiscard]] bool RetainsLtoInfo() const noexcept {
         return config_.retain_lto != 0u;
+    }
+    [[nodiscard]] bool UsesDynamicFsSpec() const noexcept {
+        return (config_.statics_ext_enabled & BINE_GPU_GPL_CONFIG_FS_DYNAMIC_SPEC) != 0u;
     }
 
     [[nodiscard]] static u64 HashColorSpecConstants(const u32* values, u32 count) noexcept;
