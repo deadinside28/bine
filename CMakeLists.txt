@@ -205,6 +205,8 @@ set(SHADER_CORE_SOURCES
     gpu/shader/v2/inject_eval.cpp
     gpu/shader/v2/validate.cpp
     gpu/shader/v2/validate.h
+    gpu/shader/v2/plan/wave_plan.cpp
+    gpu/shader/v2/plan/wave_plan.h
     gpu/shader/v2/plan/motion_plan.cpp
     gpu/shader/v2/plan/motion_plan.h
     gpu/shader/v2/plan/upscale_hints.cpp
