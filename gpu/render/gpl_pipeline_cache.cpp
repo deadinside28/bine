@@ -389,11 +389,9 @@ bool GplPipelineStateCache::Load(const std::filesystem::path& path,
 
     entries_.reserve(disk_entries.size());
     seen_.reserve(disk_entries.size());
-    const bool dyn_fs_spec =
-        (expected_key.header_flags & BINE_GPU_GPL_CACHE_FLAG_FS_DYNAMIC_SPEC) != 0u;
     for (const auto& d : disk_entries) {
         BineGpuGplPipelineStateEntry entry = FromDisk(d);
-        if (dyn_fs_spec || entry.fs_key.has_spec_constants == 0u) {
+        if (entry.fs_key.has_spec_constants == 0u) {
             bine_gpu_gpl_fragment_shader_key_clear_spec(&entry.fs_key);
             std::memset(entry.fs_spec_values, 0, sizeof(entry.fs_spec_values));
         }

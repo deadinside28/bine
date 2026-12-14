@@ -2443,7 +2443,11 @@ bool Builder::EmitExport(const Ir::Block& block, const Ir::Inst& inst, const Ir:
         Sirit::Id var{};
         if (target >= stage_interface_.export_first_param_target && IsVertexOutput(stage_) &&
             target - stage_interface_.export_first_param_target < 32) {
-            var = VertexOutput(target - stage_interface_.export_first_param_target);
+            const u32 param_index = target - stage_interface_.export_first_param_target;
+            const u32 location = param_index < stage_interface_.outputs.size()
+                                     ? stage_interface_.outputs[param_index].location
+                                     : param_index;
+            var = VertexOutput(location);
         } else if (target == stage_interface_.export_pos0_target && IsVertexOutput(stage_)) {
             var = PositionOutput();
         }
@@ -2547,10 +2551,13 @@ bool Builder::EmitExport(const Ir::Block& block, const Ir::Inst& inst, const Ir:
         return true;
     }
     if (target >= stage_interface_.export_first_param_target && IsVertexOutput(stage_)) {
-        const u32 location = target - stage_interface_.export_first_param_target;
-        if (location >= 32) {
+        const u32 param_index = target - stage_interface_.export_first_param_target;
+        if (param_index >= 32) {
             return Fail("export_param", std::to_string(target));
         }
+        const u32 location = param_index < stage_interface_.outputs.size()
+                                 ? stage_interface_.outputs[param_index].location
+                                 : param_index;
         const Sirit::Id var = VertexOutput(location);
         if (var.value == 0) {
             return false;

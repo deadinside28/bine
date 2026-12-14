@@ -1403,7 +1403,7 @@ static BineGpuVkPipeline AbiGplGetOrCreateFragmentShader(BineGpuGplManagerHandle
             !CopyAbiStruct(desc, local_desc, bine_gpu_gpl_fragment_shader_desc_init)) {
             return BineGpuVkPipeline{};
         }
-        if (local_key.has_spec_constants == 0u || m->UsesDynamicFsSpec()) {
+        if (local_key.has_spec_constants == 0u) {
             bine_gpu_gpl_fragment_shader_key_clear_spec(&local_key);
             std::memset(local_desc.spec_values, 0, sizeof(local_desc.spec_values));
         }

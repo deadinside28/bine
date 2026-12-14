@@ -54,7 +54,6 @@ RU = {
     "Authors and development": "Авторы и разработка",
     "Main author": "Основной автор",
     "AI assistants": "AI-ассистенты",
-    "Contributors and upstream projects": "Контрибьюторы и upstream-проекты",
     "Community contributors": "Участники сообщества",
     "Upstream projects and core authors": "Upstream-проекты и основные авторы",
     "Third-party libraries and licenses": "Сторонние библиотеки и лицензии",
