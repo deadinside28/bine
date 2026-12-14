@@ -180,18 +180,15 @@ Instance::Instance(ExternalWrapTag, const BineVkExternalDeviceDesc& desc,
     CopyConfigPointers();
     validation_enabled = config_.enable_validation != 0u;
 
-    if (get_instance_proc_addr_ != nullptr && raw_instance_ && raw_device_ &&
-        get_device_proc_addr_ != nullptr) {
-        VULKAN_HPP_DEFAULT_DISPATCHER.init(static_cast<VkInstance>(raw_instance_),
-                                           get_instance_proc_addr_,
-                                           static_cast<VkDevice>(raw_device_),
-                                           get_device_proc_addr_);
-    } else if (get_instance_proc_addr_ != nullptr) {
+    if (get_instance_proc_addr_ != nullptr) {
         VULKAN_HPP_DEFAULT_DISPATCHER.init(get_instance_proc_addr_);
         if (raw_instance_) {
             VULKAN_HPP_DEFAULT_DISPATCHER.init(raw_instance_);
         }
         if (raw_device_) {
+            if (get_device_proc_addr_ != nullptr) {
+                VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr = get_device_proc_addr_;
+            }
             VULKAN_HPP_DEFAULT_DISPATCHER.init(raw_device_);
         }
     }
