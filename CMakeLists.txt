@@ -565,7 +565,7 @@ add_executable(test_pipeline_gpl tests/test_pipeline_gpl.cpp
 target_compile_options(test_pipeline_gpl PRIVATE -UNDEBUG -ffunction-sections -fdata-sections)
 target_link_options(test_pipeline_gpl PRIVATE -Wl,--gc-sections)
 target_include_directories(test_pipeline_gpl PRIVATE gpu gpu/shim include)
-target_link_libraries(test_pipeline_gpl PRIVATE bine_core_internal Vulkan::Headers)
+target_link_libraries(test_pipeline_gpl PRIVATE bine_core_internal Vulkan::Headers tsl::robin_map)
 add_test(NAME test_pipeline_gpl COMMAND test_pipeline_gpl)
 
 
