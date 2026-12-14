@@ -69,13 +69,17 @@ StagingBufferPool::StagingBufferPool(const Instance& vk_instance,
         buffer_ops_.struct_size = static_cast<uint32_t>(sizeof(buffer_ops_));
     }
 
+    const bool vram_trim = bine_env_int(instance_.GetEnvOps(), "BB_VRAM_TRIM", 1ll) != 0;
+
     u64 keep_bytes = 0ull;
     if (config.keep_upload_bytes == UINT64_MAX) {
         keep_bytes = 0ull;
     } else if (config.keep_upload_bytes != 0ull) {
         keep_bytes = config.keep_upload_bytes;
     } else {
-        const s64 keep_mb = bine_env_int(instance_.GetEnvOps(), "BB_STAGING_KEEP_MB", 512ll);
+        const s64 default_keep_mb = vram_trim ? 128ll : 512ll;
+        const s64 keep_mb =
+            bine_env_int(instance_.GetEnvOps(), "BB_STAGING_KEEP_MB", default_keep_mb);
         keep_bytes = static_cast<u64>(std::max<s64>(0ll, keep_mb)) * kMiB;
     }
     keep_segments_ = keep_bytes / kSegmentBytes;
@@ -87,11 +91,12 @@ StagingBufferPool::StagingBufferPool(const Instance& vk_instance,
         vram_ms_ttl_ = static_cast<u64>(std::max<s64>(0ll, env_ttl));
     }
 
+    const u64 default_initial_segments = vram_trim ? 2ull : kDefaultInitialUploadSegments;
     const u64 initial_segments = (config.initial_upload_segments == 0xFFFFFFFFu)
                                      ? 0ull
                                      : (config.initial_upload_segments != 0u
                                             ? static_cast<u64>(config.initial_upload_segments)
-                                            : kDefaultInitialUploadSegments);
+                                            : default_initial_segments);
     auto& upload_segments = segments_[static_cast<std::size_t>(StagingMemoryKind::HostUncached)];
     for (u64 i = 0; i < initial_segments; ++i) {
         Segment& seg = NewSegment(upload_segments, StagingMemoryKind::HostUncached);
