@@ -178,6 +178,9 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL MockGetDeviceProcAddr(VkDevice, const c
         return nullptr;
     }
     const std::string_view fn{name};
+    if (fn == "vkGetDeviceProcAddr") {
+        return reinterpret_cast<PFN_vkVoidFunction>(&MockGetDeviceProcAddr);
+    }
     if (fn == "vkCreateSampler") return reinterpret_cast<PFN_vkVoidFunction>(&MockCreateSampler);
     if (fn == "vkDestroySampler") return reinterpret_cast<PFN_vkVoidFunction>(&MockDestroySampler);
     if (fn == "vkCreateImageView")
