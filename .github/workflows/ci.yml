@@ -33,7 +33,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build g++ pkg-config python3 \
+            cmake ninja-build g++ gdb pkg-config python3 \
             libboost-dev libfmt-dev libsdl3-dev libvulkan-dev libxxhash-dev \
             glslang-tools vulkan-utility-libraries-dev
 
@@ -46,7 +46,14 @@ jobs:
         run: cmake --build build
 
       - name: Test
-        run: ctest --test-dir build --output-on-failure
+        run: |
+          if ! ctest --test-dir build --output-on-failure; then
+            for t in test_gpu_vulkan_abi test_gpu_resources_abi; do
+              echo "=== gdb $t ==="
+              gdb -batch -ex run -ex "bt 20" "build/$t" || true
+            done
+            exit 1
+          fi
 
       - name: Build the shader_mods layer without Nix
         env:
