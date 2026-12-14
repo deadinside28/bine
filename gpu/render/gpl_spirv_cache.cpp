@@ -3,6 +3,7 @@
 #include "render/gpl_spirv_cache.h"
 
 #include <cstring>
+#include <fstream>
 #include <iterator>
 #include <mutex>
 #include <system_error>
@@ -17,6 +18,9 @@
 #ifdef _WIN32
 #include <process.h>
 #else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -357,30 +361,291 @@ bool GplSpirvCache::LoadOwned(const std::filesystem::path& path,
     return true;
 }
 
-bool GplSpirvCache::Load(const std::filesystem::path& path, const BineGpuGplCacheKey& expected_key,
-                         BineGpuGplSpirvEntryVisitFn visit_fn, void* user_data) {
-    std::vector<GplSpirvOwnedEntry> owned;
-    if (!LoadOwned(path, expected_key, owned)) {
+GplSpirvMappedReader::~GplSpirvMappedReader() {
+    Close();
+}
+
+GplSpirvMappedReader::GplSpirvMappedReader(GplSpirvMappedReader&& other) noexcept
+    : open_{other.open_}, fd_{other.fd_}, path_{std::move(other.path_)},
+      mapped_ptr_{other.mapped_ptr_}, mapped_size_{other.mapped_size_},
+      records_{std::move(other.records_)}, index_{std::move(other.index_)} {
+    other.open_ = false;
+    other.fd_ = -1;
+    other.mapped_ptr_ = nullptr;
+    other.mapped_size_ = 0;
+}
+
+GplSpirvMappedReader& GplSpirvMappedReader::operator=(GplSpirvMappedReader&& other) noexcept {
+    if (this != &other) {
+        Close();
+        open_ = other.open_;
+        fd_ = other.fd_;
+        path_ = std::move(other.path_);
+        mapped_ptr_ = other.mapped_ptr_;
+        mapped_size_ = other.mapped_size_;
+        records_ = std::move(other.records_);
+        index_ = std::move(other.index_);
+        other.open_ = false;
+        other.fd_ = -1;
+        other.mapped_ptr_ = nullptr;
+        other.mapped_size_ = 0;
+    }
+    return *this;
+}
+
+void GplSpirvMappedReader::Close() noexcept {
+#ifndef _WIN32
+    if (mapped_ptr_ != nullptr && mapped_size_ > 0) {
+        ::munmap(const_cast<u8*>(mapped_ptr_), mapped_size_);
+    }
+    if (fd_ >= 0) {
+        ::close(fd_);
+    }
+#endif
+    mapped_ptr_ = nullptr;
+    mapped_size_ = 0;
+    fd_ = -1;
+    open_ = false;
+    path_.clear();
+    records_.clear();
+    index_.clear();
+}
+
+bool GplSpirvMappedReader::ReadBytesAt(u64 offset, void* dst, std::size_t size) const noexcept {
+    if (size == 0) {
+        return true;
+    }
+    if (mapped_ptr_ != nullptr) {
+        if (offset + size > mapped_size_) {
+            return false;
+        }
+        std::memcpy(dst, mapped_ptr_ + offset, size);
+        return true;
+    }
+#ifndef _WIN32
+    if (fd_ >= 0) {
+        auto* out = static_cast<u8*>(dst);
+        std::size_t remaining = size;
+        u64 cur_off = offset;
+        while (remaining > 0) {
+            const ssize_t n = ::pread(fd_, out, remaining, static_cast<off_t>(cur_off));
+            if (n <= 0) {
+                return false;
+            }
+            out += n;
+            cur_off += static_cast<u64>(n);
+            remaining -= static_cast<std::size_t>(n);
+        }
+        return true;
+    }
+#endif
+    std::ifstream in{path_, std::ios::binary};
+    if (!in || !in.seekg(static_cast<std::streamoff>(offset))) {
         return false;
     }
-    if (visit_fn != nullptr) {
-        for (const auto& item : owned) {
-            BineGpuGplSpirvEntry abi_entry{};
-            bine_gpu_gpl_spirv_entry_init(&abi_entry);
-            abi_entry.stage = item.stage;
-            abi_entry.sample_shading_enable = item.sample_shading_enable ? 1u : 0u;
-            abi_entry.has_spec_constants = item.has_spec_constants ? 1u : 0u;
-            abi_entry.subgroup_size = item.subgroup_size;
-            abi_entry.pgm_hash = item.pgm_hash;
-            abi_entry.stage_state_hash = item.stage_state_hash;
-            std::memcpy(abi_entry.spec_values, item.spec_values.data(),
-                        sizeof(abi_entry.spec_values));
-            abi_entry.spirv_word_count = static_cast<uint32_t>(item.spirv.size());
-            abi_entry.spirv_words = item.spirv.data();
-            visit_fn(user_data, &abi_entry);
+    in.read(static_cast<char*>(dst), static_cast<std::streamsize>(size));
+    return in.gcount() == static_cast<std::streamsize>(size);
+}
+
+bool GplSpirvMappedReader::Open(const std::filesystem::path& path,
+                                const BineGpuGplCacheKey& expected_key, bool use_mmap) {
+    Close();
+    std::error_code ec;
+    if (path.empty() || !std::filesystem::exists(path, ec)) {
+        return false;
+    }
+    u64 file_size = 0;
+#ifndef _WIN32
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        return false;
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(GplSpirvHeader))) {
+        ::close(fd);
+        return false;
+    }
+    file_size = static_cast<u64>(st.st_size);
+    if (file_size > (2048ull << 20)) {
+        ::close(fd);
+        LOG_WARNING(Render_Vulkan, "gpl_spirv_cache.bin: invalid size {} bytes, invalidating",
+                    file_size);
+        return false;
+    }
+    fd_ = fd;
+    if (use_mmap) {
+        void* mapped = ::mmap(nullptr, static_cast<std::size_t>(file_size), PROT_READ, MAP_PRIVATE,
+                              fd, 0);
+        if (mapped != MAP_FAILED) {
+            mapped_ptr_ = static_cast<const u8*>(mapped);
+            mapped_size_ = static_cast<std::size_t>(file_size);
         }
     }
+#else
+    (void)use_mmap;
+    const Common::FS::IOFile file{path, Common::FS::FileAccessMode::Read};
+    if (!file.IsOpen()) {
+        return false;
+    }
+    file_size = file.GetSize();
+    if (file_size < sizeof(GplSpirvHeader) || file_size > (2048ull << 20)) {
+        LOG_WARNING(Render_Vulkan, "gpl_spirv_cache.bin: invalid size {} bytes, invalidating",
+                    file_size);
+        return false;
+    }
+#endif
+    path_ = path;
+
+    GplSpirvHeader header{};
+    if (!ReadBytesAt(0, &header, sizeof(header)) || !HeaderMatches(header, expected_key)) {
+        Close();
+        return false;
+    }
+
+    records_.reserve(header.entry_count);
+    index_.reserve(header.entry_count);
+    u64 offset = sizeof(GplSpirvHeader);
+    for (u32 i = 0; i < header.entry_count; ++i) {
+        if (offset + sizeof(GplSpirvRecordHeader) > file_size) {
+            LOG_WARNING(Render_Vulkan, "gpl_spirv_cache.bin: truncated record header, invalidating");
+            Close();
+            return false;
+        }
+        GplSpirvRecordHeader rec{};
+        if (!ReadBytesAt(offset, &rec, sizeof(rec))) {
+            Close();
+            return false;
+        }
+        offset += sizeof(GplSpirvRecordHeader);
+
+        if ((rec.stage != GplSpirvOwnedEntry::StageFragment &&
+             rec.stage != GplSpirvOwnedEntry::StageVertex &&
+             rec.stage != GplSpirvOwnedEntry::StageCompute) ||
+            rec.spirv_bytes == 0 || (rec.spirv_bytes % sizeof(u32)) != 0 ||
+            rec.spec_count > kGplMaxSpecConstants) {
+            LOG_WARNING(Render_Vulkan, "gpl_spirv_cache.bin: invalid record metadata, invalidating");
+            Close();
+            return false;
+        }
+
+        const u64 spec_bytes = static_cast<u64>(rec.spec_count) * sizeof(u32);
+        if (offset + spec_bytes + rec.spirv_bytes > file_size) {
+            LOG_WARNING(Render_Vulkan, "gpl_spirv_cache.bin: truncated record payload, invalidating");
+            Close();
+            return false;
+        }
+
+        IndexedRecord idx_rec{};
+        idx_rec.pgm_hash = rec.pgm_hash;
+        idx_rec.stage_state_hash = rec.stage_state_hash;
+        idx_rec.subgroup_size = rec.subgroup_size;
+        idx_rec.stage = rec.stage;
+        idx_rec.sample_shading_enable = rec.sample_shading_enable;
+        idx_rec.has_spec_constants = rec.has_spec_constants;
+        idx_rec.spec_count = static_cast<u8>(rec.spec_count);
+        if (rec.spec_count > 0) {
+            if (!ReadBytesAt(offset, idx_rec.spec_values.data(),
+                             static_cast<std::size_t>(spec_bytes))) {
+                Close();
+                return false;
+            }
+            offset += spec_bytes;
+        }
+        idx_rec.spirv_offset = offset;
+        idx_rec.spirv_bytes = rec.spirv_bytes;
+        offset += rec.spirv_bytes;
+
+        const std::size_t rec_idx = records_.size();
+        records_.push_back(idx_rec);
+        index_.try_emplace(
+            LookupKey{rec.pgm_hash, rec.stage_state_hash, rec.subgroup_size, rec.stage}, rec_idx);
+    }
+
+    open_ = true;
     return true;
+}
+
+bool GplSpirvMappedReader::ReadAt(std::size_t index, GplSpirvEntryView& out_view,
+                                  std::vector<u32>& scratch_spirv) const {
+    if (!open_ || index >= records_.size()) {
+        return false;
+    }
+    const IndexedRecord& rec = records_[index];
+    out_view.stage = rec.stage;
+    out_view.sample_shading_enable = rec.sample_shading_enable != 0;
+    out_view.has_spec_constants = rec.has_spec_constants != 0;
+    out_view.pgm_hash = rec.pgm_hash;
+    out_view.stage_state_hash = rec.stage_state_hash;
+    out_view.subgroup_size = rec.subgroup_size;
+    out_view.spec_values = rec.spec_values;
+
+    const std::size_t word_count = rec.spirv_bytes / sizeof(u32);
+    if (mapped_ptr_ != nullptr) {
+        if (rec.spirv_offset + rec.spirv_bytes > mapped_size_) {
+            return false;
+        }
+        out_view.spirv = std::span<const u32>{
+            reinterpret_cast<const u32*>(mapped_ptr_ + rec.spirv_offset), word_count};
+        return true;
+    }
+    scratch_spirv.resize(word_count);
+    if (!ReadBytesAt(rec.spirv_offset, scratch_spirv.data(), rec.spirv_bytes)) {
+        scratch_spirv.clear();
+        return false;
+    }
+    out_view.spirv = std::span<const u32>{scratch_spirv.data(), word_count};
+    return true;
+}
+
+bool GplSpirvMappedReader::Lookup(u8 stage, u64 pgm_hash, u64 stage_state_hash, u32 subgroup_size,
+                                  GplSpirvEntryView& out_view,
+                                  std::vector<u32>& scratch_spirv) const {
+    if (!open_) {
+        return false;
+    }
+    const auto it = index_.find(LookupKey{pgm_hash, stage_state_hash, subgroup_size, stage});
+    if (it == index_.end()) {
+        return false;
+    }
+    return ReadAt(it->second, out_view, scratch_spirv);
+}
+
+bool GplSpirvMappedReader::ForEach(BineGpuGplSpirvEntryVisitFn visit_fn, void* user_data) const {
+    if (!open_) {
+        return false;
+    }
+    if (visit_fn == nullptr) {
+        return true;
+    }
+    std::vector<u32> scratch;
+    GplSpirvEntryView view{};
+    for (std::size_t i = 0; i < records_.size(); ++i) {
+        if (!ReadAt(i, view, scratch)) {
+            return false;
+        }
+        BineGpuGplSpirvEntry abi_entry{};
+        bine_gpu_gpl_spirv_entry_init(&abi_entry);
+        abi_entry.stage = view.stage;
+        abi_entry.sample_shading_enable = view.sample_shading_enable ? 1u : 0u;
+        abi_entry.has_spec_constants = view.has_spec_constants ? 1u : 0u;
+        abi_entry.subgroup_size = view.subgroup_size;
+        abi_entry.pgm_hash = view.pgm_hash;
+        abi_entry.stage_state_hash = view.stage_state_hash;
+        std::memcpy(abi_entry.spec_values, view.spec_values.data(), sizeof(abi_entry.spec_values));
+        abi_entry.spirv_word_count = static_cast<uint32_t>(view.spirv.size());
+        abi_entry.spirv_words = view.spirv.data();
+        visit_fn(user_data, &abi_entry);
+    }
+    return true;
+}
+
+bool GplSpirvCache::Load(const std::filesystem::path& path, const BineGpuGplCacheKey& expected_key,
+                         BineGpuGplSpirvEntryVisitFn visit_fn, void* user_data) {
+    GplSpirvMappedReader reader;
+    if (!reader.Open(path, expected_key, /*use_mmap=*/true)) {
+        return false;
+    }
+    return reader.ForEach(visit_fn, user_data);
 }
 
 bool GplSpirvCache::Save(const std::filesystem::path& path, const BineGpuGplCacheKey& key,
