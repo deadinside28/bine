@@ -592,11 +592,12 @@ vk::Pipeline GplManager::BuildFragmentShader(const BineGpuGplFragmentShaderKey& 
     dyn_info.dynamicStateCount = static_cast<u32>(dyn_states.size());
     dyn_info.pDynamicStates = dyn_states.data();
 
+    const bool has_fs = static_cast<bool>(stage_info.module);
     vk::GraphicsPipelineCreateInfo gp_info{};
     gp_info.pNext = &gpl_info;
     gp_info.flags = LibraryFlags();
-    gp_info.stageCount = 1;
-    gp_info.pStages = &stage_info;
+    gp_info.stageCount = has_fs ? 1u : 0u;
+    gp_info.pStages = has_fs ? &stage_info : nullptr;
     gp_info.pMultisampleState = &ms_state;
     gp_info.pDepthStencilState = &ds_state;
     gp_info.pDynamicState = &dyn_info;
