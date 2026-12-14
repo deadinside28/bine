@@ -272,6 +272,7 @@ private:
     OwnedVmaImage extra_sharpen_image;
     vk::UniqueImageView extra_sharpen_view;
     u32 extra_sharpen_width = 0, extra_sharpen_height = 0;
+    bool hdr_ran_for_ui_copy = false;
 };
 
 } // namespace BineCore::Upscale

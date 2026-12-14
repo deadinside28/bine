@@ -290,13 +290,21 @@ vk::ImageLayout SceneTargets::PrepareSample(const BineSceneNativeImageDesc& nati
         return vk::ImageLayout::eShaderReadOnlyOptimal;
     }
     auto& e = *it->second;
-    constexpr auto layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    const bool is_depth = (native_desc.flags & BINE_SCENE_IMAGE_IS_DEPTH) != 0u;
+    const auto layout = is_depth ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
+                                 : vk::ImageLayout::eShaderReadOnlyOptimal;
     if (e.layout != layout) {
+        auto dst_stages = vk::PipelineStageFlagBits2::eVertexShader |
+                          vk::PipelineStageFlagBits2::eFragmentShader |
+                          vk::PipelineStageFlagBits2::eComputeShader;
+        auto dst_access = vk::AccessFlags2{vk::AccessFlagBits2::eShaderSampledRead};
+        if (is_depth) {
+            dst_stages |= vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                          vk::PipelineStageFlagBits2::eLateFragmentTests;
+            dst_access |= vk::AccessFlagBits2::eDepthStencilAttachmentRead;
+        }
         Transition(e, static_cast<vk::ImageAspectFlags>(native_desc.aspect_mask), layout,
-                   vk::PipelineStageFlagBits2::eVertexShader |
-                       vk::PipelineStageFlagBits2::eFragmentShader |
-                       vk::PipelineStageFlagBits2::eComputeShader,
-                   vk::AccessFlagBits2::eShaderSampledRead);
+                   dst_stages, dst_access);
     }
     return layout;
 }
