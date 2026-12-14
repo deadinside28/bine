@@ -285,6 +285,9 @@ ObjectMotion::ObjectMotion(const Vulkan::Instance& instance_, const SyncBridge& 
           if (const char* env = bb_env("BB_MOTION_VERTICES_MI")) {
               return u32(std::clamp(std::strtoul(env, nullptr, 10), 1ul, 8ul)) << 20;
           }
+          if (bine_env_int(instance_.GetEnvOps(), "BB_VRAM_TRIM", 1ll) != 0) {
+              return instance_.GetTotalMemoryBudget() <= (u64{4} << 30) ? 1u << 20 : 2u << 20;
+          }
           return instance_.GetTotalMemoryBudget() <= (u64{4} << 30) ? 1u << 20 : 4u << 20;
       }()},
       table_offset{u64(1u + frame_slots * params_per_frame) * 32ull},
