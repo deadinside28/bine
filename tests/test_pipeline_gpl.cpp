@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 bine contributors
 // SPDX-License-Identifier: LGPL-3.0-or-later
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <filesystem>
@@ -7,6 +8,7 @@
 
 #include "bine/gpu_render_abi.h"
 #include "render/gpl_pipeline_cache.h"
+#include "render/gpl_spirv_cache.h"
 #include "render/pipeline_gpl.h"
 
 int main() {
@@ -90,6 +92,59 @@ int main() {
         fs.write(reinterpret_cast<const char*>(&old_v1), sizeof(old_v1));
     }
     assert(!cache_mismatch.Load(cache_file, key_eds3));
+
+    // Verify GplSpirvMappedReader (mmap and pread fallback) matches LoadOwned bit-for-bit.
+    {
+        const std::filesystem::path spv_file = tmp_dir / "gpl_spirv_cache.bin";
+        BineCore::Render::GplSpirvOwnedEntry vs{};
+        vs.stage = BineCore::Render::GplSpirvOwnedEntry::StageVertex;
+        vs.pgm_hash = 0xAAA1ULL;
+        vs.stage_state_hash = 0xBBB2ULL;
+        vs.subgroup_size = 64u;
+        vs.spirv = {0x07230203u, 0x00010500u, 11u, 22u, 33u};
+
+        BineCore::Render::GplSpirvOwnedEntry ps{};
+        ps.stage = BineCore::Render::GplSpirvOwnedEntry::StageFragment;
+        ps.sample_shading_enable = true;
+        ps.has_spec_constants = true;
+        ps.pgm_hash = 0xCCC3ULL;
+        ps.stage_state_hash = 0xDDD4ULL;
+        ps.subgroup_size = 32u;
+        ps.spec_values[0] = 42u;
+        ps.spec_values[55] = 99u;
+        ps.spirv = {0x07230203u, 0x00010500u, 44u, 55u, 66u, 77u};
+
+        const std::vector<BineCore::Render::GplSpirvOwnedEntry> to_save{vs, ps};
+        assert(BineCore::Render::GplSpirvCache::SaveOwned(spv_file, key_eds3, to_save));
+
+        std::vector<BineCore::Render::GplSpirvOwnedEntry> full_loaded;
+        assert(BineCore::Render::GplSpirvCache::LoadOwned(spv_file, key_eds3, full_loaded));
+        assert(full_loaded.size() == 2u);
+
+        for (const bool use_mmap : {true, false}) {
+            BineCore::Render::GplSpirvMappedReader reader;
+            assert(reader.Open(spv_file, key_eds3, use_mmap));
+            assert(reader.EntryCount() == 2u);
+            std::vector<uint32_t> scratch;
+            BineCore::Render::GplSpirvEntryView view{};
+            assert(reader.Lookup(vs.stage, vs.pgm_hash, vs.stage_state_hash, vs.subgroup_size,
+                                 view, scratch));
+            assert(view.spirv.size() == full_loaded[0].spirv.size());
+            assert(std::equal(view.spirv.begin(), view.spirv.end(), full_loaded[0].spirv.begin()));
+
+            assert(reader.Lookup(ps.stage, ps.pgm_hash, ps.stage_state_hash, ps.subgroup_size,
+                                 view, scratch));
+            assert(view.sample_shading_enable == full_loaded[1].sample_shading_enable);
+            assert(view.has_spec_constants == full_loaded[1].has_spec_constants);
+            assert(view.spec_values == full_loaded[1].spec_values);
+            assert(view.spirv.size() == full_loaded[1].spirv.size());
+            assert(std::equal(view.spirv.begin(), view.spirv.end(), full_loaded[1].spirv.begin()));
+
+            assert(!reader.Lookup(ps.stage, 0x9999ULL, ps.stage_state_hash, ps.subgroup_size, view,
+                                  scratch));
+        }
+    }
+
     std::filesystem::remove_all(tmp_dir, ec);
     std::printf("bine test_pipeline_gpl: PASS\n");
     return 0;
