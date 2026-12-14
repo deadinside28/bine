@@ -560,7 +560,9 @@ void Instance::CreateDevice() {
         vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR,
         vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT,
         vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR,
+#ifdef VK_VALVE_SHADER_MIXED_FLOAT_DOT_PRODUCT_EXTENSION_NAME
         vk::PhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE,
+#endif
         vk::PhysicalDeviceCooperativeMatrixFeaturesKHR, vk::PhysicalDeviceShaderFloat8FeaturesEXT,
         vk::PhysicalDevicePresentIdFeaturesKHR, vk::PhysicalDeviceAntiLagFeaturesAMD,
         vk::PhysicalDeviceFaultFeaturesEXT, vk::PhysicalDeviceMultiDrawFeaturesEXT,
@@ -720,9 +722,13 @@ void Instance::CreateDevice() {
     ext.compute_derivatives = enable(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
     const auto& derivatives = query.get<vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR>();
     derivatives_linear = derivatives.computeDerivativeGroupLinear;
+#ifdef VK_VALVE_SHADER_MIXED_FLOAT_DOT_PRODUCT_EXTENSION_NAME
     ext.mixed_float_dot = query.get<vk::PhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE>()
                               .shaderMixedFloatDotProductFloat16AccFloat32 &&
                           enable(VK_VALVE_SHADER_MIXED_FLOAT_DOT_PRODUCT_EXTENSION_NAME);
+#else
+    ext.mixed_float_dot = false;
+#endif
     ext.cooperative_matrix =
         query.get<vk::PhysicalDeviceCooperativeMatrixFeaturesKHR>().cooperativeMatrix &&
         enable(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
@@ -944,8 +950,10 @@ void Instance::CreateDevice() {
     vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR derivatives_enable{
         .computeDerivativeGroupQuads = derivatives.computeDerivativeGroupQuads,
         .computeDerivativeGroupLinear = derivatives_linear};
+#ifdef VK_VALVE_SHADER_MIXED_FLOAT_DOT_PRODUCT_EXTENSION_NAME
     vk::PhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE mixed_dot{
         .shaderMixedFloatDotProductFloat16AccFloat32 = true};
+#endif
     vk::PhysicalDeviceCooperativeMatrixFeaturesKHR matrix{.cooperativeMatrix = true};
     vk::PhysicalDeviceShaderFloat8FeaturesEXT float8{.shaderFloat8 = true,
                                                      .shaderFloat8CooperativeMatrix = true};
@@ -994,7 +1002,9 @@ void Instance::CreateDevice() {
     link_if(ext.image_view_min_lod, min_lod);
     link_if(ext.shader_clock, clock);
     link_if(ext.compute_derivatives, derivatives_enable);
+#ifdef VK_VALVE_SHADER_MIXED_FLOAT_DOT_PRODUCT_EXTENSION_NAME
     link_if(ext.mixed_float_dot, mixed_dot);
+#endif
     link_if(ext.cooperative_matrix, matrix);
     link_if(ext.float8, float8);
     link_if(ext.guest_uncached, coherent);
