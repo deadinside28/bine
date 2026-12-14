@@ -13,7 +13,8 @@
 - **Hardware Testing & Acceptance:** Runs real-hardware verification and phase-matched A/B benchmarks on PC and Steam Deck, inspects visual output, and accepts or rejects patches.
 - **Integration & Licensing:** Owns final merges into integration branches, provenance audits, and repository licensing (`LGPL-3.0-or-later` + §7(b)/§7(e) + Mod Exception for `bine`, `GPL-3.0-or-later` for `bine-ps4`, `0BSD` for `bine-sdk`).
 
-### AI Models (`Gemini 4`, `DeepSeek`, `Claude Opus / Sonnet`, `OpenAI Codex`)
+### AI Models (Current: Google AI Ultra / `Gemini 4` primary; Historical: `DeepSeek`, `Claude`, `OpenAI Codex`)
+- **Current Daily Stack (December 2026):** Development runs primarily on **Google AI Ultra** (the `Gemini 4` model family via Antigravity) for architecture orchestration, isolated implementation, code review, and visual/performance verification, with **DeepSeek** kept as an emergency fallback. **Claude** and **OpenAI Codex** were retired from active daily development in early December 2026 (their historical contributions from earlier phases remain preserved in git history).
 - **Isolated Implementation:** Each task runs in a dedicated `git worktree` on a `task/*` branch so parallel efforts never collide or pollute the main tree.
 - **Independent Code Review:** Non-trivial patches (memory/synchronization, shader cache keys, command ordering) are reviewed in a fresh context (`bbport-review`) against the diff and invariants before acceptance.
 - **Profiling & Root-Cause Analysis:** Models analyze `BB_SECTIONS=1` self-time profiles, `perf`, `DrawCache`/`HostPrep` counters, and SPIR-V instruction/branch counts to propose targeted changes.
@@ -42,6 +43,8 @@ All AI contributions are explicitly recorded in commit trailers (`Co-Authored-By
 | **OpenAI Codex** | `18` | `2.4%` | `+4,982 / -445` |
 
 *\*Because `196` commits include multiple `Co-Authored-By:` trailers (for example, one model implementing and another reviewing or integrating), the per-family counts sum to more than `752`.*
+
+**Post-`2026-11-26` phase (3-repository split & December 2026 pre-release):** After retiring Claude from the daily workflow, the 3-repository split (`bine` / `bine-ps4` / `bine-sdk`), full GPL precompilation with Fossilize-style driver-cache warming, live upscaler preset switching, and RAM/VRAM optimizations were carried out primarily on **Google AI Ultra (`Gemini 4` / Antigravity)**.
 
 ---
 
