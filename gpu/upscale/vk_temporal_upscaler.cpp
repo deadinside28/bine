@@ -241,6 +241,7 @@ void TemporalUpscaler::SyncParams(const BineUpscalerRuntimeParams& params, bool 
 
 void TemporalUpscaler::NoteReset(u32 why) {
     reset = true;
+    hdr_ran_for_ui_copy = false;
     if (why >= 7u) {
         return;
     }
@@ -1319,6 +1320,7 @@ bool TemporalUpscaler::RunHdr(const BineUpscalerHdrRunDesc& desc,
 
     if (dispatched) {
         reset = false;
+        hdr_ran_for_ui_copy = true;
         if (effective_upscaler_ != BINE_UPSCALER_KIND_TAA) {
             ExtraSharpen(vk::Image(output_image), false, ow, oh);
         }
@@ -1805,7 +1807,11 @@ void TemporalUpscaler::RunUiOnly(const BineUpscalerUiOnlyDesc& desc) {
             vk::ImageLayout::eGeneral, vk::PipelineStageFlagBits2::eColorAttachmentOutput,
             vk::AccessFlagBits2::eColorAttachmentRead | vk::AccessFlagBits2::eColorAttachmentWrite);
     });
-    NoteReset(6);
+    if (hdr_ran_for_ui_copy) {
+        hdr_ran_for_ui_copy = false;
+    } else {
+        NoteReset(6);
+    }
 }
 
 vk::Image TemporalUpscaler::RunSmaa(vk::ImageView view, vk::ImageLayout layout, u32 w, u32 h) {
