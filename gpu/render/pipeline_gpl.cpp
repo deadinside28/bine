@@ -349,7 +349,7 @@ vk::Pipeline GplManager::GetOrCreateFragmentShader(const BineGpuGplFragmentShade
                                                    const BineGpuGplFragmentShaderDesc& desc,
                                                    vk::PipelineCache cache, bool* out_miss) {
     BineGpuGplFragmentShaderKey norm_key = key;
-    if (UsesDynamicFsSpec() || norm_key.has_spec_constants == 0u) {
+    if (norm_key.has_spec_constants == 0u) {
         bine_gpu_gpl_fragment_shader_key_clear_spec(&norm_key);
     }
     return GetOrCreateImpl(fs_shards_, ToInternalFsKey(norm_key), GplFragmentShaderKeyHash{},
@@ -534,7 +534,7 @@ vk::Pipeline GplManager::BuildFragmentShader(const BineGpuGplFragmentShaderKey& 
                                              const BineGpuGplFragmentShaderDesc& desc,
                                              vk::PipelineCache cache) const {
     BineGpuGplFragmentShaderKey norm_key = key;
-    if (UsesDynamicFsSpec() || norm_key.has_spec_constants == 0u) {
+    if (norm_key.has_spec_constants == 0u) {
         bine_gpu_gpl_fragment_shader_key_clear_spec(&norm_key);
     }
     const bool use_spec = (norm_key.has_spec_constants != 0u);
@@ -730,7 +730,7 @@ vk::Pipeline GplManager::LinkPipeline(vk::Pipeline vi, vk::Pipeline pre_raster,
 
 vk::Pipeline GplManager::FindOptimized(const BineGpuGplFullPipelineKey& key) const {
     BineGpuGplFullPipelineKey norm_key = key;
-    if (UsesDynamicFsSpec() || norm_key.fs.has_spec_constants == 0u) {
+    if (norm_key.fs.has_spec_constants == 0u) {
         bine_gpu_gpl_fragment_shader_key_clear_spec(&norm_key.fs);
     }
     GplFullPipelineKey ikey = ToInternalFullKey(norm_key);
@@ -754,7 +754,7 @@ void GplManager::StoreOptimized(const BineGpuGplFullPipelineKey& key, vk::Pipeli
         return;
     }
     BineGpuGplFullPipelineKey norm_key = key;
-    if (UsesDynamicFsSpec() || norm_key.fs.has_spec_constants == 0u) {
+    if (norm_key.fs.has_spec_constants == 0u) {
         bine_gpu_gpl_fragment_shader_key_clear_spec(&norm_key.fs);
     }
     GplFullPipelineKey ikey = ToInternalFullKey(norm_key);
