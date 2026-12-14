@@ -1819,11 +1819,80 @@ bool Builder::EmitImageSample(const Ir::Inst& inst, const Ir::MemInfo& mem, cons
 
 bool Builder::EmitImageLoadStore(const Ir::Inst& inst, const Ir::MemInfo& mem,
                                  const ImageCtx& ctx) {
+    constexpr u16 kRuntimeStorageSwizzle = 0xFFFFu;
+    const auto args = program_.Args(inst);
+    const auto emit_runtime_storage_swizzle = [&](const std::array<Sirit::Id, 4>& src,
+                                                  bool is_store,
+                                                  bool integer) -> std::array<Sirit::Id, 4> {
+        const auto u32_t = T(Basic::U32);
+        const auto b1_t = T(Basic::Bool);
+        const Sirit::Id d1 = AsU32(Value(args[mem.resource_arg + 1u]));
+        const Sirit::Id d3 = AsU32(Value(args[mem.resource_arg + 3u]));
+        const Sirit::Id dfmt = module_.OpBitFieldUExtract(u32_t, d1, ConstU32(20u), ConstU32(6u));
+        const auto eq_u32 = [&](Sirit::Id a, u32 c) { return module_.OpIEqual(b1_t, a, ConstU32(c)); };
+        const auto sel_u32 = [&](Sirit::Id c, Sirit::Id a, Sirit::Id b) {
+            return module_.OpSelect(u32_t, c, a, b);
+        };
+        std::array<Sirit::Id, 4> sel{};
+        for (u32 k = 0; k < 4u; ++k) {
+            sel[k] = module_.OpBitFieldUExtract(u32_t, d3, ConstU32(3u * k), ConstU32(3u));
+        }
+        const Sirit::Id is_rev = eq_u32(dfmt, 8u);
+        const Sirit::Id is_xz = eq_u32(dfmt, 7u);
+        const Sirit::Id is_single = module_.OpLogicalOr(
+            b1_t, eq_u32(dfmt, 1u),
+            module_.OpLogicalOr(b1_t, eq_u32(dfmt, 2u), eq_u32(dfmt, 4u)));
+        std::array<Sirit::Id, 4> mapped{};
+        mapped[0] = sel_u32(is_rev, sel[3], sel_u32(is_xz, sel[2], sel[0]));
+        mapped[1] = sel_u32(is_rev, sel[2], sel[1]);
+        mapped[2] = sel_u32(is_rev, sel[1], sel_u32(is_xz, sel[0], sel[2]));
+        mapped[3] = sel_u32(is_rev, sel[0], sel[3]);
+        for (u32 k = 0; k < 4u; ++k) {
+            const Sirit::Id a2r = sel_u32(eq_u32(sel[k], 7u), ConstU32(4u), sel[k]);
+            mapped[k] = sel_u32(is_single, a2r, mapped[k]);
+        }
+        const Sirit::Id zero_v = integer ? ConstInt(ctx.sampled_type, 0) : ConstF32(0.0f);
+        const Sirit::Id one_v = integer ? ConstInt(ctx.sampled_type, 1) : ConstF32(1.0f);
+        std::array<Sirit::Id, 4> out{};
+        if (!is_store) {
+            for (u32 k = 0; k < 4u; ++k) {
+                Sirit::Id v = zero_v;
+                v = module_.OpSelect(ctx.sampled_type, eq_u32(mapped[k], 1u), one_v, v);
+                v = module_.OpSelect(ctx.sampled_type, eq_u32(mapped[k], 4u), src[0], v);
+                v = module_.OpSelect(ctx.sampled_type, eq_u32(mapped[k], 5u), src[1], v);
+                v = module_.OpSelect(ctx.sampled_type, eq_u32(mapped[k], 6u), src[2], v);
+                v = module_.OpSelect(ctx.sampled_type, eq_u32(mapped[k], 7u), src[3], v);
+                out[k] = v;
+            }
+        } else {
+            for (u32 c = 0; c < 4u; ++c) {
+                Sirit::Id v = zero_v;
+                for (u32 k = 4u; k-- > 0;) {
+                    v = module_.OpSelect(ctx.sampled_type, eq_u32(mapped[k], 4u + c), src[k], v);
+                }
+                out[c] = v;
+            }
+        }
+        return out;
+    };
+    const bool has_tsharp_args =
+        mem.resource_arg != Ir::NoArg && mem.resource_arg + 4u <= args.size();
     if (mem.kind == Ir::MemKind::ImageLoad) {
         Sirit::Id result{};
         if (ctx.resource != nullptr && IsStorageImageUsage(*ctx.resource)) {
             result = module_.OpImageRead(Vec(ctx.sampled_type, 4), ctx.image, ctx.coordinate);
-            if (ctx.resource->storage_swizzle != 0) {
+            if (ctx.resource->storage_swizzle == kRuntimeStorageSwizzle && has_tsharp_args) {
+                std::array<Sirit::Id, 4> texel{};
+                for (u32 i = 0; i < 4; ++i) {
+                    texel[i] = module_.OpCompositeExtract(ctx.sampled_type, result, i);
+                }
+                const auto selected = emit_runtime_storage_swizzle(
+                    texel, false, ctx.resource->sample_class != Core::SampleClass::Float);
+                result = module_.OpCompositeConstruct(
+                    Vec(ctx.sampled_type, 4),
+                    std::vector<Sirit::Id>{selected[0], selected[1], selected[2], selected[3]});
+            } else if (ctx.resource->storage_swizzle != 0 &&
+                       ctx.resource->storage_swizzle != kRuntimeStorageSwizzle) {
                 std::array<Sirit::Id, 4> texel{};
                 for (u32 i = 0; i < 4; ++i) {
                     texel[i] = module_.OpCompositeExtract(ctx.sampled_type, result, i);
@@ -1850,7 +1919,6 @@ bool Builder::EmitImageLoadStore(const Ir::Inst& inst, const Ir::MemInfo& mem,
         ExtractImageDmask(inst, mem, result, ctx.sampled_type, ctx.resource);
         return true;
     }
-    const auto args = program_.Args(inst);
     const bool integer_store =
         ctx.resource != nullptr && ctx.resource->sample_class != Core::SampleClass::Float;
     const auto store_component = [&](Sirit::Id value) {
@@ -1871,7 +1939,14 @@ bool Builder::EmitImageLoadStore(const Ir::Inst& inst, const Ir::MemInfo& mem,
             components.push_back(zero);
         }
     }
-    if (ctx.resource != nullptr && ctx.resource->storage_swizzle != 0) {
+    if (ctx.resource != nullptr && ctx.resource->storage_swizzle == kRuntimeStorageSwizzle &&
+        has_tsharp_args) {
+        const std::array<Sirit::Id, 4> written{components[0], components[1], components[2],
+                                               components[3]};
+        const auto stored = emit_runtime_storage_swizzle(written, true, integer_store);
+        components.assign(stored.begin(), stored.end());
+    } else if (ctx.resource != nullptr && ctx.resource->storage_swizzle != 0 &&
+               ctx.resource->storage_swizzle != kRuntimeStorageSwizzle) {
         const std::array<Sirit::Id, 4> written{components[0], components[1], components[2],
                                                components[3]};
         const auto unpacked = Core::SwizzleMapping::Unpack(ctx.resource->storage_swizzle);
