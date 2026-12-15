@@ -35,6 +35,19 @@ def steam_cover(caches, appid):
     return None
 
 
+STEAM_TOOL_PREFIXES = (
+    "proton",
+    "steam linux runtime",
+    "steamworks common redistributables",
+)
+
+
+def is_steam_tool(name):
+    low = name.strip().casefold()
+    return any(low == prefix or low.startswith(f"{prefix} ") or low.startswith(f"{prefix}-")
+               for prefix in STEAM_TOOL_PREFIXES)
+
+
 def discover_steam_games(roots=None):
     cli = layer_tools()
     roots = cli["steam_roots"](None) if roots is None else list(map(Path, roots))
@@ -43,7 +56,8 @@ def discover_steam_games(roots=None):
         Game(f"steam:{appid}", entry["name"], Path(entry["game_path"] or entry["library_path"]),
              steam_cover(caches, appid), f"Steam AppID {appid}", appid)
         for entry in cli["discover_games"](roots)
-        if (appid := entry["appid"]).isascii() and appid.isdecimal() and entry["name"]
+        if (appid := entry["appid"]).isascii() and appid.isdecimal()
+        and entry["name"] and not is_steam_tool(entry["name"])
     ]
 
 
