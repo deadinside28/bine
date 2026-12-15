@@ -14,6 +14,12 @@
 
 Проект объединяет модульный транслятор шейдеров, универсальный графический слой для ПК и портативный лаунчер с подключаемыми фронтендами. Первый фронтенд, [`bine-ps4`](https://github.com/deadinside28/bine-ps4), запускает код x86-64 нативно и подключается через C99 ABI [`bine-sdk`](https://github.com/deadinside28/bine-sdk).
 
+### Демонстрация — универсальный ПК-слой (*Metaphor: ReFantazio*, переключение `Spatial` ↔ `FSR 4` на лету)
+
+[![Metaphor: ReFantazio — переключение апскейлера на лету в слое bine (Spatial ↔ FSR 4)](https://github.com/deadinside28/bine/releases/download/v0.1.0/metaphor-upscaler-demo.webp)](https://github.com/deadinside28/bine/releases/download/v0.1.0/metaphor-upscaler-demo.mp4)
+
+<sub>Внутриигровой оверлей по `Insert` (`Metaphor_ReFantazio.conf`, DRS `960×540 → 2560×1080`). Нажмите на превью, чтобы открыть полное видео в 60 FPS (MP4).</sub>
+
 ### Навигация по инженерной документации
 
 - **[Архитектура ПК-слоя Vulkan (`docs/PC_VULKAN_LAYER.ru.md`)](docs/PC_VULKAN_LAYER.ru.md):** двухслотовый явный/неявный перехват, DRS на RADV `VK_EXT_descriptor_heap` (`DrsHeap` + `DrsSpirv::RewriteHeapTable`), кейс *Metaphor: ReFantazio* (DX11/DXVK) и шаблон профилей ПК-игр.
