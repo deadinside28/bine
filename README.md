@@ -14,6 +14,12 @@
 
 The project brings together a modular shader translator, a universal PC graphics layer, and a portable launcher with pluggable frontends. The first frontend, [`bine-ps4`](https://github.com/deadinside28/bine-ps4), executes x86-64 code directly and connects through the [`bine-sdk`](https://github.com/deadinside28/bine-sdk) C99 ABI.
 
+### Demo — Universal PC Layer (*Metaphor: ReFantazio*, live `Spatial` ↔ `FSR 4` toggle)
+
+[![Metaphor: ReFantazio — Bine Layer live upscaler toggle (Spatial ↔ FSR 4)](https://github.com/deadinside28/bine/releases/download/v0.1.0/metaphor-upscaler-demo.webp)](https://github.com/deadinside28/bine/releases/download/v0.1.0/metaphor-upscaler-demo.mp4)
+
+<sub>Live in-game `Insert` overlay (`Metaphor_ReFantazio.conf`, DRS `960×540 → 2560×1080`). Click the preview to open the full 60 FPS MP4 recording.</sub>
+
 ### Engineering Documentation Index
 
 - **[PC Vulkan Layer Architecture (`docs/PC_VULKAN_LAYER.md`)](docs/PC_VULKAN_LAYER.md):** Dual-slot explicit/implicit interception, RADV `VK_EXT_descriptor_heap` BDA DRS (`DrsHeap` + `DrsSpirv::RewriteHeapTable`), *Metaphor: ReFantazio* DX11/DXVK case study, and PC game profile template.
