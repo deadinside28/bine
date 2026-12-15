@@ -1,6 +1,6 @@
 # `bine` — Cross-Platform Meta-Engine & Translation Layer
 
-> **Russian version:** [README.ru.md](README.ru.md)
+> **Russian version:** [README.ru.md](README.ru.md) · **Discord:** https://discord.gg/hgdauHFrM
 
 ## 1. What is `bine`?
 
@@ -173,6 +173,10 @@ Many fixes, features, translations, and ideas from `bbport` pull requests and co
 See [AUTHORS.md](AUTHORS.md) for the complete contributor and upstream attribution table (`shadPS4`, `FreeBSD`, `yuzu`, `RPCS3`, `sirit`, `VMA`, `AMD FidelityFX`, `Khronos`).
 
 ---
+
+## Community
+
+- **Discord:** https://discord.gg/hgdauHFrM
 
 ## Support the Project
 

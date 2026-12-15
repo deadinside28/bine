@@ -1,6 +1,6 @@
 # `bine` — кроссплатформенный мета-движок и прослойка трансляции
 
-> **English version:** [README.md](README.md)
+> **English version:** [README.md](README.md) · **Discord:** https://discord.gg/hgdauHFrM
 
 ## 1. Что такое `bine`?
 
@@ -173,6 +173,10 @@ flowchart LR
 Полная таблица авторов и upstream-проектов (`shadPS4`, `FreeBSD`, `yuzu`, `RPCS3`, `sirit`, `VMA`, `AMD FidelityFX`, `Khronos`) — в [AUTHORS.md](AUTHORS.md).
 
 ---
+
+## Сообщество
+
+- **Discord:** https://discord.gg/hgdauHFrM
 
 ## Поддержать проект
 
