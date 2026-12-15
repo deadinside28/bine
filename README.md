@@ -16,9 +16,9 @@ The project brings together a modular shader translator, a universal PC graphics
 
 ### Demo — Universal PC Layer (*Metaphor: ReFantazio*, live `Spatial` ↔ `FSR 4` toggle)
 
-[![Metaphor: ReFantazio — Bine Layer live upscaler toggle (Spatial ↔ FSR 4)](https://github.com/deadinside28/bine/releases/download/v0.1.0/metaphor-upscaler-demo.webp)](https://github.com/deadinside28/bine/releases/download/v0.1.0/metaphor-upscaler-demo.mp4)
+https://github.com/user-attachments/assets/58fd8ef3-00f6-4b0d-973f-6ba719f62a47
 
-<sub>Live in-game `Insert` overlay (`Metaphor_ReFantazio.conf`, DRS `960×540 → 2560×1080`). Click the preview to open the full 60 FPS MP4 recording.</sub>
+<sub>Live in-game `Insert` overlay (`Metaphor_ReFantazio.conf`, DRS `960×540 → 2560×1080`, 60 FPS).</sub>
 
 ### Engineering Documentation Index
 
