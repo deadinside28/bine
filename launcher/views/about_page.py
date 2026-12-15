@@ -27,13 +27,17 @@ LIBRARIES = (
 
 
 def version():
-    return (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+    path = ROOT / "VERSION"
+    return path.read_text(encoding="utf-8").strip() if path.is_file() else "unknown"
 
 
 def assistants():
     """AI assistant names from AUTHORS.md (a separate line, never mixed with the author)."""
+    path = ROOT / "AUTHORS.md"
+    if not path.is_file():
+        return []
     names, section = [], False
-    for line in (ROOT / "AUTHORS.md").read_text(encoding="utf-8").splitlines():
+    for line in path.read_text(encoding="utf-8").splitlines():
         if line.startswith("## "):
             section = line[3:].strip() == "AI coding assistants"
         elif section and line.startswith("|"):
@@ -80,9 +84,11 @@ def about_page(active_modules):
     author = preferences_group("Author")
     author.add(Adw.ActionRow(title=AUTHOR, subtitle=tr("Main author"), use_markup=False))
     body.append(author)
-    body.append(Gtk.Label(label=f"{tr('AI development assistants')}: {' · '.join(assistants())}",
-                          wrap=True, xalign=0, css_classes=["dim-label", "caption"],
-                          wrap_mode=Pango.WrapMode.WORD_CHAR, selectable=True))
+    ai_names = assistants()
+    if ai_names:
+        body.append(Gtk.Label(label=f"{tr('AI development assistants')}: {' · '.join(ai_names)}",
+                              wrap=True, xalign=0, css_classes=["dim-label", "caption"],
+                              wrap_mode=Pango.WrapMode.WORD_CHAR, selectable=True))
 
     modules = preferences_group("Active modules")
     if not active_modules:

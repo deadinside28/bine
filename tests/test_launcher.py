@@ -372,6 +372,15 @@ class PolishTest(unittest.TestCase):
                      "shadPS4", "Upstream projects", "core authors"):
             self.assertNotIn(text, source + " ".join(names))
         self.assertTrue(about_page.assistants())
+        with patch.object(about_page, "ROOT", self.root):
+            self.assertEqual(about_page.assistants(), [])
+
+    def test_steam_tools_filtered(self):
+        for tool in ("Proton 11.0", "Proton Experimental", "Proton Hotfix",
+                     "Steam Linux Runtime 3.0 (sniper)", "Steamworks Common Redistributables"):
+            self.assertTrue(pc_games.is_steam_tool(tool), tool)
+        for game in ("Deadlock", "Need for Speed Heat", "Metaphor: ReFantazio", "ProtonMail"):
+            self.assertFalse(pc_games.is_steam_tool(game), game)
 
     def test_module_authors_from_manifest(self):
         folder = self.root / "m"
