@@ -16,9 +16,9 @@
 
 ### Демонстрация — универсальный ПК-слой (*Metaphor: ReFantazio*, переключение `Spatial` ↔ `FSR 4` на лету)
 
-[![Metaphor: ReFantazio — переключение апскейлера на лету в слое bine (Spatial ↔ FSR 4)](https://github.com/deadinside28/bine/releases/download/v0.1.0/metaphor-upscaler-demo.webp)](https://github.com/deadinside28/bine/releases/download/v0.1.0/metaphor-upscaler-demo.mp4)
+https://github.com/user-attachments/assets/58fd8ef3-00f6-4b0d-973f-6ba719f62a47
 
-<sub>Внутриигровой оверлей по `Insert` (`Metaphor_ReFantazio.conf`, DRS `960×540 → 2560×1080`). Нажмите на превью, чтобы открыть полное видео в 60 FPS (MP4).</sub>
+<sub>Внутриигровой оверлей по `Insert` (`Metaphor_ReFantazio.conf`, DRS `960×540 → 2560×1080`, 60 FPS).</sub>
 
 ### Навигация по инженерной документации
 
