@@ -415,7 +415,7 @@ void TestInstanceConfigTimelineDescriptorHeapAndPools() {
     assert(t1 == 1u && tl_state->current_tick == 2u);
     g_mock.semaphore_counter = 1u;
     api->timeline_refresh(timeline);
-    assert(std::atomic_ref<const uint64_t>(tl_state->gpu_tick).load(std::memory_order_acquire) ==
+    assert(std::atomic_ref<uint64_t>(tl_state->gpu_tick).load(std::memory_order_acquire) ==
            1u);
 
     // Wait(5) advances mock GPU counter to 5.

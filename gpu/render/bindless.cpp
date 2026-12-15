@@ -173,7 +173,7 @@ void WriteSampler(State& s, u32 index, vk::Sampler sampler) {
 
 void Collect(State& s) {
     const u64 known =
-        std::atomic_ref<const uint64_t>(g_shared.gpu_tick).load(std::memory_order_acquire);
+        std::atomic_ref<uint64_t>(g_shared.gpu_tick).load(std::memory_order_acquire);
     if (known == s.collected_gpu_tick) {
         return;
     }
@@ -198,7 +198,7 @@ u64 ImageKey(u64 view_id, vk::ImageLayout layout) noexcept {
 
 void NoteRetireCheck(const State& s, u64 tick, bool is_sampler) noexcept {
     const u64 gpu =
-        std::atomic_ref<const uint64_t>(g_shared.gpu_tick).load(std::memory_order_relaxed);
+        std::atomic_ref<uint64_t>(g_shared.gpu_tick).load(std::memory_order_relaxed);
     if (tick > gpu) {
         return;
     }
@@ -251,7 +251,7 @@ bool ReleaseViewLocked(State& s, u64 view_id, bool clear_now) {
         return false;
     }
     const u64 tick =
-        std::atomic_ref<const uint64_t>(g_shared.tick).load(std::memory_order_relaxed);
+        std::atomic_ref<uint64_t>(g_shared.tick).load(std::memory_order_relaxed);
     const bool check = s.config.tick_check_wanted != 0u;
     bool released = false;
     for (u32 i = 0; i < BINE_GPU_BINDLESS_IMAGE_KIND_COUNT; ++i) {
@@ -445,7 +445,7 @@ const BineGpuBindlessSharedState* SharedState() noexcept {
 }
 
 bool Available() noexcept {
-    return std::atomic_ref<const uint32_t>(g_shared.available).load(std::memory_order_acquire) !=
+    return std::atomic_ref<uint32_t>(g_shared.available).load(std::memory_order_acquire) !=
            0u;
 }
 
@@ -579,7 +579,7 @@ bool ReleaseSampler(vk::Sampler sampler) {
     State& s = *g_state;
     std::scoped_lock lock{s.mutex};
     const u64 tick =
-        std::atomic_ref<const uint64_t>(g_shared.tick).load(std::memory_order_relaxed);
+        std::atomic_ref<uint64_t>(g_shared.tick).load(std::memory_order_relaxed);
     const u32 index = s.samplers->ReleaseKey(HandleBits(sampler), tick);
     if (index != InvalidIndex) {
         if (s.config.tick_check_wanted != 0u) {

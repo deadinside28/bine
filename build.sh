@@ -18,7 +18,11 @@ fi
 cmake -S "$ROOT" -B "$BUILD_DIR" "${GENERATOR[@]}" -DCMAKE_BUILD_TYPE="${CMAKE_BUILD_TYPE:-RelWithDebInfo}"
 cmake --build "$BUILD_DIR"
 
-if [[ -f "$ROOT/layers/shader_mods/build.sh" ]]; then
+# The PC-games Vulkan layer (layers/shader_mods) is built for Linux and Windows; macOS runs the
+# PS4 frontends only for now.
+if [[ "$(uname -s)" == Darwin ]]; then
+    echo "bine: layers/shader_mods is not built on macOS"
+elif [[ -f "$ROOT/layers/shader_mods/build.sh" ]]; then
     bash "$ROOT/layers/shader_mods/build.sh"
 fi
 

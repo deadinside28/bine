@@ -594,6 +594,10 @@ void Instance::CreateDevice() {
           VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME}) {
         BINE_VK_ASSERT_MSG(enable(required), "the GPU lacks the Vulkan extension {}", required);
     }
+#ifdef __APPLE__
+    // A portability driver (MoltenVK) must have its subset extension enabled when it lists it.
+    enable("VK_KHR_portability_subset");
+#endif
 
     const bool stats_wanted =
         (config_.shader_stats_wanted == BINE_VK_TRISTATE_ON) ||
