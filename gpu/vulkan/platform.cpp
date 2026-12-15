@@ -47,6 +47,23 @@ using PFN_RawCreateXlibSurfaceKHR = VkResult(VKAPI_PTR*)(
 using PFN_RawCreateWaylandSurfaceKHR = VkResult(VKAPI_PTR*)(
     VkInstance instance, const RawWaylandSurfaceCreateInfoKHR* pCreateInfo,
     const VkAllocationCallbacks* pAllocator, VkSurfaceKHR* pSurface);
+
+#ifdef __APPLE__
+// VK_EXT_metal_surface: MoltenVK draws to the window's CAMetalLayer.
+constexpr VkStructureType kStypeMetalSurfaceCreateInfoEXT =
+    static_cast<VkStructureType>(1000217000);
+
+struct RawMetalSurfaceCreateInfoEXT {
+    VkStructureType sType;
+    const void* pNext;
+    VkFlags flags;
+    const void* pLayer;
+};
+
+using PFN_RawCreateMetalSurfaceEXT = VkResult(VKAPI_PTR*)(
+    VkInstance instance, const RawMetalSurfaceCreateInfoEXT* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkSurfaceKHR* pSurface);
+#endif
 #else
 constexpr VkStructureType kStypeWin32SurfaceCreateInfoKHR =
     static_cast<VkStructureType>(1000009000);
@@ -136,6 +153,13 @@ std::vector<const char*> Extensions(u32 window_type, bool hdr_allowed,
     } else if (window_type == BINE_VK_WINDOW_WAYLAND) {
         extensions.push_back("VK_KHR_wayland_surface");
     }
+#ifdef __APPLE__
+    if (window_type == BINE_VK_WINDOW_METAL) {
+        extensions.push_back("VK_EXT_metal_surface");
+    }
+    // MoltenVK is a portability driver: the loader lists it only for instances that ask.
+    extensions.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+#endif
 #endif
     extensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
     if (hdr_allowed) {
@@ -196,6 +220,9 @@ vk::UniqueInstance CreateInstance(const BineVkInstanceConfig& config,
 
 #ifdef _WIN32
     static vk::detail::DynamicLoader loader;
+#elif defined(__APPLE__)
+    // macOS: the loader the executable links (libvulkan.1.dylib), which finds MoltenVK.
+    static vk::detail::DynamicLoader loader{"libvulkan.1.dylib"};
 #else
     static vk::detail::DynamicLoader loader{"libvulkan.so.1"};
 #endif
@@ -265,6 +292,9 @@ vk::UniqueInstance CreateInstance(const BineVkInstanceConfig& config,
     };
     const vk::StructureChain<vk::InstanceCreateInfo, vk::LayerSettingsCreateInfoEXT> create_info = {
         vk::InstanceCreateInfo{
+#ifdef __APPLE__
+            .flags = vk::InstanceCreateFlagBits::eEnumeratePortabilityKHR,
+#endif
             .pApplicationInfo = &app,
             .enabledLayerCount = u32(layers.size()),
             .ppEnabledLayerNames = layers.data(),
@@ -333,6 +363,21 @@ vk::SurfaceKHR CreateSurface(vk::Instance instance, const BineVkWindowSurfaceDes
         };
         raw_res = fn(static_cast<VkInstance>(instance), &ci, nullptr, &raw_surface);
     }
+#ifdef __APPLE__
+    if (surface_desc.window_system_type == BINE_VK_WINDOW_METAL) {
+        const auto fn = reinterpret_cast<PFN_RawCreateMetalSurfaceEXT>(
+            gipa(static_cast<VkInstance>(instance), "vkCreateMetalSurfaceEXT"));
+        BINE_VK_ASSERT_MSG(fn != nullptr,
+                           "vkCreateMetalSurfaceEXT did not load for this instance");
+        const RawMetalSurfaceCreateInfoEXT ci{
+            .sType = kStypeMetalSurfaceCreateInfoEXT,
+            .pNext = nullptr,
+            .flags = 0u,
+            .pLayer = surface_desc.render_surface,
+        };
+        raw_res = fn(static_cast<VkInstance>(instance), &ci, nullptr, &raw_surface);
+    }
+#endif
 #endif
 
     const vk::Result result = static_cast<vk::Result>(raw_res);
